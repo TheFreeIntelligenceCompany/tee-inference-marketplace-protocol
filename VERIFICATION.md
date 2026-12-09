@@ -1,0 +1,18 @@
+# Verification record · December 9, 2026
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Attestation, toy model, metering and paired benchmark harness | 24 tests passed. A real historical Intel quote and deliberately stale collateral gave the expected different results. | [Phase A tests](A/results/tests.txt) |
+| Public DeepSeek worker evidence | Three fresh Intel TDX quotes bound the public key and challenge. NVIDIA local verification accepted eight Hopper reports per bundle. The historical replay test rechecks CPU signatures, nonce binding and hashes of GPU inputs. | [Hardware report](hardware/README.md#live-public-evidence-obtained-without-renting-gpus) |
+| Baseline escrow | Ten Python tests and eight Foundry tests passed, including a stateful invariant with 6,144 handler calls. Local Anvil verified withdrawal, replay rejection, canonical replacement and response recovery. | [Settlement tests and benchmarks](B/README.md) |
+| Crash and cancellation | Thirteen Python tests passed. A 14-case matrix covered seven disconnection boundaries for each party. A child process died inside a database transaction; the restarted worker safely retried. | [Recovery tests](C/) |
+| Formal model | TLC completed the bounded state graph with 11,120 distinct states. The archive-removal and missed-deadline cases each produced their expected counterexample. | [Model and configurations](C/formal/) |
+| Market interoperability | Fifteen Node tests cover discovery, cache accounting, the proxy and governance. A separate Python implementation matched the content-addressed model ID. Two Node versions on macOS and Linux independently produced the same 465 bundle bytes. | [Market suite](D/README.md) · [Build trial](D/build-trials/result.json) |
+| Real inference engines | vLLM and SGLang ran the same pinned SmolLM2 model on CPU. A fresh salt gave zero reported cache hits on each engine. Reusing the salt produced 384 cached tokens on vLLM and 475 on SGLang out of 476 input tokens. vLLM omitted the field when explicit details were disabled. A strict adapter check rejects missing counts and accepts an explicit zero. | [Engine builds, probes and raw counters](D/engine-trials/README.md) |
+| Competing contracts | Five alternative designs passed 31 Foundry tests in addition to the baseline. The hybrid's five include 6,144 stateful calls checking prices, replay, ceilings and custody. Six independent EVM runs recovered 8/8 outputs, paid 8,000 and returned 4,000 on the matched normal path. | [Comparison](designs/README.md) · [Shared assertions](designs/compare.py) |
+| Actual local chat settlement | An authenticated HTTP client received two outputs from the pinned CPU model with a zero pre-settlement block delta. The later batch paid 18 and 21 micro-USDC. Both decrypted event records matched the client-observed responses. | [Executable integration](integration/proxy_settlement/README.md) |
+| Timing and fees | Fifteen paced CPU-stream scenarios exercised 50–1,000 tokens/second. Public Base fee inputs priced one hypothetical 1 KiB settlement; all state-changing EVM tests ran on loopback. | [Paced streams](B/results/paced.json) · [Fee oracle observation](designs/tooling/base-fee.json) |
+
+The two top-level checks also ran from a clean Git export through the HTTP settlement integration. Each run generated fresh keys and ciphertext, which slightly changed gas totals. The CPU engine trials have separate reproduction instructions and pinned results.
+
+An unmonitored archive loss can leave a paid response unavailable, and a release visible before canonical settlement can give a buyer unpaid output. The [invariant register](INVARIANTS.md) records the assumptions behind each guarantee.

@@ -13,7 +13,7 @@ This repository asks what a buyer can verify, what a provider can collect after 
 | [Cross-phase integration](integration/README.md) | Does the meter drive the contract and can the returning buyer recover the result? | Cold and cached requests using a real software inference path, signed vouchers and a local EVM |
 | [DeepSeek hardware](hardware/README.md) | What hardware can serve V4.1 Flash and where can a researcher obtain a confidential VM? | Pinned release inventories, versioned deployment profiles, access routes and cost assumptions |
 
-The second fleet built [six contract designs and a decision record](designs/README.md). The recommended interactive candidate combines reusable provider allocations, off-chain job vouchers, optional batch submission and buyer-encrypted recovery events. The exact workload, forced-failure outcomes and comparative gas costs are available in the decision record.
+The second fleet built [six contract designs and a decision record](designs/README.md). The [interactive protocol draft](designs/PROTOCOL.md) describes how to fund a provider, authorize work, settle a batch and recover an answer. The [verification record](VERIFICATION.md) links directly to the measured results, including the [live CPU trials with vLLM and SGLang](D/engine-trials/README.md).
 
 The [invariant register](INVARIANTS.md) links the ten desired guarantees to the evidence and names where each can fail. Hardware acceptance requires an independently measured launcher, fresh CPU and device evidence, reference values for the precise deployment, and a protected transport bound to the service. The software signer in the local tests is a deliberate trust assumption.
 
