@@ -26,6 +26,8 @@ Install Git, uv, Node.js 22 or newer, Foundry (`forge` and `anvil`), a JDK and c
 ./check-designs.sh
 ```
 
+To exercise one complete buyer journey, run `./integration/proxy_settlement/run.sh`. A local chat client receives two metered CPU-model answers, then checks them against the payloads recovered after a single batch settlement. [Chat-to-settlement example](integration/proxy_settlement/README.md)
+
 Every phase has a shorter command in its own README. Recorded JSON and test reports are included alongside the experiments. Repeated EVM runs use fresh keys and ciphertext, which slightly change calldata gas. Local wall-clock timings depend on the host. All blockchain experiments use an ephemeral chain and mock USDC. Nothing deploys to a funded network.
 
 ## What the priority experiments establish

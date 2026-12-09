@@ -36,6 +36,29 @@ The optimistic experiment's forced-publication run recovered all eight outputs i
 
 The reference B claim and provider withdrawal for a single 1 KiB output were also priced against a real read-only Base mainnet snapshot. At block 68,026,419, the execution, L1 publication and operator components together produced an estimate of **$0.00212**, using the sampled ETH/USD spot price. That exceeds the $0.001 request value before compute and buyer costs. This combines local execution gas with the remote fee oracle. It is an estimate for that single baseline path and moment, not a fee measured on a broadcast transaction or a price for the other five designs. The oracle client can refresh the inputs. [Measured inputs](tooling/base-fee.json) · [Read-only fee tool](tooling/base_fee.py) · [Base fee components](https://docs.base.org/base-chain/network-information/network-fees)
 
+## Interactive settlement sequence
+
+```mermaid
+sequenceDiagram
+    participant B as Buyer wallet
+    participant P as Provider and meter
+    participant K as Keeper
+    participant C as Settlement contract
+    B->>C: Prefund a provider allocation
+    B->>P: Appraise session and sign job ceiling
+    P->>P: Reserve capacity, run model, store signed claim
+    P-->>B: Encrypted output and release over the private channel
+    B->>B: Check voucher, receipt and charge, then decrypt
+    P-->>K: Durable claim envelope
+    K->>C: Present one claim or a batch before expiry
+    C-->>B: Emit encrypted recovery record per paid job
+    C-->>P: Credit actual metered charge
+    K->>C: Close expired allocation
+    C-->>B: Credit unused balance
+```
+
+Confirmed funding can precede many user requests. The provider needs a callable settlement path after the buyer disconnects, and the returning buyer needs a canonical recovery path after the provider disappears. Billing begins from the signed counters and accepted authorization. The research journal's acknowledgement establishes a local cancellation boundary; enforcing that boundary in a production execution session is still open.
+
 ## What belongs on-chain
 
 - **Custody, authority and expiry.** Use exact-transfer accounting for the selected token. Bind buyer, provider, meter, reader key, rates, version and deadline to the channel. Bind every voucher to its chain, contract, channel, job and ceiling. A job can pay at most once in its channel. A wallet also needs to deduplicate its own logical requests across providers.
@@ -51,7 +74,7 @@ The reference B claim and provider withdrawal for a single 1 KiB output were als
 | Attestation and pricing policy | Pin model and runtime bytes, every participating rank, fabric, recipient and receipt signer. Select acceptable collateral age and firmware. Obtain fresh attestation before releasing private prompts. The public production evidence established CPU and GPU state; model-to-key binding still needs a controlled deployment. [Verification evidence](../hardware/README.md) |
 | Off-chain delivery | Verify a prepared voucher and receipt before paying credit to the provider on-chain. In the hybrid test, the buyer verified the price, both signatures and ciphertext, then decrypted each HTTP response before a chain write. Finality, durable relay and funding checks protect the provider after release. [Fast-path verifier](hybrid/fast_path.py) |
 | Indexer and recovery client | Track finalized events by contract, channel and job, handle reorgs, validate publication hashes and decrypt for the authorized buyer. The event reader recovered the output when the outer transaction input contained only a selector. [Hybrid reader](hybrid/measure.py) |
-| Market proxy | Discover signed quotes, apply buyer-local runtime and spending policies and expose an OpenAI-compatible API. The Phase D proxy uses its own development ledger. Its integration with this exact contract and a production attested transport remains open. [Proxy and adapters](../D/README.md) |
+| Market proxy | Discover signed quotes, apply buyer-local runtime and spending policies and expose an OpenAI-compatible API. The Phase D proxy uses its own development ledger. A [thin chat adapter](../integration/proxy_settlement/README.md) connects a signed CPU inference to this exact contract and verifies both HTTP responses against recovered event data. Integrating the full market router and production attested transport remains open. [Proxy and adapters](../D/README.md) |
 
 ## Decision boundary
 

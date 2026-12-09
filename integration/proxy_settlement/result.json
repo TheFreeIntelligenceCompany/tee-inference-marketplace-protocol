@@ -1,0 +1,68 @@
+{
+  "model_id": "fc9122fd7e6fc8af5ee841360484f4d76f646824bfc7c06a036a8fda6bddf6c2",
+  "environment": "Loopback HTTP, CPU fixture with software trust roots, local Cancun Anvil and mock USDC",
+  "http_client": "independent Node fetch and D.normalizeEngineResponse",
+  "requests": [
+    {
+      "prompt": "red blue",
+      "reply": "blue green gold red",
+      "usage": {
+        "completion_tokens": 5,
+        "completion_tokens_details": {
+          "reasoning_tokens": 1
+        },
+        "prompt_tokens": 2,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "total_tokens": 7
+      },
+      "counters": [
+        2,
+        0,
+        4,
+        1
+      ],
+      "authorized": 26,
+      "paid": 18,
+      "recovered_identical_http_response": true,
+      "verified_meter_signature": true
+    },
+    {
+      "prompt": "gold green red",
+      "reply": "green gold red blue",
+      "usage": {
+        "completion_tokens": 5,
+        "completion_tokens_details": {
+          "reasoning_tokens": 1
+        },
+        "prompt_tokens": 3,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "total_tokens": 8
+      },
+      "counters": [
+        3,
+        0,
+        4,
+        1
+      ],
+      "authorized": 29,
+      "paid": 21,
+      "recovered_identical_http_response": true,
+      "verified_meter_signature": true
+    }
+  ],
+  "inference_calls": 2,
+  "pre_settlement_block_delta": 0,
+  "settled_in_one_relay_transaction": true,
+  "provider_withdrawn": 39,
+  "buyer_withdrawn": 61,
+  "negative_checks": [
+    "invalid bearer",
+    "unpinned model",
+    "excess generation limit",
+    "changed signed reasoning count"
+  ]
+}
