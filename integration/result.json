@@ -1,0 +1,25 @@
+{
+  "environment": "CPU model, software attestation roots, ephemeral Anvil, mock USDC",
+  "requests": [
+    {
+      "cache_hit": false,
+      "input": 2,
+      "reasoning": 1,
+      "visible": 4,
+      "authorized": 40,
+      "paid": 18,
+      "reader_recovered": true,
+      "tampered_receipt_rejected": true
+    },
+    {
+      "cache_hit": true,
+      "input": 2,
+      "reasoning": 1,
+      "visible": 4,
+      "authorized": 40,
+      "paid": 14,
+      "reader_recovered": true,
+      "tampered_receipt_rejected": true
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+{
+  "scope": "CPU research fixtures; A1 archive uses third-party signed TDX quote and historical time",
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "python": "3.12.16",
+  "model": "fc9122fd7e6fc8af5ee841360484f4d76f646824bfc7c06a036a8fda6bddf6c2",
+  "A1_verified_historical_tdx": {
+    "n": 30,
+    "median_us": 709.3544999999999,
+    "p95_us": 986.958
+  },
+  "A2_load_and_hash_artifacts": {
+    "n": 100,
+    "median_us": 116.4165,
+    "p95_us": 163.959
+  },
+  "A3_verify_cpu_two_rank_one_switch_fixture": {
+    "n": 100,
+    "median_us": 806.9794999999999,
+    "p95_us": 920.416
+  },
+  "A3_generate_16_single_rank": {
+    "n": 100,
+    "median_us": 105.7085,
+    "p95_us": 147.792
+  },
+  "A3_generate_16_two_ranks": {
+    "n": 100,
+    "median_us": 108.5625,
+    "p95_us": 138.541
+  },
+  "A4_verify_signed_receipt": {
+    "n": 100,
+    "median_us": 196.792,
+    "p95_us": 205.583
+  },
+  "A4_example_usage": {
+    "input": 2,
+    "cached": 0,
+    "reasoning": 3,
+    "output": 13
+  },
+  "A6_active_lease_check": {
+    "n": 100,
+    "median_us": 0.167,
+    "p95_us": 0.208
+  },
+  "A5": {
+    "scope": "two labels on the same CPU loopback SSE fixture; zero configured cost",
+    "requests_per_run": 12,
+    "concurrency": 4,
+    "repetitions": 2,
+    "runs": [
+      {
+        "workload_sha256": "dd76be746441797606748dcfb12181c41b9d84a4c46fa7a56d8c58927c5baa43",
+        "first_endpoint": {
+          "elapsed_s": 0.03992754100181628,
+          "output_tokens_per_s": 44881.3013533311,
+          "tokens_per_engine_step": 6.953436807095343,
+          "usd_per_million_output_tokens": 0.0,
+          "requests": 12,
+          "generated": 1792,
+          "p50_ttft_s": 0.0015759169982629828,
+          "p95_ttft_s": 0.002292290999321267,
+          "p99_ttft_s": 0.002292290999321267,
+          "p50_visible_tpot_s": 7.435582538453181e-05,
+          "p95_visible_tpot_s": 0.00010016666667994171,
+          "p99_visible_tpot_s": 0.00010016666667994171,
+          "p50_e2e_s": 0.008666458001243882,
+          "p95_e2e_s": 0.024587708001490682,
+          "p99_e2e_s": 0.024587708001490682
+        },
+        "second_endpoint": {
+          "elapsed_s": 0.03340224999556085,
+          "output_tokens_per_s": 53649.08053314241,
+          "tokens_per_engine_step": 6.953436807095343,
+          "usd_per_million_output_tokens": 0.0,
+          "requests": 12,
+          "generated": 1792,
+          "p50_ttft_s": 0.001283833000343293,
+          "p95_ttft_s": 0.0021573749982053414,
+          "p99_ttft_s": 0.0021573749982053414,
+          "p50_visible_tpot_s": 6.526312601750745e-05,
+          "p95_visible_tpot_s": 8.226058730903629e-05,
+          "p99_visible_tpot_s": 8.226058730903629e-05,
+          "p50_e2e_s": 0.009277458004362416,
+          "p95_e2e_s": 0.01737620800122386,
+          "p99_e2e_s": 0.01737620800122386
+        }
+      },
+      {
+        "workload_sha256": "d8cf691ce4cf5d7af8ab7bdd29171d207fa85f696fba5188c33c766d101ed849",
+        "first_endpoint": {
+          "elapsed_s": 0.03362145899882307,
+          "output_tokens_per_s": 53299.29317055305,
+          "tokens_per_engine_step": 6.953436807095343,
+          "usd_per_million_output_tokens": 0.0,
+          "requests": 12,
+          "generated": 1792,
+          "p50_ttft_s": 0.001195750002807472,
+          "p95_ttft_s": 0.001955833002284635,
+          "p99_ttft_s": 0.001955833002284635,
+          "p50_visible_tpot_s": 5.854593696921521e-05,
+          "p95_visible_tpot_s": 8.629691339277582e-05,
+          "p99_visible_tpot_s": 8.629691339277582e-05,
+          "p50_e2e_s": 0.009179249995213468,
+          "p95_e2e_s": 0.01752275000035297,
+          "p99_e2e_s": 0.01752275000035297
+        },
+        "second_endpoint": {
+          "elapsed_s": 0.03365683299489319,
+          "output_tokens_per_s": 53243.27456097557,
+          "tokens_per_engine_step": 6.953436807095343,
+          "usd_per_million_output_tokens": 0.0,
+          "requests": 12,
+          "generated": 1792,
+          "p50_ttft_s": 0.0011403340031392872,
+          "p95_ttft_s": 0.0019368749999557622,
+          "p99_ttft_s": 0.0019368749999557622,
+          "p50_visible_tpot_s": 6.397088884749258e-05,
+          "p95_visible_tpot_s": 0.00010791534915037956,
+          "p99_visible_tpot_s": 0.00010791534915037956,
+          "p50_e2e_s": 0.008838375004415866,
+          "p95_e2e_s": 0.018626625002070796,
+          "p99_e2e_s": 0.018626625002070796
+        }
+      }
+    ]
+  }
+}

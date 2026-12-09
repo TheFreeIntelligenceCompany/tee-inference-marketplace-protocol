@@ -1,0 +1,186 @@
+{
+  "machine": "arm64",
+  "python": "3.13.18",
+  "logical_seconds": 4,
+  "chunk_tokens": 8,
+  "cpu_repeats": 5,
+  "rows": [
+    {
+      "scheme": "per-chunk",
+      "tokens_per_sec": 50,
+      "generated_tokens": 200,
+      "signatures": 25,
+      "retained_signatures": 25,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 1.97
+    },
+    {
+      "scheme": "rolling",
+      "tokens_per_sec": 50,
+      "generated_tokens": 200,
+      "signatures": 25,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 13,
+      "cpu_ms": 1.89
+    },
+    {
+      "scheme": "cumulative",
+      "tokens_per_sec": 50,
+      "generated_tokens": 200,
+      "signatures": 25,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 1.96
+    },
+    {
+      "scheme": "per-chunk",
+      "tokens_per_sec": 100,
+      "generated_tokens": 400,
+      "signatures": 50,
+      "retained_signatures": 50,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 3.95
+    },
+    {
+      "scheme": "rolling",
+      "tokens_per_sec": 100,
+      "generated_tokens": 400,
+      "signatures": 25,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 25,
+      "cpu_ms": 1.85
+    },
+    {
+      "scheme": "cumulative",
+      "tokens_per_sec": 100,
+      "generated_tokens": 400,
+      "signatures": 50,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 3.7
+    },
+    {
+      "scheme": "per-chunk",
+      "tokens_per_sec": 250,
+      "generated_tokens": 1000,
+      "signatures": 125,
+      "retained_signatures": 125,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 10.04
+    },
+    {
+      "scheme": "rolling",
+      "tokens_per_sec": 250,
+      "generated_tokens": 1000,
+      "signatures": 31,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 63,
+      "cpu_ms": 2.33
+    },
+    {
+      "scheme": "cumulative",
+      "tokens_per_sec": 250,
+      "generated_tokens": 1000,
+      "signatures": 125,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 9.33
+    },
+    {
+      "scheme": "per-chunk",
+      "tokens_per_sec": 500,
+      "generated_tokens": 2000,
+      "signatures": 250,
+      "retained_signatures": 250,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 19.81
+    },
+    {
+      "scheme": "rolling",
+      "tokens_per_sec": 500,
+      "generated_tokens": 2000,
+      "signatures": 31,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 125,
+      "cpu_ms": 2.38
+    },
+    {
+      "scheme": "cumulative",
+      "tokens_per_sec": 500,
+      "generated_tokens": 2000,
+      "signatures": 250,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 19.33
+    },
+    {
+      "scheme": "per-chunk",
+      "tokens_per_sec": 1000,
+      "generated_tokens": 4000,
+      "signatures": 500,
+      "retained_signatures": 500,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 39.25
+    },
+    {
+      "scheme": "rolling",
+      "tokens_per_sec": 1000,
+      "generated_tokens": 4000,
+      "signatures": 31,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 250,
+      "cpu_ms": 2.4
+    },
+    {
+      "scheme": "cumulative",
+      "tokens_per_sec": 1000,
+      "generated_tokens": 4000,
+      "signatures": 500,
+      "retained_signatures": 1,
+      "peak_authorized_ahead_tokens": 8,
+      "cpu_ms": 37.95
+    }
+  ],
+  "delivery": [
+    {
+      "tokens_per_sec": 50,
+      "checkpoints": 25,
+      "package_bytes": 15500,
+      "plaintext_bytes": 800,
+      "cpu_ms": 31.45,
+      "p95_checkpoint_ms": 1.379
+    },
+    {
+      "tokens_per_sec": 100,
+      "checkpoints": 50,
+      "package_bytes": 51000,
+      "plaintext_bytes": 1600,
+      "cpu_ms": 65.83,
+      "p95_checkpoint_ms": 1.493
+    },
+    {
+      "tokens_per_sec": 250,
+      "checkpoints": 125,
+      "package_bytes": 277500,
+      "plaintext_bytes": 4000,
+      "cpu_ms": 175.15,
+      "p95_checkpoint_ms": 1.584
+    },
+    {
+      "tokens_per_sec": 500,
+      "checkpoints": 250,
+      "package_bytes": 1055000,
+      "plaintext_bytes": 8000,
+      "cpu_ms": 381.68,
+      "p95_checkpoint_ms": 1.793
+    },
+    {
+      "tokens_per_sec": 1000,
+      "checkpoints": 500,
+      "package_bytes": 4110000,
+      "plaintext_bytes": 16000,
+      "cpu_ms": 909.23,
+      "p95_checkpoint_ms": 2.344
+    }
+  ]
+}

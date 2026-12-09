@@ -1,0 +1,20 @@
+{
+  "host": {
+    "node": "v26.13.1",
+    "platform": "darwin",
+    "arch": "arm64",
+    "runtime": "sha256:4dc92b0830b4b6966239add30dc9956ebe4f0d844189fd4f24746bd4640f9c2a",
+    "artifact": "sha256:421ae310542568d0739a856c3904648a7f97d03ea6865b7967f201bd2fcf1238",
+    "bytes": 465
+  },
+  "container": {
+    "node": "v22.23.5",
+    "platform": "linux",
+    "arch": "arm64",
+    "runtime": "sha256:4dc92b0830b4b6966239add30dc9956ebe4f0d844189fd4f24746bd4640f9c2a",
+    "artifact": "sha256:421ae310542568d0739a856c3904648a7f97d03ea6865b7967f201bd2fcf1238",
+    "bytes": 465
+  },
+  "image": "node@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a",
+  "identical_bytes": true
+}

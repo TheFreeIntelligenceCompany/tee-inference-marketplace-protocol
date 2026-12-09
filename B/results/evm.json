@@ -1,0 +1,100 @@
+{
+  "chain": "anvil/v1.10.0",
+  "hardfork": "cancun",
+  "python": "3.13.18",
+  "cpu": "arm64",
+  "e2e": {
+    "open_gas": 219843,
+    "invalid_release_gas": 53556,
+    "withdraw_gas": 52308,
+    "cumulative_microunits": [
+      410,
+      1000
+    ],
+    "total_paid": 1000,
+    "authorized": 1200,
+    "deposit": 1500,
+    "returned": 500,
+    "replacement_block_verified": true,
+    "recovered_by_slot_without_provider": true,
+    "buyer_vouchers_issued": 1
+  },
+  "gas": [
+    {
+      "plaintext_bytes": 64,
+      "package_bytes": 268,
+      "calldata_bytes": 1028,
+      "first_final_claim_gas": 179081
+    },
+    {
+      "plaintext_bytes": 1024,
+      "package_bytes": 1228,
+      "calldata_bytes": 1988,
+      "first_final_claim_gas": 194836
+    },
+    {
+      "plaintext_bytes": 4096,
+      "package_bytes": 4300,
+      "calldata_bytes": 5060,
+      "first_final_claim_gas": 245091
+    },
+    {
+      "plaintext_bytes": 16384,
+      "package_bytes": 16588,
+      "calldata_bytes": 17348,
+      "first_final_claim_gas": 446053
+    },
+    {
+      "plaintext_bytes": 32564,
+      "package_bytes": 32768,
+      "calldata_bytes": 33508,
+      "first_final_claim_gas": 711746
+    }
+  ],
+  "expired_unused_slot_gas": 74582,
+  "orphaned_funding_removed": true,
+  "storage": {
+    "single": {
+      "copies": 1,
+      "ciphertext_bytes_written": 4300,
+      "write_us": 150.8,
+      "recovery_us": 20.2,
+      "recovered_after_first_loss": false,
+      "recoverable_from_storage_after_all_lost": false
+    },
+    "replicated": {
+      "copies": 3,
+      "ciphertext_bytes_written": 12900,
+      "write_us": 366.1,
+      "recovery_us": 731.1,
+      "recovered_after_first_loss": true,
+      "recoverable_from_storage_after_all_lost": false
+    }
+  },
+  "dispute_cost_scenarios": [
+    {
+      "assumed_gwei": 0.001,
+      "assumed_usd_per_eth": 2000,
+      "claim_plus_withdraw_usd": 0.000494,
+      "multiple_of_0.001_usd": 0.494
+    },
+    {
+      "assumed_gwei": 0.01,
+      "assumed_usd_per_eth": 2000,
+      "claim_plus_withdraw_usd": 0.004943,
+      "multiple_of_0.001_usd": 4.943
+    },
+    {
+      "assumed_gwei": 1,
+      "assumed_usd_per_eth": 2000,
+      "claim_plus_withdraw_usd": 0.494288,
+      "multiple_of_0.001_usd": 494.288
+    },
+    {
+      "assumed_gwei": 20,
+      "assumed_usd_per_eth": 2000,
+      "claim_plus_withdraw_usd": 9.88576,
+      "multiple_of_0.001_usd": 9885.76
+    }
+  ]
+}

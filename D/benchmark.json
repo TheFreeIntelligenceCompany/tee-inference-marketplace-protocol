@@ -1,0 +1,164 @@
+{
+  "D1": {
+    "fixture_model_id": "sha256:3c9b291db3b51d0b35463af0169e9622c8b99891733eb27551015588954c3f67",
+    "weight_file_MiB": 32,
+    "manifest_and_hash": {
+      "n": 20,
+      "p50_ms": 17.967,
+      "p95_ms": 19.248
+    }
+  },
+  "D2": {
+    "http": {
+      "n": 100,
+      "p50_ms": 0.797,
+      "p95_ms": 1.386
+    },
+    "address-hints": {
+      "n": 100,
+      "p50_ms": 0.675,
+      "p95_ms": 1.064
+    },
+    "finalized-snapshot": {
+      "n": 100,
+      "p50_ms": 0.628,
+      "p95_ms": 0.931
+    }
+  },
+  "D3": [
+    {
+      "background_slots_at_provider_zero": 0,
+      "selections": [
+        20,
+        0
+      ]
+    },
+    {
+      "background_slots_at_provider_zero": 1,
+      "selections": [
+        0,
+        20
+      ]
+    },
+    {
+      "background_slots_at_provider_zero": 2,
+      "selections": [
+        0,
+        20
+      ]
+    }
+  ],
+  "D4": {
+    "cold_then_warm_charges": [
+      306,
+      183
+    ],
+    "cold_then_warm_cached_tokens": [
+      0,
+      41
+    ],
+    "bounded_affinity_sweep": [
+      {
+        "first_input_price": 4,
+        "chosen": "A",
+        "first_if_warm_charge": 2500,
+        "second_if_cold_charge": 5900
+      },
+      {
+        "first_input_price": 5,
+        "chosen": "A",
+        "first_if_warm_charge": 2700,
+        "second_if_cold_charge": 5900
+      },
+      {
+        "first_input_price": 6,
+        "chosen": "B",
+        "first_if_warm_charge": 2900,
+        "second_if_cold_charge": 5900
+      },
+      {
+        "first_input_price": 9,
+        "chosen": "B",
+        "first_if_warm_charge": 3500,
+        "second_if_cold_charge": 5900
+      }
+    ],
+    "note": "simulated token usage and fixture monetary units"
+  },
+  "D5": {
+    "vllm": {
+      "n": 100,
+      "p50_ms": 0.16,
+      "p95_ms": 0.521
+    },
+    "sglang": {
+      "n": 100,
+      "p50_ms": 0.16,
+      "p95_ms": 0.285
+    }
+  },
+  "D6": {
+    "provider_delay_ms": 8,
+    "sequential": {
+      "n": 100,
+      "p50_ms": 13.131,
+      "p95_ms": 14.118
+    },
+    "bursts": [
+      {
+        "concurrency": 1,
+        "statuses": {
+          "200": 15
+        },
+        "successful_latency": {
+          "n": 15,
+          "p50_ms": 13.683,
+          "p95_ms": 14.322
+        }
+      },
+      {
+        "concurrency": 2,
+        "statuses": {
+          "200": 30
+        },
+        "successful_latency": {
+          "n": 30,
+          "p50_ms": 13.272,
+          "p95_ms": 15.372
+        }
+      },
+      {
+        "concurrency": 4,
+        "statuses": {
+          "200": 30,
+          "502": 30
+        },
+        "successful_latency": {
+          "n": 30,
+          "p50_ms": 15.254,
+          "p95_ms": 20.728
+        }
+      }
+    ]
+  },
+  "D7": {
+    "pack_same_host": {
+      "n": 100,
+      "p50_ms": 0.044,
+      "p95_ms": 0.109
+    },
+    "verify_two_signed_policy_endorsements": {
+      "n": 100,
+      "p50_ms": 0.31,
+      "p95_ms": 0.427
+    }
+  },
+  "environment": {
+    "cpu": "Apple M2 Ultra",
+    "platform": "darwin",
+    "architecture": "arm64",
+    "kernel": "27.0.0",
+    "node": "v26.13.1",
+    "timestamp": "2026-12-09T05:45:21.279Z"
+  }
+}

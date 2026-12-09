@@ -1,0 +1,19 @@
+{
+  "implementation": "B per-request escrow with calldata recovery",
+  "jobs": 8,
+  "total_paid": 8000,
+  "returned": 4000,
+  "transactions": 19,
+  "calldata_bytes": 18508,
+  "gas_by_phase": {
+    "fund": 1629444,
+    "claim": 1336180,
+    "withdraw": 152124
+  },
+  "total_gas": 3117748,
+  "gas_per_job": 389718.5,
+  "excluded": "deploy, mint, native fee funding and one ERC-20 allowance",
+  "retrieved_jobs": 8,
+  "evm": "cancun",
+  "client": "anvil/v1.10.0"
+}

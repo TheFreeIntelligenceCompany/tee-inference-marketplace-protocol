@@ -1,0 +1,5 @@
+[project]
+name = "delivery-escrow-research"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = ["pynacl==1.6.2", "web3==7.14.1", "coincurve==21.0.0"]

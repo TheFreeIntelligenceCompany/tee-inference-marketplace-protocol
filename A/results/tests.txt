@@ -1,0 +1,29 @@
+test_a5_paired_streams_and_engine_counters (test_bench.Benchmark.test_a5_paired_streams_and_engine_counters) ... ok
+test_a5_rejects_unterminated_stream (test_bench.Benchmark.test_a5_rejects_unterminated_stream) ... ok
+test_a3_full_inert_fabric (test_fabric.Fabric.test_a3_full_inert_fabric) ... ok
+test_a3_reject_missing_rank_or_switch_and_unsupported_pdis (test_fabric.Fabric.test_a3_reject_missing_rank_or_switch_and_unsupported_pdis) ... ok
+test_a1_authenticated_independent_roots (test_lab.AttestedFixture.test_a1_authenticated_independent_roots) ... ok
+test_a1_nonce_replay_and_cross_context (test_lab.AttestedFixture.test_a1_nonce_replay_and_cross_context) ... ok
+test_a1_reject_other_cpu_and_gpu_roots (test_lab.AttestedFixture.test_a1_reject_other_cpu_and_gpu_roots) ... ok
+test_a2_load_then_replace_keeps_checked_bytes (test_lab.AttestedFixture.test_a2_load_then_replace_keeps_checked_bytes) ... ok
+test_a2_model_substitution (test_lab.AttestedFixture.test_a2_model_substitution) ... ok
+test_a3_partial_duplicate_or_reordered_inventory (test_lab.AttestedFixture.test_a3_partial_duplicate_or_reordered_inventory) ... ok
+test_a3_ranked_vocabulary_projection (test_lab.AttestedFixture.test_a3_ranked_vocabulary_projection) ... ok
+test_a3_rebound_devices (test_lab.AttestedFixture.test_a3_rebound_devices) ... ok
+test_a4_limit_compromised_runtime_can_lie_about_private_cache (test_lab.AttestedFixture.test_a4_limit_compromised_runtime_can_lie_about_private_cache) ... ok
+test_a4_meter_cache_and_generation (test_lab.AttestedFixture.test_a4_meter_cache_and_generation) ... ok
+test_a4_reject_fabricated_counts_and_substitution (test_lab.AttestedFixture.test_a4_reject_fabricated_counts_and_substitution) ... ok
+test_a6_expiry_and_firmware_revocation (test_lab.AttestedFixture.test_a6_expiry_and_firmware_revocation) ... ok
+test_a6_guest_snapshot_cannot_restore_external_spent_challenge (test_lab.AttestedFixture.test_a6_guest_snapshot_cannot_restore_external_spent_challenge) ... ok
+test_a6_restart_key_rotation_rollback_upgrade (test_lab.AttestedFixture.test_a6_restart_key_rotation_rollback_upgrade) ... ok
+test_a6_unapproved_future_epoch_or_competing_key (test_lab.AttestedFixture.test_a6_unapproved_future_epoch_or_competing_key) ... ok
+test_a1_dcap_rejects_modified_quote (test_lab.VendorEvidence.test_a1_dcap_rejects_modified_quote) ... ok
+test_a1_gpu_policy_rejects_inert_firmware_and_debug_variants (test_lab.VendorEvidence.test_a1_gpu_policy_rejects_inert_firmware_and_debug_variants) ... ok
+test_a1_hardware_challenge_requires_buyer_state (test_lab.VendorEvidence.test_a1_hardware_challenge_requires_buyer_state) ... ok
+test_a1_historical_dcap (test_lab.VendorEvidence.test_a1_historical_dcap) ... ok
+test_a6_archived_collateral_expires (test_lab.VendorEvidence.test_a6_archived_collateral_expires) ... ok
+
+----------------------------------------------------------------------
+Ran 24 tests in 1.122s
+
+OK

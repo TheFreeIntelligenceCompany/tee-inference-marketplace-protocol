@@ -1,0 +1,43 @@
+Compiling 3 files with Solc 0.8.28
+Solc 0.8.28 finished in 2.19s
+Compiler run successful!
+2026-12-09T05:45:25.821940Z  WARN forge::test: failed calling "targetArtifactSelectors()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822735Z  WARN forge::test: failed calling "targetArtifacts()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822749Z  WARN forge::test: failed calling "excludeArtifacts()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822760Z  WARN forge::test: failed calling "targetSenders()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822769Z  WARN forge::test: failed calling "excludeSenders()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822851Z  WARN forge::test: failed calling "excludeContracts()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822949Z  WARN forge::test: failed calling "targetInterfaces()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822965Z  WARN forge::test: failed calling "targetSelectors()": execution reverted: EvmError: Revert (gas: 21199)
+2026-12-09T05:45:25.822975Z  WARN forge::test: failed calling "excludeSelectors()": execution reverted: EvmError: Revert (gas: 21199)
+
+Ran 7 tests for test/DeliveryEscrow.t.sol:DeliveryEscrowTests
+[PASS] testAuthCapBackingAndEarlyWithdrawal() (gas: 390555)
+[PASS] testCumulativeDeltaActualRefundAndWithdraw() (gas: 439746)
+[PASS] testExpiryRefundsOnlyUnspentAndPreventsLateClaim() (gas: 421540)
+[PASS] testInvalidSignaturesAndMeterMutations() (gas: 175125)
+[PASS] testNoCrossDomainOrProviderReplay() (gas: 337262)
+[PASS] testNoKeyOrAlteredCiphertextCannotCredit() (gas: 136309)
+[PASS] testStaleAndCrossJobCheckpoints() (gas: 300556)
+Suite result: ok. 7 passed; 0 failed; 0 skipped; finished in 13.36ms (32.94ms CPU time)
+
+Ran 1 test for test/DeliveryEscrow.t.sol:StatefulEscrowTests
+[PASS] invariant_ConservationCapsAndSeparateProviderBacking() (runs: 128, calls: 6144, reverts: 0)
+
+╭----------+---------------+-------+---------+----------╮
+| Contract | Selector      | Calls | Reverts | Discards |
++=======================================================+
+| Handler  | advance       | 1233  | 0       | 0        |
+|----------+---------------+-------+---------+----------|
+| Handler  | checkpoint    | 1265  | 0       | 0        |
+|----------+---------------+-------+---------+----------|
+| Handler  | expireSlot    | 1201  | 0       | 0        |
+|----------+---------------+-------+---------+----------|
+| Handler  | openSlot      | 1219  | 0       | 0        |
+|----------+---------------+-------+---------+----------|
+| Handler  | withdrawParty | 1226  | 0       | 0        |
+╰----------+---------------+-------+---------+----------╯
+
+Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 825.44ms (816.26ms CPU time)
+
+Ran 2 test suites in 830.00ms (838.80ms CPU time): 8 tests passed, 0 failed, 0 skipped (8 total tests)

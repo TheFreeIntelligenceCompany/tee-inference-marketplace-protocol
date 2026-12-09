@@ -1,0 +1,80 @@
+{
+  "observed_utc": "2026-12-09",
+  "source": "NVIDIA published device data, no local NVIDIA hardware",
+  "verifier": "nvattest 2.1.0+1795211591 (Linux/aarch64) local",
+  "cases": [
+    {
+      "case": "archived_driver_550",
+      "result_code": 12,
+      "result_message": "Overall Attestation Result is False",
+      "claims": [
+        {
+          "dbgstat": "disabled",
+          "eat_nonce": "931d8dd0add203ac3d8b4fbde75e115278eefcdceac5b87671a748f32364dfcb",
+          "hwmodel": "GH100 A01 GSP BROM",
+          "measres": "success",
+          "oemid": "5703",
+          "secboot": true,
+          "ueid": "478176379286082186618948445787393647364802107249",
+          "x-nvidia-attester-claims": {},
+          "x-nvidia-device-type": "gpu",
+          "x-nvidia-gpu-arch-check": true,
+          "x-nvidia-gpu-attestation-report-cert-chain": {
+            "x-nvidia-cert-expiration-date": "9999-12-31T23:59:59Z",
+            "x-nvidia-cert-ocsp-nonce-matches": true,
+            "x-nvidia-cert-ocsp-response-valid": true,
+            "x-nvidia-cert-ocsp-status": "good",
+            "x-nvidia-cert-revocation-reason": null,
+            "x-nvidia-cert-status": "valid"
+          },
+          "x-nvidia-gpu-attestation-report-cert-chain-fwid-match": true,
+          "x-nvidia-gpu-attestation-report-nonce-match": true,
+          "x-nvidia-gpu-attestation-report-parsed": true,
+          "x-nvidia-gpu-attestation-report-signature-verified": true,
+          "x-nvidia-gpu-claims-version": "4.0",
+          "x-nvidia-gpu-driver-rim-cert-chain": {
+            "x-nvidia-cert-expiration-date": "2026-06-01T02:08:29Z",
+            "x-nvidia-cert-ocsp-nonce-matches": true,
+            "x-nvidia-cert-ocsp-response-valid": true,
+            "x-nvidia-cert-ocsp-status": "good",
+            "x-nvidia-cert-revocation-reason": null,
+            "x-nvidia-cert-status": "expired"
+          },
+          "x-nvidia-gpu-driver-rim-fetched": true,
+          "x-nvidia-gpu-driver-rim-measurements-available": true,
+          "x-nvidia-gpu-driver-rim-signature-verified": true,
+          "x-nvidia-gpu-driver-rim-version-match": true,
+          "x-nvidia-gpu-driver-version": "550.90.07",
+          "x-nvidia-gpu-vbios-index-no-conflict": true,
+          "x-nvidia-gpu-vbios-rim-cert-chain": {
+            "x-nvidia-cert-expiration-date": "2028-01-07T18:39:21Z",
+            "x-nvidia-cert-ocsp-nonce-matches": true,
+            "x-nvidia-cert-ocsp-response-valid": true,
+            "x-nvidia-cert-ocsp-status": "good",
+            "x-nvidia-cert-revocation-reason": null,
+            "x-nvidia-cert-status": "valid"
+          },
+          "x-nvidia-gpu-vbios-rim-fetched": true,
+          "x-nvidia-gpu-vbios-rim-measurements-available": true,
+          "x-nvidia-gpu-vbios-rim-signature-verified": true,
+          "x-nvidia-gpu-vbios-rim-version-match": true,
+          "x-nvidia-gpu-vbios-version": "96.00.9F.00.01",
+          "x-nvidia-mismatch-measurement-records": null,
+          "x-nvidia-mismatch-opaque-data-records": null
+        }
+      ]
+    },
+    {
+      "case": "wrong_nonce",
+      "result_code": 504,
+      "result_message": "GPU Evidence Nonce Mismatch",
+      "claims": {}
+    },
+    {
+      "case": "archived_driver_590",
+      "result_code": 104,
+      "result_message": "RIM Not Found",
+      "claims": {}
+    }
+  ]
+}

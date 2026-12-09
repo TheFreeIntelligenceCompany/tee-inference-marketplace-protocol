@@ -1,0 +1,65 @@
+{
+  "endpoint": "https://cloud-api.near.ai/v1/attestation/report",
+  "model_label": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "unix_time": 1796795431,
+  "nonce": "7de406402e8605e490563e9b654a33ab897b90099de174e9d99911fc035c0152",
+  "workers": [
+    {
+      "cpu_tcb": "UpToDate",
+      "cpu_debug": false,
+      "cpu_binds_key_and_nonce": true,
+      "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+      "public_signing_key": "236f5a6b91dd47dc3b7b36e43d4eb531a042ffb8f8fbf3a1555b78cef4fdda4c",
+      "quote_sha256": "4cc909b17cabf01d9bdc1cd956f1a82f4e3124855f9c9af5eaf951fe43e8e6fb",
+      "reported_arch": "HOPPER",
+      "device_records": 8,
+      "gpu_evidence_sha256": "acefe66ddd346bb9a5f7d6d1f199781c04dfa2303110f666cab07a53c1c9128b",
+      "nvattest_code": 0,
+      "nvattest_message": "Ok",
+      "claimed_device_count": 8,
+      "local_gpu_appraisal": true,
+      "hwmodels": [
+        "GH100 A01 GSP BROM"
+      ]
+    },
+    {
+      "cpu_tcb": "UpToDate",
+      "cpu_debug": false,
+      "cpu_binds_key_and_nonce": true,
+      "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+      "public_signing_key": "236f5a6b91dd47dc3b7b36e43d4eb531a042ffb8f8fbf3a1555b78cef4fdda4c",
+      "quote_sha256": "ad2f233ef35975a6f74e65eb3473d348576999db0855fc8395eb1566196e207f",
+      "reported_arch": "HOPPER",
+      "device_records": 8,
+      "gpu_evidence_sha256": "c84c0add772762ecfae38bf7ff6bfe4ac04f00c9200b95da304df9561d963851",
+      "nvattest_code": 0,
+      "nvattest_message": "Ok",
+      "claimed_device_count": 8,
+      "local_gpu_appraisal": true,
+      "hwmodels": [
+        "GH100 A01 GSP BROM"
+      ]
+    },
+    {
+      "cpu_tcb": "UpToDate",
+      "cpu_debug": false,
+      "cpu_binds_key_and_nonce": true,
+      "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+      "public_signing_key": "236f5a6b91dd47dc3b7b36e43d4eb531a042ffb8f8fbf3a1555b78cef4fdda4c",
+      "quote_sha256": "a9ba5ac1577289e998b6dc1aa892a0fbbb51cedf96808fb55e13f33ad90999bd",
+      "reported_arch": "HOPPER",
+      "device_records": 8,
+      "gpu_evidence_sha256": "1c0767ce69161cc1568b79c3dc42d5936ce2e3c418f8873483ca7b15af396c5a",
+      "nvattest_code": 0,
+      "nvattest_message": "Ok",
+      "claimed_device_count": 8,
+      "local_gpu_appraisal": true,
+      "hwmodels": [
+        "GH100 A01 GSP BROM"
+      ]
+    }
+  ],
+  "inference_performed": false,
+  "loaded_checkpoint_proven": false,
+  "fabric_verified": false
+}

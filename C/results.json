@@ -1,0 +1,62 @@
+{
+  "host": "macOS-27.0.1-arm64-arm-64bit",
+  "python": "3.12.16",
+  "timings": {
+    "checkpoint": {
+      "n": 100,
+      "median_ms": 0.5611,
+      "p95_ms": 0.8984
+    },
+    "keeper_claim": {
+      "n": 100,
+      "median_ms": 0.4289,
+      "p95_ms": 0.8128
+    },
+    "retrieve": {
+      "n": 100,
+      "median_ms": 0.1172,
+      "p95_ms": 0.2236
+    },
+    "cancel": {
+      "n": 100,
+      "median_ms": 0.4248,
+      "p95_ms": 0.7505
+    },
+    "timeout": {
+      "n": 100,
+      "median_ms": 0.4208,
+      "p95_ms": 0.7951
+    },
+    "migrate": {
+      "n": 100,
+      "median_ms": 0.4564,
+      "p95_ms": 0.8197
+    }
+  },
+  "simulation": {
+    "unguarded": {
+      "honest_served": 0,
+      "abusive_reservations": 104,
+      "wasted_slot_ticks": 800,
+      "bad_offers_selected": 100,
+      "dispute_work": 300,
+      "honest_disputes": 0
+    },
+    "guarded_one_identity": {
+      "honest_served": 200,
+      "abusive_reservations": 50,
+      "wasted_slot_ticks": 100,
+      "bad_offers_selected": 0,
+      "dispute_work": 100,
+      "honest_disputes": 100
+    },
+    "guarded_eight_identities": {
+      "honest_served": 0,
+      "abusive_reservations": 400,
+      "wasted_slot_ticks": 800,
+      "bad_offers_selected": 0,
+      "dispute_work": 100,
+      "honest_disputes": 100
+    }
+  }
+}

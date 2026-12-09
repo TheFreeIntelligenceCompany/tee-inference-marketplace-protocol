@@ -1,0 +1,8 @@
+{
+  "host": "macOS-27.0.1-arm64-arm-64bit",
+  "tsm_report": false,
+  "nvattest": null,
+  "nvidia_smi": null,
+  "model": "fc9122fd7e6fc8af5ee841360484f4d76f646824bfc7c06a036a8fda6bddf6c2",
+  "launcher": "ebb0921227a2972967e1718f4c19b6acd244c84c43a9dfd3daa237ed49ed633c"
+}

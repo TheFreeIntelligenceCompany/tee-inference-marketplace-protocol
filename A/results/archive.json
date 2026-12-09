@@ -1,0 +1,7 @@
+{
+  "scope": "archived Intel TDX signature and collateral",
+  "verification_time": 1750377600,
+  "quote_sha256": "c42f9164325024bca2757bc8819b11879a0a369132ea4e2b7c85df4805ea72db",
+  "mr_td": "91eb2b44d141d4ece09f0c75c2c53d247a3c68edd7fafe8a3520c942a604a407de03ae6dc5f87f27428b2538873118b7",
+  "live_inference_verified": false
+}

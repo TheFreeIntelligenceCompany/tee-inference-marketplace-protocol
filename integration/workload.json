@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "evm": "cancun",
+  "solc": "0.8.28",
+  "jobs": 8,
+  "providers": 2,
+  "reserve_per_job": 1500,
+  "ceiling_per_job": 1200,
+  "actual_per_job": 1000,
+  "rates": [
+    3,
+    1,
+    2,
+    4
+  ],
+  "counters": [
+    100,
+    100,
+    200,
+    50
+  ],
+  "response_bytes_per_job": 1024,
+  "checkpoints_per_job": 1,
+  "payment_unit": "micro-USDC in a local mock token",
+  "starting_buyer_balance": 12000,
+  "starting_shared_allowance": 12000
+}
