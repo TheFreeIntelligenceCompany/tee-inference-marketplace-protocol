@@ -7,6 +7,7 @@ uv run --python 3.12 --with-requirements A/requirements.txt python A/hardware.py
 uv run --python 3.12 --with-requirements A/requirements.txt python A/benchmark.py
 uv run --python 3.12 --with-requirements A/requirements.txt python -B -m unittest discover -s hardware -v
 B/run.sh
+uv run --project B --frozen python B/paced_stream.py --seconds 1
 C/run.sh
 node --test D/test/*.test.mjs
 node D/bench.mjs
