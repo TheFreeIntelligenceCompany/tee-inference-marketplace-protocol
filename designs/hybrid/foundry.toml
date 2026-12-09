@@ -8,7 +8,7 @@ evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
 via_ir = true
-remappings = ["channel/=../channel/src/"]
+remappings = ["channel/=../channel/src/", "baseline/=../../B/"]
 allow_paths = ["../../B", "../channel"]
 
 [invariant]
