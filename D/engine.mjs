@@ -25,7 +25,7 @@ export function fixtureEngine({ delay = async () => {}, ttl = 30_000, now = Date
   };
 }
 
-export function normalizeEngineResponse(raw, maxCompletionTokens) {
+export function normalizeEngineResponse(raw, maxCompletionTokens, { requireCacheReport = false } = {}) {
   check(Array.isArray(raw?.choices) && raw.choices.length === 1, 'expected one upstream choice');
   const [choice] = raw.choices;
   check(choice.message?.role === 'assistant' && typeof choice.message.content === 'string'
@@ -34,10 +34,14 @@ export function normalizeEngineResponse(raw, maxCompletionTokens) {
   const usage = raw.usage;
   const details = usage?.completion_tokens_details?.reasoning_tokens;
   const legacyReasoning = usage?.reasoning_tokens;
+  const cached = usage?.prompt_tokens_details?.cached_tokens;
   check(details == null || legacyReasoning == null || details === legacyReasoning, 'conflicting reasoning usage');
+  if (requireCacheReport) {
+    check(integer(cached, usage?.prompt_tokens), 'missing or invalid cached token report');
+  }
   const normalized = validateUsage({
     input: usage?.prompt_tokens,
-    cached: usage?.prompt_tokens_details?.cached_tokens ?? 0,
+    cached: cached ?? 0,
     output: usage?.completion_tokens,
     reasoning: details ?? legacyReasoning ?? 0,
   }, { input: meterLimit, output: maxCompletionTokens });
@@ -45,7 +49,7 @@ export function normalizeEngineResponse(raw, maxCompletionTokens) {
   return { content: choice.message.content, finish: choice.finish_reason, usage: normalized };
 }
 
-export function httpEngine({ kind, origin, upstreamModel, timeout = 120_000 }) {
+export function httpEngine({ kind, origin, upstreamModel, timeout = 120_000, requireCacheReport = false }) {
   check(kind === 'vllm' || kind === 'sglang', 'unsupported engine');
   return async ({ messages, maxCompletionTokens, cacheSalt, temperature }) => {
     const raw = await request(origin, '/v1/chat/completions', { timeout, payload: {
@@ -56,6 +60,6 @@ export function httpEngine({ kind, origin, upstreamModel, timeout = 120_000 }) {
       cache_salt: cacheSalt,
       ...(temperature === undefined ? {} : { temperature }),
     } });
-    return normalizeEngineResponse(raw, maxCompletionTokens);
+    return normalizeEngineResponse(raw, maxCompletionTokens, { requireCacheReport });
   };
 }

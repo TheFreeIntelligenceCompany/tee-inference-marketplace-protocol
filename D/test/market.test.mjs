@@ -196,6 +196,41 @@ test('D5 a separately listening OpenAI-shaped engine can participate in verified
   assert.equal(f.ledger.earnings(f.providers[1].provider), Number(response.headers.get('x-fixture-charge')));
 });
 
+test('D5 strict cache reporting distinguishes missing or malformed counts, explicit zero, and a hit', async t => {
+  let details;
+  const upstream = await listen(async (_req, res) => {
+    const payload = structuredClone(engineReply);
+    payload.usage.prompt_tokens_details = details;
+    json(res, 200, payload);
+  });
+  t.after(upstream.close);
+  const run = httpEngine({ kind: 'vllm', origin: upstream.origin, upstreamModel: 'fixture', requireCacheReport: true });
+  const input = { messages: messages(), maxCompletionTokens: 20, cacheSalt: 'test-salt' };
+  for (const value of [undefined, null, {}, { cached_tokens: null }, { cached_tokens: '0' },
+    { cached_tokens: 1.5 }, { cached_tokens: -1 }, { cached_tokens: 41 }]) {
+    details = value;
+    await assert.rejects(run(input), /missing or invalid cached token report/);
+  }
+  for (const value of [0, 12]) {
+    details = { cached_tokens: value };
+    assert.equal((await run(input)).usage.cached, value);
+  }
+  const f = await startFixture({ overrides: [{ engine: run }] });
+  t.after(f.close);
+  const available = f.ledger.balance;
+  details = undefined;
+  assert.equal((await complete(f)).status, 502);
+  assert.equal(f.ledger.balance, available);
+  assert.equal(f.ledger.earnings(f.providers[0].provider), 0);
+  details = { cached_tokens: 0 };
+  const uncached = await complete(f);
+  details = { cached_tokens: 12 };
+  const cached = await complete(f);
+  assert.equal(uncached.status, 200);
+  assert.equal(cached.status, 200);
+  assert.ok(Number(cached.headers.get('x-fixture-charge')) < Number(uncached.headers.get('x-fixture-charge')));
+});
+
 test('D6 authenticated OpenAI subset: models, chat, SSE and capped debit', async t => {
   const f = await startFixture();
   t.after(f.close);

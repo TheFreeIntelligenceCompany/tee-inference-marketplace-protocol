@@ -1,0 +1,501 @@
+{
+  "execution": "Real local CPU text inference with the existing D5 HTTP adapter",
+  "date": "2026-12-09",
+  "model": {
+    "repository": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+    "architecture": "LlamaForCausalLM",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "file": "config.json",
+        "bytes": 861,
+        "sha256": "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a"
+      },
+      {
+        "file": "generation_config.json",
+        "bytes": 132,
+        "sha256": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013"
+      },
+      {
+        "file": "merges.txt",
+        "bytes": 466391,
+        "sha256": "0b54e8aa4e53d5383e2e4bc635a56b43f9647f7b13832d5d9ecd8f82dac4f510"
+      },
+      {
+        "file": "model.safetensors",
+        "bytes": 269060552,
+        "sha256": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c"
+      },
+      {
+        "file": "special_tokens_map.json",
+        "bytes": 655,
+        "sha256": "2b7379f3ae813529281a5c602bc5a11c1d4e0a99107aaa597fe936c1e813ca52"
+      },
+      {
+        "file": "tokenizer.json",
+        "bytes": 2104556,
+        "sha256": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
+      },
+      {
+        "file": "tokenizer_config.json",
+        "bytes": 3764,
+        "sha256": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df"
+      },
+      {
+        "file": "vocab.json",
+        "bytes": 800662,
+        "sha256": "82b84012e3add4d01d12ba14442026e49b8cbbaead1f79ecf3d919784f82dc79"
+      }
+    ]
+  },
+  "host": {
+    "cpu": "Apple M2 Ultra",
+    "os": "macOS 27.0.1 (26A434)",
+    "dockerArchitecture": "aarch64",
+    "dockerVcpus": 6,
+    "dockerMemBytes": 16734240768,
+    "dockerDiskFreeGiBApprox": 118
+  },
+  "allEngineCompletionDigestsEqual": true,
+  "vllm": {
+    "engine": "vllm",
+    "model": "smollm2-135m-instruct",
+    "requestCount": 5,
+    "observations": [
+      {
+        "request": 1,
+        "salt": "A",
+        "elapsedMs": 558.29,
+        "usage": {
+          "input": 476,
+          "cached": 0,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 2,
+        "salt": "A",
+        "elapsedMs": 472.84,
+        "usage": {
+          "input": 476,
+          "cached": 384,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 3,
+        "salt": "B",
+        "elapsedMs": 512.59,
+        "usage": {
+          "input": 476,
+          "cached": 0,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 4,
+        "salt": "B",
+        "elapsedMs": 422.26,
+        "usage": {
+          "input": 476,
+          "cached": 384,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 5,
+        "salt": "A",
+        "elapsedMs": 419.04,
+        "usage": {
+          "input": 476,
+          "cached": 384,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      }
+    ],
+    "sameSaltReuseObserved": true,
+    "saltIsolationObserved": true,
+    "allCompletionDigestsEqual": true,
+    "packageVersion": "0.35.0+cpu",
+    "reportedApiVersion": "0.35.0",
+    "sourceCommit": "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
+    "wheel": "https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm-0.35.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl",
+    "torch": "2.14.0",
+    "transformers": "5.25.1",
+    "python": "3.12.16",
+    "platform": "native macOS 27.0.1 arm64 CPU",
+    "runtimeOptions": [
+      "float32",
+      "max-model-len 2048",
+      "max-num-seqs 4",
+      "enable-prefix-caching",
+      "enable-prompt-tokens-details",
+      "enforce-eager",
+      "1 GiB KV cache"
+    ],
+    "servingModuleSha256": "32430522fe5036821976ef94b82514ad31c6e5a20178100c58b4673851c66251",
+    "withoutPromptTokenDetails": {
+      "engine": "vllm",
+      "model": "smollm2-135m-instruct",
+      "requestCount": 5,
+      "observations": [
+        {
+          "request": 1,
+          "salt": "A",
+          "elapsedMs": 645.83,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 2,
+          "salt": "A",
+          "elapsedMs": 511.69,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 3,
+          "salt": "B",
+          "elapsedMs": 589.51,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 4,
+          "salt": "B",
+          "elapsedMs": 535.03,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 5,
+          "salt": "A",
+          "elapsedMs": 522.31,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        }
+      ],
+      "sameSaltReuseObserved": false,
+      "allCompletionDigestsEqual": true,
+      "saltIsolationObserved": false,
+      "requireCacheReport": false
+    },
+    "strictCacheReportRerun": {
+      "engine": "vllm",
+      "model": "smollm2-135m-instruct",
+      "requireCacheReport": true,
+      "requestCount": 5,
+      "observations": [
+        {
+          "request": 1,
+          "salt": "A",
+          "elapsedMs": 711.09,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 2,
+          "salt": "A",
+          "elapsedMs": 497.89,
+          "usage": {
+            "input": 476,
+            "cached": 384,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 3,
+          "salt": "B",
+          "elapsedMs": 583.88,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 4,
+          "salt": "B",
+          "elapsedMs": 504.06,
+          "usage": {
+            "input": 476,
+            "cached": 384,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 5,
+          "salt": "A",
+          "elapsedMs": 461.67,
+          "usage": {
+            "input": 476,
+            "cached": 384,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        }
+      ],
+      "sameSaltReuseObserved": true,
+      "saltIsolationObserved": true,
+      "allCompletionDigestsEqual": true
+    },
+    "requireCacheReport": false
+  },
+  "sglang": {
+    "engine": "sglang",
+    "model": "smollm2-135m-instruct",
+    "requestCount": 5,
+    "observations": [
+      {
+        "request": 1,
+        "salt": "A",
+        "elapsedMs": 4156.87,
+        "usage": {
+          "input": 476,
+          "cached": 0,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 2,
+        "salt": "A",
+        "elapsedMs": 3145.02,
+        "usage": {
+          "input": 476,
+          "cached": 475,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 3,
+        "salt": "B",
+        "elapsedMs": 4119.75,
+        "usage": {
+          "input": 476,
+          "cached": 0,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 4,
+        "salt": "B",
+        "elapsedMs": 3158.17,
+        "usage": {
+          "input": 476,
+          "cached": 475,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      },
+      {
+        "request": 5,
+        "salt": "A",
+        "elapsedMs": 3177.42,
+        "usage": {
+          "input": 476,
+          "cached": 475,
+          "output": 13,
+          "reasoning": 0
+        },
+        "finish": "stop",
+        "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+      }
+    ],
+    "sameSaltReuseObserved": true,
+    "saltIsolationObserved": true,
+    "allCompletionDigestsEqual": true,
+    "packageVersion": "1.0.0",
+    "dockerImage": "lmsysorg/sglang@sha256:4d0478e729788fd9b8299d53e26b81dcf526e0bea08c2ee2fa2c55034da032a8",
+    "sourceCommit": "168f85b3a1d85935da845cef2dd7fdd777329db1",
+    "torch": "2.14.0+cpu",
+    "transformers": "5.19.0",
+    "python": "3.12.16",
+    "platform": "Linux aarch64 CPU, Docker Engine 29.5.2",
+    "runtimeOptions": [
+      "float32",
+      "context-length 2048",
+      "max-total-tokens 4096",
+      "max-running-requests 4",
+      "enable-cache-report",
+      "UnifiedRadixCache Python TreeCore"
+    ],
+    "containerLimits": {
+      "cpus": 3,
+      "memoryGiB": 8,
+      "pids": 160
+    },
+    "sourceHashesFromContainer": {
+      "entrypoints/openai/serving_chat.py": "9a610a1a9a9264fa3236eba7c44b1f43ffab97cf7dd4984c5ce1608d932f11a9",
+      "entrypoints/openai/protocol.py": "282ecfd38537b22059c813b852cb145900031d9c413c5288faeaec6bdf93e473",
+      "managers/tokenizer_manager.py": "d1309a3f9ee6781587f592e132481be2ea185a01e324a93ae40dc81e6fedf3ca",
+      "mem_cache/radix_cache.py": "221c4fec25357dc351acd9c73f1f26229432110c4f8eaaf82b6c69a99973997b",
+      "mem_cache/unified_radix_cache.py": "e7554fc37a1fe6893374a0f317373b654b731ab18c4174fce65dc1be69e95682"
+    },
+    "schedulerCachedTokenCounts": [
+      0,
+      475,
+      0,
+      475,
+      475
+    ],
+    "strictCacheReportRerun": {
+      "engine": "sglang",
+      "model": "smollm2-135m-instruct",
+      "requireCacheReport": true,
+      "requestCount": 5,
+      "observations": [
+        {
+          "request": 1,
+          "salt": "A",
+          "elapsedMs": 4142.42,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 2,
+          "salt": "A",
+          "elapsedMs": 3150.17,
+          "usage": {
+            "input": 476,
+            "cached": 475,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 3,
+          "salt": "B",
+          "elapsedMs": 4124.49,
+          "usage": {
+            "input": 476,
+            "cached": 0,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 4,
+          "salt": "B",
+          "elapsedMs": 3166.33,
+          "usage": {
+            "input": 476,
+            "cached": 475,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        },
+        {
+          "request": 5,
+          "salt": "A",
+          "elapsedMs": 3169.01,
+          "usage": {
+            "input": 476,
+            "cached": 475,
+            "output": 13,
+            "reasoning": 0
+          },
+          "finish": "stop",
+          "responseSha256": "0eae309d1b39da580dcdf96ea0e47fed5e582137366219420f2ce3db836431ed"
+        }
+      ],
+      "sameSaltReuseObserved": true,
+      "saltIsolationObserved": true,
+      "allCompletionDigestsEqual": true,
+      "schedulerCachedTokenCounts": [
+        0,
+        475,
+        0,
+        475,
+        475
+      ]
+    },
+    "requireCacheReport": false
+  },
+  "scope": "Chat Completions, one synthetic prompt, self-reported counters, no hardware attestation or security claims"
+}
