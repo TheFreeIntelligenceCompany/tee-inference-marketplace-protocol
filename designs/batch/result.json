@@ -1,0 +1,124 @@
+{
+  "mechanism": "Singleton escrow, two prepaid Merkle lanes, one signed four-job receipt per lane",
+  "jobs": 8,
+  "providers": 2,
+  "deposit": 12000,
+  "authorized_ceiling_sum": 9600,
+  "evm": "cancun",
+  "client": "anvil/v1.10.0",
+  "transactions": 6,
+  "total_gas": 668565,
+  "calldata_bytes": 14552,
+  "receipts": [
+    {
+      "phase": "fund eight authorizations",
+      "gas": 103967,
+      "calldata_bytes": 772
+    },
+    {
+      "phase": "four-job lane receipt",
+      "gas": 214808,
+      "calldata_bytes": 6884
+    },
+    {
+      "phase": "four-job lane receipt",
+      "gas": 197564,
+      "calldata_bytes": 6884
+    },
+    {
+      "phase": "provider withdrawal",
+      "gas": 52342,
+      "calldata_bytes": 4
+    },
+    {
+      "phase": "provider withdrawal",
+      "gas": 52342,
+      "calldata_bytes": 4
+    },
+    {
+      "phase": "buyer residual withdrawal",
+      "gas": 47542,
+      "calldata_bytes": 4
+    }
+  ],
+  "total_paid": 8000,
+  "returned": 4000,
+  "retrieved_jobs": 8,
+  "all_individual_fallback": {
+    "transactions": 12,
+    "total_gas": 978051,
+    "calldata_bytes": 19504,
+    "receipts": [
+      {
+        "phase": "fund eight authorizations",
+        "gas": 103967,
+        "calldata_bytes": 772
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 118026,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 83862,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 83861,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 83823,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 100878,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 83800,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 83823,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "single receipt and proof",
+        "gas": 83785,
+        "calldata_bytes": 2340
+      },
+      {
+        "phase": "provider withdrawal",
+        "gas": 52342,
+        "calldata_bytes": 4
+      },
+      {
+        "phase": "provider withdrawal",
+        "gas": 52342,
+        "calldata_bytes": 4
+      },
+      {
+        "phase": "buyer residual withdrawal",
+        "gas": 47542,
+        "calldata_bytes": 4
+      }
+    ],
+    "total_paid": 8000,
+    "returned": 4000,
+    "retrieved_jobs": 8
+  },
+  "caveats": [
+    "Eight request commitments and both providers are known before funding.",
+    "Each provider has one trusted software meter, four nonoverlapping equal-cap tickets, one terminal settlement per ticket.",
+    "The reader needs direct contract submissions, retained canonical transaction input and the buyer key. Forwarded calls can require internal execution traces.",
+    "A released output may be readable before payment finality. Collection requires timely inclusion.",
+    "Excludes deployment, initial allowance, and fixture token/native balance creation for both paths."
+  ]
+}

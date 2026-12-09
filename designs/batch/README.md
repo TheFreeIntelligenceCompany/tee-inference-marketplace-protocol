@@ -1,0 +1,47 @@
+# Preauthorized Merkle batches
+
+**Question.** How much can a singleton escrow save when one buyer knows eight requests in advance and can reserve four tickets for each of two providers?
+
+One funding transaction commits the jobs, locks eight independent reserves and authorizes the maximum for each. Each provider can later settle its four terminal receipts with one signature. A two-sibling proof permits immediate settlement of an individual job when another job or provider is unavailable. The buyer's last action before inference is funding. All result bytes and release keys travel in claim calldata, including in the cheaper batch path. [Contract](src/BatchEscrow.sol) · [Client and measurements](benchmark.py)
+
+## Run
+
+Install Foundry and uv, then run the executable below from the repository root. Invoking its absolute path from another directory also works. The script runs Foundry regressions, then starts a fresh loopback Anvil with the Cancun gas schedule. It uses the pinned Python dependencies in Phase B. Request a new JSON file with `--out <absolute-output-path>`. The default prints fresh results.
+
+```sh
+./designs/batch/run.sh
+```
+
+The shared workload has 8 terminal jobs, 2 alternating providers, 1,024 private response bytes per job, rates of 3/1/2/4 micro-USDC and counters of 100/100/200/50. Every job has 1,500 reserved, a 1,200 maximum and 1,000 actual cost. The experiment checks the eight decryptions, both providers' token balances, the buyer's residual balance and empty escrow custody. Deployment, allowance, mock minting and fixture gas funding are excluded from both lifecycle measurements. Data retrieval uses read-only RPC calls. [Workload](../../integration/workload.json) · [Control](../../integration/baseline_cost.json) · [Batch receipts](result.json)
+
+## Authorization and accounting
+
+1. The buyer forms a salted commitment to each private prompt and policy. For each lane, its four positional ticket leaves hash a leaf prefix, the position and job commitment. Internal nodes hash a distinct node prefix and their ordered children. The client constructs two roots and the buyer funds them. The opening calldata includes all eight commitments. Surviving providers and indexers can reconstruct membership paths without contacting the buyer. Prompt and salt must already have reached the intended worker before the buyer disconnects.
+2. A batch ID hashes chain ID, contract address and the complete configuration, including buyer, salt, reader, two payees, two signers, ticket roots, reserve, ceiling, rates and deadline. Storing a funded flag and eight completion bits lets claim callers resupply the configuration safely. Slot positions fix the maximum outstanding liability at eight times the per-job ceiling. Funding rejects duplicated request commitments, mismatched roots and a ceiling above the per-job reserve.
+3. Each attested-runtime stand-in encrypts the terminal response to the registered buyer and wraps it in a fresh release key. A receipt commits to the batch, lane, position, job, four counts and hashes of the encrypted bytes and release. The fixture issues a signed individual receipt immediately for each completed ticket. Once a lane has four receipts, its signer signs the ordered Merkle root of those four receipt hashes under a separate EIP-712 type. Either form can be retained and relayed by anyone. The public buyer never signs actual results.
+4. A lane claim checks that its four jobs reconstruct the funded lane root and that its aggregate signature authenticates all four outputs. An individual claim carries two ordered ticket siblings and the individual receipt signature. Both paths recompute metered cost and check its per-ticket limit. Each newly consumed ticket credits its fixed provider and returns the difference between its reserve and actual cost to the buyer's withdrawable balance.
+5. Settlement and the availability of each accepted encrypted result occur in one successful transaction. A buyer with its reader key and canonical transaction history discovers the acceptance event, finds the correct item in calldata, verifies the hash and recovers the complete result. If a partial individual claim landed earlier, a later lane claim skips that ticket. Each slot produces at most one acceptance event. At the deadline any caller can return all unconsumed reserves to the buyer. Each payee and the buyer withdraw their own credits independently.
+
+The x402 EVM batch scheme motivates prefunding and payout aggregation. This experiment moves buyer authorization into a predetermined set of job commitments and conditions every claim on the signed meter and available output. It has a custom ABI and signing domain. The positional Merkle tree uses domain-separated leaves and nodes, with ordered children; a generic sorted-pair proof would require a different verifier. [x402 EVM batch settlement](https://github.com/x402-foundation/x402/blob/b823aa5a723532c51abbad9396f85229a2f6398f/specs/schemes/batch-settlement/scheme_batch_settlement_evm.md) · [EIP-712](https://eips.ethereum.org/EIPS/eip-712) · [OpenZeppelin Merkle tree conventions](https://github.com/OpenZeppelin/merkle-tree)
+
+## Measurements
+
+| Complete path | Transactions | Calldata bytes | Gas | Paid / returned in micro-USDC | Recovered jobs |
+|---|---:|---:|---:|---:|---:|
+| Per-request escrow control | 19 | 18,508 | 3,117,748 | 8,000 / 4,000 | 8 |
+| Two four-job claims | 6 | 14,552 | 668,565 | 8,000 / 4,000 | 8 |
+| Eight individual proofs | 12 | 19,504 | 978,051 | 8,000 / 4,000 | 8 |
+
+The grouped path used 78.6% less gas and 21.4% fewer calldata bytes than the per-request control. Its average of 83,571 gas per job corresponds to approximately $0.167 per request at an illustrative 1 gwei and $2,000 per ETH. That exceeds the fixture's $0.001 revenue per request.
+
+The batch measurement counts its funding call, both settlements including proof/manifest and availability bytes, both provider withdrawals and the buyer's residual withdrawal. The alternative execution restores the same freshly funded chain snapshot and settles all eight tickets individually with their own proofs. Both runs reuse the same encrypted results and per-job costs. Fresh ciphertext and random identifiers change calldata gas slightly. This is a local Cancun benchmark for a fixed eight-job workload. [Transaction-by-transaction evidence](result.json)
+
+**Forwarded transactions.** The measured reader accepts direct outer transactions to the singleton and decodes `settleFour` or `settleOne`. Every accepted *call frame* contains the encrypted bytes and release. The escrow permits calls through other contracts, and its events record only the ciphertext hash. A forwarding contract may construct an internal payload that cannot be decoded from the outer input. Recovery on that path needs an archive with internal execution traces or historical replay and a reader that resolves those frames. This implementation supports ordinary transaction-body recovery for direct submissions only. A contract requirement to emit the full recovery package would extend this guarantee to forwarded calls and would change measured gas.
+
+## Failure behavior and decision
+
+Nine Foundry tests cover duplicate jobs, underverified roots, cross-lane and cross-domain replay, modified ciphertext and release keys, an over-budget leaf in an otherwise valid group, expiry, independent single-ticket settlement, and overlap between prior singles and a batch. The fuzz test exercised single redemption across 256 generated positions. If one group item exceeds its cap, the entire group reverts without updating balances, while valid individual receipts remain collectible. If one provider disappears, the other can settle immediately. The buyer can recover the missing provider's four untouched reserves after expiry. [Regression and fuzz tests](test/Redemption.t.sol)
+
+Keep this design as a candidate for scheduled batches. Knowing the exact jobs and providers before funding is its main constraint. An account with an unknown next prompt cannot spend an arbitrary ticket, and terminal-only tickets cannot settle a partial stream. Batch efficiency requires four completed jobs behind the same provider's signing boundary. An individual claim can reduce waiting at higher cost. Committing one signature for a lane does not reduce the number of encrypted outputs that must remain retrievable.
+
+Correctness of inference, meter, release and reader selection relies on a trusted runtime controlling each lane's signer. The fixture runs those keys in software and uses mock USDC. Credentials for one meter span four jobs. Losing all copies of an unsubmitted signed result can leave a worker unpaid. The funded config binds a reader key, so that key and a reachable canonical archive are needed to recover paid data within the advertised retention period. Pending, reverted or orphaned calldata can expose the release to the buyer before payment finality. Providers require enough deadline margin for inclusion and stable funding. Token issuer restrictions, censorship, production EVM fees and actual storage retention remain outside this measurement. [FairSwap's fair-exchange predicate](https://eprint.iacr.org/2018/740) · [Phase B buyer-bound encryption](../../B/README.md) · [Ethereum historical data availability](https://ethereum.org/developers/docs/data-availability/blockchain-data-storage-strategies/)

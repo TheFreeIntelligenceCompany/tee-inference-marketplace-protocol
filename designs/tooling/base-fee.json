@@ -1,0 +1,32 @@
+{
+  "observed_utc": "2026-12-09T05:54:19.818355+00:00",
+  "chain": "Base mainnet read-only RPC",
+  "block": 68026419,
+  "block_hash": "0xd307979f4a23535662989988a104189796ebb85cace59767ddcf72202493bee6",
+  "base_fee_wei": 5000000,
+  "suggested_tip_wei": 1000000,
+  "oracle": "0x420000000000000000000000000000000000000F",
+  "eth_usd_spot": "1417.435",
+  "fee_estimate_usd": "0.00212080680134901467",
+  "rows": [
+    {
+      "action": "claim",
+      "local_cancun_gas": 194812,
+      "unsigned_bytes": 2034,
+      "l2_execution_wei": 1168872000000,
+      "l1_oracle_wei": 12632205586,
+      "operator_oracle_wei": 0,
+      "estimate_wei": 1181504205586
+    },
+    {
+      "action": "withdraw",
+      "local_cancun_gas": 52308,
+      "unsigned_bytes": 45,
+      "l2_execution_wei": 313848000000,
+      "l1_oracle_wei": 876405496,
+      "operator_oracle_wei": 0,
+      "estimate_wei": 314724405496
+    }
+  ],
+  "scope": "one local B claim plus provider withdraw; no chain transaction submitted"
+}

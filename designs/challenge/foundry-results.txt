@@ -1,0 +1,15 @@
+Compiling 1 files with Solc 0.8.28
+Solc 0.8.28 finished in 1.03s
+Compiler run successful!
+
+Ran 7 tests for test/ChallengeEscrow.t.sol:ChallengeTest
+[PASS] testAbsenceOfWatcherAllowsPaymentAfterWindow() (gas: 255514)
+[PASS] testChallengePublicationAndExpiryBoundaries() (gas: 442737)
+[PASS] testFuzzReturnedPlusPaidEqualsReserve(uint32) (runs: 256, μ: 241480, ~: 243111)
+[PASS] testStalledProviderAndBounds() (gas: 210004)
+[PASS] testUnansweredChallengeReturnsPrincipalAndBond() (gas: 333203)
+[PASS] testUnauthorizedInputsAndReplay() (gas: 416119)
+[PASS] testUnfundedWatcherCannotFreezeAndBatchFinalizationIsAtomic() (gas: 487476)
+Suite result: ok. 7 passed; 0 failed; 0 skipped; finished in 16.70ms (20.12ms CPU time)
+
+Ran 1 test suite in 17.02ms (16.70ms CPU time): 7 tests passed, 0 failed, 0 skipped (7 total tests)

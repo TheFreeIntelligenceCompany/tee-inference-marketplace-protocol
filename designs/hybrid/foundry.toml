@@ -1,0 +1,17 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "../../.cache/hybrid/out"
+cache_path = "../../.cache/hybrid/forge-cache"
+solc = "0.8.28"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+remappings = ["channel/=../channel/src/"]
+allow_paths = ["../../B", "../channel"]
+
+[invariant]
+runs = 128
+depth = 48
+fail_on_revert = true

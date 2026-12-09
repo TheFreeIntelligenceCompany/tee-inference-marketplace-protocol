@@ -1,0 +1,58 @@
+{
+  "mechanism": "two reusable bilateral channels with off-chain capped job vouchers and full ciphertext in each claim",
+  "jobs": 8,
+  "retrieved_jobs": 8,
+  "funded": 12000,
+  "total_paid": 8000,
+  "returned": 4000,
+  "total_gas": 1615217,
+  "transactions": 15,
+  "calldata_bytes": 16636,
+  "gas_by_phase": {
+    "fund": 423034,
+    "claim": 904074,
+    "close": 131566,
+    "withdraw": 156543
+  },
+  "transactions_by_phase": {
+    "fund": 2,
+    "claim": 8,
+    "close": 2,
+    "withdraw": 3
+  },
+  "calldata_by_phase": {
+    "fund": 648,
+    "claim": 15904,
+    "close": 72,
+    "withdraw": 12
+  },
+  "buyer_vouchers_issued": 8,
+  "funded_channels": 2,
+  "offchain_job_preparation_block_delta": 0,
+  "evm": "cancun",
+  "solc": "0.8.28",
+  "client": "anvil/v1.10.0",
+  "excluded": "deploy, mint, native fee funding and one shared ERC-20 allowance; negative trials use a separate chain",
+  "caveats": [
+    "One on-chain claim carrying the full envelope per paid job. Funding is reused and claims are asynchronous.",
+    "Admission requires a canonical chain view and all workers per actor to share the same SQLite journal.",
+    "One-block confirmation depth and locally advanced expiry are experiment settings; production finality and archive access are external dependencies.",
+    "Fixture meter recorded synthetic counts and sealed buyer ciphertext. Hardware execution and correct encryption by a hostile authorized meter remain unproven.",
+    "Recovery requires direct claim transactions, canonical inclusion before deadline, archive access and buyer key retention. The contract accepts forwarded claims, which the base observer cannot decode.",
+    "Release material exposed by a reverted or orphaned transaction can still be read by its intended buyer."
+  ],
+  "failure_trials": {
+    "unconfirmed_funding_rejected": true,
+    "wallet_and_provider_overreservation_denied": true,
+    "restart_duplicate_admission_denied": true,
+    "buyer_and_provider_absent_at_relay": true,
+    "orphaned_delivery_rejected_then_reincluded": true,
+    "claim_replay_status": 0,
+    "claim_replay_gas": 41744,
+    "provider_disappearance_refund": 5000,
+    "wrong_reader_rejected": true,
+    "base_observer_rejects_accepted_forwarded_claim": true,
+    "honest_wallet_rejects_cross_channel_duplicate": true,
+    "separate_channel_signatures_pay_both_providers": true
+  }
+}

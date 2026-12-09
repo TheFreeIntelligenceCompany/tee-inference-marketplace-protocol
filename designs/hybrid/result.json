@@ -1,0 +1,66 @@
+{
+  "mechanism": "Reusable bilateral allocations, optional shared batch relay, per-job recovery logs",
+  "total_paid": 8000,
+  "returned": 4000,
+  "jobs": 8,
+  "retrieved_jobs": 8,
+  "total_gas": 1463514,
+  "transactions": 8,
+  "calldata_bytes": 16928,
+  "gas_by_phase": {
+    "fund": 423300,
+    "settle_batch": 752117,
+    "close": 131554,
+    "withdraw": 156543
+  },
+  "receipts": [
+    {
+      "phase": "fund",
+      "gas": 225000,
+      "bytes": 324
+    },
+    {
+      "phase": "fund",
+      "gas": 198300,
+      "bytes": 324
+    },
+    {
+      "phase": "settle_batch",
+      "gas": 752117,
+      "bytes": 16196
+    },
+    {
+      "phase": "close",
+      "gas": 74321,
+      "bytes": 36
+    },
+    {
+      "phase": "close",
+      "gas": 57233,
+      "bytes": 36
+    },
+    {
+      "phase": "withdraw",
+      "gas": 53781,
+      "bytes": 4
+    },
+    {
+      "phase": "withdraw",
+      "gas": 53781,
+      "bytes": 4
+    },
+    {
+      "phase": "withdraw",
+      "gas": 48981,
+      "bytes": 4
+    }
+  ],
+  "pre_settlement_http_deliveries": 8,
+  "pre_settlement_block_delta": 0,
+  "negative_checks": [
+    "forwarded claim with four-byte outer input recovered from event",
+    "direct-call observer rejected forwarded calldata",
+    "mixed-validity batch paid only the valid job"
+  ],
+  "caveats": "Historical log availability, measured signer and timely claim required; release bytes may be visible even if a claim is skipped. Excludes deploy, mint, one allowance and disposable negative-control branches."
+}

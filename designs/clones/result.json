@@ -1,0 +1,19 @@
+{
+  "mechanism": "Two deterministic ERC-1167 vaults using B settlement bytecode",
+  "jobs": 8,
+  "total_paid": 8000,
+  "returned": 4000,
+  "retrieved_jobs": 8,
+  "total_gas": 3416756,
+  "gas_by_phase": {
+    "create_vault": 137240,
+    "additional_approval": 44054,
+    "fund": 1663552,
+    "claim": 1377660,
+    "withdraw": 194250
+  },
+  "transactions": 23,
+  "calldata_bytes": 18652,
+  "factory_deploy_gas_excluded": 249272,
+  "caveats": "One shared initial allowance excluded. Extra approval and both clone deployments included. Same full-calldata and attested signer assumptions as B."
+}

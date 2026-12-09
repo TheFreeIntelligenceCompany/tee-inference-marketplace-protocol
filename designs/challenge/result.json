@@ -1,0 +1,666 @@
+{
+  "mode": "normal",
+  "jobs": 8,
+  "providers": 2,
+  "total_paid": 8000,
+  "returned": 4000,
+  "retrieved_jobs": 8,
+  "total_gas": 1314466,
+  "transactions": 9,
+  "calldata_bytes": 6500,
+  "transaction_fees_wei": 1689654726259957,
+  "challenge_bond_micro_usdc": 0,
+  "gas_by_phase": {
+    "fund lane": 371164,
+    "commit terminal offers": 588314,
+    "finalize remaining slots": 202870,
+    "withdraw payout/refund/bond": 152118
+  },
+  "receipts": [
+    {
+      "action": "fund lane",
+      "gas": 198932,
+      "calldata": 356,
+      "fee_wei": 278328203090300,
+      "status": 1
+    },
+    {
+      "action": "commit terminal offers",
+      "gas": 294175,
+      "calldata": 2660,
+      "fee_wei": 397102383397300,
+      "status": 1
+    },
+    {
+      "action": "fund lane",
+      "gas": 172232,
+      "calldata": 356,
+      "fee_wei": 225108428762840,
+      "status": 1
+    },
+    {
+      "action": "commit terminal offers",
+      "gas": 294139,
+      "calldata": 2660,
+      "fee_wei": 373283497826362,
+      "status": 1
+    },
+    {
+      "action": "finalize remaining slots",
+      "gas": 109985,
+      "calldata": 228,
+      "fee_wei": 132706268932585,
+      "status": 1
+    },
+    {
+      "action": "finalize remaining slots",
+      "gas": 92885,
+      "calldata": 228,
+      "fee_wei": 109692667073600,
+      "status": 1
+    },
+    {
+      "action": "withdraw payout/refund/bond",
+      "gas": 52306,
+      "calldata": 4,
+      "fee_wei": 60595062794224,
+      "status": 1
+    },
+    {
+      "action": "withdraw payout/refund/bond",
+      "gas": 52306,
+      "calldata": 4,
+      "fee_wei": 59562543034202,
+      "status": 1
+    },
+    {
+      "action": "withdraw payout/refund/bond",
+      "gas": 47506,
+      "calldata": 4,
+      "fee_wei": 53275671348544,
+      "status": 1
+    }
+  ],
+  "allowance_and_setup_excluded": [
+    {
+      "action": "native fee funding",
+      "gas": 21000,
+      "calldata": 0,
+      "fee_wei": 37310164395000,
+      "status": 1
+    },
+    {
+      "action": "mock mint",
+      "gas": 44093,
+      "calldata": 68,
+      "fee_wei": 74064163015486,
+      "status": 1
+    },
+    {
+      "action": "token allowance",
+      "gas": 44054,
+      "calldata": 68,
+      "fee_wei": 70266574901346,
+      "status": 1
+    },
+    {
+      "action": "mock mint",
+      "gas": 44081,
+      "calldata": 68,
+      "fee_wei": 67040689134275,
+      "status": 1
+    },
+    {
+      "action": "token allowance",
+      "gas": 44042,
+      "calldata": 68,
+      "fee_wei": 64122380525024,
+      "status": 1
+    }
+  ],
+  "mechanism": "prefunded provider lanes, metered offers, bonded DA challenge and forced encrypted calldata",
+  "evm": "Cancun, solc 0.8.28 via IR, optimizer 200",
+  "watch_seconds": 86400,
+  "answer_seconds": 3600,
+  "caveats": [
+    "Requires an honest, timely watcher and a retaining archive for offline buyers.",
+    "A late watcher cannot reverse a paid offer after archive loss.",
+    "A challenged publish requires an available copy within one hour.",
+    "Meter and encryption run under a trusted fixture signing key.",
+    "Local archive directories simulate storage; node and archive operation are unpriced."
+  ],
+  "excluded": "deployments, mock mints, native fee funding, reusable ERC-20 allowances, RPC time travel",
+  "alternate_paths": [
+    {
+      "mode": "forced_publication",
+      "jobs": 8,
+      "providers": 2,
+      "total_paid": 8000,
+      "returned": 4000,
+      "retrieved_jobs": 8,
+      "total_gas": 1437417,
+      "transactions": 11,
+      "calldata_bytes": 7884,
+      "transaction_fees_wei": 1827711653731970,
+      "challenge_bond_micro_usdc": 250,
+      "gas_by_phase": {
+        "fund lane": 371140,
+        "commit terminal offers": 588302,
+        "bond and challenge": 60864,
+        "force publish": 105719,
+        "finalize remaining slots": 159274,
+        "withdraw payout/refund/bond": 152118
+      },
+      "receipts": [
+        {
+          "action": "fund lane",
+          "gas": 198920,
+          "calldata": 356,
+          "fee_wei": 278311413743000,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294177,
+          "calldata": 2660,
+          "fee_wei": 397105071399972,
+          "status": 1
+        },
+        {
+          "action": "fund lane",
+          "gas": 172220,
+          "calldata": 356,
+          "fee_wei": 225092739684520,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294125,
+          "calldata": 2660,
+          "fee_wei": 373265714350750,
+          "status": 1
+        },
+        {
+          "action": "bond and challenge",
+          "gas": 60864,
+          "calldata": 36,
+          "fee_wei": 75233822780544,
+          "status": 1
+        },
+        {
+          "action": "force publish",
+          "gas": 105719,
+          "calldata": 1380,
+          "fee_wei": 127571628874241,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 66389,
+          "calldata": 196,
+          "fee_wei": 76906195008915,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 92885,
+          "calldata": 228,
+          "fee_wei": 105768443202370,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 58659747332474,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 57868298446694,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 47506,
+          "calldata": 4,
+          "fee_wei": 51928578908490,
+          "status": 1
+        }
+      ],
+      "allowance_and_setup_excluded": [
+        {
+          "action": "native fee funding",
+          "gas": 21000,
+          "calldata": 0,
+          "fee_wei": 37310164395000,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44093,
+          "calldata": 68,
+          "fee_wei": 74064163015486,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44054,
+          "calldata": 68,
+          "fee_wei": 70266574901346,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44081,
+          "calldata": 68,
+          "fee_wei": 67040689134275,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44042,
+          "calldata": 68,
+          "fee_wei": 64122380525024,
+          "status": 1
+        }
+      ]
+    },
+    {
+      "mode": "unanswered",
+      "jobs": 8,
+      "providers": 2,
+      "total_paid": 7000,
+      "returned": 5000,
+      "retrieved_jobs": 7,
+      "total_gas": 1487203,
+      "transactions": 12,
+      "calldata_bytes": 6640,
+      "transaction_fees_wei": 1872390868769358,
+      "challenge_bond_micro_usdc": 250,
+      "gas_by_phase": {
+        "fund lane": 371128,
+        "commit terminal offers": 588302,
+        "bond and challenge": 60864,
+        "refund unanswered and bond": 86099,
+        "finalize remaining slots": 176386,
+        "withdraw payout/refund/bond": 204424
+      },
+      "receipts": [
+        {
+          "action": "fund lane",
+          "gas": 198908,
+          "calldata": 356,
+          "fee_wei": 278294606295072,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294151,
+          "calldata": 2660,
+          "fee_wei": 397069939390267,
+          "status": 1
+        },
+        {
+          "action": "fund lane",
+          "gas": 172220,
+          "calldata": 356,
+          "fee_wei": 225092708684920,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294151,
+          "calldata": 2660,
+          "fee_wei": 373298663739144,
+          "status": 1
+        },
+        {
+          "action": "bond and challenge",
+          "gas": 60864,
+          "calldata": 36,
+          "fee_wei": 75233817850560,
+          "status": 1
+        },
+        {
+          "action": "refund unanswered and bond",
+          "gas": 86099,
+          "calldata": 132,
+          "fee_wei": 101671439592528,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 83501,
+          "calldata": 196,
+          "fee_wei": 95073369855596,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 92885,
+          "calldata": 228,
+          "fee_wei": 104157740300705,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 57865394522186,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 57172893471972,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 56566653227800,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 47506,
+          "calldata": 4,
+          "fee_wei": 50893641838608,
+          "status": 1
+        }
+      ],
+      "allowance_and_setup_excluded": [
+        {
+          "action": "native fee funding",
+          "gas": 21000,
+          "calldata": 0,
+          "fee_wei": 37310164395000,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44093,
+          "calldata": 68,
+          "fee_wei": 74064163015486,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44042,
+          "calldata": 68,
+          "fee_wei": 70247434780158,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44081,
+          "calldata": 68,
+          "fee_wei": 67040686533496,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44030,
+          "calldata": 68,
+          "fee_wei": 64104906990600,
+          "status": 1
+        }
+      ]
+    },
+    {
+      "mode": "provider_stall",
+      "jobs": 8,
+      "providers": 2,
+      "total_paid": 7000,
+      "returned": 5000,
+      "retrieved_jobs": 7,
+      "total_gas": 1265708,
+      "transactions": 9,
+      "calldata_bytes": 5860,
+      "transaction_fees_wei": 1621283405581136,
+      "challenge_bond_micro_usdc": 0,
+      "gas_by_phase": {
+        "fund lane": 371164,
+        "commit terminal offers": 522585,
+        "finalize remaining slots": 219841,
+        "withdraw payout/refund/bond": 152118
+      },
+      "receipts": [
+        {
+          "action": "fund lane",
+          "gas": 198932,
+          "calldata": 356,
+          "fee_wei": 278328203090300,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 228382,
+          "calldata": 2020,
+          "fee_wei": 308289407750632,
+          "status": 1
+        },
+        {
+          "action": "fund lane",
+          "gas": 172232,
+          "calldata": 356,
+          "fee_wei": 225075388981584,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294203,
+          "calldata": 2660,
+          "fee_wei": 373315254362687,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 126956,
+          "calldata": 228,
+          "fee_wei": 153166853581112,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 92885,
+          "calldata": 228,
+          "fee_wei": 109684887118885,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 60591225939900,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 59559184099800,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 47506,
+          "calldata": 4,
+          "fee_wei": 53273000656236,
+          "status": 1
+        }
+      ],
+      "allowance_and_setup_excluded": [
+        {
+          "action": "native fee funding",
+          "gas": 21000,
+          "calldata": 0,
+          "fee_wei": 37310164395000,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44093,
+          "calldata": 68,
+          "fee_wei": 74064163015486,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44054,
+          "calldata": 68,
+          "fee_wei": 70266574901346,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44081,
+          "calldata": 68,
+          "fee_wei": 67040689134275,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44042,
+          "calldata": 68,
+          "fee_wei": 64122380525024,
+          "status": 1
+        }
+      ]
+    },
+    {
+      "mode": "offline_no_keeper",
+      "jobs": 8,
+      "providers": 2,
+      "total_paid": 8000,
+      "returned": 4000,
+      "retrieved_jobs": 7,
+      "total_gas": 1338672,
+      "transactions": 10,
+      "calldata_bytes": 6536,
+      "transaction_fees_wei": 1711267205943999,
+      "challenge_bond_micro_usdc": 0,
+      "gas_by_phase": {
+        "fund lane": 371164,
+        "commit terminal offers": 588266,
+        "late challenge rejected": 24254,
+        "finalize remaining slots": 202870,
+        "withdraw payout/refund/bond": 152118
+      },
+      "receipts": [
+        {
+          "action": "fund lane",
+          "gas": 198932,
+          "calldata": 356,
+          "fee_wei": 278328203090300,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294201,
+          "calldata": 2660,
+          "fee_wei": 397137480404076,
+          "status": 1
+        },
+        {
+          "action": "fund lane",
+          "gas": 172232,
+          "calldata": 356,
+          "fee_wei": 225108441852472,
+          "status": 1
+        },
+        {
+          "action": "commit terminal offers",
+          "gas": 294065,
+          "calldata": 2660,
+          "fee_wei": 373189606218625,
+          "status": 1
+        },
+        {
+          "action": "late challenge rejected",
+          "gas": 24254,
+          "calldata": 36,
+          "fee_wei": 29264514215018,
+          "status": 0
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 109985,
+          "calldata": 228,
+          "fee_wei": 129870693624680,
+          "status": 1
+        },
+        {
+          "action": "finalize remaining slots",
+          "gas": 92885,
+          "calldata": 228,
+          "fee_wei": 107595099177670,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 59560602063154,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 52306,
+          "calldata": 4,
+          "fee_wei": 58656938971028,
+          "status": 1
+        },
+        {
+          "action": "withdraw payout/refund/bond",
+          "gas": 47506,
+          "calldata": 4,
+          "fee_wei": 52555626326976,
+          "status": 1
+        }
+      ],
+      "allowance_and_setup_excluded": [
+        {
+          "action": "native fee funding",
+          "gas": 21000,
+          "calldata": 0,
+          "fee_wei": 37310164395000,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44093,
+          "calldata": 68,
+          "fee_wei": 74064163015486,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44054,
+          "calldata": 68,
+          "fee_wei": 70266574901346,
+          "status": 1
+        },
+        {
+          "action": "mock mint",
+          "gas": 44081,
+          "calldata": 68,
+          "fee_wei": 67040689134275,
+          "status": 1
+        },
+        {
+          "action": "token allowance",
+          "gas": 44042,
+          "calldata": 68,
+          "fee_wei": 64122380525024,
+          "status": 1
+        }
+      ]
+    }
+  ]
+}
