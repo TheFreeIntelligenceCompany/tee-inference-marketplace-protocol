@@ -18,6 +18,7 @@ interface IERC1271 {
 contract BilateralChannel {
     uint256 public constant MIN_PACKAGE = 40;
     uint256 public constant MAX_PACKAGE = 32_768;
+    uint256 public constant BATCH_EIP1271_GAS_CAP = 100_000;
 
     bytes32 private constant DOMAIN =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -160,14 +161,27 @@ contract BilateralChannel {
     }
 
     /// @dev Verifies a buyer signature: EIP-1271 for contract wallets, strict low-s EOA otherwise.
-    function signedBy(bytes32 digest, bytes calldata signature, address expected) private view returns (bool) {
+    ///      Uses bounded return-data copy (32 bytes) and an explicit gas cap to prevent return-bombing
+    ///      or gas griefing inside batched settlements.
+    function signedBy(bytes32 digest, bytes calldata signature, address expected, uint256 eip1271GasCap)
+        private
+        view
+        returns (bool)
+    {
         if (expected == address(0)) return false;
         if (expected.code.length > 0) {
-            try IERC1271(expected).isValidSignature(digest, signature) returns (bytes4 magic) {
-                return magic == EIP1271_MAGIC;
-            } catch {
-                return false;
+            bytes memory callData = abi.encodeCall(IERC1271.isValidSignature, (digest, signature));
+            uint256 available = gasleft();
+            uint256 callGas = available < eip1271GasCap ? available : eip1271GasCap;
+            bool ok;
+            bytes4 magic;
+            uint256 retSize;
+            assembly ("memory-safe") {
+                ok := staticcall(callGas, expected, add(callData, 32), mload(callData), 0x00, 0x20)
+                retSize := returndatasize()
+                if gt(retSize, 31) { magic := mload(0x00) }
             }
+            return ok && retSize >= 32 && magic == EIP1271_MAGIC;
         }
         return signedByEOA(digest, signature, expected);
     }
@@ -182,12 +196,26 @@ contract BilateralChannel {
         bytes calldata encrypted,
         bytes32 release
     ) external {
+        _claim(channel, ceiling, validUntil, voucher, receipt, witness, encrypted, release, type(uint256).max);
+    }
+
+    function _claim(
+        bytes32 channel,
+        uint128 ceiling,
+        uint64 validUntil,
+        bytes calldata voucher,
+        Receipt calldata receipt,
+        bytes calldata witness,
+        bytes calldata encrypted,
+        bytes32 release,
+        uint256 eip1271GasCap
+    ) internal {
         Channel storage c = channels[channel];
         if (c.buyer == address(0) || c.closed) revert ChannelInactive();
         if (block.timestamp >= validUntil || validUntil > c.terms.deadline) revert InvalidClaimWindow();
         if (receipt.job == bytes32(0) || paidJob[channel][receipt.job]) revert InvalidOrPaidJob();
 
-        if (!signedBy(voucherDigest(channel, receipt.job, ceiling, validUntil), voucher, c.buyer)) {
+        if (!signedBy(voucherDigest(channel, receipt.job, ceiling, validUntil), voucher, c.buyer, eip1271GasCap)) {
             revert InvalidAuthorization();
         }
         // Enclave meter key is strictly EOA ecrecover.

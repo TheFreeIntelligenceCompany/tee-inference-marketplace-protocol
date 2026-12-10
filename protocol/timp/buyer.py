@@ -37,6 +37,7 @@ from timp.wire import (
     ClaimEnvelope,
     JobVoucher,
     address_from_privkey,
+    canonical_request_job_id,
     channel_id as compute_channel_id,
     compute_charge,
     decrypt_delivery,
@@ -50,6 +51,15 @@ from timp.wire import (
 
 _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
+MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
+MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
+
+
+def _read_bounded(stream: Any, max_bytes: int, label: str = "response") -> bytes:
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError(f"provider {label} exceeded maximum allowed size ({max_bytes} bytes)")
+    return bytes(data)
 
 
 # ---------------------------------------------------------------------------
@@ -165,10 +175,15 @@ class BuyerWallet:
     ) -> None:
         self._evm_sk, self._evm_privkey_bytes = _parse_evm_privkey(evm_private_key)
         self.buyer_address: str = address_from_privkey(self._evm_sk)
+        self.db_path = str(db_path)
+        if reader_private_key is None and self.db_path != ":memory:":
+            raise ValueError(
+                "reader_private_key is required for persistent BuyerWallet to avoid stranding "
+                "deliveries across restarts"
+            )
         self.reader_sk: X25519PrivateKey = _parse_x25519_privkey(reader_private_key)
         self.reader_public_key: bytes = bytes(self.reader_sk.public_key)
 
-        self.db_path = str(db_path)
         self._lock = threading.RLock()
         self._db = sqlite3.connect(
             self.db_path,
@@ -181,6 +196,18 @@ class BuyerWallet:
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
+        self._verify_reader_key_consistency()
+
+    def _verify_reader_key_consistency(self) -> None:
+        rows = self._db.execute(
+            "SELECT channel_id, reader_pk FROM channels WHERE closed = 0"
+        ).fetchall()
+        for row in rows:
+            if bytes(row["reader_pk"]) != self.reader_public_key:
+                ch_hex = bytes(row["channel_id"]).hex()
+                raise ValueError(
+                    f"loaded reader_private_key does not match persisted reader_pk for channel 0x{ch_hex}"
+                )
 
     def _init_schema(self) -> None:
         self._db.executescript(
@@ -697,28 +724,51 @@ class BuyerWallet:
 
         return plaintext, actual
 
-    def mark_expired(self, channel_id: bytes | str, job_id: bytes | str) -> None:
-        """Mark a pending voucher expired (releasing its reserved capacity) after `valid_until`."""
+    def mark_expired(
+        self,
+        channel_id: bytes | str,
+        job_id: bytes | str,
+        *,
+        now: int | None = None,
+        paid_onchain: bool = False,
+    ) -> None:
+        """Mark a pending voucher expired (releasing its reserved capacity) strictly after `valid_until`."""
+        if paid_onchain:
+            raise ValueError("cannot mark a voucher expired when it is paid on-chain")
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         jb_id = _normalize_bytes32(job_id, "job_id")
+        ts = int(time.time()) if now is None else int(now)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                self._db.execute(
+                row = self._db.execute(
                     """
-                    UPDATE vouchers
-                    SET status = 'expired'
-                    WHERE channel_id = ? AND job_id = ? AND status = 'pending'
+                    SELECT status, valid_until
+                    FROM vouchers
+                    WHERE channel_id = ? AND job_id = ?
                     """,
                     (ch_id, jb_id),
-                )
+                ).fetchone()
+                if row is not None and row["status"] == "pending":
+                    if ts < int(row["valid_until"]):
+                        raise ValueError(
+                            f"voucher has not expired yet (now={ts} < valid_until={int(row['valid_until'])})"
+                        )
+                    self._db.execute(
+                        """
+                        UPDATE vouchers
+                        SET status = 'expired'
+                        WHERE channel_id = ? AND job_id = ? AND status = 'pending'
+                        """,
+                        (ch_id, jb_id),
+                    )
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
 
     def mark_settled(self, channel_id: bytes | str, job_id: bytes | str, actual_charge: int) -> None:
-        """Record canonical on-chain settlement of a job."""
+        """Record canonical on-chain settlement of a job (even if previously marked expired)."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         jb_id = _normalize_bytes32(job_id, "job_id")
         with self._lock:
@@ -728,7 +778,7 @@ class BuyerWallet:
                     """
                     UPDATE vouchers
                     SET status = 'settled', actual_charge = ?
-                    WHERE channel_id = ? AND job_id = ? AND status IN ('pending', 'delivered')
+                    WHERE channel_id = ? AND job_id = ? AND status IN ('pending', 'delivered', 'expired')
                     """,
                     (str(int(actual_charge)), ch_id, jb_id),
                 )
@@ -736,6 +786,76 @@ class BuyerWallet:
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
+
+    def reconcile_expired(
+        self,
+        rpc_or_w3: Web3 | str,
+        *,
+        confirmations: int | None = None,
+        from_block: int = 0,
+    ) -> dict[str, int]:
+        """Reconcile expired `'pending'` vouchers against canonical on-chain settlement state.
+
+        For every pending voucher whose `valid_until <= confirmed_anchor.timestamp`:
+        - If `paidJob(channel, job)` is True at the confirmed anchor, records `'settled'` with
+          the actual `Delivered` amount (or ceiling fallback if log is outside `from_block`).
+        - Otherwise marks the voucher `'expired'`, releasing its unused local reservation.
+        """
+        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        if confirmations is None:
+            anchor = w3.eth.get_block("finalized")
+        else:
+            head = int(w3.eth.block_number)
+            anchor = w3.eth.get_block(max(0, head - confirmations))
+        anchor_num = int(anchor["number"])
+        anchor_ts = int(anchor["timestamp"])
+
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT v.channel_id, v.job_id, v.ceiling, v.valid_until, c.contract
+                FROM vouchers v
+                JOIN channels c ON c.channel_id = v.channel_id
+                WHERE v.status = 'pending' AND v.valid_until <= ?
+                """,
+                (anchor_ts,),
+            ).fetchall()
+
+        settled_count = 0
+        expired_count = 0
+        contracts: dict[str, Any] = {}
+        for row in rows:
+            ch_id = bytes(row["channel_id"])
+            jb_id = bytes(row["job_id"])
+            ceiling = int(row["ceiling"])
+            contract_addr = to_checksum_address(str(row["contract"]))
+            contract = contracts.get(contract_addr)
+            if contract is None:
+                contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
+                contracts[contract_addr] = contract
+
+            is_paid = bool(
+                contract.functions.paidJob(ch_id, jb_id).call(block_identifier=anchor_num)
+            )
+            if is_paid:
+                amount = ceiling
+                try:
+                    logs = contract.events.Delivered().get_logs(
+                        from_block=from_block,
+                        to_block=anchor_num,
+                        argument_filters={"channel": ch_id, "job": jb_id},
+                    )
+                    if logs:
+                        amount = int(logs[0]["args"]["amount"])
+                except Exception:
+                    pass
+                self.mark_settled(ch_id, jb_id, amount)
+                settled_count += 1
+            else:
+                self.mark_expired(ch_id, jb_id, now=anchor_ts, paid_onchain=False)
+                expired_count += 1
+
+        return {"settled": settled_count, "expired": expired_count}
 
 
 # ---------------------------------------------------------------------------
@@ -803,9 +923,11 @@ def default_provider_infer(
     )
     try:
         with urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            raw = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="infer response")
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
+        detail = _read_bounded(exc, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
+            "utf-8", errors="replace"
+        )
         raise RuntimeError(f"provider HTTP {exc.code}: {detail}") from exc
     except URLError as exc:
         raise RuntimeError(f"provider connection error: {exc.reason}") from exc
@@ -1110,10 +1232,28 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(402, "selected channel has expired", "insufficient_quota")
             return
 
-        # 2. Authorize voucher atomically in local SQLite ledger.
+        # 2. Compute request-bound job_id and authorize voucher atomically in local SQLite ledger.
+        raw_temp = body.get("temperature")
+        if raw_temp is not None and (isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float))):
+            self._send_error_json(400, "temperature must be a number")
+            return
+        raw_cache_salt = body.get("cache_salt")
+        if raw_cache_salt is not None and not isinstance(raw_cache_salt, str):
+            self._send_error_json(400, "cache_salt must be a string")
+            return
+
+        request_salt = secrets.token_bytes(32)
+        bound_job_id = canonical_request_job_id(
+            request_salt,
+            model=model,
+            messages=messages,
+            max_tokens=raw_max_tokens,
+            temperature=float(raw_temp) if raw_temp is not None else None,
+            cache_salt=raw_cache_salt,
+        )
         try:
             voucher, voucher_sig = self.server.wallet.authorize_job(
-                selected.channel_id, ceiling, valid_until
+                selected.channel_id, ceiling, valid_until, job_id=bound_job_id
             )
         except InsufficientChannelCapacityError as exc:
             self._send_error_json(402, str(exc), "insufficient_quota")
@@ -1128,14 +1268,15 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             "voucher": voucher_to_dict(voucher),
             "voucher_sig": "0x" + voucher_sig.hex(),
             "reader_pk": "0x" + self.server.wallet.reader_public_key.hex(),
+            "request_salt": "0x" + request_salt.hex(),
             "model": model,
             "messages": messages,
             "max_tokens": raw_max_tokens,
         }
-        if body.get("temperature") is not None:
-            infer_payload["temperature"] = body["temperature"]
-        if body.get("cache_salt") is not None:
-            infer_payload["cache_salt"] = body["cache_salt"]
+        if raw_temp is not None:
+            infer_payload["temperature"] = raw_temp
+        if raw_cache_salt is not None:
+            infer_payload["cache_salt"] = raw_cache_salt
 
         try:
             provider_resp = self.server.provider_caller(

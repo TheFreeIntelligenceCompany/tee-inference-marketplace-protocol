@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 import secrets
 from typing import Any
 
@@ -281,6 +282,34 @@ def request_id(salt: bytes, policy: bytes, prompt: bytes) -> bytes:
     """Deterministic private-salt job ID matching `B/exchange.py`."""
     salt_b = _require_bytes(salt, 32, "salt")
     return keccak(abi_encode(["bytes32", "bytes", "bytes"], [salt_b, policy, prompt]))
+
+
+def canonical_request_job_id(
+    salt: bytes,
+    *,
+    model: str,
+    messages: Sequence[Mapping[str, Any]],
+    max_tokens: int,
+    temperature: float | None = None,
+    cache_salt: str | None = None,
+) -> bytes:
+    """Bind all inference request parameters into a deterministic 32-byte `job_id`.
+
+    Uses a private 32-byte buyer `salt` so the on-chain `job` ID leaks nothing
+    about prompt contents while cryptographically committing to model, messages,
+    token limit, temperature, and cache policy.
+    """
+    policy_obj: dict[str, Any] = {
+        "model": str(model),
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature) if temperature is not None else None,
+        "cache_salt": cache_salt if cache_salt is not None else None,
+    }
+    policy_bytes = json.dumps(policy_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    prompt_bytes = json.dumps(
+        [dict(m) for m in messages], sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return request_id(salt, policy_bytes, prompt_bytes)
 
 
 # ---------------------------------------------------------------------------

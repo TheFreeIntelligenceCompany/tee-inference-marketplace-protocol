@@ -41,11 +41,13 @@ from eth_utils import keccak, to_checksum_address
 
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
 from timp.wire import (
+    RATE_DENOMINATOR,
     ChannelTerms,
     ClaimEnvelope,
     FinalReceipt,
     JobVoucher,
     MeterCounts,
+    canonical_request_job_id,
     compute_charge,
     domain_separator,
     encrypt_delivery,
@@ -190,7 +192,7 @@ class AdmissionJournal:
                 ceiling TEXT NOT NULL,
                 valid_until INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK(
-                    status IN ('reserved', 'committed', 'settled', 'expired', 'failed')
+                    status IN ('reserved', 'committed', 'settling', 'settled', 'expired', 'failed')
                 ),
                 actual_charge TEXT,
                 created_at INTEGER NOT NULL,
@@ -200,7 +202,7 @@ class AdmissionJournal:
 
             CREATE INDEX IF NOT EXISTS idx_jobs_active_channel
                 ON jobs (channel)
-                WHERE status IN ('reserved', 'committed');
+                WHERE status IN ('reserved', 'committed', 'settling');
 
             CREATE TABLE IF NOT EXISTS claim_envelopes (
                 channel BLOB NOT NULL,
@@ -209,15 +211,21 @@ class AdmissionJournal:
                 envelope_json TEXT NOT NULL,
                 valid_until INTEGER NOT NULL,
                 settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
+                expired INTEGER NOT NULL DEFAULT 0 CHECK(expired IN (0, 1)),
                 tx_hash TEXT,
+                settled_block INTEGER,
+                settled_block_hash TEXT,
+                provisional_tx_hash TEXT,
+                provisional_block INTEGER,
+                provisional_block_hash TEXT,
                 created_at INTEGER NOT NULL,
                 settled_at INTEGER,
                 PRIMARY KEY (channel, job)
             );
 
             CREATE INDEX IF NOT EXISTS idx_outbox_unsettled
-                ON claim_envelopes (settled, valid_until)
-                WHERE settled = 0;
+                ON claim_envelopes (settled, expired, valid_until)
+                WHERE settled = 0 AND expired = 0;
             """
         )
 
@@ -287,7 +295,7 @@ class AdmissionJournal:
                 rows = self.db.execute(
                     """
                     SELECT ceiling FROM jobs
-                    WHERE channel = ? AND status IN ('reserved', 'committed')
+                    WHERE channel = ? AND status IN ('reserved', 'committed', 'settling')
                     """,
                     (channel,),
                 ).fetchall()
@@ -390,59 +398,99 @@ class AdmissionJournal:
         *,
         limit: int = 100,
         include_settled: bool = False,
+        include_expired: bool = False,
+        min_valid_until: int | None = None,
+        cursor: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Return durable outbox records ordered by earliest `valid_until` first."""
+        """Return durable outbox records ordered by earliest `valid_until` first.
+
+        Supports cursor-based pagination (`cursor = "<valid_until>:<created_at>:<channel_hex>:<job_hex>"`)
+        and filters out settled/expired envelopes by default so expired rows never block live claims.
+        """
         limit_clamped = max(1, min(int(limit), 1000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_settled:
+            clauses.append("settled = 0")
+        if not include_expired:
+            clauses.append("expired = 0")
+        if min_valid_until is not None:
+            clauses.append("valid_until > ?")
+            params.append(int(min_valid_until))
+        if cursor:
+            parts = cursor.split(":")
+            if len(parts) != 4:
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST, "invalid_cursor", "malformed outbox pagination cursor"
+                )
+            try:
+                c_valid = int(parts[0])
+                c_created = int(parts[1])
+                c_channel = bytes.fromhex(parts[2])
+                c_job = bytes.fromhex(parts[3])
+            except ValueError as exc:
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST, "invalid_cursor", "malformed outbox pagination cursor"
+                ) from exc
+            clauses.append(
+                "(valid_until > ? OR (valid_until = ? AND (created_at > ? OR "
+                "(created_at = ? AND (channel > ? OR (channel = ? AND job > ?))))))"
+            )
+            params.extend([c_valid, c_valid, c_created, c_created, c_channel, c_channel, c_job])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"""
+            SELECT channel, job, buyer, envelope_json, valid_until,
+                   settled, expired, tx_hash, settled_block, settled_block_hash,
+                   provisional_tx_hash, provisional_block, provisional_block_hash,
+                   created_at, settled_at
+            FROM claim_envelopes
+            {where_sql}
+            ORDER BY valid_until ASC, created_at ASC, channel ASC, job ASC
+            LIMIT ?
+        """
+        params.append(limit_clamped)
         with self._lock:
-            if include_settled:
-                rows = self.db.execute(
-                    """
-                    SELECT channel, job, buyer, envelope_json, valid_until,
-                           settled, tx_hash, created_at, settled_at
-                    FROM claim_envelopes
-                    ORDER BY valid_until ASC, created_at ASC
-                    LIMIT ?
-                    """,
-                    (limit_clamped,),
-                ).fetchall()
-            else:
-                rows = self.db.execute(
-                    """
-                    SELECT channel, job, buyer, envelope_json, valid_until,
-                           settled, tx_hash, created_at, settled_at
-                    FROM claim_envelopes
-                    WHERE settled = 0
-                    ORDER BY valid_until ASC, created_at ASC
-                    LIMIT ?
-                    """,
-                    (limit_clamped,),
-                ).fetchall()
+            rows = self.db.execute(query, tuple(params)).fetchall()
         results: list[dict[str, Any]] = []
         for row in rows:
+            ch_hex = bytes(row["channel"]).hex()
+            jb_hex = bytes(row["job"]).hex()
             results.append(
                 {
-                    "channel": "0x" + bytes(row["channel"]).hex(),
-                    "job": "0x" + bytes(row["job"]).hex(),
+                    "channel": "0x" + ch_hex,
+                    "job": "0x" + jb_hex,
                     "buyer": row["buyer"],
                     "valid_until": int(row["valid_until"]),
                     "settled": bool(row["settled"]),
+                    "expired": bool(row["expired"]),
                     "tx_hash": row["tx_hash"],
+                    "settled_block": int(row["settled_block"]) if row["settled_block"] is not None else None,
+                    "settled_block_hash": row["settled_block_hash"],
+                    "provisional_tx_hash": row["provisional_tx_hash"],
+                    "provisional_block": (
+                        int(row["provisional_block"]) if row["provisional_block"] is not None else None
+                    ),
+                    "provisional_block_hash": row["provisional_block_hash"],
                     "created_at": int(row["created_at"]),
                     "settled_at": int(row["settled_at"]) if row["settled_at"] is not None else None,
+                    "cursor": f"{int(row['valid_until'])}:{int(row['created_at'])}:{ch_hex}:{jb_hex}",
                     "envelope": json.loads(row["envelope_json"]),
                 }
             )
         return results
 
-    def ack_settled(
+    def mark_provisional(
         self,
         channel: bytes,
         job: bytes,
         *,
-        tx_hash: str | None = None,
+        tx_hash: str,
+        block_number: int | None = None,
+        block_hash: str | None = None,
         now: int | None = None,
     ) -> bool:
-        """Mark a committed claim envelope as settled on-chain."""
+        """Record a non-finalized settlement tx while keeping capacity reserved."""
         ts = int(time.time()) if now is None else int(now)
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
@@ -450,19 +498,121 @@ class AdmissionJournal:
                 cur = self.db.execute(
                     """
                     UPDATE claim_envelopes
-                    SET settled = 1, tx_hash = COALESCE(?, tx_hash), settled_at = COALESCE(settled_at, ?)
+                    SET provisional_tx_hash = ?,
+                        provisional_block = COALESCE(?, provisional_block),
+                        provisional_block_hash = COALESCE(?, provisional_block_hash)
+                    WHERE channel = ? AND job = ? AND settled = 0
+                    """,
+                    (tx_hash, block_number, block_hash, channel, job),
+                )
+                if cur.rowcount > 0:
+                    self.db.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'settling', updated_at = ?
+                        WHERE channel = ? AND job = ? AND status = 'committed'
+                        """,
+                        (ts, channel, job),
+                    )
+                self.db.execute("COMMIT")
+                return cur.rowcount > 0
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def list_provisional(self) -> list[dict[str, Any]]:
+        """Return all unsettled envelopes with a provisional settlement tx recorded."""
+        with self._lock:
+            rows = self.db.execute(
+                """
+                SELECT channel, job, provisional_tx_hash, provisional_block, provisional_block_hash
+                FROM claim_envelopes
+                WHERE settled = 0 AND provisional_tx_hash IS NOT NULL
+                """
+            ).fetchall()
+        return [
+            {
+                "channel": bytes(r["channel"]),
+                "job": bytes(r["job"]),
+                "tx_hash": r["provisional_tx_hash"],
+                "block_number": int(r["provisional_block"]) if r["provisional_block"] is not None else None,
+                "block_hash": r["provisional_block_hash"],
+            }
+            for r in rows
+        ]
+
+    def requeue_provisional(self, channel: bytes, job: bytes, *, now: int | None = None) -> bool:
+        """Return an orphaned provisional settlement back to `'committed'` so it is retried."""
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.db.execute(
+                    """
+                    UPDATE claim_envelopes
+                    SET provisional_tx_hash = NULL,
+                        provisional_block = NULL,
+                        provisional_block_hash = NULL
+                    WHERE channel = ? AND job = ? AND settled = 0 AND provisional_tx_hash IS NOT NULL
+                    """,
+                    (channel, job),
+                )
+                if cur.rowcount > 0:
+                    self.db.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'committed', updated_at = ?
+                        WHERE channel = ? AND job = ? AND status = 'settling'
+                        """,
+                        (ts, channel, job),
+                    )
+                self.db.execute("COMMIT")
+                return cur.rowcount > 0
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def ack_settled(
+        self,
+        channel: bytes,
+        job: bytes,
+        *,
+        tx_hash: str | None = None,
+        block_number: int | None = None,
+        block_hash: str | None = None,
+        now: int | None = None,
+    ) -> bool:
+        """Mark a committed claim envelope as canonically settled on-chain.
+
+        Never transitions an in-progress `'reserved'` job so an ack cannot race
+        against `commit_envelope()`.
+        """
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.db.execute(
+                    """
+                    UPDATE claim_envelopes
+                    SET settled = 1,
+                        expired = 0,
+                        tx_hash = COALESCE(?, tx_hash, provisional_tx_hash),
+                        settled_block = COALESCE(?, settled_block, provisional_block),
+                        settled_block_hash = COALESCE(?, settled_block_hash, provisional_block_hash),
+                        settled_at = COALESCE(settled_at, ?)
                     WHERE channel = ? AND job = ?
                     """,
-                    (tx_hash, ts, channel, job),
+                    (tx_hash, block_number, block_hash, ts, channel, job),
                 )
-                self.db.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'settled', updated_at = ?
-                    WHERE channel = ? AND job = ? AND status IN ('reserved', 'committed')
-                    """,
-                    (ts, channel, job),
-                )
+                if cur.rowcount > 0:
+                    self.db.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'settled', updated_at = ?
+                        WHERE channel = ? AND job = ? AND status IN ('committed', 'settling')
+                        """,
+                        (ts, channel, job),
+                    )
                 self.db.execute("COMMIT")
                 return cur.rowcount > 0
             except BaseException:
@@ -470,21 +620,33 @@ class AdmissionJournal:
                 raise
 
     def mark_expired(self, now: int) -> int:
-        """Transition expired reservations past `valid_until` to `expired`."""
+        """Retire expired reservations and committed envelopes past `valid_until`.
+
+        Committed envelopes remain in `claim_envelopes` with `expired = 1` for audit
+        history while being excluded from the active outbox page and reservation totals.
+        """
         ts = int(now)
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                cur = self.db.execute(
+                cur_jobs = self.db.execute(
                     """
                     UPDATE jobs
                     SET status = 'expired', updated_at = ?
-                    WHERE status = 'reserved' AND valid_until <= ?
+                    WHERE status IN ('reserved', 'committed', 'settling') AND valid_until <= ?
                     """,
                     (ts, ts),
                 )
+                self.db.execute(
+                    """
+                    UPDATE claim_envelopes
+                    SET expired = 1
+                    WHERE settled = 0 AND expired = 0 AND valid_until <= ?
+                    """,
+                    (ts,),
+                )
                 self.db.execute("COMMIT")
-                return cur.rowcount
+                return cur_jobs.rowcount
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
@@ -501,7 +663,7 @@ class AdmissionJournal:
             active_rows = self.db.execute(
                 """
                 SELECT status, ceiling FROM jobs
-                WHERE channel = ? AND status IN ('reserved', 'committed')
+                WHERE channel = ? AND status IN ('reserved', 'committed', 'settling')
                 """,
                 (channel,),
             ).fetchall()
@@ -563,6 +725,18 @@ class InferenceResult:
 class InferenceBackend(ABC):
     """Abstract inference engine invoked inside the provider's metered boundary."""
 
+    def estimate_prompt_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        """Conservative lower/pre-flight prompt token estimate for ceiling checks."""
+        total = 0
+        for msg in messages:
+            role = str(msg.get("role", ""))
+            content = msg.get("content", "")
+            text = content if isinstance(content, str) else json.dumps(content, separators=(",", ":"))
+            words = len((role + " " + text).split())
+            byte_est = (len(text.encode("utf-8")) + 3) // 4
+            total += max(1, words, byte_est)
+        return max(1, total)
+
     @abstractmethod
     def generate(self, request: InferenceRequest) -> InferenceResult:
         """Execute inference and return text plus disjoint 4-bucket `MeterCounts`."""
@@ -600,6 +774,9 @@ class DeterministicDevBackend(InferenceBackend):
             words = (role + " " + content).split()
             total += max(1, len(words))
         return max(1, total)
+
+    def estimate_prompt_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        return self._estimate_tokens(messages)
 
     def generate(self, request: InferenceRequest) -> InferenceResult:
         prompt_tokens = self._estimate_tokens(request.messages)
@@ -874,6 +1051,8 @@ class ChannelState:
     closed: bool
     paid_job: bool
     chain_timestamp: int
+    anchor_block_number: int = 0
+    anchor_block_hash: bytes = b""
 
     @property
     def available(self) -> int:
@@ -886,6 +1065,18 @@ class ChannelVerifier(ABC):
     @abstractmethod
     def verify_channel(self, channel: bytes, job: bytes) -> ChannelState:
         """Return confirmed `ChannelState` for `(channel, job)`."""
+
+    def current_timestamp(self) -> int:
+        """Return latest chain timestamp (defaults to local wall clock for dev verifiers)."""
+        return int(time.time())
+
+    def confirmed_timestamp(self) -> int:
+        """Return confirmed anchor block timestamp for safely retiring expired envelopes."""
+        return self.current_timestamp()
+
+    def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
+        """Return True if `block_hash` is still canonical at `block_number`."""
+        return True
 
 
 class StaticChannelVerifier(ChannelVerifier):
@@ -978,6 +1169,19 @@ class Web3ChannelVerifier(ChannelVerifier):
             )
         return self.w3.eth.get_block(head - self.confirmations)
 
+    def current_timestamp(self) -> int:
+        return int(self.w3.eth.get_block("latest").timestamp)
+
+    def confirmed_timestamp(self) -> int:
+        return int(self._anchor_block().timestamp)
+
+    def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
+        try:
+            blk = self.w3.eth.get_block(int(block_number))
+        except Exception:
+            return False
+        return bytes(blk.hash) == bytes(block_hash)
+
     def verify_channel(self, channel: bytes, job: bytes) -> ChannelState:
         anchor = self._anchor_block()
         raw_state = self.contract.functions.state(channel).call(block_identifier=anchor.number)
@@ -1019,6 +1223,8 @@ class Web3ChannelVerifier(ChannelVerifier):
             closed=bool(closed),
             paid_job=paid,
             chain_timestamp=latest_ts,
+            anchor_block_number=int(anchor.number),
+            anchor_block_hash=bytes(anchor.hash),
         )
 
 
@@ -1039,6 +1245,7 @@ class ProviderConfig:
     min_margin_seconds: int = 30
     outbox_bearer_token: str | None = None
     max_request_bytes: int = 1_048_576
+    require_request_binding: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_address", to_checksum_address(self.provider_address))
@@ -1184,6 +1391,48 @@ class ProviderService:
                 HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
             )
 
+        # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
+        if self.config.require_request_binding:
+            request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
+            expected_job = canonical_request_job_id(
+                request_salt,
+                model=model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=float(temperature) if temperature is not None else None,
+                cache_salt=cache_salt,
+            )
+            if expected_job != voucher.job:
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "request_binding_mismatch",
+                    "voucher job_id does not match canonical hash of inference request parameters",
+                )
+
+        # 0b. Pre-flight ceiling affordability check & output token cap before dispatching inference
+        est_prompt_tokens = self.backend.estimate_prompt_tokens(messages)
+        min_in_rate = min(self.config.rates[0], self.config.rates[1])
+        max_out_rate = max(self.config.rates[2], self.config.rates[3])
+        min_prompt_num = est_prompt_tokens * min_in_rate
+        max_allowed_num = (voucher.ceiling + 1) * RATE_DENOMINATOR - 1
+        if min_prompt_num > max_allowed_num:
+            raise ProviderError(
+                HTTPStatus.PAYMENT_REQUIRED,
+                "ceiling_insufficient_for_prompt",
+                "voucher ceiling cannot cover estimated prompt token cost",
+            )
+        remaining_num = max_allowed_num - min_prompt_num
+        effective_max_tokens = max_tokens
+        if max_out_rate > 0:
+            affordable_out = remaining_num // max_out_rate
+            if affordable_out <= 0:
+                raise ProviderError(
+                    HTTPStatus.PAYMENT_REQUIRED,
+                    "ceiling_insufficient_for_output",
+                    "voucher ceiling leaves no budget for output generation tokens",
+                )
+            effective_max_tokens = min(max_tokens, affordable_out)
+
         # 1. Verify confirmed on-chain channel state & enrollment
         state = self.verifier.verify_channel(channel, voucher.job)
         if state.buyer == ZERO_ADDRESS or state.closed:
@@ -1249,7 +1498,7 @@ class ProviderService:
             inf_req = InferenceRequest(
                 model=model,
                 messages=tuple(dict(m) for m in messages),
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
                 temperature=float(temperature) if temperature is not None else None,
                 cache_salt=cache_salt,
                 tenant=state.buyer,
@@ -1268,6 +1517,16 @@ class ProviderService:
                     HTTPStatus.PAYMENT_REQUIRED,
                     "charge_exceeds_ceiling",
                     f"computed charge {actual_charge} exceeds voucher ceiling {voucher.ceiling}",
+                )
+
+            # Re-verify settlement deadline margin AFTER inference and BEFORE committing
+            # or releasing ciphertext + release_key to the buyer.
+            post_now = max(self.clock(), self.verifier.current_timestamp())
+            if post_now + self.config.min_margin_seconds >= voucher.valid_until:
+                raise ProviderError(
+                    HTTPStatus.GATEWAY_TIMEOUT,
+                    "settlement_window_expired",
+                    "remaining voucher validity window after inference is below min_margin_seconds",
                 )
 
             plaintext = json.dumps(
@@ -1335,11 +1594,73 @@ class ProviderService:
             "usage": env_dict["receipt"]["counters"],
         }
 
-    def get_outbox(self, *, limit: int = 100, include_settled: bool = False) -> dict[str, Any]:
-        items = self.journal.get_outbox(limit=limit, include_settled=include_settled)
-        return {"items": items, "count": len(items)}
+    def reconcile_provisional(self) -> dict[str, int]:
+        """Promote confirmed provisional settlements to settled and requeue orphaned ones."""
+        finalized = 0
+        requeued = 0
+        now = self.clock()
+        for item in self.journal.list_provisional():
+            ch = item["channel"]
+            jb = item["job"]
+            try:
+                state = self.verifier.verify_channel(ch, jb)
+            except ProviderError:
+                continue
+            if state.paid_job:
+                blk_hash = (
+                    "0x" + state.anchor_block_hash.hex()
+                    if state.anchor_block_hash
+                    else item["block_hash"]
+                )
+                if self.journal.ack_settled(
+                    ch,
+                    jb,
+                    tx_hash=item["tx_hash"],
+                    block_number=state.anchor_block_number or item["block_number"],
+                    block_hash=blk_hash,
+                    now=now,
+                ):
+                    finalized += 1
+            elif item["block_number"] is not None and item["block_hash"]:
+                raw_hash = _from_hex(item["block_hash"], expected_len=32, name="block_hash")
+                if not self.verifier.is_block_canonical(item["block_number"], raw_hash):
+                    if self.journal.requeue_provisional(ch, jb, now=now):
+                        requeued += 1
+        return {"finalized": finalized, "requeued": requeued}
+
+    def get_outbox(
+        self,
+        *,
+        limit: int = 100,
+        include_settled: bool = False,
+        include_expired: bool = False,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        # Reconcile provisional settlements and retire expired envelopes using confirmed chain time.
+        self.reconcile_provisional()
+        try:
+            confirmed_ts = self.verifier.confirmed_timestamp()
+        except Exception:
+            confirmed_ts = self.clock()
+        self.journal.mark_expired(confirmed_ts)
+
+        items = self.journal.get_outbox(
+            limit=limit,
+            include_settled=include_settled,
+            include_expired=include_expired,
+            min_valid_until=None if include_expired else confirmed_ts,
+            cursor=cursor,
+        )
+        next_cursor = items[-1]["cursor"] if len(items) == max(1, min(int(limit), 1000)) else None
+        return {"items": items, "count": len(items), "next_cursor": next_cursor}
 
     def ack_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Process settlement hints by verifying canonical on-chain payment at the anchor block.
+
+        Only finalizes settlement (releasing reservation capacity) when `paidJob` is confirmed
+        at the provider's configured confirmation anchor. Otherwise records a provisional hint
+        while keeping capacity reserved until confirmation or reorg requeue.
+        """
         raw_items = payload.get("items")
         if raw_items is None:
             raw_items = [payload]
@@ -1350,6 +1671,7 @@ class ProviderService:
                 "provide either {channel, job} or a non-empty {items: [...]} list",
             )
         acked = 0
+        provisional = 0
         now = self.clock()
         for entry in raw_items:
             if not isinstance(entry, Mapping):
@@ -1363,9 +1685,44 @@ class ProviderService:
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST, "invalid_tx_hash", "tx_hash must be a string"
                 )
-            if self.journal.ack_settled(channel, job, tx_hash=tx_hash, now=now):
-                acked += 1
-        return {"acknowledged": acked, "requested": len(raw_items)}
+            block_number = entry.get("block_number")
+            if block_number is not None and (
+                isinstance(block_number, bool) or not isinstance(block_number, int) or block_number < 0
+            ):
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST, "invalid_block_number", "block_number must be a non-negative integer"
+                )
+            block_hash = entry.get("block_hash")
+            if block_hash is not None:
+                _from_hex(block_hash, expected_len=32, name="block_hash")
+
+            state = self.verifier.verify_channel(channel, job)
+            if state.paid_job:
+                anchor_hash = (
+                    "0x" + state.anchor_block_hash.hex()
+                    if state.anchor_block_hash
+                    else block_hash
+                )
+                if self.journal.ack_settled(
+                    channel,
+                    job,
+                    tx_hash=tx_hash,
+                    block_number=state.anchor_block_number or block_number,
+                    block_hash=anchor_hash,
+                    now=now,
+                ):
+                    acked += 1
+            elif tx_hash is not None:
+                if self.journal.mark_provisional(
+                    channel,
+                    job,
+                    tx_hash=tx_hash,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    now=now,
+                ):
+                    provisional += 1
+        return {"acknowledged": acked, "provisional": provisional, "requested": len(raw_items)}
 
 
 class ProviderServer(ThreadingHTTPServer):
@@ -1431,7 +1788,11 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
     def _require_outbox_auth(self) -> None:
         expected = self.server.service.config.outbox_bearer_token
         if not expected:
-            return
+            raise ProviderError(
+                HTTPStatus.UNAUTHORIZED,
+                "outbox_auth_not_configured",
+                "outbox endpoints require a configured bearer token",
+            )
         header = self.headers.get("Authorization", "")
         prefix = "Bearer "
         if not header.startswith(prefix):
@@ -1498,7 +1859,15 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise ProviderError(HTTPStatus.BAD_REQUEST, "invalid_limit", "limit must be an integer") from exc
                 include_settled = params.get("include_settled", ["0"])[0].lower() in ("1", "true", "yes")
-                return self.server.service.get_outbox(limit=limit, include_settled=include_settled)
+                include_expired = params.get("include_expired", ["0"])[0].lower() in ("1", "true", "yes")
+                cursor_vals = params.get("cursor")
+                cursor = cursor_vals[0] if cursor_vals and cursor_vals[0] else None
+                return self.server.service.get_outbox(
+                    limit=limit,
+                    include_settled=include_settled,
+                    include_expired=include_expired,
+                    cursor=cursor,
+                )
 
             self._dispatch(_outbox)
             return
@@ -1550,6 +1919,13 @@ def _build_service_from_env() -> ProviderService:
         raise ValueError("TIMP_RATES must have 4 comma-separated uint32 values")
     rates = (int(rates_raw[0]), int(rates_raw[1]), int(rates_raw[2]), int(rates_raw[3]))
 
+    outbox_token = os.environ.get("TIMP_OUTBOX_TOKEN") or None
+    if not outbox_token:
+        if signer_mode == "dev":
+            outbox_token = secrets.token_urlsafe(32)
+        else:
+            raise ValueError("TIMP_OUTBOX_TOKEN must be set when TIMP_SIGNER_MODE != 'dev'")
+
     config = ProviderConfig(
         provider_address=os.environ.get("TIMP_PROVIDER_ADDRESS", signer.address),
         chain_id=int(os.environ.get("TIMP_CHAIN_ID", "31337")),
@@ -1559,7 +1935,7 @@ def _build_service_from_env() -> ProviderService:
         model_id=model_id,
         rates=rates,
         min_margin_seconds=int(os.environ.get("TIMP_MIN_MARGIN_SECONDS", "30")),
-        outbox_bearer_token=os.environ.get("TIMP_OUTBOX_TOKEN") or None,
+        outbox_bearer_token=outbox_token,
     )
 
     journal_path = os.environ.get("TIMP_JOURNAL_PATH", "/data/provider.db")

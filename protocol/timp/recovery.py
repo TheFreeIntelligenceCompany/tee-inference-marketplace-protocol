@@ -37,6 +37,17 @@ _RECEIPT_TUPLE_COMPONENTS: list[dict[str, Any]] = [
     {"name": "releaseHash", "type": "bytes32"},
 ]
 
+_ENTRY_TUPLE_COMPONENTS: list[dict[str, Any]] = [
+    {"name": "channel", "type": "bytes32"},
+    {"name": "ceiling", "type": "uint128"},
+    {"name": "validUntil", "type": "uint64"},
+    {"name": "voucher", "type": "bytes"},
+    {"name": "receipt", "type": "tuple", "components": _RECEIPT_TUPLE_COMPONENTS},
+    {"name": "witness", "type": "bytes"},
+    {"name": "encrypted", "type": "bytes"},
+    {"name": "release", "type": "bytes32"},
+]
+
 DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -142,6 +153,15 @@ DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
         "outputs": [],
     },
     {
+        "type": "function",
+        "name": "settleMany",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "entries", "type": "tuple[]", "components": _ENTRY_TUPLE_COMPONENTS},
+        ],
+        "outputs": [{"name": "accepted", "type": "uint256"}],
+    },
+    {
         "type": "event",
         "name": "Funded",
         "anonymous": False,
@@ -182,6 +202,7 @@ DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
             {"name": "index", "type": "uint256", "indexed": True},
             {"name": "channel", "type": "bytes32", "indexed": True},
             {"name": "job", "type": "bytes32", "indexed": True},
+            {"name": "reason", "type": "bytes", "indexed": False},
         ],
     },
     {

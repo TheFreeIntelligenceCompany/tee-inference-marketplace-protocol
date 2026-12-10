@@ -145,6 +145,73 @@ contract RevertingERC1271Wallet is IERC1271 {
     }
 }
 
+/// @dev Malicious EIP-1271 wallet that burns all forwarded gas in an infinite loop.
+contract GasGriefingERC1271Wallet is IERC1271 {
+    function isValidSignature(bytes32, bytes calldata) external pure returns (bytes4) {
+        uint256 x = 1;
+        while (true) {
+            x = uint256(keccak256(abi.encodePacked(x)));
+        }
+        return bytes4(uint32(x));
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+}
+
+/// @dev Malicious EIP-1271 wallet that returns an oversized 64 KiB return-bomb payload.
+contract ReturnBombERC1271Wallet is IERC1271 {
+    function isValidSignature(bytes32, bytes calldata) external pure returns (bytes4) {
+        assembly {
+            return(0, 65536)
+        }
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+}
+
+/// @dev Honest EIP-1271 wallet that requires >100k gas (exceeds batch cap, succeeds via direct claim).
+contract HighGasHonestERC1271Wallet is IERC1271 {
+    bytes4 private constant MAGIC = 0x1626ba7e;
+
+    function isValidSignature(bytes32 hash, bytes calldata) external pure returns (bytes4) {
+        bytes32 acc = hash;
+        for (uint256 i; i < 600; ++i) {
+            acc = keccak256(abi.encodePacked(acc, i));
+        }
+        if (acc != bytes32(0)) return MAGIC;
+        return MAGIC;
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+}
+
 /// @dev Test-only nested call forwarder (outer calldata is 4 bytes).
 contract ForwardClaim {
     address private immutable target;
@@ -604,6 +671,57 @@ contract DeliveryChannelTest {
         require(channel.paidJob(first, jobA) && channel.paidJob(first, jobD), "valid jobs paid");
         require(!channel.paidJob(first, jobB) && !channel.paidJob(first, jobC), "invalid jobs unpaid");
         require(channel.credit(PROVIDER) == 3_600, "partial batch credit");
+    }
+
+    function testSettleManyIsolatesGasGriefingAndReturnBombERC1271Wallets() public {
+        GasGriefingERC1271Wallet griefer = new GasGriefingERC1271Wallet();
+        ReturnBombERC1271Wallet bomber = new ReturnBombERC1271Wallet();
+        HighGasHonestERC1271Wallet highGasWallet = new HighGasHonestERC1271Wallet();
+
+        token.mint(address(griefer), 10_000);
+        token.mint(address(bomber), 10_000);
+        token.mint(address(highGasWallet), 10_000);
+
+        bytes32 chGrief = griefer.approveAndOpen(token, channel, bytes32("grief"), _terms(PROVIDER, meter), 10_000);
+        bytes32 chBomb = bomber.approveAndOpen(token, channel, bytes32("bomb"), _terms(PROVIDER, meter), 10_000);
+        bytes32 chHigh = highGasWallet.approveAndOpen(token, channel, bytes32("high"), _terms(PROVIDER, meter), 10_000);
+
+        DeliveryChannel.Entry[] memory entries = new DeliveryChannel.Entry[](4);
+        entries[0] = _makeEntry(
+            first, bytes32("ok-before"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        entries[1] = _makeEntry(
+            chGrief, bytes32("grief-job"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        entries[2] = _makeEntry(
+            chBomb, bytes32("bomb-job"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        entries[3] = _makeEntry(
+            first, bytes32("ok-after"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+
+        // Even with a tight 1M gas budget, neither griefer nor return-bomber can starve ok-after.
+        uint256 accepted = channel.settleMany{gas: 1_000_000}(entries);
+        require(accepted == 2, "both honest entries must settle");
+        require(channel.paidJob(first, bytes32("ok-before")), "ok-before paid");
+        require(channel.paidJob(first, bytes32("ok-after")), "ok-after paid");
+        require(!channel.paidJob(chGrief, bytes32("grief-job")), "griefer skipped");
+        require(!channel.paidJob(chBomb, bytes32("bomb-job")), "bomber skipped");
+
+        // Direct claim() remains uncapped for honest high-gas EIP-1271 wallets.
+        DeliveryChannel.Entry memory eHigh = _makeEntry(
+            chHigh, bytes32("high-job"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(
+            eHigh.channel, eHigh.ceiling, eHigh.validUntil, eHigh.voucher, eHigh.receipt, eHigh.witness, eHigh.encrypted, eHigh.release
+        );
+        require(channel.paidJob(chHigh, bytes32("high-job")), "direct claim high-gas wallet accepted");
+
+        // External callers cannot invoke claimFromBatch directly.
+        vm.expectRevert(DeliveryChannel.OnlySelf.selector);
+        channel.claimFromBatch(
+            eHigh.channel, eHigh.ceiling, eHigh.validUntil, eHigh.voucher, eHigh.receipt, eHigh.witness, eHigh.encrypted, eHigh.release
+        );
     }
 
     // -------------------------------------------------------------------------

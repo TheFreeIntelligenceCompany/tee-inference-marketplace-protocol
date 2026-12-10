@@ -195,6 +195,7 @@ class TestEndToEndAnvil(unittest.TestCase):
             meter_signer = LocalDevSigner(model_id=MODEL_ID)
             provider_journal = AdmissionJournal(tmp / "provider.db")
             verifier = Web3ChannelVerifier(w3, channel_contract.address, confirmations=1)
+            outbox_token = "timp-outbox-secret-" + secrets.token_hex(8)
             provider_service = ProviderService(
                 ProviderConfig(
                     provider_address=provider_addr,
@@ -203,6 +204,7 @@ class TestEndToEndAnvil(unittest.TestCase):
                     model_id=MODEL_ID,
                     rates=RATES,
                     min_margin_seconds=30,
+                    outbox_bearer_token=outbox_token,
                 ),
                 signer=meter_signer,
                 journal=provider_journal,
@@ -316,6 +318,8 @@ class TestEndToEndAnvil(unittest.TestCase):
                     provider_urls=[provider_server.base_url],
                     max_batch=8,
                     deadline_margin_sec=10,
+                    auth_headers={"Authorization": f"Bearer {outbox_token}"},
+                    confirmations=1,
                 )
                 polled = keeper.poll_outbox(provider_server.base_url)
                 self.assertEqual(len(polled), len(prompts))
@@ -351,13 +355,10 @@ class TestEndToEndAnvil(unittest.TestCase):
                 self.assertEqual(report.skipped[0].reason, "onchain_skipped")
                 self.assertEqual(report.skipped[0].job, bad_job)
                 self.assertEqual(report.skipped[0].index, len(prompts))
-                self.assertEqual(len(report.acknowledged), len(prompts))
+                # Before confirmation depth is reached, settlements are provisional (not finalized-acked).
+                self.assertEqual(len(report.acknowledged), 0)
 
-                # Provider outbox should now be completely drained of unsettled jobs.
-                self.assertEqual(keeper.poll_outbox(provider_server.base_url), [])
-                self.assertEqual(provider_journal.get_outbox(include_settled=False), [])
-
-                # On-chain paidJob state matches exactly.
+                # On-chain paidJob state matches exactly at latest.
                 for item in observed_jobs:
                     self.assertTrue(channel_contract.functions.paidJob(ch_id, item["job"]).call())
                 self.assertFalse(channel_contract.functions.paidJob(ch_id, bad_job).call())
@@ -365,8 +366,14 @@ class TestEndToEndAnvil(unittest.TestCase):
                 expected_total_paid = sum(item["charge"] for item in observed_jobs)
                 self.assertEqual(report.total_amount, expected_total_paid)
 
-                # Mine 1 block so confirmations=1 sees the settled transaction.
+                # Mine 1 block so confirmations=1 sees the settled transaction, then finalize acks.
                 w3.provider.make_request("evm_mine", [])
+                finalized_acks = keeper.reconcile_pending()
+                self.assertEqual(len(finalized_acks), len(prompts))
+
+                # Provider outbox should now be completely drained of unsettled jobs.
+                self.assertEqual(keeper.poll_outbox(provider_server.base_url), [])
+                self.assertEqual(provider_journal.get_outbox(include_settled=False), [])
 
                 # 7. Simulate buyer losing local HTTP responses and recovering exact plaintext
                 #    strictly from canonical on-chain `Delivered` + `RecoveryData` logs.
