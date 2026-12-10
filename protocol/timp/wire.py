@@ -28,6 +28,10 @@ from nacl.public import SealedBox
 MIN_PACKAGE = 40
 MAX_PACKAGE = 32_768
 
+# Immutable buyer authorization modes (BilateralChannel.sol)
+AUTH_EOA_ONLY = 0
+AUTH_EIP1271 = 1
+
 # Pricing denominator: micro-USDC per 1,000,000 tokens (DeliveryChannel.sol)
 RATE_DENOMINATOR = 1_000_000
 
@@ -139,6 +143,7 @@ class ChannelTerms:
     reader: bytes
     deadline: int
     rates: tuple[int, int, int, int]
+    auth_mode: int = AUTH_EOA_ONLY
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider", to_checksum_address(self.provider))
@@ -151,9 +156,10 @@ class ChannelTerms:
         for idx, rate in enumerate(rates_tuple):
             _require_uint(rate, _UINT32_MAX, f"rates[{idx}]")
         object.__setattr__(self, "rates", rates_tuple)
+        _require_uint(self.auth_mode, AUTH_EIP1271, "auth_mode")
 
-    def as_tuple(self) -> tuple[str, str, bytes, int, tuple[int, int, int, int]]:
-        return (self.provider, self.meter, self.reader, self.deadline, self.rates)
+    def as_tuple(self) -> tuple[str, str, bytes, int, tuple[int, int, int, int], int]:
+        return (self.provider, self.meter, self.reader, self.deadline, self.rates, self.auth_mode)
 
 
 @dataclass(frozen=True)
@@ -336,7 +342,7 @@ def channel_id(
                 "address",
                 "address",
                 "bytes32",
-                "(address,address,bytes32,uint64,uint32[4])",
+                "(address,address,bytes32,uint64,uint32[4],uint8)",
                 "uint128",
             ],
             [
@@ -575,6 +581,7 @@ def terms_to_dict(terms: ChannelTerms) -> dict[str, Any]:
         "reader": _to_hex(terms.reader),
         "deadline": terms.deadline,
         "rates": list(terms.rates),
+        "auth_mode": terms.auth_mode,
     }
 
 
@@ -582,12 +589,16 @@ def terms_from_dict(data: Mapping[str, Any]) -> ChannelTerms:
     rates = data["rates"]
     if len(rates) != 4:
         raise ValueError("rates must have 4 elements")
+    auth_mode = data.get("auth_mode", AUTH_EOA_ONLY)
+    if isinstance(auth_mode, bool) or not isinstance(auth_mode, int):
+        raise ValueError("auth_mode must be an integer")
     return ChannelTerms(
         provider=str(data["provider"]),
         meter=str(data["meter"]),
         reader=_from_hex(data["reader"], expected_len=32, name="reader"),
         deadline=int(data["deadline"]),
         rates=(int(rates[0]), int(rates[1]), int(rates[2]), int(rates[3])),
+        auth_mode=auth_mode,
     )
 
 

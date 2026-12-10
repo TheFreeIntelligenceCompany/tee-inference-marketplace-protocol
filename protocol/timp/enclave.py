@@ -5,9 +5,9 @@ Provides:
 - `LocalDevSigner`: software secp256k1 signer for local development and CI tests,
   emitting clearly tagged `mode: "dev-software"` attestation fixtures.
 - `DstackTdxSigner`: production Phala dstack Intel TDX CVM adapter that derives a
-  deterministic non-exportable secp256k1 key from the TDX root via `/var/run/dstack.sock`
-  (or `DSTACK_SOCKET`) and fetches a live TDX quote plus optional `nvattest` GPU evidence
-  bound to `report_data = sha256(address_bytes || nonce)`.
+  deterministic secp256k1 key in CVM process memory from the TDX root via
+  `/var/run/dstack.sock` (or `DSTACK_SOCKET`) and fetches a live TDX quote plus
+  optional `nvattest` GPU evidence bound to `report_data`.
 """
 
 from __future__ import annotations
@@ -32,6 +32,9 @@ from timp.wire import HALF_ORDER, address_from_privkey, sign_digest
 
 DEFAULT_DSTACK_SOCKET = "/var/run/dstack.sock"
 DEFAULT_ATTESTATION_TTL_SECONDS = 300
+REPORT_DATA_SCHEME_V0 = "timp.attest.v0"
+REPORT_DATA_SCHEME_V1 = "timp.attest.v1"
+_REPORT_DATA_PREFIX_V1 = b"timp.attest.v1\x00"
 
 
 def _require_nonce(nonce: bytes) -> bytes:
@@ -40,14 +43,57 @@ def _require_nonce(nonce: bytes) -> bytes:
     return bytes(nonce)
 
 
+def _require_tls_pubkey_sha256(tls_pubkey_sha256: bytes | None) -> bytes | None:
+    if tls_pubkey_sha256 is None:
+        return None
+    if not isinstance(tls_pubkey_sha256, (bytes, bytearray)) or len(tls_pubkey_sha256) != 32:
+        raise ValueError("tls_pubkey_sha256 must be exactly 32 bytes")
+    return bytes(tls_pubkey_sha256)
+
+
 def _address_bytes(address: str) -> bytes:
     checksummed = to_checksum_address(address)
     return bytes.fromhex(checksummed[2:])
 
 
-def compute_report_data(address: str, nonce: bytes) -> bytes:
-    """Compute the 32-byte attestation binding `sha256(address_bytes || nonce)`."""
-    return hashlib.sha256(_address_bytes(address) + _require_nonce(nonce)).digest()
+def compute_report_data(
+    address: str,
+    nonce: bytes,
+    *,
+    tls_pubkey_sha256: bytes | None = None,
+) -> bytes:
+    """Compute the 32-byte attestation binding.
+
+    - Without `tls_pubkey_sha256` (`timp.attest.v0`): `sha256(address_bytes || nonce)`.
+    - With `tls_pubkey_sha256` (`timp.attest.v1`):
+      `sha256(b"timp.attest.v1\\x00" || address_bytes || tls_pubkey_sha256 || nonce)`.
+    """
+    addr_b = _address_bytes(address)
+    nonce_b = _require_nonce(nonce)
+    tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
+    if tls_fp is not None:
+        return hashlib.sha256(_REPORT_DATA_PREFIX_V1 + addr_b + tls_fp + nonce_b).digest()
+    return hashlib.sha256(addr_b + nonce_b).digest()
+
+
+def _parse_quote_payload(raw_quote: Any) -> bytes | None:
+    """Parse a non-empty TDX quote payload (hex or base64); return None if missing/invalid."""
+    if not isinstance(raw_quote, str):
+        return None
+    cleaned = raw_quote.strip()
+    if not cleaned:
+        return None
+    hex_body = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
+    try:
+        decoded = bytes.fromhex(hex_body)
+        return decoded if decoded else None
+    except ValueError:
+        pass
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+        return decoded if decoded else None
+    except Exception:
+        return None
 
 
 class MeterSigner(ABC):
@@ -63,8 +109,13 @@ class MeterSigner(ABC):
         """Sign a 32-byte digest with low-s secp256k1 and return 65-byte `r || s || v`."""
 
     @abstractmethod
-    def attestation_report(self, nonce: bytes) -> dict[str, Any]:
-        """Produce an attestation report binding `self.address` and `nonce`."""
+    def attestation_report(
+        self,
+        nonce: bytes,
+        *,
+        tls_pubkey_sha256: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Produce an attestation report binding `self.address`, optional TLS key, and `nonce`."""
 
 
 class LocalDevSigner(MeterSigner):
@@ -105,17 +156,27 @@ class LocalDevSigner(MeterSigner):
     def sign_digest(self, digest: bytes) -> bytes:
         return sign_digest(self._key, digest)
 
-    def attestation_report(self, nonce: bytes) -> dict[str, Any]:
+    def attestation_report(
+        self,
+        nonce: bytes,
+        *,
+        tls_pubkey_sha256: bytes | None = None,
+    ) -> dict[str, Any]:
         nonce_b = _require_nonce(nonce)
-        report_data = compute_report_data(self._address, nonce_b)
+        tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
+        scheme = REPORT_DATA_SCHEME_V1 if tls_fp is not None else REPORT_DATA_SCHEME_V0
+        report_data = compute_report_data(self._address, nonce_b, tls_pubkey_sha256=tls_fp)
         now = int(time.time())
         body = {
             "mode": "dev-software",
             "hardware_attested": False,
+            "verification_status": "dev_software_unverified",
             "meter_address": self._address,
             "model_id": self.model_id,
             "measurement": self.measurement,
             "nonce": "0x" + nonce_b.hex(),
+            "report_data_scheme": scheme,
+            "tls_pubkey_sha256": ("0x" + tls_fp.hex()) if tls_fp is not None else None,
             "report_data": "0x" + report_data.hex(),
             "issued_at": now,
             "expires_at": now + self.ttl_seconds,
@@ -168,12 +229,15 @@ class DstackTdxSigner(MeterSigner):
 
     Connects to the dstack guest agent Unix socket (`/var/run/dstack.sock` or
     `DSTACK_SOCKET`) to:
-    1. Derive a deterministic, non-exportable secp256k1 meter key in CVM memory
+    1. Derive a deterministic secp256k1 meter key held in CVM process memory
        from the TDX CVM root key (`/GetKey` with fallback to `/prpc/Tappd.DeriveKey`).
     2. Fetch a live Intel TDX quote (`/GetQuote` with fallback to `/prpc/Tappd.TdxQuote`)
-       with 64-byte `report_data = sha256(address_bytes || nonce) || 0x00*32`.
+       with 64-byte `report_data = report_data_32 || 0x00*32`.
     3. Optionally collect NVIDIA Confidential Computing GPU attestation evidence
        via `nvattest` bound to the same nonce/report_data.
+
+    Note: This adapter collects hardware evidence; cryptographic appraisal of the
+    TDX quote and GPU evidence MUST be performed independently by the buyer/verifier.
     """
 
     def __init__(
@@ -277,6 +341,8 @@ class DstackTdxSigner(MeterSigner):
         if binary is None:
             return {
                 "available": False,
+                "collected": False,
+                "verified": False,
                 "tool": self.nvattest_bin,
                 "reason": "nvattest binary not installed in container",
             }
@@ -291,12 +357,16 @@ class DstackTdxSigner(MeterSigner):
         except (OSError, subprocess.SubprocessError) as exc:
             return {
                 "available": False,
+                "collected": False,
+                "verified": False,
                 "tool": self.nvattest_bin,
                 "reason": f"nvattest invocation error: {exc}",
             }
         if proc.returncode != 0:
             return {
                 "available": False,
+                "collected": False,
+                "verified": False,
                 "tool": self.nvattest_bin,
                 "returncode": proc.returncode,
                 "stderr": proc.stderr.strip(),
@@ -304,19 +374,42 @@ class DstackTdxSigner(MeterSigner):
         try:
             parsed = json.loads(proc.stdout)
         except json.JSONDecodeError:
-            parsed = {"raw_output": proc.stdout.strip()}
+            return {
+                "available": False,
+                "collected": False,
+                "verified": False,
+                "tool": self.nvattest_bin,
+                "reason": "nvattest returned malformed non-JSON output",
+            }
+        if not isinstance(parsed, (dict, list)) or not parsed:
+            return {
+                "available": False,
+                "collected": False,
+                "verified": False,
+                "tool": self.nvattest_bin,
+                "reason": "nvattest returned empty or invalid JSON evidence structure",
+            }
         return {
             "available": True,
+            "collected": True,
+            "verified": False,
             "tool": self.nvattest_bin,
             "nonce": "0x" + report_data_hex,
             "evidence": parsed,
         }
 
-    def attestation_report(self, nonce: bytes) -> dict[str, Any]:
+    def attestation_report(
+        self,
+        nonce: bytes,
+        *,
+        tls_pubkey_sha256: bytes | None = None,
+    ) -> dict[str, Any]:
         self._ensure_key()
         assert self._address is not None
         nonce_b = _require_nonce(nonce)
-        report_data_32 = compute_report_data(self._address, nonce_b)
+        tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
+        scheme = REPORT_DATA_SCHEME_V1 if tls_fp is not None else REPORT_DATA_SCHEME_V0
+        report_data_32 = compute_report_data(self._address, nonce_b, tls_pubkey_sha256=tls_fp)
         # Intel TDX report_data is 64 bytes: place SHA-256 binding in the first 32 bytes.
         report_data_64 = report_data_32 + b"\x00" * 32
         quote_resp = self._dstack_post(
@@ -326,18 +419,28 @@ class DstackTdxSigner(MeterSigner):
                 "hash_algorithm": "raw",
             },
         )
+        raw_quote = quote_resp.get("quote")
+        parsed_quote = _parse_quote_payload(raw_quote)
+        quote_collected = parsed_quote is not None
         gpu_evidence = self._collect_gpu_evidence(report_data_32.hex())
         return {
             "mode": "dstack-tdx",
-            "hardware_attested": True,
+            "hardware_attested": quote_collected,
+            "tdx_quote_collected": quote_collected,
+            "verification_status": (
+                "evidence_collected_unverified" if quote_collected else "missing_or_invalid_quote"
+            ),
             "meter_address": self._address,
             "model_id": self.model_id,
             "key_path": self.key_path,
             "nonce": "0x" + nonce_b.hex(),
+            "report_data_scheme": scheme,
+            "tls_pubkey_sha256": ("0x" + tls_fp.hex()) if tls_fp is not None else None,
             "report_data": "0x" + report_data_32.hex(),
             "report_data_64": "0x" + report_data_64.hex(),
             "issued_at": int(time.time()),
-            "tdx_quote": quote_resp.get("quote"),
+            "tdx_quote": raw_quote if quote_collected else None,
+            "tdx_quote_bytes": len(parsed_quote) if parsed_quote is not None else 0,
             "event_log": quote_resp.get("event_log"),
             "key_certificate_chain": list(self._key_chain),
             "gpu_evidence": gpu_evidence,
@@ -350,5 +453,7 @@ __all__ = [
     "DstackTdxSigner",
     "LocalDevSigner",
     "MeterSigner",
+    "REPORT_DATA_SCHEME_V0",
+    "REPORT_DATA_SCHEME_V1",
     "compute_report_data",
 ]

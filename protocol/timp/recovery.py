@@ -28,6 +28,7 @@ _TERMS_TUPLE_COMPONENTS: list[dict[str, Any]] = [
     {"name": "reader", "type": "bytes32"},
     {"name": "deadline", "type": "uint64"},
     {"name": "rates", "type": "uint32[4]"},
+    {"name": "authMode", "type": "uint8"},
 ]
 
 _RECEIPT_TUPLE_COMPONENTS: list[dict[str, Any]] = [

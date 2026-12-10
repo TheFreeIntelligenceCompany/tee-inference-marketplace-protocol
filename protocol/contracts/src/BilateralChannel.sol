@@ -12,13 +12,16 @@ interface IERC1271 {
 }
 
 /// @title BilateralChannel
-/// @notice Bilateral payment channel for a known non-rebasing exact-transfer ERC-20 token.
+/// @notice Abstract bilateral payment channel for a known non-rebasing exact-transfer ERC-20 token.
 ///         Buyers escrow funds under immutable channel terms; claims settle with a buyer
-///         JobVoucher (EOA or EIP-1271) and a TEE meter FinalReceipt (strict EOA ecrecover).
-contract BilateralChannel {
+///         JobVoucher (strict EOA or EIP-1271 per immutable `terms.authMode`) and a TEE meter
+///         FinalReceipt (strict EOA ecrecover).
+abstract contract BilateralChannel {
     uint256 public constant MIN_PACKAGE = 40;
     uint256 public constant MAX_PACKAGE = 32_768;
     uint256 public constant BATCH_EIP1271_GAS_CAP = 100_000;
+    uint8 public constant AUTH_EOA_ONLY = 0;
+    uint8 public constant AUTH_EIP1271 = 1;
 
     bytes32 private constant DOMAIN =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -35,6 +38,7 @@ contract BilateralChannel {
     error ChannelExists();
     error InvalidIdentity();
     error InvalidFunding();
+    error InvalidAuthMode();
     error TransferFailed();
     error ShortFunding();
     error ChannelInactive();
@@ -54,6 +58,7 @@ contract BilateralChannel {
         bytes32 reader;
         uint64 deadline;
         uint32[4] rates;
+        uint8 authMode;
     }
 
     struct Channel {
@@ -104,6 +109,8 @@ contract BilateralChannel {
         if (terms.provider == address(0) || terms.meter == address(0) || terms.reader == bytes32(0)) {
             revert InvalidIdentity();
         }
+        if (terms.authMode > AUTH_EIP1271) revert InvalidAuthMode();
+        if (terms.authMode == AUTH_EOA_ONLY && msg.sender.code.length != 0) revert InvalidAuthMode();
         if (terms.deadline <= block.timestamp || deposit == 0) revert InvalidFunding();
 
         // Effects before external token interactions (CEI).
@@ -160,16 +167,24 @@ contract BilateralChannel {
         return ecrecover(digest, v, r, s) == expected;
     }
 
-    /// @dev Verifies a buyer signature: EIP-1271 for contract wallets, strict low-s EOA otherwise.
-    ///      Uses bounded return-data copy (32 bytes) and an explicit gas cap to prevent return-bombing
-    ///      or gas griefing inside batched settlements.
-    function signedBy(bytes32 digest, bytes calldata signature, address expected, uint256 eip1271GasCap)
-        private
-        view
-        returns (bool)
-    {
+    /// @dev Verifies a buyer signature according to the channel's immutable `authMode`:
+    ///      - `AUTH_EOA_ONLY`: strict 65-byte low-s secp256k1 ecrecover (ignores `expected.code.length`,
+    ///        closing EIP-7702 delegation TOCTOU after open / admission).
+    ///      - `AUTH_EIP1271`: requires `expected.code.length > 0` and calls bounded EIP-1271
+    ///        `isValidSignature` with a 32-byte return-data copy cap and explicit gas cap.
+    function signedByBuyer(
+        bytes32 digest,
+        bytes calldata signature,
+        address expected,
+        uint8 authMode,
+        uint256 eip1271GasCap
+    ) private view returns (bool) {
         if (expected == address(0)) return false;
-        if (expected.code.length > 0) {
+        if (authMode == AUTH_EOA_ONLY) {
+            return signedByEOA(digest, signature, expected);
+        }
+        if (authMode == AUTH_EIP1271) {
+            if (expected.code.length == 0) return false;
             bytes memory callData = abi.encodeCall(IERC1271.isValidSignature, (digest, signature));
             uint256 available = gasleft();
             uint256 callGas = available < eip1271GasCap ? available : eip1271GasCap;
@@ -183,7 +198,7 @@ contract BilateralChannel {
             }
             return ok && retSize >= 32 && magic == EIP1271_MAGIC;
         }
-        return signedByEOA(digest, signature, expected);
+        return false;
     }
 
     function claim(
@@ -215,7 +230,15 @@ contract BilateralChannel {
         if (block.timestamp >= validUntil || validUntil > c.terms.deadline) revert InvalidClaimWindow();
         if (receipt.job == bytes32(0) || paidJob[channel][receipt.job]) revert InvalidOrPaidJob();
 
-        if (!signedBy(voucherDigest(channel, receipt.job, ceiling, validUntil), voucher, c.buyer, eip1271GasCap)) {
+        if (
+            !signedByBuyer(
+                voucherDigest(channel, receipt.job, ceiling, validUntil),
+                voucher,
+                c.buyer,
+                c.terms.authMode,
+                eip1271GasCap
+            )
+        ) {
             revert InvalidAuthorization();
         }
         // Enclave meter key is strictly EOA ecrecover.

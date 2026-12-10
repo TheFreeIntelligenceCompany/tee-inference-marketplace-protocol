@@ -9,7 +9,11 @@ contract DeliveryChannel is BilateralChannel {
     uint256 public constant MAX_BATCH = 16;
     uint128 public constant RATE_DENOMINATOR = 1_000_000;
     uint256 public constant MAX_SKIP_REASON_BYTES = 256;
-    uint256 private constant PER_REMAINING_ENTRY_GAS_RESERVE = 40_000;
+    uint256 public constant MAX_BATCH_VOUCHER_BYTES = 2_048;
+    uint256 private constant WITNESS_SIGNATURE_BYTES = 65;
+    uint256 private constant PER_REMAINING_ENTRY_BASE_GAS = 45_000;
+    uint256 private constant PER_REMAINING_ENTRY_GAS_PER_BYTE = 12;
+    uint256 private constant PER_SKIPPED_ENTRY_GAS_RESERVE = 10_000;
     uint256 private constant LOOP_OVERHEAD_GAS_RESERVE = 30_000;
 
     error InvalidBatchSize();
@@ -55,23 +59,55 @@ contract DeliveryChannel is BilateralChannel {
         _claim(channel, ceiling, validUntil, voucher, receipt, witness, encrypted, release, BATCH_EIP1271_GAS_CAP);
     }
 
+    function _entryGasReserve(Entry calldata e) private pure returns (uint256) {
+        if (
+            e.encrypted.length < MIN_PACKAGE || e.encrypted.length > MAX_PACKAGE
+                || e.voucher.length > MAX_BATCH_VOUCHER_BYTES || e.witness.length != WITNESS_SIGNATURE_BYTES
+        ) {
+            return PER_SKIPPED_ENTRY_GAS_RESERVE;
+        }
+        return PER_REMAINING_ENTRY_BASE_GAS + e.encrypted.length * PER_REMAINING_ENTRY_GAS_PER_BYTE;
+    }
+
     /// @notice Optional relay batching. Direct `claim` calls remain available for each job.
-    ///         A rejected entry cannot roll back another accepted entry, and per-entry EIP-1271
-    ///         gas + revert-data copy bounds prevent one malicious entry from starving later rows.
+    ///         A rejected entry cannot roll back another accepted entry, dynamic field bounds
+    ///         are pre-checked before inner-call copying, and per-entry EIP-1271 gas +
+    ///         size-aware remaining-row gas reserves prevent one malicious entry from starving
+    ///         later rows (including max-size packages).
     function settleMany(Entry[] calldata entries) external returns (uint256 accepted) {
         uint256 len = entries.length;
         if (len == 0 || len > MAX_BATCH) revert InvalidBatchSize();
 
+        uint256 remainingReserve;
+        for (uint256 i; i < len; ++i) {
+            remainingReserve += _entryGasReserve(entries[i]);
+        }
+
         for (uint256 i; i < len; ++i) {
             Entry calldata e = entries[i];
-            uint256 reserve = (len - i - 1) * PER_REMAINING_ENTRY_GAS_RESERVE + LOOP_OVERHEAD_GAS_RESERVE;
-            uint256 available = gasleft();
-            uint256 entryGas = available > reserve ? available - reserve : 0;
+            remainingReserve -= _entryGasReserve(e);
+
+            if (e.encrypted.length < MIN_PACKAGE || e.encrypted.length > MAX_PACKAGE) {
+                emit Skipped(i, e.channel, e.receipt.job, abi.encodeWithSelector(InvalidPackageSize.selector));
+                continue;
+            }
+            if (e.voucher.length > MAX_BATCH_VOUCHER_BYTES) {
+                emit Skipped(i, e.channel, e.receipt.job, abi.encodeWithSelector(InvalidAuthorization.selector));
+                continue;
+            }
+            if (e.witness.length != WITNESS_SIGNATURE_BYTES) {
+                emit Skipped(i, e.channel, e.receipt.job, abi.encodeWithSelector(InvalidReceipt.selector));
+                continue;
+            }
 
             bytes memory callData = abi.encodeCall(
                 this.claimFromBatch,
                 (e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release)
             );
+            uint256 reserve = remainingReserve + LOOP_OVERHEAD_GAS_RESERVE;
+            uint256 available = gasleft();
+            uint256 entryGas = available > reserve ? available - reserve : 0;
+
             bool ok;
             bytes memory reason;
             assembly ("memory-safe") {

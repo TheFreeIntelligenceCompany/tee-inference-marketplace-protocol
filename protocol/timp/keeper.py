@@ -8,10 +8,11 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
@@ -20,10 +21,18 @@ from web3.exceptions import ContractLogicError, Web3Exception
 from web3.logs import DISCARD
 
 from .wire import (
+    AUTH_EIP1271,
+    AUTH_EOA_ONLY,
+    MAX_PACKAGE,
+    MIN_PACKAGE,
     ClaimEnvelope,
     address_from_privkey,
+    compute_charge,
+    domain_separator,
     envelope_from_dict,
     envelope_to_dict,
+    verify_receipt,
+    verify_voucher,
 )
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
@@ -31,23 +40,118 @@ DEFAULT_MAX_BATCH = 8
 MAX_ALLOWED_BATCH = 16
 DEFAULT_DEADLINE_MARGIN_SEC = 30
 DEFAULT_GAS_LIMIT = 6_000_000
+DEFAULT_MAX_GAS_PER_CYCLE = 24_000_000
+DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE = 12_000_000
 MAX_OUTBOX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_OUTBOX_PAGES = 50
+DEFAULT_MAX_PAGES_PER_ORIGIN = 5
+DEFAULT_MAX_BYTES_PER_ORIGIN = 4 * 1024 * 1024  # 4 MiB
+DEFAULT_MAX_ROWS_PER_ORIGIN = 256
+DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN = 5.0
+
+INVALID_AUTHORIZATION_SELECTOR: bytes = keccak(text="InvalidAuthorization()")[:4]
+
+_DETERMINISTIC_REVERT_NAMES: tuple[str, ...] = (
+    "ChannelInactive",
+    "InvalidClaimWindow",
+    "InvalidOrPaidJob",
+    "InvalidAuthorization",
+    "InvalidReceipt",
+    "InvalidPackageSize",
+    "InvalidDelivery",
+    "CapExceeded",
+)
 
 # Deterministic BilateralChannel custom error selectors that will never succeed on retry.
 DETERMINISTIC_REVERT_SELECTORS: frozenset[bytes] = frozenset(
-    keccak(text=sig)[:4]
-    for sig in (
-        "ChannelInactive()",
-        "InvalidClaimWindow()",
-        "InvalidOrPaidJob()",
-        "InvalidAuthorization()",
-        "InvalidReceipt()",
-        "InvalidPackageSize()",
-        "InvalidDelivery()",
-        "CapExceeded()",
-    )
+    keccak(text=f"{name}()")[:4] for name in _DETERMINISTIC_REVERT_NAMES
 )
+
+_ACK_CONFIRMED_STATUSES: frozenset[str] = frozenset({"acknowledged", "settled"})
+
+
+def _canonical_origin(url: str) -> str:
+    """Return the canonical `(scheme, host, port)` origin string for `url`."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError(f"URL missing host: {url!r}")
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return f"{scheme}://{host}:{port}"
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """Blocks cross-origin and HTTPS-to-HTTP redirects on authenticated requests."""
+
+    def __init__(self, *, authenticated: bool, allowed_origin: str) -> None:
+        super().__init__()
+        self._authenticated = authenticated
+        self._allowed_origin = allowed_origin
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        resolved_url = urljoin(req.full_url, newurl)
+        orig_parsed = urlsplit(req.full_url)
+        new_parsed = urlsplit(resolved_url)
+        orig_origin = _canonical_origin(req.full_url)
+        new_origin = _canonical_origin(resolved_url)
+
+        if self._authenticated:
+            if orig_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
+                raise HTTPError(
+                    resolved_url,
+                    code,
+                    "blocked HTTPS-to-HTTP redirect on authenticated request",
+                    headers,
+                    fp,
+                )
+            if new_origin != self._allowed_origin or new_origin != orig_origin:
+                raise HTTPError(
+                    resolved_url,
+                    code,
+                    f"blocked cross-origin redirect from {orig_origin} to {new_origin} on authenticated request",
+                    headers,
+                    fp,
+                )
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+
+def _is_deterministic_error(exc: Exception) -> bool:
+    """Return True if `exc` carries a deterministic `BilateralChannel` custom error."""
+    data = getattr(exc, "data", None)
+    if isinstance(data, (bytes, bytearray)) and len(data) >= 4:
+        if bytes(data[:4]) in DETERMINISTIC_REVERT_SELECTORS:
+            return True
+    elif isinstance(data, str):
+        raw_hex = data[2:] if data.startswith(("0x", "0X")) else data
+        if len(raw_hex) >= 8:
+            try:
+                if bytes.fromhex(raw_hex[:8]) in DETERMINISTIC_REVERT_SELECTORS:
+                    return True
+            except ValueError:
+                pass
+    msg = str(exc)
+    for name in _DETERMINISTIC_REVERT_NAMES:
+        if name in msg:
+            return True
+    for sel in DETERMINISTIC_REVERT_SELECTORS:
+        if sel.hex() in msg.lower():
+            return True
+    return False
 
 
 def _read_bounded(stream: Any, max_bytes: int) -> bytes:
@@ -130,6 +234,103 @@ class PendingSettlement:
     provider_url: str
 
 
+@dataclass(frozen=True)
+class AckItemResult:
+    """Typed per-item acknowledgement result parsed from `/v1/outbox/ack`."""
+
+    channel: bytes
+    job: bytes
+    status: str
+
+
+@dataclass(frozen=True)
+class _ChannelSnapshot:
+    """On-chain `BilateralChannel.Channel` snapshot used for local pre-verification."""
+
+    provider: str
+    meter: str
+    reader: bytes
+    deadline: int
+    rates: tuple[int, int, int, int]
+    auth_mode: int
+    buyer: str
+    deposited: int
+    spent: int
+    closed: bool
+
+
+class _CycleGasBudget:
+    """Per-cycle and per-provider gas budget accounting."""
+
+    def __init__(self, max_cycle_gas: int | None, max_provider_gas: int | None) -> None:
+        self.max_cycle_gas = max_cycle_gas
+        self.max_provider_gas = max_provider_gas
+        self.cycle_gas_used = 0
+        self.provider_gas_used: dict[str, int] = {}
+
+    @staticmethod
+    def provider_key(url: str | None) -> str:
+        if url is None:
+            return ""
+        try:
+            return _canonical_origin(url)
+        except ValueError:
+            return url
+
+    def can_afford_cycle(self, gas: int) -> bool:
+        if self.max_cycle_gas is None:
+            return True
+        return self.cycle_gas_used + gas <= self.max_cycle_gas
+
+    def can_afford_provider(self, url: str | None, gas: int) -> bool:
+        if self.max_provider_gas is None:
+            return True
+        key = self.provider_key(url)
+        return self.provider_gas_used.get(key, 0) + gas <= self.max_provider_gas
+
+    def filter_affordable_providers(
+        self,
+        batch: Sequence[tuple[ClaimEnvelope, str | None]],
+        gas: int,
+    ) -> tuple[list[tuple[ClaimEnvelope, str | None]], list[tuple[ClaimEnvelope, str | None]]]:
+        """Split `batch` into entries whose providers can afford their gas share vs over-budget entries."""
+        if self.max_provider_gas is None or not batch:
+            return list(batch), []
+        counts: dict[str, int] = {}
+        for _, url in batch:
+            k = self.provider_key(url)
+            counts[k] = counts.get(k, 0) + 1
+        total = len(batch)
+        over_budget: set[str] = set()
+        for k, cnt in counts.items():
+            share = max(1, (gas * cnt + total - 1) // total)
+            if self.provider_gas_used.get(k, 0) + share > self.max_provider_gas:
+                over_budget.add(k)
+        if not over_budget:
+            return list(batch), []
+        kept: list[tuple[ClaimEnvelope, str | None]] = []
+        deferred: list[tuple[ClaimEnvelope, str | None]] = []
+        for entry in batch:
+            if self.provider_key(entry[1]) in over_budget:
+                deferred.append(entry)
+            else:
+                kept.append(entry)
+        return kept, deferred
+
+    def record(self, batch: Sequence[tuple[ClaimEnvelope, str | None]], gas_used: int) -> None:
+        self.cycle_gas_used += gas_used
+        if not batch or gas_used <= 0:
+            return
+        counts: dict[str, int] = {}
+        for _, url in batch:
+            k = self.provider_key(url)
+            counts[k] = counts.get(k, 0) + 1
+        total = len(batch)
+        for k, cnt in counts.items():
+            share = (gas_used * cnt + total - 1) // total
+            self.provider_gas_used[k] = self.provider_gas_used.get(k, 0) + share
+
+
 @dataclass
 class SettlementReport:
     """Structured summary of one keeper settlement cycle."""
@@ -172,7 +373,14 @@ class KeeperService:
         deadline_margin_sec: int = DEFAULT_DEADLINE_MARGIN_SEC,
         http_timeout: float = 10.0,
         gas_limit: int = DEFAULT_GAS_LIMIT,
+        max_gas_per_cycle: int | None = DEFAULT_MAX_GAS_PER_CYCLE,
+        max_gas_per_provider_per_cycle: int | None = DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE,
+        origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
         auth_headers: Mapping[str, str] | None = None,
+        max_pages_per_origin: int = DEFAULT_MAX_PAGES_PER_ORIGIN,
+        max_bytes_per_origin: int = DEFAULT_MAX_BYTES_PER_ORIGIN,
+        max_rows_per_origin: int = DEFAULT_MAX_ROWS_PER_ORIGIN,
+        max_poll_time_per_origin: float = DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN,
         confirmations: int | None = None,
         quarantine_path: str | Path | None = None,
         max_transient_retries: int = 3,
@@ -185,6 +393,22 @@ class KeeperService:
             raise ValueError("confirmations must be None or a non-negative integer")
         if max_transient_retries < 1:
             raise ValueError("max_transient_retries must be >= 1")
+        if max_gas_per_cycle is not None and (isinstance(max_gas_per_cycle, bool) or max_gas_per_cycle <= 0):
+            raise ValueError("max_gas_per_cycle must be None or a positive integer")
+        if max_gas_per_provider_per_cycle is not None and (
+            isinstance(max_gas_per_provider_per_cycle, bool) or max_gas_per_provider_per_cycle <= 0
+        ):
+            raise ValueError("max_gas_per_provider_per_cycle must be None or a positive integer")
+        if max_pages_per_origin < 1 or max_pages_per_origin > MAX_OUTBOX_PAGES:
+            raise ValueError(f"max_pages_per_origin must be in [1, {MAX_OUTBOX_PAGES}]")
+        if max_bytes_per_origin < 1 or max_bytes_per_origin > MAX_OUTBOX_RESPONSE_BYTES:
+            raise ValueError(f"max_bytes_per_origin must be in [1, {MAX_OUTBOX_RESPONSE_BYTES}]")
+        if max_rows_per_origin < 1:
+            raise ValueError("max_rows_per_origin must be >= 1")
+        if max_poll_time_per_origin <= 0:
+            raise ValueError("max_poll_time_per_origin must be positive")
+        if origin_auth_headers is not None and auth_headers:
+            raise ValueError("pass either origin_auth_headers or single-provider auth_headers, not both")
 
         self.w3 = w3
         self.contract = contract
@@ -193,12 +417,34 @@ class KeeperService:
         self.deadline_margin_sec = deadline_margin_sec
         self.http_timeout = http_timeout
         self.gas_limit = gas_limit
-        self.auth_headers = dict(auth_headers or {})
+        self.max_gas_per_cycle = max_gas_per_cycle
+        self.max_gas_per_provider_per_cycle = max_gas_per_provider_per_cycle
+        self.max_pages_per_origin = max_pages_per_origin
+        self.max_bytes_per_origin = max_bytes_per_origin
+        self.max_rows_per_origin = max_rows_per_origin
+        self.max_poll_time_per_origin = max_poll_time_per_origin
+
+        self.origin_auth_headers: dict[str, dict[str, str]] = {}
+        if origin_auth_headers is not None:
+            for origin_url, hdrs in origin_auth_headers.items():
+                self.origin_auth_headers[_canonical_origin(origin_url)] = dict(hdrs)
+        elif auth_headers:
+            distinct_origins = {_canonical_origin(u) for u in self.provider_urls}
+            if len(distinct_origins) != 1:
+                raise ValueError(
+                    "auth_headers is only supported for a single provider origin; "
+                    "use origin_auth_headers to scope credentials per origin"
+                )
+            only_origin = next(iter(distinct_origins))
+            self.origin_auth_headers[only_origin] = dict(auth_headers)
+
         self.confirmations = confirmations
         self.max_transient_retries = max_transient_retries
         self._quarantine_path = Path(quarantine_path) if quarantine_path is not None else None
         self._quarantine: dict[str, int] = {}
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
+        self._poll_cursors: dict[str, str | None] = {}
+        self._cached_domain_separator: bytes | None = None
         self._load_quarantine()
 
         self._private_key: bytes | None = None
@@ -275,7 +521,7 @@ class KeeperService:
         anchor_num = int(anchor["number"])
         confirmed_acks: list[tuple[bytes, bytes]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
-        drop_keys: list[tuple[bytes, bytes]] = []
+        reorged_keys: list[tuple[bytes, bytes]] = []
 
         for key, pending in list(self._pending_acks.items()):
             try:
@@ -285,7 +531,7 @@ class KeeperService:
                 is_canonical = False
             if not is_canonical:
                 # Reorged out: drop from pending so the next poll/cycle retries it.
-                drop_keys.append(key)
+                reorged_keys.append(key)
                 continue
             if pending.block_number <= anchor_num:
                 if self.contract.functions.paidJob(pending.channel, pending.job).call(
@@ -300,36 +546,97 @@ class KeeperService:
                             pending.block_hash,
                         )
                     )
-                    drop_keys.append(key)
 
-        for key in drop_keys:
+        for key in reorged_keys:
             self._pending_acks.pop(key, None)
 
         for url, ack_items in to_ack.items():
-            if self.ack_outbox(url, ack_items):
-                confirmed_acks.extend((item[0], item[1]) for item in ack_items)
+            acked = self.ack_outbox_items(url, ack_items)
+            for key in acked:
+                self._pending_acks.pop(key, None)
+            confirmed_acks.extend(acked)
         return confirmed_acks
 
     # ------------------------------------------------------------------
     # HTTP Outbox Transport
     # ------------------------------------------------------------------
 
-    def poll_outbox(self, provider_url: str) -> list[ClaimEnvelope]:
-        """Fetch all pending `ClaimEnvelope` items from `<provider_url>/v1/outbox` with pagination.
+    def _headers_for_url(self, url: str) -> dict[str, str]:
+        """Return credentials scoped strictly to `url`'s canonical `(scheme, host, port)` origin."""
+        origin = _canonical_origin(url)
+        origin_map = getattr(self, "origin_auth_headers", None)
+        if isinstance(origin_map, Mapping):
+            scoped = origin_map.get(origin)
+            return dict(scoped) if scoped else {}
+        return {}
 
+    def _open_http(self, req: Request, *, timeout: float, authenticated: bool, allowed_origin: str) -> Any:
+        opener = build_opener(
+            _SafeRedirectHandler(authenticated=authenticated, allowed_origin=allowed_origin)
+        )
+        return opener.open(req, timeout=timeout)
+
+    def poll_outbox(self, provider_url: str) -> list[ClaimEnvelope]:
+        """Fetch pending `ClaimEnvelope` items from `<provider_url>/v1/outbox` within per-origin budgets.
+
+        Enforces per-origin page, byte, row, and wall-time budgets and retains pagination cursors
+        across cycles so one slow or huge provider cannot delay healthy providers.
         Malformed individual rows are isolated and skipped rather than aborting valid rows.
         """
         base = f"{provider_url.rstrip('/')}/v1/outbox"
-        envelopes: list[ClaimEnvelope] = []
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
+        origin = _canonical_origin(base)
+        auth_hdrs = self._headers_for_url(base)
+        max_pages = getattr(self, "max_pages_per_origin", DEFAULT_MAX_PAGES_PER_ORIGIN)
+        max_bytes = getattr(self, "max_bytes_per_origin", DEFAULT_MAX_BYTES_PER_ORIGIN)
+        max_rows = getattr(self, "max_rows_per_origin", DEFAULT_MAX_ROWS_PER_ORIGIN)
+        max_poll_time = getattr(self, "max_poll_time_per_origin", DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN)
+        cursors: dict[str, str | None] | None = getattr(self, "_poll_cursors", None)
+        if cursors is None:
+            cursors = {}
+            self._poll_cursors = cursors
 
-        for _ in range(MAX_OUTBOX_PAGES):
-            url = f"{base}?{urlencode({'cursor': cursor})}" if cursor else base
-            req = Request(url, headers={"Accept": "application/json", **self.auth_headers}, method="GET")
-            with urlopen(req, timeout=self.http_timeout) as resp:
-                raw_body = _read_bounded(resp, MAX_OUTBOX_RESPONSE_BYTES)
+        envelopes: list[ClaimEnvelope] = []
+        cursor: str | None = cursors.get(base)
+        seen_cursors: set[str] = {cursor} if cursor else set()
+        started = time.monotonic()
+        bytes_read = 0
+        pages_fetched = 0
+
+        while pages_fetched < max_pages:
+            remaining_time = max_poll_time - (time.monotonic() - started)
+            remaining_bytes = max_bytes - bytes_read
+            remaining_rows = max_rows - len(envelopes)
+            if remaining_time <= 0 or remaining_bytes <= 0 or remaining_rows <= 0:
+                if cursor is not None:
+                    cursors[base] = cursor
+                break
+
+            query: dict[str, str] = {"limit": str(min(remaining_rows, 1000))}
+            if cursor:
+                query["cursor"] = cursor
+            url = f"{base}?{urlencode(query)}"
+            req = Request(url, headers={"Accept": "application/json", **auth_hdrs}, method="GET")
+            req_timeout = min(self.http_timeout, max(0.05, remaining_time))
+            page_byte_cap = min(MAX_OUTBOX_RESPONSE_BYTES, remaining_bytes)
+
+            with self._open_http(
+                req,
+                timeout=req_timeout,
+                authenticated=bool(auth_hdrs),
+                allowed_origin=origin,
+            ) as resp:
+                try:
+                    raw_body = _read_bounded(resp, page_byte_cap)
+                except ValueError:
+                    if pages_fetched > 0:
+                        if cursor is not None:
+                            cursors[base] = cursor
+                        break
+                    raise
                 payload = json.loads(raw_body.decode("utf-8"))
+
+            bytes_read += len(raw_body)
+            pages_fetched += 1
 
             next_cursor: str | None = None
             if isinstance(payload, list):
@@ -347,7 +654,11 @@ class KeeperService:
             else:
                 raise ValueError(f"unexpected /v1/outbox payload type: {type(payload).__name__}")
 
+            hit_row_cap = False
             for item in raw_items:
+                if len(envelopes) >= max_rows:
+                    hit_row_cap = True
+                    break
                 try:
                     if isinstance(item, Mapping) and "envelope" in item and isinstance(item["envelope"], Mapping):
                         envelopes.append(envelope_from_dict(item["envelope"]))
@@ -357,13 +668,19 @@ class KeeperService:
                     continue
 
             if not next_cursor or next_cursor in seen_cursors:
+                if not hit_row_cap:
+                    cursors.pop(base, None)
+                elif cursor is not None:
+                    cursors[base] = cursor
                 break
+
             seen_cursors.add(next_cursor)
             cursor = next_cursor
+            cursors[base] = cursor
 
         return envelopes
 
-    def ack_outbox(
+    def ack_outbox_items(
         self,
         provider_url: str,
         settled: Sequence[
@@ -371,15 +688,19 @@ class KeeperService:
             | tuple[bytes, bytes, bytes | None]
             | tuple[bytes, bytes, bytes | None, int | None, bytes | None]
         ],
-    ) -> bool:
-        """Acknowledge settled `(channel, job[, tx_hash[, block_number, block_hash]])` items."""
+    ) -> list[tuple[bytes, bytes]]:
+        """Acknowledge settled items and return only those confirmed via typed `{"results": [...]}` JSON."""
         if not settled:
-            return True
+            return []
         url = f"{provider_url.rstrip('/')}/v1/outbox/ack"
+        origin = _canonical_origin(url)
+        auth_hdrs = self._headers_for_url(url)
         items: list[dict[str, Any]] = []
+        requested_keys: set[tuple[bytes, bytes]] = set()
         for entry in settled:
             ch = entry[0]
             jb = entry[1]
+            requested_keys.add((ch, jb))
             tx_hash = entry[2] if len(entry) > 2 else None
             block_number = entry[3] if len(entry) > 3 else None
             block_hash = entry[4] if len(entry) > 4 else None
@@ -398,42 +719,175 @@ class KeeperService:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            **self.auth_headers,
+            **auth_hdrs,
         }
         req = Request(url, data=body, headers=headers, method="POST")
         try:
-            with urlopen(req, timeout=self.http_timeout) as resp:
+            with self._open_http(
+                req,
+                timeout=self.http_timeout,
+                authenticated=bool(auth_hdrs),
+                allowed_origin=origin,
+            ) as resp:
                 if not (200 <= resp.status < 300):
-                    return False
+                    return []
                 raw = _read_bounded(resp, 65_536)
                 if not raw:
-                    return True
-                try:
-                    data = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    return True
-                if isinstance(data, Mapping) and "acknowledged" in data:
-                    return int(data["acknowledged"]) > 0
-                return True
-        except (HTTPError, URLError, ValueError):
-            return False
+                    return []
+                data = json.loads(raw.decode("utf-8"))
+        except (HTTPError, URLError, ValueError, UnicodeDecodeError):
+            return []
+
+        if not isinstance(data, Mapping):
+            return []
+        raw_results = data.get("results")
+        if not isinstance(raw_results, list):
+            return []
+
+        confirmed: list[tuple[bytes, bytes]] = []
+        seen_confirmed: set[tuple[bytes, bytes]] = set()
+        for entry in raw_results:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_ch = entry.get("channel")
+            raw_jb = entry.get("job")
+            if raw_ch is None or raw_jb is None:
+                continue
+            try:
+                ch = _normalize_bytes32(raw_ch)
+                jb = _normalize_bytes32(raw_jb)
+            except ValueError:
+                continue
+            key = (ch, jb)
+            if key not in requested_keys or key in seen_confirmed:
+                continue
+            status = entry.get("status")
+            is_acked = False
+            if isinstance(status, str):
+                is_acked = status.strip().lower() in _ACK_CONFIRMED_STATUSES
+            elif isinstance(entry.get("acknowledged"), bool):
+                is_acked = entry["acknowledged"]
+            if is_acked:
+                seen_confirmed.add(key)
+                confirmed.append(key)
+        return confirmed
+
+    def ack_outbox(
+        self,
+        provider_url: str,
+        settled: Sequence[
+            tuple[bytes, bytes]
+            | tuple[bytes, bytes, bytes | None]
+            | tuple[bytes, bytes, bytes | None, int | None, bytes | None]
+        ],
+    ) -> bool:
+        """Acknowledge settled items; returns True only when every requested item is confirmed."""
+        if not settled:
+            return True
+        requested_keys = {(entry[0], entry[1]) for entry in settled}
+        confirmed = self.ack_outbox_items(provider_url, settled)
+        return len(confirmed) == len(requested_keys)
 
     # ------------------------------------------------------------------
-    # Transaction Submission
+    # Local Pre-Verification & Transaction Submission
     # ------------------------------------------------------------------
 
-    def _send_tx(self, fn: Any, *, strict_gas_estimate: bool = False) -> Any:
-        tx_params: dict[str, Any] = {"from": self.sender}
+    def _domain_separator(self) -> bytes:
+        cached = getattr(self, "_cached_domain_separator", None)
+        if cached is not None:
+            return cached
         try:
-            estimated = fn.estimate_gas({"from": self.sender})
-            if strict_gas_estimate and estimated > self.gas_limit:
-                raise ValueError(f"estimated gas {estimated} exceeds gas_limit {self.gas_limit}")
-            tx_params["gas"] = min(max(int(estimated * 1.25), estimated + 50_000), self.gas_limit)
-        except (ContractLogicError, Web3Exception, ValueError):
-            if strict_gas_estimate:
-                raise
-            tx_params["gas"] = self.gas_limit
+            sep = bytes(self.contract.functions.domainSeparator().call())
+        except Exception:
+            sep = domain_separator(int(self.w3.eth.chain_id), self.contract.address)
+        self._cached_domain_separator = sep
+        return sep
 
+    def _get_channel_state(
+        self,
+        channel: bytes,
+        cache: dict[bytes, _ChannelSnapshot],
+    ) -> _ChannelSnapshot:
+        cached = cache.get(channel)
+        if cached is not None:
+            return cached
+        raw_state = self.contract.functions.state(channel).call()
+        terms, buyer, deposited, spent, is_closed = raw_state
+        auth_mode = int(terms[5]) if len(terms) > 5 else AUTH_EOA_ONLY
+        snap = _ChannelSnapshot(
+            provider=to_checksum_address(terms[0]),
+            meter=to_checksum_address(terms[1]),
+            reader=bytes(terms[2]),
+            deadline=int(terms[3]),
+            rates=(int(terms[4][0]), int(terms[4][1]), int(terms[4][2]), int(terms[4][3])),
+            auth_mode=auth_mode,
+            buyer=to_checksum_address(buyer),
+            deposited=int(deposited),
+            spent=int(spent),
+            closed=bool(is_closed),
+        )
+        cache[channel] = snap
+        return snap
+
+    def _verify_envelope_commitments(self, env: ClaimEnvelope) -> str | None:
+        """Pure offline checks requiring zero RPC calls."""
+        if not (MIN_PACKAGE <= len(env.encrypted) <= MAX_PACKAGE):
+            return "local_invalid:package_size"
+        if keccak(env.encrypted) != env.receipt.package_hash:
+            return "local_invalid:package_hash"
+        if keccak(env.release_key) != env.receipt.release_hash:
+            return "local_invalid:release_hash"
+        return None
+
+    def _verify_envelope_channel_rules(
+        self,
+        env: ClaimEnvelope,
+        ch: _ChannelSnapshot,
+        *,
+        now: int,
+    ) -> str | None:
+        """Local verification against cached on-chain channel terms and EIP-712 signatures."""
+        if ch.buyer == ZERO_ADDRESS or ch.closed:
+            return "local_invalid:channel_inactive"
+        if env.valid_until > ch.deadline:
+            return "local_invalid:valid_until_after_deadline"
+        if env.valid_until <= now:
+            return "local_invalid:expired"
+        if ch.auth_mode not in (AUTH_EOA_ONLY, AUTH_EIP1271):
+            return "local_invalid:invalid_auth_mode"
+
+        sep = self._domain_separator()
+        if ch.auth_mode == AUTH_EOA_ONLY:
+            if not verify_voucher(sep, env.voucher, env.voucher_sig, ch.buyer):
+                return "local_invalid:invalid_voucher_sig"
+        if not verify_receipt(sep, env.channel, env.receipt, env.witness_sig, ch.meter):
+            return "local_invalid:invalid_receipt_sig"
+
+        actual = compute_charge(env.receipt.counters, ch.rates)
+        if actual <= 0 or actual > env.ceiling:
+            return "local_invalid:invalid_charge"
+        if env.ceiling > ch.deposited - ch.spent:
+            return "local_invalid:cap_exceeded"
+        return None
+
+    def _simulate_and_estimate(
+        self,
+        fn: Any,
+        *,
+        check_return_nonzero: bool = False,
+    ) -> tuple[Any, int]:
+        """Simulate `fn` via `eth_call` and strictly estimate gas. Never falls back to blind broadcast."""
+        sim_result = fn.call({"from": self.sender})
+        if check_return_nonzero and int(sim_result) == 0:
+            return sim_result, 0
+        estimated = int(fn.estimate_gas({"from": self.sender}))
+        if estimated > self.gas_limit:
+            raise ValueError(f"estimated gas {estimated} exceeds gas_limit {self.gas_limit}")
+        gas_to_use = min(max(int(estimated * 1.25), estimated + 50_000), self.gas_limit)
+        return sim_result, gas_to_use
+
+    def _broadcast_tx(self, fn: Any, gas: int) -> Any:
+        tx_params: dict[str, Any] = {"from": self.sender, "gas": gas}
         if self._private_key is not None:
             tx_params["nonce"] = self.w3.eth.get_transaction_count(self.sender, "pending")
             built = fn.build_transaction(tx_params)
@@ -442,6 +896,11 @@ class KeeperService:
         else:
             tx_hash = fn.transact(tx_params)
         return self.w3.eth.wait_for_transaction_receipt(tx_hash)
+
+    def _send_tx(self, fn: Any, *, strict_gas_estimate: bool = True) -> Any:
+        """Simulate via `eth_call`, estimate gas strictly, and broadcast only on success."""
+        _sim, gas_to_use = self._simulate_and_estimate(fn)
+        return self._broadcast_tx(fn, gas_to_use)
 
     # ------------------------------------------------------------------
     # Settlement
@@ -479,7 +938,7 @@ class KeeperService:
         filter_expired: bool = True,
         use_single_claim: bool = True,
     ) -> SettlementReport:
-        """Poll configured provider outboxes (or use `envelopes`) and settle eligible claims."""
+        """Poll configured provider outboxes (within per-origin budgets) and settle earliest-expiry claims."""
         sourced: list[tuple[ClaimEnvelope, str | None]] = []
         provider_errors: dict[str, str] = {}
         if envelopes is not None:
@@ -535,6 +994,11 @@ class KeeperService:
         eligible: list[tuple[ClaimEnvelope, str | None]] = []
         seen: set[tuple[bytes, bytes]] = set()
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
+        channel_cache: dict[bytes, _ChannelSnapshot] = {}
+        gas_budget = _CycleGasBudget(
+            getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+            getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+        )
 
         for env, url in sourced:
             key = (env.channel, env.receipt.job)
@@ -548,6 +1012,20 @@ class KeeperService:
                         channel=env.channel,
                         job=env.receipt.job,
                         reason="quarantined",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # Pure offline commitment verification (zero RPC calls, zero gas).
+            commit_err = self._verify_envelope_commitments(env)
+            if commit_err is not None:
+                self._record_failure(env, deterministic=True)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason=commit_err,
                         provider_url=url,
                     )
                 )
@@ -596,6 +1074,21 @@ class KeeperService:
                 )
                 continue
 
+            # Channel-bound local signature, billing, and capacity verification (read-only).
+            ch_snap = self._get_channel_state(env.channel, channel_cache)
+            local_err = self._verify_envelope_channel_rules(env, ch_snap, now=now)
+            if local_err is not None:
+                self._record_failure(env, deterministic=True)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason=local_err,
+                        provider_url=url,
+                    )
+                )
+                continue
+
             eligible.append((env, url))
 
         # Schedule claims globally by earliest expiry first.
@@ -619,13 +1112,159 @@ class KeeperService:
                     continue
                 live_batch.append((env, url))
             if live_batch:
-                self._submit_batch(live_batch, report, to_ack, use_single_claim=use_single_claim)
+                self._submit_batch(
+                    live_batch,
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
 
         for url, ack_items in to_ack.items():
-            if self.ack_outbox(url, ack_items):
-                report.acknowledged.extend((item[0], item[1]) for item in ack_items)
+            acked = self.ack_outbox_items(url, ack_items)
+            report.acknowledged.extend(acked)
 
         return report
+
+    def _try_direct_claim(
+        self,
+        env: ClaimEnvelope,
+        url: str | None,
+        report: SettlementReport,
+        to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]],
+        gas_budget: _CycleGasBudget,
+        *,
+        index: int = 0,
+        fallback_reason: str = "simulation_failed",
+        fallback_tx_hash: bytes | None = None,
+        fallback_revert_data: bytes = b"",
+    ) -> bool:
+        """Simulate and submit a direct `claim(...)`, returning True if settled or already paid."""
+        anchor = self._anchor_block()
+        anchor_num = int(anchor["number"])
+        key = (env.channel, env.receipt.job)
+        if self.contract.functions.paidJob(env.channel, env.receipt.job).call(
+            block_identifier=anchor_num
+        ):
+            report.already_paid.append(key)
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="already_paid",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            if url is not None:
+                to_ack.setdefault(url, []).append(
+                    (env.channel, env.receipt.job, None, anchor_num, bytes(anchor["hash"]))
+                )
+            return True
+
+        if self.contract.functions.paidJob(env.channel, env.receipt.job).call():
+            report.already_paid.append(key)
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="pending_finality",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return True
+
+        fn = self.contract.functions.claim(*env.as_claim_args())
+        try:
+            _sim, gas_to_use = self._simulate_and_estimate(fn)
+        except (ContractLogicError, Web3Exception, ValueError) as exc:
+            deterministic = _is_deterministic_error(exc) or (
+                len(fallback_revert_data) >= 4
+                and fallback_revert_data[:4] in DETERMINISTIC_REVERT_SELECTORS
+            )
+            self._record_failure(env, deterministic=deterministic)
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason=fallback_reason,
+                    index=index,
+                    tx_hash=fallback_tx_hash,
+                    provider_url=url,
+                    revert_data=fallback_revert_data,
+                )
+            )
+            return False
+
+        if not gas_budget.can_afford_cycle(gas_to_use):
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="cycle_gas_budget_exceeded",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
+        if not gas_budget.can_afford_provider(url, gas_to_use):
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="provider_gas_budget_exceeded",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
+
+        try:
+            receipt = self._broadcast_tx(fn, gas_to_use)
+        except (ContractLogicError, Web3Exception, ValueError):
+            self._record_failure(env, deterministic=False)
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_reverted",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
+
+        tx_hash = bytes(receipt["transactionHash"])
+        gas_used = int(receipt["gasUsed"])
+        report.tx_hashes.append(tx_hash)
+        report.gas_used += gas_used
+        gas_budget.record([(env, url)], gas_used)
+
+        if receipt["status"] != 1:
+            self._record_failure(env, deterministic=False)
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_reverted",
+                    index=index,
+                    tx_hash=tx_hash,
+                    provider_url=url,
+                )
+            )
+            return False
+
+        self._parse_receipt_logs(
+            receipt,
+            tx_hash,
+            {key: url},
+            {key: env},
+            report,
+            to_ack,
+            gas_budget=gas_budget,
+        )
+        return True
 
     def _submit_batch(
         self,
@@ -634,59 +1273,127 @@ class KeeperService:
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]],
         *,
         use_single_claim: bool,
+        gas_budget: _CycleGasBudget | None = None,
     ) -> None:
-        url_by_key = {(env.channel, env.receipt.job): url for env, url in batch}
-        env_by_key = {(env.channel, env.receipt.job): env for env, _ in batch}
+        if gas_budget is None:
+            gas_budget = _CycleGasBudget(
+                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+            )
 
         if len(batch) == 1 and use_single_claim:
             env, url = batch[0]
-            try:
-                receipt = self._send_tx(self.contract.functions.claim(*env.as_claim_args()))
-            except (ContractLogicError, Web3Exception, ValueError):
-                self._record_failure(env, deterministic=False)
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason="tx_reverted",
-                        index=0,
-                        provider_url=url,
-                    )
-                )
-                return
-
-            tx_hash = bytes(receipt["transactionHash"])
-            report.tx_hashes.append(tx_hash)
-            report.gas_used += int(receipt["gasUsed"])
-
-            if receipt["status"] != 1:
-                self._record_failure(env, deterministic=False)
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason="tx_reverted",
-                        index=0,
-                        tx_hash=tx_hash,
-                        provider_url=url,
-                    )
-                )
-                return
-
-            self._parse_receipt_logs(receipt, tx_hash, url_by_key, env_by_key, report, to_ack)
+            self._try_direct_claim(env, url, report, to_ack, gas_budget, index=0)
             return
 
         entries = [env.as_claim_args() for env, _ in batch]
+        fn = self.contract.functions.settleMany(entries)
         try:
-            receipt = self._send_tx(
-                self.contract.functions.settleMany(entries),
-                strict_gas_estimate=len(batch) > 1,
-            )
+            accepted, gas_to_use = self._simulate_and_estimate(fn, check_return_nonzero=True)
         except (ContractLogicError, Web3Exception, ValueError):
             if len(batch) > 1:
                 mid = len(batch) // 2
-                self._submit_batch(batch[:mid], report, to_ack, use_single_claim=use_single_claim)
-                self._submit_batch(batch[mid:], report, to_ack, use_single_claim=use_single_claim)
+                self._submit_batch(
+                    batch[:mid],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+                self._submit_batch(
+                    batch[mid:],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+                return
+            env, url = batch[0]
+            self._try_direct_claim(env, url, report, to_ack, gas_budget, index=0)
+            return
+
+        # H-3: Refuse to broadcast an all-Skipped batch; inspect rows via direct claim simulation
+        # (which also preserves M-13 uncapped EIP-1271 direct claims without burning gas on invalid rows).
+        if int(accepted) == 0:
+            for idx, (env, url) in enumerate(batch):
+                self._try_direct_claim(env, url, report, to_ack, gas_budget, index=idx)
+            return
+
+        # Enforce per-provider and per-cycle gas budgets before broadcasting.
+        kept, deferred = gas_budget.filter_affordable_providers(batch, gas_to_use)
+        if deferred:
+            for idx, (env, url) in enumerate(deferred):
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="provider_gas_budget_exceeded",
+                        index=idx,
+                        provider_url=url,
+                    )
+                )
+            if kept:
+                self._submit_batch(
+                    kept,
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+            return
+
+        if not gas_budget.can_afford_cycle(gas_to_use):
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                self._submit_batch(
+                    batch[:mid],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+                self._submit_batch(
+                    batch[mid:],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+                return
+            env, url = batch[0]
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="cycle_gas_budget_exceeded",
+                    index=0,
+                    provider_url=url,
+                )
+            )
+            return
+
+        url_by_key = {(env.channel, env.receipt.job): url for env, url in batch}
+        env_by_key = {(env.channel, env.receipt.job): env for env, _ in batch}
+
+        try:
+            receipt = self._broadcast_tx(fn, gas_to_use)
+        except (ContractLogicError, Web3Exception, ValueError):
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                self._submit_batch(
+                    batch[:mid],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+                self._submit_batch(
+                    batch[mid:],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
                 return
             env, url = batch[0]
             self._record_failure(env, deterministic=False)
@@ -702,14 +1409,28 @@ class KeeperService:
             return
 
         tx_hash = bytes(receipt["transactionHash"])
+        gas_used = int(receipt["gasUsed"])
         report.tx_hashes.append(tx_hash)
-        report.gas_used += int(receipt["gasUsed"])
+        report.gas_used += gas_used
+        gas_budget.record(batch, gas_used)
 
         if receipt["status"] != 1:
             if len(batch) > 1:
                 mid = len(batch) // 2
-                self._submit_batch(batch[:mid], report, to_ack, use_single_claim=use_single_claim)
-                self._submit_batch(batch[mid:], report, to_ack, use_single_claim=use_single_claim)
+                self._submit_batch(
+                    batch[:mid],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
+                self._submit_batch(
+                    batch[mid:],
+                    report,
+                    to_ack,
+                    use_single_claim=use_single_claim,
+                    gas_budget=gas_budget,
+                )
                 return
             for idx, (env, url) in enumerate(batch):
                 self._record_failure(env, deterministic=False)
@@ -725,7 +1446,15 @@ class KeeperService:
                 )
             return
 
-        self._parse_receipt_logs(receipt, tx_hash, url_by_key, env_by_key, report, to_ack)
+        self._parse_receipt_logs(
+            receipt,
+            tx_hash,
+            url_by_key,
+            env_by_key,
+            report,
+            to_ack,
+            gas_budget=gas_budget,
+        )
 
     def _parse_receipt_logs(
         self,
@@ -735,11 +1464,19 @@ class KeeperService:
         env_by_key: Mapping[tuple[bytes, bytes], ClaimEnvelope],
         report: SettlementReport,
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]],
+        *,
+        gas_budget: _CycleGasBudget | None = None,
     ) -> None:
+        if gas_budget is None:
+            gas_budget = _CycleGasBudget(
+                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+            )
         block_number = int(receipt["blockNumber"])
         block_hash = bytes(receipt["blockHash"])
         anchor = self._anchor_block()
-        is_confirmed = block_number <= int(anchor["number"])
+        anchor_num = int(anchor["number"])
+        is_confirmed = block_number <= anchor_num
 
         delivered_logs = self.contract.events.Delivered().process_receipt(receipt, errors=DISCARD)
         for log in delivered_logs:
@@ -771,7 +1508,7 @@ class KeeperService:
                         block_hash=block_hash,
                         provider_url=url,
                     )
-                    self.ack_outbox(url, [(ch, jb, tx_hash, block_number, block_hash)])
+                    self.ack_outbox_items(url, [(ch, jb, tx_hash, block_number, block_hash)])
 
         if hasattr(self.contract.events, "Skipped"):
             skipped_logs = self.contract.events.Skipped().process_receipt(receipt, errors=DISCARD)
@@ -779,10 +1516,64 @@ class KeeperService:
                 args = log["args"]
                 ch = bytes(args["channel"])
                 jb = bytes(args["job"])
+                idx = int(args["index"])
                 url = url_by_key.get((ch, jb))
                 raw_reason = args.get("reason", b"") if hasattr(args, "get") else getattr(args, "reason", b"")
                 revert_bytes = bytes(raw_reason) if raw_reason else b""
                 env = env_by_key.get((ch, jb))
+
+                # M-13: Check canonical paidJob before quarantining any skipped row.
+                if self.contract.functions.paidJob(ch, jb).call(block_identifier=anchor_num):
+                    report.already_paid.append((ch, jb))
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=ch,
+                            job=jb,
+                            reason="already_paid",
+                            index=idx,
+                            tx_hash=tx_hash,
+                            provider_url=url,
+                            revert_data=revert_bytes,
+                        )
+                    )
+                    if url is not None:
+                        to_ack.setdefault(url, []).append((ch, jb, None, anchor_num, bytes(anchor["hash"])))
+                    continue
+                if self.contract.functions.paidJob(ch, jb).call():
+                    report.already_paid.append((ch, jb))
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=ch,
+                            job=jb,
+                            reason="pending_finality",
+                            index=idx,
+                            tx_hash=tx_hash,
+                            provider_url=url,
+                            revert_data=revert_bytes,
+                        )
+                    )
+                    continue
+
+                # M-13: Batch EIP-1271 checks are capped at 100k gas; attempt uncapped direct
+                # `claim()` (simulated first) before permanently quarantining InvalidAuthorization.
+                if (
+                    env is not None
+                    and len(revert_bytes) >= 4
+                    and revert_bytes[:4] == INVALID_AUTHORIZATION_SELECTOR
+                ):
+                    self._try_direct_claim(
+                        env,
+                        url,
+                        report,
+                        to_ack,
+                        gas_budget,
+                        index=idx,
+                        fallback_reason="onchain_skipped",
+                        fallback_tx_hash=tx_hash,
+                        fallback_revert_data=revert_bytes,
+                    )
+                    continue
+
                 if env is not None:
                     deterministic = len(revert_bytes) >= 4 and revert_bytes[:4] in DETERMINISTIC_REVERT_SELECTORS
                     self._record_failure(env, deterministic=deterministic)
@@ -791,7 +1582,7 @@ class KeeperService:
                         channel=ch,
                         job=jb,
                         reason="onchain_skipped",
-                        index=int(args["index"]),
+                        index=idx,
                         tx_hash=tx_hash,
                         provider_url=url,
                         revert_data=revert_bytes,

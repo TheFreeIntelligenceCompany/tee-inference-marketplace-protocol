@@ -216,7 +216,12 @@ class TestEndToEndAnvil(unittest.TestCase):
             provider_thread.start()
 
             # 4. Create BuyerWallet and open the channel on-chain.
-            buyer_wallet = BuyerWallet(tmp / "buyer.db", buyer_sk, buyer_reader_sk)
+            buyer_wallet = BuyerWallet(
+                tmp / "buyer.db",
+                buyer_sk,
+                buyer_reader_sk,
+                allow_insecure_http=True,
+            )
             latest_ts = int(w3.eth.get_block("latest")["timestamp"])
             deadline = max(int(time.time()), latest_ts) + 3600
 
@@ -256,7 +261,12 @@ class TestEndToEndAnvil(unittest.TestCase):
                             or 64
                         )
                 adapted.setdefault("reader_pk", "0x" + buyer_wallet.reader_public_key.hex())
-                return default_provider_infer(provider_url, adapted, timeout=timeout)
+                return default_provider_infer(
+                    provider_url,
+                    adapted,
+                    timeout=timeout,
+                    allow_insecure_http=True,
+                )
 
             api_key = "timp-test-key-" + secrets.token_hex(8)
             buyer_proxy = BuyerProxyServer(
@@ -266,6 +276,7 @@ class TestEndToEndAnvil(unittest.TestCase):
                 default_max_tokens=32,
                 voucher_ttl=600,
                 provider_caller=_http_provider_caller,
+                allow_insecure_http=True,
             )
             buyer_proxy.start_background()
 
@@ -325,7 +336,7 @@ class TestEndToEndAnvil(unittest.TestCase):
                 self.assertEqual(len(polled), len(prompts))
 
                 # Build a corrupted envelope with a fresh job ID and invalid release_key
-                # (passes paidJob/expiry prefilters, triggers on-chain Skipped inside settleMany).
+                # (H-3: keeper rejects invalid release_hash offline before broadcasting).
                 sample = polled[0]
                 bad_job = secrets.token_bytes(32)
                 corrupted = ClaimEnvelope(
@@ -352,9 +363,9 @@ class TestEndToEndAnvil(unittest.TestCase):
                 self.assertEqual(len(report.tx_hashes), 1)
                 self.assertEqual(report.settled_count, len(prompts))
                 self.assertEqual(report.skipped_count, 1)
-                self.assertEqual(report.skipped[0].reason, "onchain_skipped")
+                self.assertEqual(report.skipped[0].reason, "local_invalid:release_hash")
                 self.assertEqual(report.skipped[0].job, bad_job)
-                self.assertEqual(report.skipped[0].index, len(prompts))
+                self.assertIsNone(report.skipped[0].index)
                 # Before confirmation depth is reached, settlements are provisional (not finalized-acked).
                 self.assertEqual(len(report.acknowledged), 0)
 

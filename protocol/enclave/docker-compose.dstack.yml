@@ -3,10 +3,15 @@
 # Measured boundary:
 #   - `vllm` (or SGLang) runs exclusively on the internal bridge network; never exposed
 #     outside the CVM.
-#   - `timp-provider` derives its non-exportable secp256k1 meter key from `/var/run/dstack.sock`,
-#     serves TDX + optional NVIDIA CC (`nvattest`) attestation at `/v1/attestation`,
-#     meters 4-bucket disjoint token usage, seals responses to the buyer's X25519 reader key,
-#     and commits durable ClaimEnvelopes to SQLite WAL (`/data/provider.db`) before HTTP 200.
+#   - `timp-provider` terminates TLS inside the enclave (`TIMP_TLS_ENABLED=1`), derives
+#     its deterministic secp256k1 meter key in CVM process memory from `/var/run/dstack.sock`,
+#     binds the TLS SPKI fingerprint into fresh TDX quotes (`timp.attest.v1`) plus optional
+#     NVIDIA CC (`nvattest`) evidence at `/v1/attestation`, meters 4-bucket disjoint token
+#     usage, seals responses to the buyer's X25519 reader key, and commits durable
+#     ClaimEnvelopes to SQLite WAL (`/data/provider.db`) before HTTP 200.
+#   - Shared prefix caching is disabled by default on `vllm` to preserve cross-buyer
+#     cache isolation (M-12); only add `--enable-prefix-caching` when the pinned vLLM
+#     release honors per-request `cache_salt` AND `TIMP_SEND_CACHE_SALT=1` is active.
 
 services:
   vllm:
@@ -20,7 +25,10 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
-      - --enable-prefix-caching
+      # Shared prefix caching is disabled by default for tenant isolation (M-12).
+      # Only enable `--enable-prefix-caching` with `TIMP_SEND_CACHE_SALT=1` on a
+      # vLLM build verified to isolate KV prefixes by `cache_salt`.
+      - --no-enable-prefix-caching
       - --max-model-len
       - ${VLLM_MAX_MODEL_LEN:-8192}
       - --gpu-memory-utilization
@@ -63,6 +71,10 @@ services:
     environment:
       TIMP_HOST: "0.0.0.0"
       TIMP_PORT: "8080"
+      TIMP_TLS_ENABLED: ${TIMP_TLS_ENABLED:-1}
+      TIMP_TLS_CERT_PATH: ${TIMP_TLS_CERT_PATH:-}
+      TIMP_TLS_KEY_PATH: ${TIMP_TLS_KEY_PATH:-}
+      TIMP_TLS_SAN_DNS: ${TIMP_TLS_SAN_DNS:-localhost}
       TIMP_SIGNER_MODE: ${TIMP_SIGNER_MODE:-dstack}
       DSTACK_SOCKET: /var/run/dstack.sock
       TIMP_DSTACK_KEY_PATH: ${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}
@@ -71,16 +83,19 @@ services:
       TIMP_UPSTREAM_URL: http://vllm:8000
       TIMP_MODEL_ID: ${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}
       TIMP_UPSTREAM_MODEL: ${TIMP_UPSTREAM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
+      TIMP_ALLOWED_MODEL_ALIASES: ${TIMP_ALLOWED_MODEL_ALIASES:-}
       TIMP_STRICT_USAGE: ${TIMP_STRICT_USAGE:-1}
-      TIMP_SEND_CACHE_SALT: ${TIMP_SEND_CACHE_SALT:-0}
+      TIMP_SEND_CACHE_SALT: ${TIMP_SEND_CACHE_SALT:-1}
       TIMP_PROVIDER_ADDRESS: ${TIMP_PROVIDER_ADDRESS:?TIMP_PROVIDER_ADDRESS must be set}
       TIMP_CHAIN_ID: ${TIMP_CHAIN_ID:?TIMP_CHAIN_ID must be set}
       TIMP_CONTRACT_ADDRESS: ${TIMP_CONTRACT_ADDRESS:?TIMP_CONTRACT_ADDRESS must be set}
       TIMP_RPC_URL: ${TIMP_RPC_URL:?TIMP_RPC_URL must be set}
       TIMP_CONFIRMATIONS: ${TIMP_CONFIRMATIONS:-}
       TIMP_RATES: ${TIMP_RATES:-1000,250,3000,3000}
-      TIMP_MIN_MARGIN_SECONDS: ${TIMP_MIN_MARGIN_SECONDS:-30}
+      TIMP_MIN_MARGIN_SECONDS: ${TIMP_MIN_MARGIN_SECONDS:-90}
       TIMP_OUTBOX_TOKEN: ${TIMP_OUTBOX_TOKEN:-}
+      TIMP_MAX_CONCURRENT_REQUESTS: ${TIMP_MAX_CONCURRENT_REQUESTS:-64}
+      TIMP_SOCKET_TIMEOUT_SEC: ${TIMP_SOCKET_TIMEOUT_SEC:-30}
       TIMP_JOURNAL_PATH: /data/provider.db
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
@@ -89,7 +104,7 @@ services:
       - enclave_internal
       - default
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)\""]
+      test: ["CMD-SHELL", "python -c \"import os, ssl, urllib.request; tls = os.environ.get('TIMP_TLS_ENABLED', '1') == '1'; url = ('https' if tls else 'http') + '://127.0.0.1:8080/healthz'; ctx = ssl._create_unverified_context() if tls else None; urllib.request.urlopen(url, timeout=3, context=ctx)\""]
       interval: 15s
       timeout: 5s
       start_period: 15s

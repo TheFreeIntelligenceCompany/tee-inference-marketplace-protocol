@@ -16,6 +16,7 @@ interface Vm {
     function expectRevert(bytes calldata revertData) external;
     function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
         external;
+    function etch(address target, bytes calldata newRuntimeBytecode) external;
 }
 
 /// @dev USDT-style token whose transfer/transferFrom return no data.
@@ -281,7 +282,15 @@ contract DeliveryChannelTest {
     }
 
     function _terms(address provider, address meterAddr) private view returns (BilateralChannel.Terms memory) {
-        return BilateralChannel.Terms(provider, meterAddr, READER, deadline, defaultRates);
+        return BilateralChannel.Terms(provider, meterAddr, READER, deadline, defaultRates, 0);
+    }
+
+    function _termsWithAuth(address provider, address meterAddr, uint8 authMode)
+        private
+        view
+        returns (BilateralChannel.Terms memory)
+    {
+        return BilateralChannel.Terms(provider, meterAddr, READER, deadline, defaultRates, authMode);
     }
 
     function _sign(uint256 key, bytes32 digest) private pure returns (bytes memory) {
@@ -358,6 +367,10 @@ contract DeliveryChannelTest {
         expiredTerms.deadline = uint64(block.timestamp);
         vm.expectRevert(BilateralChannel.InvalidFunding.selector);
         channel.open(bytes32("expired"), expiredTerms, 100);
+
+        // Invalid authMode (> AUTH_EIP1271)
+        vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+        channel.open(bytes32("badAuth"), _termsWithAuth(PROVIDER, meter, 2), 100);
         vm.stopPrank();
 
         // Fee-on-transfer token must revert with ShortFunding
@@ -427,7 +440,13 @@ contract DeliveryChannelTest {
         MockERC1271Wallet wallet = new MockERC1271Wallet(walletOwner);
         token.mint(address(wallet), 10_000);
 
-        bytes32 ch = wallet.approveAndOpen(token, channel, bytes32("smart"), _terms(PROVIDER, meter), 10_000);
+        // Contract wallet cannot open an AUTH_EOA_ONLY channel
+        vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+        wallet.approveAndOpen(token, channel, bytes32("smart-eoa"), _terms(PROVIDER, meter), 10_000);
+
+        bytes32 ch = wallet.approveAndOpen(
+            token, channel, bytes32("smart"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
 
         // Valid EIP-1271 buyer signature succeeds
         DeliveryChannel.Entry memory e1 = _makeEntry(
@@ -472,7 +491,9 @@ contract DeliveryChannelTest {
         // Reverting EIP-1271 wallet cleanly reverts with InvalidAuthorization
         RevertingERC1271Wallet revWallet = new RevertingERC1271Wallet();
         token.mint(address(revWallet), 10_000);
-        bytes32 chRev = revWallet.approveAndOpen(token, channel, bytes32("rev"), _terms(PROVIDER, meter), 10_000);
+        bytes32 chRev = revWallet.approveAndOpen(
+            token, channel, bytes32("rev"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
         DeliveryChannel.Entry memory eReverting = _makeEntry(
             chRev, bytes32("j4"), [uint32(0), 0, 1_000, 0], 1_500, deadline, WALLET_OWNER_KEY, METER_KEY, new bytes(64), RELEASE
         );
@@ -552,6 +573,100 @@ contract DeliveryChannelTest {
         // Canonical low-s signatures succeed
         channel.claim(first, 2_000, deadline, goodVoucher, receipt, goodWitness, pkg, RELEASE);
         require(channel.paidJob(first, job), "canonical accepted");
+    }
+
+    // -------------------------------------------------------------------------
+    // H-4 Regression: EIP-7702 Delegation TOCTOU Immunity
+    // -------------------------------------------------------------------------
+
+    function testH4AuthEOAOnlyIgnoresSubsequentEIP7702CodeDelegation() public {
+        // `first` was opened in setUp() by EOA `buyer` with AUTH_EOA_ONLY.
+        // Simulate EIP-7702 delegation deploying a reverting EIP-1271 contract at `buyer`.
+        RevertingERC1271Wallet revWallet = new RevertingERC1271Wallet();
+        vm.etch(buyer, address(revWallet).code);
+        require(buyer.code.length > 0, "buyer must have delegated code");
+
+        // Direct claim MUST still settle via strict ECDSA ecrecover without calling EIP-1271.
+        DeliveryChannel.Entry memory eDirect = _makeEntry(
+            first,
+            bytes32("h4-direct"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+        channel.claim(
+            eDirect.channel,
+            eDirect.ceiling,
+            eDirect.validUntil,
+            eDirect.voucher,
+            eDirect.receipt,
+            eDirect.witness,
+            eDirect.encrypted,
+            eDirect.release
+        );
+        require(channel.paidJob(first, bytes32("h4-direct")), "direct claim after 7702");
+
+        // Batch settlement MUST also settle via strict ECDSA ecrecover.
+        DeliveryChannel.Entry[] memory batch = new DeliveryChannel.Entry[](1);
+        batch[0] = _makeEntry(
+            first,
+            bytes32("h4-batch"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+        uint256 accepted = channel.settleMany(batch);
+        require(accepted == 1 && channel.paidJob(first, bytes32("h4-batch")), "batch claim after 7702");
+
+        // Now that `buyer` has code, opening a NEW AUTH_EOA_ONLY channel MUST revert.
+        token.mint(buyer, 10_000);
+        vm.startPrank(buyer);
+        token.approve(address(channel), 10_000);
+        vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+        channel.open(bytes32("h4-new-eoa"), _terms(PROVIDER, meter), 10_000);
+        vm.stopPrank();
+
+        // Conversely, an AUTH_EIP1271 channel on a codeless EOA MUST NOT fall back to ECDSA.
+        uint256 freshKey = 0xE0A1;
+        address freshEoa = vm.addr(freshKey);
+        token.mint(freshEoa, 10_000);
+        vm.startPrank(freshEoa);
+        token.approve(address(channel), 10_000);
+        bytes32 ch1271 = channel.open(
+            bytes32("h4-1271-eoa"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
+        vm.stopPrank();
+
+        DeliveryChannel.Entry memory e1271 = _makeEntry(
+            ch1271,
+            bytes32("h4-no-fallback"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            freshKey,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(
+            e1271.channel,
+            e1271.ceiling,
+            e1271.validUntil,
+            e1271.voucher,
+            e1271.receipt,
+            e1271.witness,
+            e1271.encrypted,
+            e1271.release
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -682,9 +797,15 @@ contract DeliveryChannelTest {
         token.mint(address(bomber), 10_000);
         token.mint(address(highGasWallet), 10_000);
 
-        bytes32 chGrief = griefer.approveAndOpen(token, channel, bytes32("grief"), _terms(PROVIDER, meter), 10_000);
-        bytes32 chBomb = bomber.approveAndOpen(token, channel, bytes32("bomb"), _terms(PROVIDER, meter), 10_000);
-        bytes32 chHigh = highGasWallet.approveAndOpen(token, channel, bytes32("high"), _terms(PROVIDER, meter), 10_000);
+        bytes32 chGrief = griefer.approveAndOpen(
+            token, channel, bytes32("grief"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
+        bytes32 chBomb = bomber.approveAndOpen(
+            token, channel, bytes32("bomb"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
+        bytes32 chHigh = highGasWallet.approveAndOpen(
+            token, channel, bytes32("high"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
 
         DeliveryChannel.Entry[] memory entries = new DeliveryChannel.Entry[](4);
         entries[0] = _makeEntry(
@@ -722,6 +843,90 @@ contract DeliveryChannelTest {
         channel.claimFromBatch(
             eHigh.channel, eHigh.ceiling, eHigh.validUntil, eHigh.voucher, eHigh.receipt, eHigh.witness, eHigh.encrypted, eHigh.release
         );
+    }
+
+    function testL1SettleManyBoundsAndLargePackageReserve() public {
+        // Pre-checks reject malformed dynamic fields before inner call copying.
+        DeliveryChannel.Entry[] memory bounded = new DeliveryChannel.Entry[](5);
+        // [0] encrypted too small (< 40)
+        bounded[0] = _makeEntry(
+            first, bytes32("l1-small"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(39), RELEASE
+        );
+        // [1] encrypted too large (> MAX_PACKAGE)
+        bounded[1] = _makeEntry(
+            first,
+            bytes32("l1-big"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(32_769),
+            RELEASE
+        );
+        // [2] oversized voucher (> 2048)
+        bounded[2] = _makeEntry(
+            first, bytes32("l1-voucher"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        bounded[2].voucher = new bytes(2_049);
+        // [3] wrong witness length (!= 65)
+        bounded[3] = _makeEntry(
+            first, bytes32("l1-witness"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        bounded[3].witness = new bytes(64);
+        // [4] valid entry after all skipped entries
+        bounded[4] = _makeEntry(
+            first, bytes32("l1-valid"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(
+            0, first, bytes32("l1-small"), abi.encodeWithSelector(BilateralChannel.InvalidPackageSize.selector)
+        );
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(
+            1, first, bytes32("l1-big"), abi.encodeWithSelector(BilateralChannel.InvalidPackageSize.selector)
+        );
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(
+            2, first, bytes32("l1-voucher"), abi.encodeWithSelector(BilateralChannel.InvalidAuthorization.selector)
+        );
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(
+            3, first, bytes32("l1-witness"), abi.encodeWithSelector(BilateralChannel.InvalidReceipt.selector)
+        );
+
+        uint256 acceptedBounded = channel.settleMany(bounded);
+        require(acceptedBounded == 1, "only valid bounded entry settles");
+        require(channel.paidJob(first, bytes32("l1-valid")), "l1-valid paid");
+
+        // Size-aware reserve protects a later MAX_PACKAGE (32,768B) row from starvation.
+        GasGriefingERC1271Wallet griefer = new GasGriefingERC1271Wallet();
+        token.mint(address(griefer), 10_000);
+        bytes32 chGrief = griefer.approveAndOpen(
+            token, channel, bytes32("l1-grief"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
+
+        DeliveryChannel.Entry[] memory largeBatch = new DeliveryChannel.Entry[](2);
+        largeBatch[0] = _makeEntry(
+            chGrief, bytes32("l1-grief-job"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        largeBatch[1] = _makeEntry(
+            first,
+            bytes32("l1-max-pkg"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(32_768),
+            RELEASE
+        );
+
+        uint256 acceptedLarge = channel.settleMany{gas: 1_200_000}(largeBatch);
+        require(acceptedLarge == 1, "max-package row settled");
+        require(!channel.paidJob(chGrief, bytes32("l1-grief-job")), "griefer skipped");
+        require(channel.paidJob(first, bytes32("l1-max-pkg")), "l1-max-pkg paid");
     }
 
     // -------------------------------------------------------------------------
@@ -1081,7 +1286,8 @@ contract DeliveryChannelHandler {
             meter: vm.addr(METER_BASE_KEY + pIdx),
             reader: bytes32(uint256(7 + bIdx)),
             deadline: dl,
-            rates: [uint32(0), 0, 1_200_000, 0]
+            rates: [uint32(0), 0, 1_200_000, 0],
+            authMode: channel.AUTH_EOA_ONLY()
         });
 
         token.mint(b, deposit);

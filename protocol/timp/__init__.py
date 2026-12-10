@@ -1,6 +1,8 @@
 """TIMP v1 protocol wire types, EIP-712 commitments, pricing, and delivery encryption."""
 
 from timp.wire import (
+    AUTH_EIP1271,
+    AUTH_EOA_ONLY,
     DELIVERY_FRAME,
     DOMAIN_NAME,
     DOMAIN_TYPEHASH,
@@ -43,6 +45,8 @@ from timp.wire import (
 )
 
 __all__ = [
+    "AUTH_EIP1271",
+    "AUTH_EOA_ONLY",
     "DELIVERY_FRAME",
     "DOMAIN_NAME",
     "DOMAIN_TYPEHASH",

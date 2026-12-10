@@ -663,11 +663,21 @@ class TestSecurityRegressions(unittest.TestCase):
         try:
             host, port = srv.server_address
             with self.assertRaises(RuntimeError) as ctx_ok:
-                default_provider_infer(f"http://{host}:{port}", {"test": 1}, timeout=5)
+                default_provider_infer(
+                    f"http://{host}:{port}",
+                    {"test": 1},
+                    timeout=5,
+                    allow_insecure_http=True,
+                )
             self.assertIn("exceeded maximum allowed size", str(ctx_ok.exception))
 
             with self.assertRaises(RuntimeError) as ctx_err:
-                default_provider_infer(f"http://{host}:{port}/err", {"test": 1}, timeout=5)
+                default_provider_infer(
+                    f"http://{host}:{port}/err",
+                    {"test": 1},
+                    timeout=5,
+                    allow_insecure_http=True,
+                )
             self.assertIn("exceeded maximum allowed size", str(ctx_err.exception))
         finally:
             srv.shutdown()
@@ -692,7 +702,7 @@ class TestSecurityRegressions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 BuyerWallet(db_path, buyer_sk, None)
 
-            with BuyerWallet(db_path, buyer_sk, reader_sk1) as w:
+            with BuyerWallet(db_path, buyer_sk, reader_sk1, allow_insecure_http=True) as w:
                 w.register_channel(
                     chain_id=CHAIN_ID,
                     contract=CONTRACT_ADDR,
