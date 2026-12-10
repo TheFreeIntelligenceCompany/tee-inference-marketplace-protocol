@@ -1,0 +1,104 @@
+# TIMP v1 Spike 1 Deployment Recipe: Single-H100 + Intel TDX CVM (Phala dstack)
+#
+# Measured boundary:
+#   - `vllm` (or SGLang) runs exclusively on the internal bridge network; never exposed
+#     outside the CVM.
+#   - `timp-provider` derives its non-exportable secp256k1 meter key from `/var/run/dstack.sock`,
+#     serves TDX + optional NVIDIA CC (`nvattest`) attestation at `/v1/attestation`,
+#     meters 4-bucket disjoint token usage, seals responses to the buyer's X25519 reader key,
+#     and commits durable ClaimEnvelopes to SQLite WAL (`/data/provider.db`) before HTTP 200.
+
+services:
+  vllm:
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.8.5}
+    restart: unless-stopped
+    ipc: host
+    command:
+      - --model
+      - ${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --enable-prefix-caching
+      - --max-model-len
+      - ${VLLM_MAX_MODEL_LEN:-8192}
+      - --gpu-memory-utilization
+      - ${VLLM_GPU_MEM_UTIL:-0.90}
+    # To swap in SGLang instead of vLLM, replace image & command with:
+    # image: lmsysorg/sglang:v0.4.6-cu124
+    # command: ["python3", "-m", "sglang.launch_server", "--model-path", "${TIMP_MODEL_ID}", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      CUDA_VISIBLE_DEVICES: "0"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    networks:
+      - enclave_internal
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+
+  timp-provider:
+    image: ${TIMP_PROVIDER_IMAGE:-timp-provider:v1}
+    build:
+      context: ..
+      dockerfile: enclave/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      vllm:
+        condition: service_healthy
+    ports:
+      - "${TIMP_BIND_PORT:-8080}:8080"
+    environment:
+      TIMP_HOST: "0.0.0.0"
+      TIMP_PORT: "8080"
+      TIMP_SIGNER_MODE: ${TIMP_SIGNER_MODE:-dstack}
+      DSTACK_SOCKET: /var/run/dstack.sock
+      TIMP_DSTACK_KEY_PATH: ${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}
+      TIMP_ENABLE_GPU_ATTESTATION: ${TIMP_ENABLE_GPU_ATTESTATION:-1}
+      TIMP_BACKEND: openai
+      TIMP_UPSTREAM_URL: http://vllm:8000
+      TIMP_MODEL_ID: ${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}
+      TIMP_UPSTREAM_MODEL: ${TIMP_UPSTREAM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
+      TIMP_STRICT_USAGE: ${TIMP_STRICT_USAGE:-1}
+      TIMP_SEND_CACHE_SALT: ${TIMP_SEND_CACHE_SALT:-0}
+      TIMP_PROVIDER_ADDRESS: ${TIMP_PROVIDER_ADDRESS:?TIMP_PROVIDER_ADDRESS must be set}
+      TIMP_CHAIN_ID: ${TIMP_CHAIN_ID:?TIMP_CHAIN_ID must be set}
+      TIMP_CONTRACT_ADDRESS: ${TIMP_CONTRACT_ADDRESS:?TIMP_CONTRACT_ADDRESS must be set}
+      TIMP_RPC_URL: ${TIMP_RPC_URL:?TIMP_RPC_URL must be set}
+      TIMP_CONFIRMATIONS: ${TIMP_CONFIRMATIONS:-}
+      TIMP_RATES: ${TIMP_RATES:-1000,250,3000,3000}
+      TIMP_MIN_MARGIN_SECONDS: ${TIMP_MIN_MARGIN_SECONDS:-30}
+      TIMP_OUTBOX_TOKEN: ${TIMP_OUTBOX_TOKEN:-}
+      TIMP_JOURNAL_PATH: /data/provider.db
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - provider_data:/data
+    networks:
+      - enclave_internal
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+networks:
+  enclave_internal:
+    internal: true
+
+volumes:
+  hf_cache:
+  provider_data:

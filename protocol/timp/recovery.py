@@ -1,0 +1,530 @@
+"""Canonical on-chain delivery recovery from `DeliveryChannel` logs.
+
+Scans finalized (or confirmation-depth anchored) `Delivered` and `RecoveryData`
+events emitted by `DeliveryChannel`. Because recovery relies strictly on
+contract-emitted logs rather than outer transaction calldata, it works equally
+for direct `claim`, batched `settleMany`, and forwarded/relayed calls.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from eth_utils import keccak, to_checksum_address
+from nacl.public import PrivateKey as X25519PrivateKey
+from web3 import Web3
+
+from timp.wire import MAX_PACKAGE, MIN_PACKAGE, decrypt_delivery, domain_separator
+
+# ---------------------------------------------------------------------------
+# Minimal Contract ABIs matching `BilateralChannel.sol` & `DeliveryChannel.sol`
+# ---------------------------------------------------------------------------
+
+_TERMS_TUPLE_COMPONENTS: list[dict[str, Any]] = [
+    {"name": "provider", "type": "address"},
+    {"name": "meter", "type": "address"},
+    {"name": "reader", "type": "bytes32"},
+    {"name": "deadline", "type": "uint64"},
+    {"name": "rates", "type": "uint32[4]"},
+]
+
+_RECEIPT_TUPLE_COMPONENTS: list[dict[str, Any]] = [
+    {"name": "job", "type": "bytes32"},
+    {"name": "counters", "type": "uint32[4]"},
+    {"name": "packageHash", "type": "bytes32"},
+    {"name": "releaseHash", "type": "bytes32"},
+]
+
+DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "token",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "address"}],
+    },
+    {
+        "type": "function",
+        "name": "domainSeparator",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "bytes32"}],
+    },
+    {
+        "type": "function",
+        "name": "channelFor",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "buyer", "type": "address"},
+            {"name": "salt", "type": "bytes32"},
+            {"name": "terms", "type": "tuple", "components": _TERMS_TUPLE_COMPONENTS},
+            {"name": "deposit", "type": "uint128"},
+        ],
+        "outputs": [{"name": "", "type": "bytes32"}],
+    },
+    {
+        "type": "function",
+        "name": "state",
+        "stateMutability": "view",
+        "inputs": [{"name": "channel", "type": "bytes32"}],
+        "outputs": [
+            {
+                "name": "",
+                "type": "tuple",
+                "components": [
+                    {"name": "terms", "type": "tuple", "components": _TERMS_TUPLE_COMPONENTS},
+                    {"name": "buyer", "type": "address"},
+                    {"name": "deposited", "type": "uint128"},
+                    {"name": "spent", "type": "uint128"},
+                    {"name": "closed", "type": "bool"},
+                ],
+            }
+        ],
+    },
+    {
+        "type": "function",
+        "name": "paidJob",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "", "type": "bytes32"},
+            {"name": "", "type": "bytes32"},
+        ],
+        "outputs": [{"name": "", "type": "bool"}],
+    },
+    {
+        "type": "function",
+        "name": "credit",
+        "stateMutability": "view",
+        "inputs": [{"name": "", "type": "address"}],
+        "outputs": [{"name": "", "type": "uint256"}],
+    },
+    {
+        "type": "function",
+        "name": "open",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "salt", "type": "bytes32"},
+            {"name": "terms", "type": "tuple", "components": _TERMS_TUPLE_COMPONENTS},
+            {"name": "deposit", "type": "uint128"},
+        ],
+        "outputs": [{"name": "channel", "type": "bytes32"}],
+    },
+    {
+        "type": "function",
+        "name": "close",
+        "stateMutability": "nonpayable",
+        "inputs": [{"name": "channel", "type": "bytes32"}],
+        "outputs": [],
+    },
+    {
+        "type": "function",
+        "name": "withdraw",
+        "stateMutability": "nonpayable",
+        "inputs": [],
+        "outputs": [],
+    },
+    {
+        "type": "function",
+        "name": "claim",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "channel", "type": "bytes32"},
+            {"name": "ceiling", "type": "uint128"},
+            {"name": "validUntil", "type": "uint64"},
+            {"name": "voucher", "type": "bytes"},
+            {"name": "receipt", "type": "tuple", "components": _RECEIPT_TUPLE_COMPONENTS},
+            {"name": "witness", "type": "bytes"},
+            {"name": "encrypted", "type": "bytes"},
+            {"name": "release", "type": "bytes32"},
+        ],
+        "outputs": [],
+    },
+    {
+        "type": "event",
+        "name": "Funded",
+        "anonymous": False,
+        "inputs": [
+            {"name": "channel", "type": "bytes32", "indexed": True},
+            {"name": "buyer", "type": "address", "indexed": True},
+            {"name": "provider", "type": "address", "indexed": True},
+            {"name": "deposited", "type": "uint128", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "Delivered",
+        "anonymous": False,
+        "inputs": [
+            {"name": "channel", "type": "bytes32", "indexed": True},
+            {"name": "job", "type": "bytes32", "indexed": True},
+            {"name": "packageHash", "type": "bytes32", "indexed": False},
+            {"name": "amount", "type": "uint128", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "RecoveryData",
+        "anonymous": False,
+        "inputs": [
+            {"name": "channel", "type": "bytes32", "indexed": True},
+            {"name": "job", "type": "bytes32", "indexed": True},
+            {"name": "encrypted", "type": "bytes", "indexed": False},
+            {"name": "release", "type": "bytes32", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "Skipped",
+        "anonymous": False,
+        "inputs": [
+            {"name": "index", "type": "uint256", "indexed": True},
+            {"name": "channel", "type": "bytes32", "indexed": True},
+            {"name": "job", "type": "bytes32", "indexed": True},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "Closed",
+        "anonymous": False,
+        "inputs": [
+            {"name": "channel", "type": "bytes32", "indexed": True},
+            {"name": "returned", "type": "uint128", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "Withdrawn",
+        "anonymous": False,
+        "inputs": [
+            {"name": "account", "type": "address", "indexed": True},
+            {"name": "amount", "type": "uint256", "indexed": False},
+        ],
+    },
+]
+
+ERC20_ABI: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "approve",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "spender", "type": "address"},
+            {"name": "amount", "type": "uint256"},
+        ],
+        "outputs": [{"name": "", "type": "bool"}],
+    },
+    {
+        "type": "function",
+        "name": "allowance",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "owner", "type": "address"},
+            {"name": "spender", "type": "address"},
+        ],
+        "outputs": [{"name": "", "type": "uint256"}],
+    },
+    {
+        "type": "function",
+        "name": "balanceOf",
+        "stateMutability": "view",
+        "inputs": [{"name": "account", "type": "address"}],
+        "outputs": [{"name": "", "type": "uint256"}],
+    },
+]
+
+
+class RecoveryError(ValueError):
+    """Raised when a canonical on-chain delivery cannot be verified or decrypted."""
+
+
+@dataclass(frozen=True)
+class RecoveredDelivery:
+    """Verified and decrypted delivery recovered from canonical chain logs."""
+
+    channel: bytes
+    job: bytes
+    plaintext: bytes
+    amount: int
+    package_hash: bytes
+    release_hash: bytes
+    tx_hash: bytes
+    block_number: int
+    block_hash: bytes
+
+
+def _normalize_bytes32(value: bytes | str, name: str) -> bytes:
+    if isinstance(value, str):
+        raw_hex = value[2:] if value.startswith(("0x", "0X")) else value
+        try:
+            raw = bytes.fromhex(raw_hex)
+        except ValueError as exc:
+            raise ValueError(f"{name} is not valid hex") from exc
+    elif isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+    else:
+        raise TypeError(f"{name} must be bytes or hex string")
+    if len(raw) != 32:
+        raise ValueError(f"{name} must be exactly 32 bytes, got {len(raw)}")
+    return raw
+
+
+class RecoveryReader:
+    """Reorg-safe reader that recovers and decrypts deliveries from `DeliveryChannel` logs.
+
+    Supports both finalized-tag reads (`confirmations=None`, default) and
+    fixed confirmation-depth reads (`confirmations=N` where `N >= 0`).
+    """
+
+    def __init__(
+        self,
+        rpc_or_w3: Web3 | str,
+        contract_address: str,
+        *,
+        confirmations: int | None = None,
+        abi: Sequence[dict[str, Any]] | None = None,
+        chunk_size: int | None = None,
+        verify_domain: bool = True,
+    ) -> None:
+        if confirmations is not None and (isinstance(confirmations, bool) or confirmations < 0):
+            raise ValueError("confirmations must be None or a non-negative integer")
+        if chunk_size is not None and (isinstance(chunk_size, bool) or chunk_size <= 0):
+            raise ValueError("chunk_size must be a positive integer")
+
+        self.w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        self.contract_address = to_checksum_address(contract_address)
+        self.confirmations = confirmations
+        self.chunk_size = chunk_size
+        self.contract = self.w3.eth.contract(
+            address=self.contract_address,
+            abi=list(abi) if abi is not None else DELIVERY_CHANNEL_ABI,
+        )
+        self.chain_id = int(self.w3.eth.chain_id)
+        self.separator = domain_separator(self.chain_id, self.contract_address)
+        if verify_domain:
+            onchain_sep = bytes(self.contract.functions.domainSeparator().call())
+            if onchain_sep != self.separator:
+                raise RecoveryError("contract EIP-712 domainSeparator mismatch")
+
+    def anchor_block(self) -> Any:
+        """Return the confirmed anchor block (finalized or `head - confirmations`)."""
+        if self.confirmations is None:
+            return self.w3.eth.get_block("finalized")
+        head = int(self.w3.eth.block_number)
+        if head < self.confirmations:
+            raise RecoveryError(
+                f"chain head {head} has fewer than {self.confirmations} confirmations"
+            )
+        return self.w3.eth.get_block(head - self.confirmations)
+
+    def verify_canonical(self, block: Any) -> None:
+        """Verify that `block` is still canonical at its block number (reorg detection)."""
+        current = self.w3.eth.get_block(block.number)
+        if bytes(current.hash) != bytes(block.hash):
+            raise RecoveryError(
+                f"reorg detected: block {block.number} hash changed during recovery read"
+            )
+
+    def _get_logs_range(
+        self,
+        event_factory: Any,
+        *,
+        from_block: int,
+        to_block: int,
+        argument_filters: dict[str, Any],
+    ) -> list[Any]:
+        if from_block < 0 or from_block > to_block:
+            return []
+        if self.chunk_size is None or (to_block - from_block) < self.chunk_size:
+            return list(
+                event_factory().get_logs(
+                    from_block=from_block,
+                    to_block=to_block,
+                    argument_filters=argument_filters,
+                )
+            )
+        logs: list[Any] = []
+        cursor = from_block
+        while cursor <= to_block:
+            end = min(cursor + self.chunk_size - 1, to_block)
+            logs.extend(
+                event_factory().get_logs(
+                    from_block=cursor,
+                    to_block=end,
+                    argument_filters=argument_filters,
+                )
+            )
+            cursor = end + 1
+        return logs
+
+    def _verify_and_open_pair(
+        self,
+        channel: bytes,
+        job: bytes,
+        delivered_log: Any,
+        recovery_log: Any,
+        buyer_x25519_sk: X25519PrivateKey | bytes,
+        *,
+        expected_release_hash: bytes | None = None,
+    ) -> RecoveredDelivery:
+        tx_hash = bytes(delivered_log.transactionHash)
+        if tx_hash != bytes(recovery_log.transactionHash):
+            raise RecoveryError("Delivered and RecoveryData transaction hash mismatch")
+
+        tx_receipt = self.w3.eth.get_transaction_receipt(tx_hash)
+        if int(tx_receipt.status) != 1:
+            raise RecoveryError("delivery transaction did not succeed")
+
+        block_hash = bytes(delivered_log.blockHash)
+        if block_hash != bytes(recovery_log.blockHash) or block_hash != bytes(tx_receipt.blockHash):
+            raise RecoveryError("Delivered, RecoveryData, and receipt block hash mismatch")
+
+        canonical_block = self.w3.eth.get_block(tx_receipt.blockNumber)
+        if bytes(canonical_block.hash) != block_hash:
+            raise RecoveryError(
+                f"delivery block {tx_receipt.blockNumber} is no longer canonical"
+            )
+
+        encrypted = bytes(recovery_log.args.encrypted)
+        release = bytes(recovery_log.args.release)
+        package_hash = bytes(delivered_log.args.packageHash)
+        amount = int(delivered_log.args.amount)
+
+        if not (MIN_PACKAGE <= len(encrypted) <= MAX_PACKAGE):
+            raise RecoveryError(
+                f"encrypted package length {len(encrypted)} outside [{MIN_PACKAGE}, {MAX_PACKAGE}]"
+            )
+        if len(release) != 32:
+            raise RecoveryError(f"release key must be 32 bytes, got {len(release)}")
+
+        if keccak(encrypted) != package_hash:
+            raise RecoveryError("keccak256(encrypted) does not match Delivered.packageHash")
+
+        release_hash = keccak(release)
+        if expected_release_hash is not None and release_hash != expected_release_hash:
+            raise RecoveryError("keccak256(release) does not match expected releaseHash")
+
+        try:
+            plaintext = decrypt_delivery(encrypted, release, channel, job, buyer_x25519_sk)
+        except Exception as exc:
+            raise RecoveryError(f"failed to decrypt recovered payload: {exc}") from exc
+
+        return RecoveredDelivery(
+            channel=channel,
+            job=job,
+            plaintext=plaintext,
+            amount=amount,
+            package_hash=package_hash,
+            release_hash=release_hash,
+            tx_hash=tx_hash,
+            block_number=int(tx_receipt.blockNumber),
+            block_hash=block_hash,
+        )
+
+    def recover(
+        self,
+        channel_id: bytes | str,
+        job_id: bytes | str,
+        buyer_x25519_sk: X25519PrivateKey | bytes,
+        *,
+        from_block: int = 0,
+        to_block: int | None = None,
+        expected_release_hash: bytes | str | None = None,
+    ) -> RecoveredDelivery:
+        """Recover and decrypt a single `(channel_id, job_id)` delivery from canonical logs."""
+        channel = _normalize_bytes32(channel_id, "channel_id")
+        job = _normalize_bytes32(job_id, "job_id")
+        exp_rel = (
+            _normalize_bytes32(expected_release_hash, "expected_release_hash")
+            if expected_release_hash is not None
+            else None
+        )
+
+        anchor = self.anchor_block()
+        end_block = anchor.number if to_block is None else min(int(to_block), int(anchor.number))
+        filters = {"channel": channel, "job": job}
+
+        delivered_logs = self._get_logs_range(
+            self.contract.events.Delivered,
+            from_block=from_block,
+            to_block=end_block,
+            argument_filters=filters,
+        )
+        recovery_logs = self._get_logs_range(
+            self.contract.events.RecoveryData,
+            from_block=from_block,
+            to_block=end_block,
+            argument_filters=filters,
+        )
+
+        if len(delivered_logs) != 1 or len(recovery_logs) != 1:
+            raise RecoveryError(
+                f"canonical delivery/recovery logs missing or ambiguous "
+                f"(delivered={len(delivered_logs)}, recovery={len(recovery_logs)})"
+            )
+
+        result = self._verify_and_open_pair(
+            channel,
+            job,
+            delivered_logs[0],
+            recovery_logs[0],
+            buyer_x25519_sk,
+            expected_release_hash=exp_rel,
+        )
+        self.verify_canonical(anchor)
+        return result
+
+    def recover_channel(
+        self,
+        channel_id: bytes | str,
+        buyer_x25519_sk: X25519PrivateKey | bytes,
+        *,
+        from_block: int = 0,
+        to_block: int | None = None,
+    ) -> list[RecoveredDelivery]:
+        """Recover and decrypt all canonical deliveries for `channel_id`."""
+        channel = _normalize_bytes32(channel_id, "channel_id")
+        anchor = self.anchor_block()
+        end_block = anchor.number if to_block is None else min(int(to_block), int(anchor.number))
+        filters = {"channel": channel}
+
+        delivered_logs = self._get_logs_range(
+            self.contract.events.Delivered,
+            from_block=from_block,
+            to_block=end_block,
+            argument_filters=filters,
+        )
+        recovery_logs = self._get_logs_range(
+            self.contract.events.RecoveryData,
+            from_block=from_block,
+            to_block=end_block,
+            argument_filters=filters,
+        )
+
+        recovery_by_key: dict[tuple[bytes, bytes], list[Any]] = {}
+        for rec in recovery_logs:
+            key = (bytes(rec.args.job), bytes(rec.transactionHash))
+            recovery_by_key.setdefault(key, []).append(rec)
+
+        results: list[RecoveredDelivery] = []
+        for deliv in delivered_logs:
+            job = bytes(deliv.args.job)
+            tx_hash = bytes(deliv.transactionHash)
+            matches = recovery_by_key.get((job, tx_hash), [])
+            if len(matches) != 1:
+                raise RecoveryError(
+                    f"missing or ambiguous RecoveryData for job 0x{job.hex()} in tx 0x{tx_hash.hex()}"
+                )
+            results.append(
+                self._verify_and_open_pair(
+                    channel,
+                    job,
+                    deliv,
+                    matches[0],
+                    buyer_x25519_sk,
+                )
+            )
+
+        self.verify_canonical(anchor)
+        return results

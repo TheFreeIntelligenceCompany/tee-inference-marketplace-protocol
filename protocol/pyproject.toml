@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "timp-protocol"
+version = "0.1.0"
+description = "TEE Inference Marketplace Protocol v1 wire types, EIP-712 signing, pricing, and buyer-bound delivery encryption"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pynacl==1.6.2",
+    "web3==7.14.1",
+    "coincurve==21.0.0",
+    "cryptography==46.0.5",
+    "pytest==8.3.5",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["timp*"]

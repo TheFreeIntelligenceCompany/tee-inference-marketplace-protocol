@@ -1,0 +1,644 @@
+"""TIMP v1 wire types, EIP-712 digests, secp256k1 signatures, pricing, and delivery encryption.
+
+Matches `designs/channel/src/BilateralChannel.sol`, `designs/hybrid/src/DeliveryChannel.sol`,
+and `B/exchange.py` byte-for-byte.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import secrets
+from typing import Any
+
+from coincurve import PrivateKey as SigningKey
+from coincurve import PublicKey as VerifyingKey
+from eth_abi import encode as abi_encode
+from eth_utils import keccak, to_checksum_address
+from nacl.bindings import (
+    crypto_aead_xchacha20poly1305_ietf_decrypt,
+    crypto_aead_xchacha20poly1305_ietf_encrypt,
+)
+from nacl.public import PrivateKey as X25519PrivateKey
+from nacl.public import PublicKey as X25519PublicKey
+from nacl.public import SealedBox
+
+# On-chain package size limits (BilateralChannel.sol)
+MIN_PACKAGE = 40
+MAX_PACKAGE = 32_768
+
+# Pricing denominator: micro-USDC per 1,000,000 tokens (DeliveryChannel.sol)
+RATE_DENOMINATOR = 1_000_000
+
+# Delivery AAD frame prefix (B/exchange.py)
+DELIVERY_FRAME = b"InferenceDeliveryV1/"
+
+# EIP-712 domain constants (BilateralChannel.sol)
+DOMAIN_NAME = "BilateralChannel"
+DOMAIN_VERSION = "1"
+DOMAIN_TYPEHASH: bytes = keccak(
+    text="EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+)
+VOUCHER_TYPEHASH: bytes = keccak(
+    text="JobVoucher(bytes32 channel,bytes32 job,uint128 ceiling,uint64 validUntil)"
+)
+RECEIPT_TYPEHASH: bytes = keccak(
+    text=(
+        "FinalReceipt(bytes32 channel,bytes32 job,uint32 uncached,uint32 cached,"
+        "uint32 visible,uint32 reasoning,bytes32 packageHash,bytes32 releaseHash)"
+    )
+)
+
+# secp256k1 half-order for EIP-2 low-s enforcement (BilateralChannel.sol)
+HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+
+_UINT32_MAX = (1 << 32) - 1
+_UINT64_MAX = (1 << 64) - 1
+_UINT128_MAX = (1 << 128) - 1
+_ZERO_BYTES32 = b"\x00" * 32
+
+
+def _require_bytes(value: bytes, length: int, name: str) -> bytes:
+    if not isinstance(value, (bytes, bytearray)) or len(value) != length:
+        raise ValueError(f"{name} must be exactly {length} bytes")
+    return bytes(value)
+
+
+def _require_uint(value: int, max_value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= max_value):
+        raise ValueError(f"{name} must be an integer in [0, {max_value}]")
+    return value
+
+
+def _to_signing_key(private_key: SigningKey | bytes) -> SigningKey:
+    if isinstance(private_key, SigningKey):
+        return private_key
+    return SigningKey(_require_bytes(private_key, 32, "private_key"))
+
+
+def _to_x25519_pk(public_key: X25519PublicKey | bytes) -> X25519PublicKey:
+    if isinstance(public_key, X25519PublicKey):
+        return public_key
+    return X25519PublicKey(_require_bytes(public_key, 32, "buyer_x25519_pk"))
+
+
+def _to_x25519_sk(private_key: X25519PrivateKey | bytes) -> X25519PrivateKey:
+    if isinstance(private_key, X25519PrivateKey):
+        return private_key
+    return X25519PrivateKey(_require_bytes(private_key, 32, "buyer_x25519_sk"))
+
+
+def _to_hex(data: bytes) -> str:
+    return "0x" + data.hex()
+
+
+def _from_hex(value: str, *, expected_len: int | None = None, name: str = "value") -> bytes:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a hex string")
+    raw_hex = value[2:] if value.startswith(("0x", "0X")) else value
+    try:
+        raw = bytes.fromhex(raw_hex)
+    except ValueError as exc:
+        raise ValueError(f"{name} is not valid hex") from exc
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(f"{name} must be {expected_len} bytes, got {len(raw)}")
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MeterCounts:
+    """Disjoint uint32 token counts for a single inference job."""
+
+    uncached: int
+    cached: int
+    visible: int
+    reasoning: int
+
+    def __post_init__(self) -> None:
+        _require_uint(self.uncached, _UINT32_MAX, "uncached")
+        _require_uint(self.cached, _UINT32_MAX, "cached")
+        _require_uint(self.visible, _UINT32_MAX, "visible")
+        _require_uint(self.reasoning, _UINT32_MAX, "reasoning")
+
+    def as_tuple(self) -> tuple[int, int, int, int]:
+        return (self.uncached, self.cached, self.visible, self.reasoning)
+
+
+@dataclass(frozen=True)
+class ChannelTerms:
+    """Immutable bilateral channel terms matching `BilateralChannel.Terms`."""
+
+    provider: str
+    meter: str
+    reader: bytes
+    deadline: int
+    rates: tuple[int, int, int, int]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "provider", to_checksum_address(self.provider))
+        object.__setattr__(self, "meter", to_checksum_address(self.meter))
+        object.__setattr__(self, "reader", _require_bytes(self.reader, 32, "reader"))
+        _require_uint(self.deadline, _UINT64_MAX, "deadline")
+        rates_tuple = tuple(self.rates)
+        if len(rates_tuple) != 4:
+            raise ValueError("rates must contain exactly 4 uint32 values")
+        for idx, rate in enumerate(rates_tuple):
+            _require_uint(rate, _UINT32_MAX, f"rates[{idx}]")
+        object.__setattr__(self, "rates", rates_tuple)
+
+    def as_tuple(self) -> tuple[str, str, bytes, int, tuple[int, int, int, int]]:
+        return (self.provider, self.meter, self.reader, self.deadline, self.rates)
+
+
+@dataclass(frozen=True)
+class JobVoucher:
+    """Buyer-signed per-job spending authorization matching `JobVoucher`."""
+
+    channel: bytes
+    job: bytes
+    ceiling: int
+    valid_until: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "channel", _require_bytes(self.channel, 32, "channel"))
+        job = _require_bytes(self.job, 32, "job")
+        if job == _ZERO_BYTES32:
+            raise ValueError("job must be nonzero")
+        object.__setattr__(self, "job", job)
+        _require_uint(self.ceiling, _UINT128_MAX, "ceiling")
+        _require_uint(self.valid_until, _UINT64_MAX, "valid_until")
+
+
+@dataclass(frozen=True)
+class FinalReceipt:
+    """Meter-signed terminal receipt matching `BilateralChannel.Receipt`."""
+
+    job: bytes
+    counters: MeterCounts
+    package_hash: bytes
+    release_hash: bytes
+
+    def __post_init__(self) -> None:
+        job = _require_bytes(self.job, 32, "job")
+        if job == _ZERO_BYTES32:
+            raise ValueError("job must be nonzero")
+        object.__setattr__(self, "job", job)
+        if not isinstance(self.counters, MeterCounts):
+            raise TypeError("counters must be a MeterCounts instance")
+        object.__setattr__(
+            self, "package_hash", _require_bytes(self.package_hash, 32, "package_hash")
+        )
+        object.__setattr__(
+            self, "release_hash", _require_bytes(self.release_hash, 32, "release_hash")
+        )
+
+    def as_tuple(self) -> tuple[bytes, tuple[int, int, int, int], bytes, bytes]:
+        return (self.job, self.counters.as_tuple(), self.package_hash, self.release_hash)
+
+
+@dataclass(frozen=True)
+class ClaimEnvelope:
+    """Complete self-contained settlement claim matching `DeliveryChannel.Entry`."""
+
+    channel: bytes
+    ceiling: int
+    valid_until: int
+    voucher_sig: bytes
+    receipt: FinalReceipt
+    witness_sig: bytes
+    encrypted: bytes
+    release_key: bytes
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "channel", _require_bytes(self.channel, 32, "channel"))
+        _require_uint(self.ceiling, _UINT128_MAX, "ceiling")
+        _require_uint(self.valid_until, _UINT64_MAX, "valid_until")
+        object.__setattr__(self, "voucher_sig", _require_bytes(self.voucher_sig, 65, "voucher_sig"))
+        if not isinstance(self.receipt, FinalReceipt):
+            raise TypeError("receipt must be a FinalReceipt instance")
+        object.__setattr__(self, "witness_sig", _require_bytes(self.witness_sig, 65, "witness_sig"))
+        encrypted = bytes(self.encrypted)
+        if not (MIN_PACKAGE <= len(encrypted) <= MAX_PACKAGE):
+            raise ValueError(f"encrypted length must be in [{MIN_PACKAGE}, {MAX_PACKAGE}]")
+        object.__setattr__(self, "encrypted", encrypted)
+        object.__setattr__(self, "release_key", _require_bytes(self.release_key, 32, "release_key"))
+
+    @property
+    def voucher(self) -> JobVoucher:
+        return JobVoucher(
+            channel=self.channel,
+            job=self.receipt.job,
+            ceiling=self.ceiling,
+            valid_until=self.valid_until,
+        )
+
+    def as_claim_args(
+        self,
+    ) -> tuple[
+        bytes,
+        int,
+        int,
+        bytes,
+        tuple[bytes, tuple[int, int, int, int], bytes, bytes],
+        bytes,
+        bytes,
+        bytes,
+    ]:
+        """Arguments tuple for `BilateralChannel.claim(...)` and `DeliveryChannel.Entry`."""
+        return (
+            self.channel,
+            self.ceiling,
+            self.valid_until,
+            self.voucher_sig,
+            self.receipt.as_tuple(),
+            self.witness_sig,
+            self.encrypted,
+            self.release_key,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Address & Request ID helpers
+# ---------------------------------------------------------------------------
+
+
+def address_from_pubkey(public_key: VerifyingKey) -> str:
+    """Derive the EIP-55 checksummed Ethereum address from a secp256k1 public key."""
+    return to_checksum_address(keccak(public_key.format(compressed=False)[1:])[-20:])
+
+
+def address_from_privkey(private_key: SigningKey | bytes) -> str:
+    """Derive the EIP-55 checksummed Ethereum address from a secp256k1 private key."""
+    return address_from_pubkey(_to_signing_key(private_key).public_key)
+
+
+def request_id(salt: bytes, policy: bytes, prompt: bytes) -> bytes:
+    """Deterministic private-salt job ID matching `B/exchange.py`."""
+    salt_b = _require_bytes(salt, 32, "salt")
+    return keccak(abi_encode(["bytes32", "bytes", "bytes"], [salt_b, policy, prompt]))
+
+
+# ---------------------------------------------------------------------------
+# EIP-712 Domain, Channel ID, Digests & secp256k1 Signatures
+# ---------------------------------------------------------------------------
+
+
+def channel_id(
+    chain_id: int,
+    contract: str,
+    buyer: str,
+    salt: bytes,
+    terms: ChannelTerms,
+    deposit: int,
+) -> bytes:
+    """Compute the deterministic channel ID matching `BilateralChannel.channelFor`."""
+    _require_uint(chain_id, (1 << 256) - 1, "chain_id")
+    salt_b = _require_bytes(salt, 32, "salt")
+    _require_uint(deposit, _UINT128_MAX, "deposit")
+    return keccak(
+        abi_encode(
+            [
+                "uint256",
+                "address",
+                "address",
+                "bytes32",
+                "(address,address,bytes32,uint64,uint32[4])",
+                "uint128",
+            ],
+            [
+                chain_id,
+                to_checksum_address(contract),
+                to_checksum_address(buyer),
+                salt_b,
+                terms.as_tuple(),
+                deposit,
+            ],
+        )
+    )
+
+
+def domain_separator(chain_id: int, contract: str) -> bytes:
+    """Compute the EIP-712 domain separator matching `BilateralChannel.domainSeparator`."""
+    _require_uint(chain_id, (1 << 256) - 1, "chain_id")
+    return keccak(
+        abi_encode(
+            ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+            [
+                DOMAIN_TYPEHASH,
+                keccak(text=DOMAIN_NAME),
+                keccak(text=DOMAIN_VERSION),
+                chain_id,
+                to_checksum_address(contract),
+            ],
+        )
+    )
+
+
+def typed_digest(separator: bytes, struct_hash: bytes) -> bytes:
+    """Compute `keccak256(0x1901 || domainSeparator || structHash)`."""
+    sep = _require_bytes(separator, 32, "separator")
+    sh = _require_bytes(struct_hash, 32, "struct_hash")
+    return keccak(b"\x19\x01" + sep + sh)
+
+
+def voucher_digest(separator: bytes, voucher: JobVoucher) -> bytes:
+    """Compute the EIP-712 digest matching `BilateralChannel.voucherDigest`."""
+    struct_hash = keccak(
+        abi_encode(
+            ["bytes32", "bytes32", "bytes32", "uint128", "uint64"],
+            [
+                VOUCHER_TYPEHASH,
+                voucher.channel,
+                voucher.job,
+                voucher.ceiling,
+                voucher.valid_until,
+            ],
+        )
+    )
+    return typed_digest(separator, struct_hash)
+
+
+def receipt_digest(separator: bytes, channel: bytes, receipt: FinalReceipt) -> bytes:
+    """Compute the EIP-712 digest matching `BilateralChannel.receiptDigest`."""
+    ch = _require_bytes(channel, 32, "channel")
+    struct_hash = keccak(
+        abi_encode(
+            ["bytes32", "bytes32", "bytes32", "uint32", "uint32", "uint32", "uint32", "bytes32", "bytes32"],
+            [
+                RECEIPT_TYPEHASH,
+                ch,
+                receipt.job,
+                *receipt.counters.as_tuple(),
+                receipt.package_hash,
+                receipt.release_hash,
+            ],
+        )
+    )
+    return typed_digest(separator, struct_hash)
+
+
+def sign_digest(private_key: SigningKey | bytes, digest: bytes) -> bytes:
+    """Sign a 32-byte digest with low-s secp256k1 and return 65-byte (r || s || v) with v in {27, 28}."""
+    digest_b = _require_bytes(digest, 32, "digest")
+    key = _to_signing_key(private_key)
+    sig = key.sign_recoverable(digest_b, hasher=None)
+    s_val = int.from_bytes(sig[32:64], "big")
+    if not (0 < s_val <= HALF_ORDER):
+        raise RuntimeError("secp256k1 signer produced non-low-s signature")
+    return sig[:64] + bytes([sig[64] + 27])
+
+
+def recover_signer(digest: bytes, signature: bytes) -> str:
+    """Recover the checksummed EVM address from a 65-byte low-s signature, or raise ValueError."""
+    digest_b = _require_bytes(digest, 32, "digest")
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != 65:
+        raise ValueError("signature must be 65 bytes")
+    v = signature[64]
+    if v not in (27, 28):
+        raise ValueError("signature recovery id v must be 27 or 28")
+    s_val = int.from_bytes(signature[32:64], "big")
+    if not (0 < s_val <= HALF_ORDER):
+        raise ValueError("signature s must be in low-s range")
+    compact = bytes(signature[:64]) + bytes([v - 27])
+    try:
+        pubkey = VerifyingKey.from_signature_and_message(compact, digest_b, hasher=None)
+    except Exception as exc:
+        raise ValueError("invalid secp256k1 signature") from exc
+    return address_from_pubkey(pubkey)
+
+
+def sign_voucher(private_key: SigningKey | bytes, separator: bytes, voucher: JobVoucher) -> bytes:
+    """Sign a `JobVoucher` under `separator`."""
+    return sign_digest(private_key, voucher_digest(separator, voucher))
+
+
+def verify_voucher(
+    separator: bytes,
+    voucher: JobVoucher,
+    signature: bytes,
+    expected_buyer: str,
+) -> bool:
+    """Verify a low-s secp256k1 `JobVoucher` signature against `expected_buyer`."""
+    try:
+        recovered = recover_signer(voucher_digest(separator, voucher), signature)
+        return recovered == to_checksum_address(expected_buyer)
+    except ValueError:
+        return False
+
+
+def sign_receipt(
+    private_key: SigningKey | bytes,
+    separator: bytes,
+    channel: bytes,
+    receipt: FinalReceipt,
+) -> bytes:
+    """Sign a `FinalReceipt` under `separator`."""
+    return sign_digest(private_key, receipt_digest(separator, channel, receipt))
+
+
+def verify_receipt(
+    separator: bytes,
+    channel: bytes,
+    receipt: FinalReceipt,
+    signature: bytes,
+    expected_meter: str,
+) -> bool:
+    """Verify a low-s secp256k1 `FinalReceipt` signature against `expected_meter`."""
+    try:
+        recovered = recover_signer(receipt_digest(separator, channel, receipt), signature)
+        return recovered == to_checksum_address(expected_meter)
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Pricing
+# ---------------------------------------------------------------------------
+
+
+def compute_charge(counts: MeterCounts | Sequence[int], rates: Sequence[int]) -> int:
+    """Compute micro-USDC charge: `sum(counts[i] * rates[i]) // 1_000_000` (floored once)."""
+    count_tuple = counts.as_tuple() if isinstance(counts, MeterCounts) else tuple(counts)
+    rate_tuple = tuple(rates)
+    if len(count_tuple) != 4 or len(rate_tuple) != 4:
+        raise ValueError("counts and rates must each have 4 elements")
+    total = 0
+    for idx, (c, r) in enumerate(zip(count_tuple, rate_tuple)):
+        _require_uint(c, _UINT32_MAX, f"counts[{idx}]")
+        _require_uint(r, _UINT32_MAX, f"rates[{idx}]")
+        total += c * r
+    return total // RATE_DENOMINATOR
+
+
+# ---------------------------------------------------------------------------
+# Buyer-Bound Delivery Encryption (B/exchange.py)
+# ---------------------------------------------------------------------------
+
+
+def delivery_aad(channel: bytes, job: bytes, reader_pk: X25519PublicKey | bytes) -> bytes:
+    """Build the AAD binding `(channel, job, reader_pk)` matching `B/exchange.py`."""
+    ch = _require_bytes(channel, 32, "channel")
+    jb = _require_bytes(job, 32, "job")
+    pk = _to_x25519_pk(reader_pk)
+    return DELIVERY_FRAME + ch + jb + bytes(pk)
+
+
+def encrypt_delivery(
+    channel: bytes,
+    job: bytes,
+    buyer_x25519_pk: X25519PublicKey | bytes,
+    plaintext: bytes,
+) -> tuple[bytes, bytes]:
+    """Seal plaintext for `buyer_x25519_pk` and wrap with a fresh XChaCha20-Poly1305 release key.
+
+    Returns `(encrypted_bytes, release_key)` where `encrypted_bytes = nonce(24) || ciphertext`.
+    """
+    pk = _to_x25519_pk(buyer_x25519_pk)
+    aad = delivery_aad(channel, job, pk)
+    inner = SealedBox(pk).encrypt(aad + plaintext)
+    release_key = secrets.token_bytes(32)
+    nonce = secrets.token_bytes(24)
+    encrypted = nonce + crypto_aead_xchacha20poly1305_ietf_encrypt(inner, aad, nonce, release_key)
+    if not (MIN_PACKAGE <= len(encrypted) <= MAX_PACKAGE):
+        raise ValueError(
+            f"encrypted package length {len(encrypted)} outside [{MIN_PACKAGE}, {MAX_PACKAGE}]"
+        )
+    return encrypted, release_key
+
+
+def decrypt_delivery(
+    encrypted_bytes: bytes,
+    release_key: bytes,
+    channel: bytes,
+    job: bytes,
+    buyer_x25519_sk: X25519PrivateKey | bytes,
+) -> bytes:
+    """Unwrap XChaCha20-Poly1305 layer with `release_key` and open SealedBox with `buyer_x25519_sk`."""
+    if not isinstance(encrypted_bytes, (bytes, bytearray)) or not (
+        MIN_PACKAGE <= len(encrypted_bytes) <= MAX_PACKAGE
+    ):
+        raise ValueError(f"encrypted_bytes length must be in [{MIN_PACKAGE}, {MAX_PACKAGE}]")
+    rel = _require_bytes(release_key, 32, "release_key")
+    sk = _to_x25519_sk(buyer_x25519_sk)
+    aad = delivery_aad(channel, job, sk.public_key)
+    raw = bytes(encrypted_bytes)
+    inner = crypto_aead_xchacha20poly1305_ietf_decrypt(raw[24:], aad, raw[:24], rel)
+    data = SealedBox(sk).decrypt(inner)
+    if not data.startswith(aad):
+        raise ValueError("unexpected private frame")
+    return data[len(aad) :]
+
+
+# ---------------------------------------------------------------------------
+# JSON Serialization Helpers (HTTP / Outbox Transport)
+# ---------------------------------------------------------------------------
+
+
+def terms_to_dict(terms: ChannelTerms) -> dict[str, Any]:
+    return {
+        "provider": terms.provider,
+        "meter": terms.meter,
+        "reader": _to_hex(terms.reader),
+        "deadline": terms.deadline,
+        "rates": list(terms.rates),
+    }
+
+
+def terms_from_dict(data: Mapping[str, Any]) -> ChannelTerms:
+    rates = data["rates"]
+    if len(rates) != 4:
+        raise ValueError("rates must have 4 elements")
+    return ChannelTerms(
+        provider=str(data["provider"]),
+        meter=str(data["meter"]),
+        reader=_from_hex(data["reader"], expected_len=32, name="reader"),
+        deadline=int(data["deadline"]),
+        rates=(int(rates[0]), int(rates[1]), int(rates[2]), int(rates[3])),
+    )
+
+
+def voucher_to_dict(voucher: JobVoucher) -> dict[str, Any]:
+    return {
+        "channel": _to_hex(voucher.channel),
+        "job": _to_hex(voucher.job),
+        "ceiling": voucher.ceiling,
+        "valid_until": voucher.valid_until,
+    }
+
+
+def voucher_from_dict(data: Mapping[str, Any]) -> JobVoucher:
+    return JobVoucher(
+        channel=_from_hex(data["channel"], expected_len=32, name="channel"),
+        job=_from_hex(data["job"], expected_len=32, name="job"),
+        ceiling=int(data["ceiling"]),
+        valid_until=int(data["valid_until"]),
+    )
+
+
+def envelope_to_dict(envelope: ClaimEnvelope) -> dict[str, Any]:
+    """Serialize a `ClaimEnvelope` to a JSON-compatible dictionary."""
+    return {
+        "channel": _to_hex(envelope.channel),
+        "ceiling": envelope.ceiling,
+        "valid_until": envelope.valid_until,
+        "voucher_sig": _to_hex(envelope.voucher_sig),
+        "receipt": {
+            "job": _to_hex(envelope.receipt.job),
+            "counters": {
+                "uncached": envelope.receipt.counters.uncached,
+                "cached": envelope.receipt.counters.cached,
+                "visible": envelope.receipt.counters.visible,
+                "reasoning": envelope.receipt.counters.reasoning,
+            },
+            "package_hash": _to_hex(envelope.receipt.package_hash),
+            "release_hash": _to_hex(envelope.receipt.release_hash),
+        },
+        "witness_sig": _to_hex(envelope.witness_sig),
+        "encrypted": _to_hex(envelope.encrypted),
+        "release_key": _to_hex(envelope.release_key),
+    }
+
+
+def envelope_from_dict(data: Mapping[str, Any]) -> ClaimEnvelope:
+    """Deserialize a `ClaimEnvelope` from a JSON-compatible dictionary."""
+    receipt_data = data["receipt"]
+    counters_data = receipt_data["counters"]
+    if isinstance(counters_data, Mapping):
+        counters = MeterCounts(
+            uncached=int(counters_data["uncached"]),
+            cached=int(counters_data["cached"]),
+            visible=int(counters_data["visible"]),
+            reasoning=int(counters_data["reasoning"]),
+        )
+    else:
+        counters = MeterCounts(
+            uncached=int(counters_data[0]),
+            cached=int(counters_data[1]),
+            visible=int(counters_data[2]),
+            reasoning=int(counters_data[3]),
+        )
+    receipt = FinalReceipt(
+        job=_from_hex(receipt_data["job"], expected_len=32, name="receipt.job"),
+        counters=counters,
+        package_hash=_from_hex(
+            receipt_data["package_hash"], expected_len=32, name="receipt.package_hash"
+        ),
+        release_hash=_from_hex(
+            receipt_data["release_hash"], expected_len=32, name="receipt.release_hash"
+        ),
+    )
+    return ClaimEnvelope(
+        channel=_from_hex(data["channel"], expected_len=32, name="channel"),
+        ceiling=int(data["ceiling"]),
+        valid_until=int(data["valid_until"]),
+        voucher_sig=_from_hex(data["voucher_sig"], expected_len=65, name="voucher_sig"),
+        receipt=receipt,
+        witness_sig=_from_hex(data["witness_sig"], expected_len=65, name="witness_sig"),
+        encrypted=_from_hex(data["encrypted"], name="encrypted"),
+        release_key=_from_hex(data["release_key"], expected_len=32, name="release_key"),
+    )

@@ -1,0 +1,1108 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {BilateralChannel, ChannelToken, IERC1271} from "../src/BilateralChannel.sol";
+import {DeliveryChannel} from "../src/DeliveryChannel.sol";
+import {MockUSDC} from "./MockUSDC.sol";
+
+interface Vm {
+    function addr(uint256 privateKey) external pure returns (address);
+    function sign(uint256 privateKey, bytes32 digest) external pure returns (uint8 v, bytes32 r, bytes32 s);
+    function prank(address msgSender) external;
+    function startPrank(address msgSender) external;
+    function stopPrank() external;
+    function warp(uint256 newTimestamp) external;
+    function expectRevert(bytes4 revertData) external;
+    function expectRevert(bytes calldata revertData) external;
+    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
+        external;
+}
+
+/// @dev USDT-style token whose transfer/transferFrom return no data.
+contract USDTStyleToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external {
+        allowance[msg.sender][spender] = amount;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+    }
+}
+
+/// @dev Fee-on-transfer token that delivers 1 unit less than requested.
+contract FeeOnTransferToken is ChannelToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount > 0 ? amount - 1 : 0;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount > 0 ? amount - 1 : 0;
+        return true;
+    }
+}
+
+/// @dev Token that returns `false` on transfer/transferFrom without reverting.
+contract FalseReturnToken is ChannelToken {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function transfer(address, uint256) external pure returns (bool) {
+        return false;
+    }
+
+    function transferFrom(address, address, uint256) external pure returns (bool) {
+        return false;
+    }
+}
+
+/// @dev Smart contract buyer wallet implementing EIP-1271.
+contract MockERC1271Wallet is IERC1271 {
+    bytes4 private constant MAGIC = 0x1626ba7e;
+    address public owner;
+    bool public active = true;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+
+    function setActive(bool active_) external {
+        active = active_;
+    }
+
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
+        if (!active || signature.length != 65) return 0xffffffff;
+        bytes32 r = bytes32(signature[:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        if (ecrecover(hash, v, r, s) == owner) return MAGIC;
+        return 0xffffffff;
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+
+    function withdrawFrom(DeliveryChannel dc) external {
+        dc.withdraw();
+    }
+}
+
+/// @dev EIP-1271 wallet that always reverts inside isValidSignature.
+contract RevertingERC1271Wallet is IERC1271 {
+    function isValidSignature(bytes32, bytes calldata) external pure returns (bytes4) {
+        revert("wallet error");
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+}
+
+/// @dev Test-only nested call forwarder (outer calldata is 4 bytes).
+contract ForwardClaim {
+    address private immutable target;
+    bytes private data;
+
+    constructor(address target_, bytes memory data_) {
+        target = target_;
+        data = data_;
+    }
+
+    function relay() external {
+        (bool accepted,) = target.call(data);
+        require(accepted, "forward failed");
+    }
+}
+
+/// @dev Exposes internal `billed` for direct pricing verification.
+contract PricingProbe is DeliveryChannel {
+    uint32[4] private prices = [uint32(300_000), 30_000, 1_200_000, 1_200_000];
+
+    constructor() DeliveryChannel(ChannelToken(address(9))) {}
+
+    function quote(uint32[4] calldata counts) external view returns (uint128) {
+        return billed(counts, prices);
+    }
+}
+
+contract DeliveryChannelTest {
+    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 private constant SECP256K1_N =
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+    uint256 private constant BUYER_KEY = 0xB123;
+    uint256 private constant METER_KEY = 0xABCD;
+    uint256 private constant WALLET_OWNER_KEY = 0xC456;
+
+    address private constant PROVIDER = address(0x1337);
+    address private constant ALTERNATE = address(0xBABE);
+    bytes32 private constant READER = bytes32(uint256(42));
+    bytes32 private constant RELEASE = bytes32(uint256(266));
+
+    address private buyer;
+    address private meter;
+    MockUSDC private token;
+    DeliveryChannel private channel;
+    uint64 private deadline;
+    bytes32 private first;
+    bytes32 private second;
+
+    // Rates: [300_000, 30_000, 1_200_000, 1_200_000] micro-USDC per 1M tokens
+    uint32[4] private defaultRates = [uint32(300_000), 30_000, 1_200_000, 1_200_000];
+
+    function setUp() public {
+        buyer = vm.addr(BUYER_KEY);
+        meter = vm.addr(METER_KEY);
+        token = new MockUSDC();
+        channel = new DeliveryChannel(ChannelToken(address(token)));
+        deadline = uint64(block.timestamp + 1_000);
+
+        token.mint(buyer, 200_000);
+        vm.startPrank(buyer);
+        token.approve(address(channel), 200_000);
+        first = channel.open(bytes32("A"), _terms(PROVIDER, meter), 100_000);
+        second = channel.open(bytes32("B"), _terms(ALTERNATE, meter), 100_000);
+        vm.stopPrank();
+    }
+
+    function _terms(address provider, address meterAddr) private view returns (BilateralChannel.Terms memory) {
+        return BilateralChannel.Terms(provider, meterAddr, READER, deadline, defaultRates);
+    }
+
+    function _sign(uint256 key, bytes32 digest) private pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _makeEntry(
+        bytes32 ch,
+        bytes32 job,
+        uint32[4] memory counts,
+        uint128 ceiling,
+        uint64 validUntil,
+        uint256 buyerKey,
+        uint256 meterKey,
+        bytes memory encrypted,
+        bytes32 release
+    ) private view returns (DeliveryChannel.Entry memory e) {
+        BilateralChannel.Receipt memory receipt = BilateralChannel.Receipt({
+            job: job,
+            counters: counts,
+            packageHash: keccak256(encrypted),
+            releaseHash: keccak256(abi.encodePacked(release))
+        });
+        bytes memory voucherSig = _sign(buyerKey, channel.voucherDigest(ch, job, ceiling, validUntil));
+        bytes memory witnessSig = _sign(meterKey, channel.receiptDigest(ch, receipt));
+        e = DeliveryChannel.Entry({
+            channel: ch,
+            ceiling: ceiling,
+            validUntil: validUntil,
+            voucher: voucherSig,
+            receipt: receipt,
+            witness: witnessSig,
+            encrypted: encrypted,
+            release: release
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Constructor & Open / Transfer Accounting
+    // -------------------------------------------------------------------------
+
+    function testConstructorRejectsZeroToken() public {
+        vm.expectRevert(BilateralChannel.ZeroToken.selector);
+        new DeliveryChannel(ChannelToken(address(0)));
+    }
+
+    function testOpenValidationAndExactTransferAccounting() public {
+        BilateralChannel.Terms memory validTerms = _terms(PROVIDER, meter);
+
+        // Duplicate channel
+        vm.prank(buyer);
+        vm.expectRevert(BilateralChannel.ChannelExists.selector);
+        channel.open(bytes32("A"), validTerms, 100_000);
+
+        // Zero provider / meter / reader
+        vm.startPrank(buyer);
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.open(bytes32("zeroP"), _terms(address(0), meter), 100);
+
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.open(bytes32("zeroM"), _terms(PROVIDER, address(0)), 100);
+
+        BilateralChannel.Terms memory zeroReader = _terms(PROVIDER, meter);
+        zeroReader.reader = bytes32(0);
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.open(bytes32("zeroR"), zeroReader, 100);
+
+        // Zero deposit / expired deadline
+        vm.expectRevert(BilateralChannel.InvalidFunding.selector);
+        channel.open(bytes32("zeroDep"), validTerms, 0);
+
+        BilateralChannel.Terms memory expiredTerms = _terms(PROVIDER, meter);
+        expiredTerms.deadline = uint64(block.timestamp);
+        vm.expectRevert(BilateralChannel.InvalidFunding.selector);
+        channel.open(bytes32("expired"), expiredTerms, 100);
+        vm.stopPrank();
+
+        // Fee-on-transfer token must revert with ShortFunding
+        FeeOnTransferToken feeToken = new FeeOnTransferToken();
+        DeliveryChannel feeChannel = new DeliveryChannel(feeToken);
+        feeToken.mint(buyer, 1_000);
+        vm.startPrank(buyer);
+        feeToken.approve(address(feeChannel), 1_000);
+        vm.expectRevert(BilateralChannel.ShortFunding.selector);
+        feeChannel.open(bytes32("fee"), validTerms, 1_000);
+        vm.stopPrank();
+
+        // Token returning false must revert with TransferFailed
+        FalseReturnToken falseToken = new FalseReturnToken();
+        DeliveryChannel falseChannel = new DeliveryChannel(falseToken);
+        falseToken.mint(buyer, 1_000);
+        vm.prank(buyer);
+        vm.expectRevert(BilateralChannel.TransferFailed.selector);
+        falseChannel.open(bytes32("false"), validTerms, 1_000);
+    }
+
+    function testUSDTStyleNoReturnTokenFullLifecycle() public {
+        USDTStyleToken usdt = new USDTStyleToken();
+        DeliveryChannel dc = new DeliveryChannel(ChannelToken(address(usdt)));
+        usdt.mint(buyer, 5_000);
+
+        vm.startPrank(buyer);
+        usdt.approve(address(dc), 5_000);
+        bytes32 ch = dc.open(bytes32("usdt"), _terms(PROVIDER, meter), 5_000);
+        vm.stopPrank();
+
+        require(usdt.balanceOf(address(dc)) == 5_000, "usdt deposit");
+
+        // 1,000 visible tokens @ 1,200,000 / 1e6 = 1,200 micro-USDC
+        bytes memory pkg = new bytes(64);
+        BilateralChannel.Receipt memory receipt = BilateralChannel.Receipt({
+            job: bytes32("usdt-job"),
+            counters: [uint32(0), 0, 1_000, 0],
+            packageHash: keccak256(pkg),
+            releaseHash: keccak256(abi.encodePacked(RELEASE))
+        });
+        bytes memory voucherSig = _sign(BUYER_KEY, dc.voucherDigest(ch, receipt.job, 2_000, deadline));
+        bytes memory witnessSig = _sign(METER_KEY, dc.receiptDigest(ch, receipt));
+
+        dc.claim(ch, 2_000, deadline, voucherSig, receipt, witnessSig, pkg, RELEASE);
+        require(dc.credit(PROVIDER) == 1_200, "usdt provider credit");
+
+        vm.warp(deadline);
+        dc.close(ch);
+        require(dc.credit(buyer) == 3_800, "usdt buyer refund");
+
+        vm.prank(PROVIDER);
+        dc.withdraw();
+        vm.prank(buyer);
+        dc.withdraw();
+
+        require(usdt.balanceOf(address(dc)) == 0, "usdt escrow drained");
+        require(usdt.balanceOf(PROVIDER) == 1_200 && usdt.balanceOf(buyer) == 3_800, "usdt balances");
+    }
+
+    // -------------------------------------------------------------------------
+    // EIP-1271 Buyer Wallet & Strict EOA Meter
+    // -------------------------------------------------------------------------
+
+    function testEIP1271BuyerWalletAcceptedAndRevocationRejected() public {
+        address walletOwner = vm.addr(WALLET_OWNER_KEY);
+        MockERC1271Wallet wallet = new MockERC1271Wallet(walletOwner);
+        token.mint(address(wallet), 10_000);
+
+        bytes32 ch = wallet.approveAndOpen(token, channel, bytes32("smart"), _terms(PROVIDER, meter), 10_000);
+
+        // Valid EIP-1271 buyer signature succeeds
+        DeliveryChannel.Entry memory e1 = _makeEntry(
+            ch, bytes32("j1"), [uint32(0), 0, 1_000, 0], 1_500, deadline, WALLET_OWNER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e1.channel, e1.ceiling, e1.validUntil, e1.voucher, e1.receipt, e1.witness, e1.encrypted, e1.release);
+        require(channel.state(ch).spent == 1_200, "1271 spent");
+
+        // Wrong owner key fails EIP-1271 check
+        DeliveryChannel.Entry memory eBadKey = _makeEntry(
+            ch, bytes32("j2"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(
+            eBadKey.channel,
+            eBadKey.ceiling,
+            eBadKey.validUntil,
+            eBadKey.voucher,
+            eBadKey.receipt,
+            eBadKey.witness,
+            eBadKey.encrypted,
+            eBadKey.release
+        );
+
+        // Deactivated wallet returns bad magic -> InvalidAuthorization
+        wallet.setActive(false);
+        DeliveryChannel.Entry memory eRevoked = _makeEntry(
+            ch, bytes32("j3"), [uint32(0), 0, 1_000, 0], 1_500, deadline, WALLET_OWNER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(
+            eRevoked.channel,
+            eRevoked.ceiling,
+            eRevoked.validUntil,
+            eRevoked.voucher,
+            eRevoked.receipt,
+            eRevoked.witness,
+            eRevoked.encrypted,
+            eRevoked.release
+        );
+
+        // Reverting EIP-1271 wallet cleanly reverts with InvalidAuthorization
+        RevertingERC1271Wallet revWallet = new RevertingERC1271Wallet();
+        token.mint(address(revWallet), 10_000);
+        bytes32 chRev = revWallet.approveAndOpen(token, channel, bytes32("rev"), _terms(PROVIDER, meter), 10_000);
+        DeliveryChannel.Entry memory eReverting = _makeEntry(
+            chRev, bytes32("j4"), [uint32(0), 0, 1_000, 0], 1_500, deadline, WALLET_OWNER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(
+            eReverting.channel,
+            eReverting.ceiling,
+            eReverting.validUntil,
+            eReverting.voucher,
+            eReverting.receipt,
+            eReverting.witness,
+            eReverting.encrypted,
+            eReverting.release
+        );
+    }
+
+    function testMeterStrictlyEOARejectsERC1271Contract() public {
+        // Deploy an EIP-1271 wallet whose owner is METER_KEY and register the wallet as `terms.meter`.
+        MockERC1271Wallet contractMeter = new MockERC1271Wallet(meter);
+        token.mint(buyer, 10_000);
+        vm.startPrank(buyer);
+        token.approve(address(channel), 10_000);
+        bytes32 ch = channel.open(bytes32("contract-meter"), _terms(PROVIDER, address(contractMeter)), 10_000);
+        vm.stopPrank();
+
+        // Even though contractMeter.isValidSignature would return 0x1626ba7e for METER_KEY,
+        // BilateralChannel MUST verify `c.terms.meter` strictly via EOA ecrecover.
+        DeliveryChannel.Entry memory e = _makeEntry(
+            ch, bytes32("cm1"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidReceipt.selector);
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+    }
+
+    // -------------------------------------------------------------------------
+    // Low-S Malleability & Signature Validation
+    // -------------------------------------------------------------------------
+
+    function testLowSMalleabilityAndMalformedSignaturesRejected() public {
+        bytes32 job = bytes32("malleable");
+        bytes memory pkg = new bytes(64);
+        BilateralChannel.Receipt memory receipt = BilateralChannel.Receipt({
+            job: job,
+            counters: [uint32(0), 0, 1_000, 0],
+            packageHash: keccak256(pkg),
+            releaseHash: keccak256(abi.encodePacked(RELEASE))
+        });
+
+        bytes32 vDigest = channel.voucherDigest(first, job, 2_000, deadline);
+        (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(BUYER_KEY, vDigest);
+        bytes memory goodVoucher = abi.encodePacked(vr, vs, vv);
+        bytes memory highSVoucher = abi.encodePacked(vr, bytes32(SECP256K1_N - uint256(vs)), vv == 27 ? uint8(28) : uint8(27));
+        bytes memory badVVoucher = abi.encodePacked(vr, vs, uint8(29));
+        bytes memory shortVoucher = abi.encodePacked(vr, vs);
+
+        bytes32 rDigest = channel.receiptDigest(first, receipt);
+        (uint8 rv, bytes32 rr, bytes32 rs) = vm.sign(METER_KEY, rDigest);
+        bytes memory goodWitness = abi.encodePacked(rr, rs, rv);
+        bytes memory highSWitness = abi.encodePacked(rr, bytes32(SECP256K1_N - uint256(rs)), rv == 27 ? uint8(28) : uint8(27));
+        bytes memory zeroSWitness = abi.encodePacked(rr, bytes32(0), rv);
+
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(first, 2_000, deadline, highSVoucher, receipt, goodWitness, pkg, RELEASE);
+
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(first, 2_000, deadline, badVVoucher, receipt, goodWitness, pkg, RELEASE);
+
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(first, 2_000, deadline, shortVoucher, receipt, goodWitness, pkg, RELEASE);
+
+        vm.expectRevert(BilateralChannel.InvalidReceipt.selector);
+        channel.claim(first, 2_000, deadline, goodVoucher, receipt, highSWitness, pkg, RELEASE);
+
+        vm.expectRevert(BilateralChannel.InvalidReceipt.selector);
+        channel.claim(first, 2_000, deadline, goodVoucher, receipt, zeroSWitness, pkg, RELEASE);
+
+        // Canonical low-s signatures succeed
+        channel.claim(first, 2_000, deadline, goodVoucher, receipt, goodWitness, pkg, RELEASE);
+        require(channel.paidJob(first, job), "canonical accepted");
+    }
+
+    // -------------------------------------------------------------------------
+    // Replay & Cross-Channel Isolation
+    // -------------------------------------------------------------------------
+
+    function testReplayAndCrossChannelHopRejected() public {
+        bytes32 job = bytes32("replay-job");
+        DeliveryChannel.Entry memory e1 = _makeEntry(
+            first, job, [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e1.channel, e1.ceiling, e1.validUntil, e1.voucher, e1.receipt, e1.witness, e1.encrypted, e1.release);
+
+        // Same-channel replay rejected
+        vm.expectRevert(BilateralChannel.InvalidOrPaidJob.selector);
+        channel.claim(e1.channel, e1.ceiling, e1.validUntil, e1.voucher, e1.receipt, e1.witness, e1.encrypted, e1.release);
+
+        // Zero job ID rejected
+        DeliveryChannel.Entry memory eZero = _makeEntry(
+            first, bytes32(0), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidOrPaidJob.selector);
+        channel.claim(
+            eZero.channel, eZero.ceiling, eZero.validUntil, eZero.voucher, eZero.receipt, eZero.witness, eZero.encrypted, eZero.release
+        );
+
+        // Cross-channel voucher hop rejected
+        DeliveryChannel.Entry memory e2 = _makeEntry(
+            second, job, [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.claim(second, e2.ceiling, e2.validUntil, e1.voucher, e2.receipt, e2.witness, e2.encrypted, e2.release);
+
+        // Cross-channel receipt hop rejected
+        vm.expectRevert(BilateralChannel.InvalidReceipt.selector);
+        channel.claim(second, e2.ceiling, e2.validUntil, e2.voucher, e2.receipt, e1.witness, e2.encrypted, e2.release);
+
+        // Separate channel with its own voucher & receipt succeeds for the same job ID
+        channel.claim(e2.channel, e2.ceiling, e2.validUntil, e2.voucher, e2.receipt, e2.witness, e2.encrypted, e2.release);
+        require(channel.paidJob(first, job) && channel.paidJob(second, job), "independent channels");
+    }
+
+    // -------------------------------------------------------------------------
+    // Batch Settlement (`settleMany`) & `Skipped` Events
+    // -------------------------------------------------------------------------
+
+    function testSettleManyBatchBoundsAndMaxBatch() public {
+        DeliveryChannel.Entry[] memory empty = new DeliveryChannel.Entry[](0);
+        vm.expectRevert(DeliveryChannel.InvalidBatchSize.selector);
+        channel.settleMany(empty);
+
+        DeliveryChannel.Entry[] memory tooMany = new DeliveryChannel.Entry[](channel.MAX_BATCH() + 1);
+        vm.expectRevert(DeliveryChannel.InvalidBatchSize.selector);
+        channel.settleMany(tooMany);
+
+        // Exact MAX_BATCH (16) valid entries succeed
+        uint256 maxBatch = channel.MAX_BATCH();
+        DeliveryChannel.Entry[] memory batch = new DeliveryChannel.Entry[](maxBatch);
+        for (uint256 i; i < maxBatch; ++i) {
+            batch[i] = _makeEntry(
+                first,
+                bytes32(i + 100),
+                [uint32(0), 0, 1_000, 0],
+                1_500,
+                deadline,
+                BUYER_KEY,
+                METER_KEY,
+                new bytes(64),
+                keccak256(abi.encodePacked("rel", i))
+            );
+        }
+        uint256 accepted = channel.settleMany(batch);
+        require(accepted == maxBatch, "max batch accepted");
+        require(channel.credit(PROVIDER) == maxBatch * 1_200, "max batch credit");
+    }
+
+    function testSettleManyPartialFailureEmitsSkippedWithReason() public {
+        DeliveryChannel.Entry[] memory entries = new DeliveryChannel.Entry[](5);
+        bytes32 jobA = bytes32("batch-A");
+        bytes32 jobB = bytes32("batch-B");
+        bytes32 jobC = bytes32("batch-C");
+        bytes32 jobD = bytes32("batch-D");
+
+        // [0] Valid
+        entries[0] = _makeEntry(
+            first, jobA, [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        // [1] Duplicate of [0] -> InvalidOrPaidJob
+        entries[1] = entries[0];
+        // [2] Bad buyer signature -> InvalidAuthorization
+        entries[2] = _makeEntry(
+            first, jobB, [uint32(0), 0, 1_000, 0], 1_500, deadline, METER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        // [3] Corrupt release key -> InvalidDelivery
+        entries[3] = _makeEntry(
+            first, jobC, [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        entries[3].release = bytes32(0);
+        // [4] Valid
+        entries[4] = _makeEntry(
+            first, jobD, [uint32(0), 0, 2_000, 0], 3_000, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(1, first, jobA, abi.encodeWithSelector(BilateralChannel.InvalidOrPaidJob.selector));
+
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(
+            2, first, jobB, abi.encodeWithSelector(BilateralChannel.InvalidAuthorization.selector)
+        );
+
+        vm.expectEmit(true, true, true, true, address(channel));
+        emit DeliveryChannel.Skipped(3, first, jobC, abi.encodeWithSelector(BilateralChannel.InvalidDelivery.selector));
+
+        uint256 accepted = channel.settleMany(entries);
+        require(accepted == 2, "partial batch count");
+        require(channel.paidJob(first, jobA) && channel.paidJob(first, jobD), "valid jobs paid");
+        require(!channel.paidJob(first, jobB) && !channel.paidJob(first, jobC), "invalid jobs unpaid");
+        require(channel.credit(PROVIDER) == 3_600, "partial batch credit");
+    }
+
+    // -------------------------------------------------------------------------
+    // Forwarded Claim Recovery Event
+    // -------------------------------------------------------------------------
+
+    function testForwardedClaimEmitsRecoveryData() public {
+        bytes32 job = bytes32("forwarded");
+        bytes memory pkg = new bytes(80);
+        pkg[0] = 0xAB;
+        pkg[79] = 0xCD;
+
+        DeliveryChannel.Entry memory e = _makeEntry(
+            first, job, [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, pkg, RELEASE
+        );
+        bytes memory callData = abi.encodeCall(
+            BilateralChannel.claim,
+            (e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release)
+        );
+        ForwardClaim forwarder = new ForwardClaim(address(channel), callData);
+
+        vm.expectEmit(true, true, false, true, address(channel));
+        emit BilateralChannel.Delivered(first, job, e.receipt.packageHash, 1_200);
+
+        vm.expectEmit(true, true, false, true, address(channel));
+        emit DeliveryChannel.RecoveryData(first, job, pkg, RELEASE);
+
+        forwarder.relay();
+        require(channel.paidJob(first, job), "forwarded claim settled");
+    }
+
+    // -------------------------------------------------------------------------
+    // Expiry, Close & Withdraw
+    // -------------------------------------------------------------------------
+
+    function testExpiryCloseAndWithdraw() public {
+        // validUntil > deadline rejected
+        DeliveryChannel.Entry memory pastDeadline = _makeEntry(
+            first, bytes32("past"), [uint32(0), 0, 1_000, 0], 1_500, deadline + 1, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidClaimWindow.selector);
+        channel.claim(
+            pastDeadline.channel,
+            pastDeadline.ceiling,
+            pastDeadline.validUntil,
+            pastDeadline.voucher,
+            pastDeadline.receipt,
+            pastDeadline.witness,
+            pastDeadline.encrypted,
+            pastDeadline.release
+        );
+
+        // Settle one valid job before expiry
+        uint64 shortWindow = uint64(block.timestamp + 100);
+        DeliveryChannel.Entry memory okEntry = _makeEntry(
+            first, bytes32("ok"), [uint32(0), 0, 1_000, 0], 1_500, shortWindow, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(
+            okEntry.channel,
+            okEntry.ceiling,
+            okEntry.validUntil,
+            okEntry.voucher,
+            okEntry.receipt,
+            okEntry.witness,
+            okEntry.encrypted,
+            okEntry.release
+        );
+
+        // Claim at validUntil reverts
+        vm.warp(shortWindow);
+        DeliveryChannel.Entry memory expiredVoucher = _makeEntry(
+            first, bytes32("exp"), [uint32(0), 0, 1_000, 0], 1_500, shortWindow, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidClaimWindow.selector);
+        channel.claim(
+            expiredVoucher.channel,
+            expiredVoucher.ceiling,
+            expiredVoucher.validUntil,
+            expiredVoucher.voucher,
+            expiredVoucher.receipt,
+            expiredVoucher.witness,
+            expiredVoucher.encrypted,
+            expiredVoucher.release
+        );
+
+        // Close before deadline reverts
+        vm.expectRevert(BilateralChannel.ChannelActiveOrAbsent.selector);
+        channel.close(first);
+
+        // Close unknown channel reverts
+        vm.expectRevert(BilateralChannel.ChannelActiveOrAbsent.selector);
+        channel.close(bytes32("unknown"));
+
+        // Anyone can close at deadline
+        vm.warp(deadline);
+        vm.expectEmit(true, false, false, true, address(channel));
+        emit BilateralChannel.Closed(first, 98_800);
+        channel.close(first);
+
+        // Double close reverts
+        vm.expectRevert(BilateralChannel.ChannelActiveOrAbsent.selector);
+        channel.close(first);
+
+        // Claim on closed channel reverts
+        vm.expectRevert(BilateralChannel.ChannelInactive.selector);
+        channel.claim(
+            okEntry.channel,
+            okEntry.ceiling,
+            okEntry.validUntil,
+            okEntry.voucher,
+            okEntry.receipt,
+            okEntry.witness,
+            okEntry.encrypted,
+            okEntry.release
+        );
+
+        // Withdraw provider & buyer credits
+        vm.prank(PROVIDER);
+        vm.expectEmit(true, false, false, true, address(channel));
+        emit BilateralChannel.Withdrawn(PROVIDER, 1_200);
+        channel.withdraw();
+
+        vm.prank(PROVIDER);
+        vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
+        channel.withdraw();
+
+        vm.prank(buyer);
+        channel.withdraw();
+
+        require(token.balanceOf(PROVIDER) == 1_200, "provider balance");
+        require(token.balanceOf(buyer) == 98_800, "buyer refund");
+        require(token.balanceOf(address(channel)) == 100_000, "second channel still escrowed");
+    }
+
+    // -------------------------------------------------------------------------
+    // Dust / Zero-Charge & Package Size Bounds
+    // -------------------------------------------------------------------------
+
+    function testDustZeroChargeAndCapBounds() public {
+        // 1 uncached token * 300_000 / 1_000_000 == 0 -> CapExceeded
+        DeliveryChannel.Entry memory dust = _makeEntry(
+            first, bytes32("dust"), [uint32(1), 0, 0, 0], 100, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.CapExceeded.selector);
+        channel.claim(dust.channel, dust.ceiling, dust.validUntil, dust.voucher, dust.receipt, dust.witness, dust.encrypted, dust.release);
+
+        // actual (1_200) > ceiling (1_199) -> CapExceeded
+        DeliveryChannel.Entry memory overCeil = _makeEntry(
+            first, bytes32("over"), [uint32(0), 0, 1_000, 0], 1_199, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.CapExceeded.selector);
+        channel.claim(
+            overCeil.channel,
+            overCeil.ceiling,
+            overCeil.validUntil,
+            overCeil.voucher,
+            overCeil.receipt,
+            overCeil.witness,
+            overCeil.encrypted,
+            overCeil.release
+        );
+
+        // ceiling > remaining deposit (100_001 > 100_000) -> CapExceeded
+        DeliveryChannel.Entry memory overDep = _makeEntry(
+            first, bytes32("overdep"), [uint32(0), 0, 1_000, 0], 100_001, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.CapExceeded.selector);
+        channel.claim(
+            overDep.channel,
+            overDep.ceiling,
+            overDep.validUntil,
+            overDep.voucher,
+            overDep.receipt,
+            overDep.witness,
+            overDep.encrypted,
+            overDep.release
+        );
+    }
+
+    function testPackageSizeBounds() public {
+        DeliveryChannel.Entry memory tooSmall = _makeEntry(
+            first, bytes32("small"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(39), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidPackageSize.selector);
+        channel.claim(
+            tooSmall.channel,
+            tooSmall.ceiling,
+            tooSmall.validUntil,
+            tooSmall.voucher,
+            tooSmall.receipt,
+            tooSmall.witness,
+            tooSmall.encrypted,
+            tooSmall.release
+        );
+
+        DeliveryChannel.Entry memory tooLarge = _makeEntry(
+            first, bytes32("large"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(32_769), RELEASE
+        );
+        vm.expectRevert(BilateralChannel.InvalidPackageSize.selector);
+        channel.claim(
+            tooLarge.channel,
+            tooLarge.ceiling,
+            tooLarge.validUntil,
+            tooLarge.voucher,
+            tooLarge.receipt,
+            tooLarge.witness,
+            tooLarge.encrypted,
+            tooLarge.release
+        );
+
+        // Exact min (40) and max (32_768) succeed
+        DeliveryChannel.Entry memory exactMin = _makeEntry(
+            first, bytes32("min"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(40), RELEASE
+        );
+        channel.claim(
+            exactMin.channel,
+            exactMin.ceiling,
+            exactMin.validUntil,
+            exactMin.voucher,
+            exactMin.receipt,
+            exactMin.witness,
+            exactMin.encrypted,
+            exactMin.release
+        );
+
+        DeliveryChannel.Entry memory exactMax = _makeEntry(
+            first, bytes32("max"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(32_768), RELEASE
+        );
+        channel.claim(
+            exactMax.channel,
+            exactMax.ceiling,
+            exactMax.validUntil,
+            exactMax.voucher,
+            exactMax.receipt,
+            exactMax.witness,
+            exactMax.encrypted,
+            exactMax.release
+        );
+
+        require(channel.paidJob(first, bytes32("min")) && channel.paidJob(first, bytes32("max")), "bounds paid");
+    }
+
+    // -------------------------------------------------------------------------
+    // Pricing Unit & Fuzz Tests
+    // -------------------------------------------------------------------------
+
+    function testMixedFractionalPricesFloorOnce() public {
+        PricingProbe p = new PricingProbe();
+        require(p.quote([uint32(1), 0, 0, 0]) == 0, "dust floors to 0");
+        require(p.quote([uint32(1), 0, 0, 1]) == 1, "1.5 floors to 1");
+        require(p.quote([uint32(5), 10, 0, 1]) == 3, "3.0 exact");
+    }
+
+    function testFuzzPricingMatchesReference(uint32 uncached, uint32 cached, uint32 visible, uint32 reasoning) public {
+        PricingProbe p = new PricingProbe();
+        uint256 expected = (
+            uint256(uncached) * 300_000 + uint256(cached) * 30_000 + uint256(visible) * 1_200_000
+                + uint256(reasoning) * 1_200_000
+        ) / 1_000_000;
+        require(p.quote([uncached, cached, visible, reasoning]) == expected, "fuzz pricing");
+    }
+
+    function testFuzzClaimCreditsActualOnly(
+        uint16 uncachedRaw,
+        uint16 cachedRaw,
+        uint16 visibleRaw,
+        uint16 reasoningRaw,
+        uint16 headroomRaw
+    ) public {
+        uint32 uncached = uint32(uncachedRaw);
+        uint32 cached = uint32(cachedRaw);
+        uint32 visible = uint32(visibleRaw) + 1; // guarantees billed >= 1
+        uint32 reasoning = uint32(reasoningRaw);
+
+        uint128 actual = uint128(
+            (
+                uint256(uncached) * 300_000 + uint256(cached) * 30_000 + uint256(visible) * 1_200_000
+                    + uint256(reasoning) * 1_200_000
+            ) / 1_000_000
+        );
+        if (actual == 0 || actual > 100_000) return;
+
+        uint128 maxHeadroom = 100_000 - actual;
+        uint128 ceiling = actual + (uint128(headroomRaw) % (maxHeadroom + 1));
+
+        DeliveryChannel.Entry memory e = _makeEntry(
+            first,
+            bytes32("fuzz-job"),
+            [uncached, cached, visible, reasoning],
+            ceiling,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+
+        require(channel.state(first).spent == actual, "spent equals actual");
+        require(channel.credit(PROVIDER) == actual, "credit equals actual");
+    }
+}
+
+// =============================================================================
+// Stateful Invariant Test Suite
+// =============================================================================
+
+contract DeliveryChannelHandler {
+    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 private constant BUYER_BASE_KEY = 0x341;
+    uint256 private constant METER_BASE_KEY = 0x518;
+    uint256 private constant MAX_CHANNELS = 8;
+
+    MockUSDC public immutable token;
+    DeliveryChannel public immutable channel;
+
+    address[2] private buyers;
+    address[2] private providers = [address(0x8181), address(0x9122)];
+
+    struct Tracked {
+        bytes32 id;
+        uint8 buyerIdx;
+        uint8 providerIdx;
+        uint64 deadline;
+        uint128 deposited;
+        uint128 spent;
+        bool closed;
+    }
+
+    Tracked[] private tracked;
+    mapping(bytes32 => mapping(bytes32 => bool)) private consumed;
+    uint256 private totalMinted;
+    uint256 private saltNonce;
+
+    constructor() {
+        token = new MockUSDC();
+        channel = new DeliveryChannel(ChannelToken(address(token)));
+        buyers[0] = vm.addr(BUYER_BASE_KEY);
+        buyers[1] = vm.addr(BUYER_BASE_KEY + 1);
+
+        // Seed 2 initial channels
+        _openInternal(0, 0, 100, 60);
+        _openInternal(1, 1, 100, 80);
+    }
+
+    function _sign(uint256 key, bytes32 digest) private pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _openInternal(uint8 bIdx, uint8 pIdx, uint128 deposit, uint64 duration) private {
+        address b = buyers[bIdx];
+        uint64 dl = uint64(block.timestamp + duration);
+        BilateralChannel.Terms memory t = BilateralChannel.Terms({
+            provider: providers[pIdx],
+            meter: vm.addr(METER_BASE_KEY + pIdx),
+            reader: bytes32(uint256(7 + bIdx)),
+            deadline: dl,
+            rates: [uint32(0), 0, 1_200_000, 0]
+        });
+
+        token.mint(b, deposit);
+        totalMinted += deposit;
+
+        vm.startPrank(b);
+        token.approve(address(channel), deposit);
+        bytes32 id = channel.open(bytes32(++saltNonce), t, deposit);
+        vm.stopPrank();
+
+        tracked.push(
+            Tracked({
+                id: id,
+                buyerIdx: bIdx,
+                providerIdx: pIdx,
+                deadline: dl,
+                deposited: deposit,
+                spent: 0,
+                closed: false
+            })
+        );
+    }
+
+    function openChannel(uint8 buyerSeed, uint8 providerSeed, uint8 depositSeed, uint8 durationSeed) external {
+        if (tracked.length >= MAX_CHANNELS) return;
+        uint8 bIdx = buyerSeed % 2;
+        uint8 pIdx = providerSeed % 2;
+        uint128 deposit = uint128(depositSeed % 150) + 10;
+        uint64 duration = uint64(durationSeed % 120) + 20;
+        _openInternal(bIdx, pIdx, deposit, duration);
+    }
+
+    function settleBatch(uint8 chanSeed, uint8 jobNum, uint8 count, uint8 cap, bool corruptRelease) external {
+        uint256 idx = chanSeed % tracked.length;
+        Tracked storage tr = tracked[idx];
+
+        bytes32 job = bytes32(uint256(jobNum % 8) + 1);
+        uint32 visible = uint32(count % 20);
+        uint128 ceiling = uint128(cap % 26);
+        bytes memory encrypted = new bytes(80);
+        bytes32 release = keccak256(abi.encode(tr.id, job, visible));
+
+        BilateralChannel.Receipt memory receipt = BilateralChannel.Receipt({
+            job: job,
+            counters: [uint32(0), 0, visible, 0],
+            packageHash: keccak256(encrypted),
+            releaseHash: keccak256(abi.encodePacked(release))
+        });
+
+        DeliveryChannel.Entry[] memory entries = new DeliveryChannel.Entry[](2);
+        entries[0] = DeliveryChannel.Entry({
+            channel: tr.id,
+            ceiling: ceiling,
+            validUntil: tr.deadline,
+            voucher: _sign(BUYER_BASE_KEY + tr.buyerIdx, channel.voucherDigest(tr.id, job, ceiling, tr.deadline)),
+            receipt: receipt,
+            witness: _sign(METER_BASE_KEY + tr.providerIdx, channel.receiptDigest(tr.id, receipt)),
+            encrypted: encrypted,
+            release: corruptRelease ? bytes32(0) : release
+        });
+        entries[1] = entries[0]; // duplicate must always be skipped
+
+        uint128 expected = (uint128(visible) * 1_200_000) / 1_000_000;
+        bool payableNow = !tr.closed && block.timestamp < tr.deadline && !corruptRelease && !consumed[tr.id][job]
+            && expected > 0 && expected <= ceiling && ceiling <= tr.deposited - tr.spent;
+
+        uint256 accepted = channel.settleMany(entries);
+        require(accepted == (payableNow ? 1 : 0), "batch accepted mismatch");
+
+        if (payableNow) {
+            tr.spent += expected;
+            consumed[tr.id][job] = true;
+        }
+        require(channel.paidJob(tr.id, job) == consumed[tr.id][job], "paidJob mismatch");
+    }
+
+    function advance(uint8 seconds_) external {
+        vm.warp(block.timestamp + (seconds_ % 15));
+    }
+
+    function closeChannel(uint8 chanSeed) external {
+        uint256 idx = chanSeed % tracked.length;
+        Tracked storage tr = tracked[idx];
+        if (!tr.closed && block.timestamp >= tr.deadline) {
+            channel.close(tr.id);
+            tr.closed = true;
+        }
+    }
+
+    function withdraw(uint8 partySeed) external {
+        uint256 p = partySeed % 4;
+        address party = p < 2 ? buyers[p] : providers[p - 2];
+        if (channel.credit(party) > 0) {
+            vm.prank(party);
+            channel.withdraw();
+        }
+    }
+
+    function verify() external view {
+        uint256 totalActiveDeposits;
+        for (uint256 i; i < tracked.length; ++i) {
+            Tracked storage tr = tracked[i];
+            BilateralChannel.Channel memory c = channel.state(tr.id);
+            require(c.deposited == tr.deposited, "deposited mismatch");
+            require(c.spent == tr.spent, "spent mismatch");
+            require(c.closed == tr.closed, "closed mismatch");
+            require(c.spent <= c.deposited, "overspent");
+            if (!c.closed) {
+                totalActiveDeposits += uint256(c.deposited - c.spent);
+            }
+        }
+
+        uint256 totalUnclaimedCredits =
+            channel.credit(buyers[0]) + channel.credit(buyers[1]) + channel.credit(providers[0])
+                + channel.credit(providers[1]);
+
+        uint256 totalPartyBalances =
+            token.balanceOf(buyers[0]) + token.balanceOf(buyers[1]) + token.balanceOf(providers[0])
+                + token.balanceOf(providers[1]);
+
+        uint256 escrowBalance = token.balanceOf(address(channel));
+        require(escrowBalance == totalActiveDeposits + totalUnclaimedCredits, "escrow conservation");
+        require(escrowBalance + totalPartyBalances == totalMinted, "total supply conservation");
+    }
+}
+
+contract DeliveryChannelInvariant {
+    DeliveryChannelHandler private handler;
+
+    function setUp() public {
+        handler = new DeliveryChannelHandler();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(handler);
+    }
+
+    function invariant_conservationOfFunds() public view {
+        handler.verify();
+    }
+}
