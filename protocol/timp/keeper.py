@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import http.client
+import io
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -38,6 +39,8 @@ from .wire import (
     domain_separator,
     envelope_from_dict,
     envelope_to_dict,
+    receipt_digest,
+    recover_signer,
     verify_receipt,
     verify_voucher,
 )
@@ -56,9 +59,10 @@ DEFAULT_MAX_PAGES_PER_ORIGIN = 5
 DEFAULT_MAX_BYTES_PER_ORIGIN = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_MAX_ROWS_PER_ORIGIN = 256
 DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN = 5.0
+DEFAULT_MAX_CHANNEL_LOOKUPS_PER_ORIGIN = 32
 DEFAULT_MAX_QUARANTINE_PER_ORIGIN = 1024
 DEFAULT_QUARANTINE_TTL_SEC = 3600.0
-DEFAULT_TRANSIENT_COOLDOWN_SEC = 30.0
+DEFAULT_TRANSIENT_COOLDOWN_SEC = 5.0
 MAX_QUARANTINE_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 _ADAPTIVE_PAGE_RECOVERY_CLEAN_PAGES = 3
 _ADAPTIVE_PAGE_STEP_UP = 2
@@ -69,16 +73,25 @@ logger = logging.getLogger(__name__)
 INVALID_AUTHORIZATION_SELECTOR: bytes = keccak(text="InvalidAuthorization()")[:4]
 INVALID_OR_PAID_JOB_SELECTOR: bytes = keccak(text="InvalidOrPaidJob()")[:4]
 
-# M-13: State-dependent `InvalidOrPaidJob` is excluded from permanent/deterministic quarantine
-# because a competing payment can be reorganized out before voucher expiry.
-_DETERMINISTIC_REVERT_NAMES: tuple[str, ...] = (
+# M-13: State-dependent / reorg-sensitive reverts (`InvalidOrPaidJob`, `ChannelInactive`,
+# `CapExceeded`) are excluded from permanent/deterministic quarantine and instead use a short
+# 5s in-memory cooldown so chain reorgs cannot permanently strand valid claims.
+_REORG_SENSITIVE_REVERT_NAMES: tuple[str, ...] = (
+    "InvalidOrPaidJob",
     "ChannelInactive",
+    "CapExceeded",
+)
+
+REORG_SENSITIVE_REVERT_SELECTORS: frozenset[bytes] = frozenset(
+    keccak(text=f"{name}()")[:4] for name in _REORG_SENSITIVE_REVERT_NAMES
+)
+
+_DETERMINISTIC_REVERT_NAMES: tuple[str, ...] = (
     "InvalidClaimWindow",
     "InvalidAuthorization",
     "InvalidReceipt",
     "InvalidPackageSize",
     "InvalidDelivery",
-    "CapExceeded",
 )
 
 # Deterministic BilateralChannel custom error selectors that will never succeed on retry.
@@ -174,8 +187,117 @@ def _build_pinned_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+def _remaining_timeout(deadline: float | None, fallback: float | None) -> float | None:
+    """Compute remaining socket timeout bounded by monotonic `deadline`, raising TimeoutError on expiry."""
+    if deadline is None:
+        return fallback
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("per-origin poll time budget exceeded")
+    bounded = max(0.05, remaining)
+    if fallback is not None:
+        return min(fallback, bounded)
+    return bounded
+
+
+class _DeadlineRawSocketIO(io.RawIOBase):
+    """Raw socket reader enforcing a hard monotonic wall-clock deadline on every `readinto()`."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._raw = sock.makefile("rb", buffering=0)
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int | None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("per-origin poll time budget exceeded")
+        if self._sock is not None and hasattr(self._sock, "settimeout"):
+            try:
+                self._sock.settimeout(max(0.05, remaining))
+            except Exception:
+                pass
+        return self._raw.readinto(b)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineHTTPResponse(http.client.HTTPResponse):
+    """HTTPResponse whose status, headers, and body reads all obey a hard monotonic deadline."""
+
+    def __init__(
+        self,
+        sock: Any,
+        *args: Any,
+        deadline: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(sock, *args, **kwargs)
+        if deadline is not None and sock is not None:
+            old_fp = self.fp
+            self.fp = io.BufferedReader(_DeadlineRawSocketIO(sock, deadline))
+            if old_fp is not None:
+                try:
+                    old_fp.close()
+                except Exception:
+                    pass
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection enforcing a hard monotonic wall-clock deadline across connect, send, and response."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        deadline: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._deadline = deadline
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        return _DeadlineHTTPResponse(sock, *args, deadline=self._deadline, **kwargs)
+
+    def connect(self) -> None:
+        if self._deadline is not None:
+            self.timeout = _remaining_timeout(self._deadline, self.timeout)
+        super().connect()
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
+
+    def send(self, data: Any) -> None:
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
+        super().send(data)
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
+        return super().getresponse()
+
+
+class _DeadlineHTTPHandler(HTTPHandler):
+    """urllib HTTPHandler enforcing a hard monotonic wall-clock deadline."""
+
+    def __init__(self, *, deadline: float | None = None) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req: Request) -> Any:
+        return self.do_open(_DeadlineHTTPConnection, req, deadline=self._deadline)
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection verifying peer certificate SPKI SHA-256 immediately after handshake."""
+    """HTTPSConnection verifying peer certificate SPKI SHA-256 and enforcing a hard monotonic deadline."""
 
     def __init__(
         self,
@@ -183,13 +305,22 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         port: int | None = None,
         *,
         expected_spki_sha256: bytes | None = None,
+        deadline: float | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(host, port=port, **kwargs)
         self._expected_spki_sha256 = expected_spki_sha256
+        self._deadline = deadline
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        return _DeadlineHTTPResponse(sock, *args, deadline=self._deadline, **kwargs)
 
     def connect(self) -> None:
+        if self._deadline is not None:
+            self.timeout = _remaining_timeout(self._deadline, self.timeout)
         super().connect()
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
         if self._expected_spki_sha256 is not None:
             if self.sock is None:
                 raise ssl.SSLError("TLS connection failed to establish socket")
@@ -202,19 +333,31 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
                 self.close()
                 raise ssl.SSLError("provider TLS certificate SPKI SHA-256 pin mismatch")
 
+    def send(self, data: Any) -> None:
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
+        super().send(data)
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
+        return super().getresponse()
+
 
 class _PinnedHTTPSHandler(HTTPSHandler):
-    """urllib HTTPSHandler enforcing per-origin SPKI SHA-256 pins and optional SSLContext."""
+    """urllib HTTPSHandler enforcing per-origin SPKI SHA-256 pins, optional SSLContext, and deadline."""
 
     def __init__(
         self,
         *,
         origin_tls_pins: Mapping[str, bytes] | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        deadline: float | None = None,
     ) -> None:
         super().__init__(context=ssl_context)
         self._origin_tls_pins = dict(origin_tls_pins) if origin_tls_pins else {}
         self._custom_ssl_context = ssl_context
+        self._deadline = deadline
 
     def https_open(self, req: Request) -> Any:
         origin = _canonical_origin(req.full_url)
@@ -226,9 +369,16 @@ class _PinnedHTTPSHandler(HTTPSHandler):
                 req,
                 context=ctx,
                 expected_spki_sha256=pin,
+                deadline=self._deadline,
             )
         ctx = self._custom_ssl_context if self._custom_ssl_context is not None else ssl.create_default_context()
-        return self.do_open(http.client.HTTPSConnection, req, context=ctx)
+        return self.do_open(
+            _PinnedHTTPSConnection,
+            req,
+            context=ctx,
+            expected_spki_sha256=None,
+            deadline=self._deadline,
+        )
 
 
 class _ResponseTooLargeError(ValueError):
@@ -256,6 +406,30 @@ def _is_invalid_or_paid_error(exc: Exception) -> bool:
     msg = str(exc)
     if "InvalidOrPaidJob" in msg or INVALID_OR_PAID_JOB_SELECTOR.hex() in msg.lower():
         return True
+    return False
+
+
+def _is_reorg_sensitive_error(exc: Exception) -> bool:
+    """Return True if `exc` carries a state-dependent / reorg-sensitive revert."""
+    data = getattr(exc, "data", None)
+    if isinstance(data, (bytes, bytearray)) and len(data) >= 4:
+        if bytes(data[:4]) in REORG_SENSITIVE_REVERT_SELECTORS:
+            return True
+    elif isinstance(data, str):
+        raw_hex = data[2:] if data.startswith(("0x", "0X")) else data
+        if len(raw_hex) >= 8:
+            try:
+                if bytes.fromhex(raw_hex[:8]) in REORG_SENSITIVE_REVERT_SELECTORS:
+                    return True
+            except ValueError:
+                pass
+    msg = str(exc)
+    for name in _REORG_SENSITIVE_REVERT_NAMES:
+        if name in msg:
+            return True
+    for sel in REORG_SENSITIVE_REVERT_SELECTORS:
+        if sel.hex() in msg.lower():
+            return True
     return False
 
 
@@ -294,7 +468,7 @@ def _set_stream_timeout(stream: Any, timeout: float) -> None:
         sock = getattr(obj, "_sock", obj)
         if sock is not None and hasattr(sock, "settimeout"):
             try:
-                sock.settimeout(max(0.01, timeout))
+                sock.settimeout(max(0.05, timeout))
                 return
             except Exception:
                 continue
@@ -565,6 +739,7 @@ class KeeperService:
         max_bytes_per_origin: int = DEFAULT_MAX_BYTES_PER_ORIGIN,
         max_rows_per_origin: int = DEFAULT_MAX_ROWS_PER_ORIGIN,
         max_poll_time_per_origin: float = DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN,
+        max_channel_lookups_per_origin: int = DEFAULT_MAX_CHANNEL_LOOKUPS_PER_ORIGIN,
         confirmations: int | None = None,
         quarantine_path: str | Path | None = None,
         max_transient_retries: int = 3,
@@ -599,6 +774,8 @@ class KeeperService:
             raise ValueError("max_rows_per_origin must be >= 1")
         if max_poll_time_per_origin <= 0:
             raise ValueError("max_poll_time_per_origin must be positive")
+        if max_channel_lookups_per_origin < 1:
+            raise ValueError("max_channel_lookups_per_origin must be >= 1")
         if origin_auth_headers is not None and auth_headers:
             raise ValueError("pass either origin_auth_headers or single-provider auth_headers, not both")
 
@@ -616,6 +793,7 @@ class KeeperService:
         self.max_bytes_per_origin = max_bytes_per_origin
         self.max_rows_per_origin = max_rows_per_origin
         self.max_poll_time_per_origin = max_poll_time_per_origin
+        self.max_channel_lookups_per_origin = max_channel_lookups_per_origin
 
         self.origin_auth_headers: dict[str, dict[str, str]] = {}
         if origin_auth_headers is not None:
@@ -666,7 +844,6 @@ class KeeperService:
         self._poll_cursors: dict[str, str | None] = {}
         self._origin_page_limits: dict[str, int] = {}
         self._origin_clean_pages: dict[str, int] = {}
-        self._last_chain_time: int | None = None
         self._cached_domain_separator: bytes | None = None
         self._load_quarantine()
 
@@ -1104,6 +1281,7 @@ class KeeperService:
         allowed_origin: str,
         deadline: float | None = None,
     ) -> Any:
+        open_timeout = _remaining_timeout(deadline, timeout)
         pin_bytes = getattr(self, "_origin_tls_pin_bytes", None)
         if pin_bytes is None:
             raw_pins = getattr(self, "origin_tls_pins", None)
@@ -1118,9 +1296,10 @@ class KeeperService:
                 allowed_origin=allowed_origin,
                 deadline=deadline,
             ),
-            _PinnedHTTPSHandler(origin_tls_pins=pin_bytes, ssl_context=ssl_ctx),
+            _DeadlineHTTPHandler(deadline=deadline),
+            _PinnedHTTPSHandler(origin_tls_pins=pin_bytes, ssl_context=ssl_ctx, deadline=deadline),
         )
-        return opener.open(req, timeout=timeout)
+        return opener.open(req, timeout=open_timeout)
 
     def _poll_outbox_page(
         self,
@@ -1198,6 +1377,8 @@ class KeeperService:
                 deadline=deadline,
             ) as resp:
                 try:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("per-origin poll time budget exceeded")
                     raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
                     if raw_cl is not None:
                         try:
@@ -1220,6 +1401,11 @@ class KeeperService:
                         # M-20: Persist halved page limit immediately across cycles.
                         page_limits[origin] = page_limit
                         halved_this_page = True
+                        # M-15: Abort adaptive retries immediately if the per-origin deadline expired.
+                        if time.monotonic() >= deadline:
+                            if cursor is not None:
+                                cursors[base] = cursor
+                            return [], False, total_bytes_read, requests_used
                         continue
                     page_limits[origin] = 1
                     raise
@@ -1318,7 +1504,7 @@ class KeeperService:
                     remaining_rows=remaining_rows,
                     seen_cursors=seen_cursors,
                 )
-            except ValueError:
+            except (ValueError, TimeoutError):
                 if pages_fetched > 0:
                     break
                 raise
@@ -1559,8 +1745,8 @@ class KeeperService:
             return static_err
         return self._verify_envelope_live_rules(env, ch, now=now)
 
-    def _is_origin_identity_allowed(self, url: str | None, ch: _ChannelSnapshot) -> bool:
-        """Enforce H-3 origin-to-(provider, meter) binding unless explicitly disabled for dev/tests."""
+    def _is_origin_meter_allowed(self, url: str | None, meter_addr: str) -> bool:
+        """R3-M3 pre-RPC check: return True if `meter_addr` is in any allowed (provider, meter) pair for `url`."""
         if url is None or getattr(self, "allow_any_origin_identity", False):
             return True
         allowed_map = getattr(self, "allowed_identities_by_origin", None)
@@ -1573,7 +1759,43 @@ class KeeperService:
         allowed_pairs = allowed_map.get(origin)
         if not allowed_pairs:
             return False
+        meter_lower = meter_addr.lower()
+        return any(mtr == meter_lower for _prov, mtr in allowed_pairs)
+
+    def _is_origin_explicitly_authorized(self, url: str | None, ch: _ChannelSnapshot) -> bool:
+        """M-17 strict check: return True ONLY when `url` is explicitly listed for `(provider, meter)`."""
+        if url is None:
+            return False
+        allowed_map = getattr(self, "allowed_identities_by_origin", None)
+        if not isinstance(allowed_map, Mapping):
+            return False
+        try:
+            origin = _canonical_origin(url)
+        except ValueError:
+            return False
+        allowed_pairs = allowed_map.get(origin)
+        if not allowed_pairs:
+            return False
         return (ch.provider.lower(), ch.meter.lower()) in allowed_pairs
+
+    def _is_origin_identity_allowed(self, url: str | None, ch: _ChannelSnapshot) -> bool:
+        """Enforce H-3 origin-to-(provider, meter) binding unless explicitly disabled for dev/tests."""
+        if url is None or getattr(self, "allow_any_origin_identity", False):
+            return True
+        return self._is_origin_explicitly_authorized(url, ch)
+
+    def _fetch_cycle_head(self) -> tuple[int, bytes, int]:
+        """R4-M1: Fetch the fresh chain head `(block_number, block_hash, timestamp)` once per cycle."""
+        blk = self.w3.eth.get_block("latest")
+        if isinstance(blk, Mapping):
+            num = int(blk.get("number", 0))
+            blk_hash = bytes(blk.get("hash", b""))
+            ts = int(blk["timestamp"])
+        else:
+            num = int(getattr(blk, "number", 0))
+            blk_hash = bytes(getattr(blk, "hash", b""))
+            ts = int(blk["timestamp"])
+        return num, blk_hash, ts
 
     def _simulate_and_estimate(
         self,
@@ -1691,11 +1913,21 @@ class KeeperService:
                 )
 
             seen: set[tuple[bytes, bytes]] = set()
+            seen_paid_by_origin: set[tuple[str, bytes, bytes]] = set()
             channel_cache: dict[bytes, _ChannelSnapshot] = {}
+            channel_lookups_by_origin: dict[str, int] = {}
             gas_budget = _CycleGasBudget(
                 getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
                 getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
             )
+            # R4-M1: Fetch the current chain head ONCE at the start of this cycle; never reuse
+            # a cached timestamp across cycles or across chain reorgs.
+            cycle_chain_time: int | None = None
+            if filter_expired:
+                try:
+                    _head_num, _head_hash, cycle_chain_time = self._fetch_cycle_head()
+                except Exception:
+                    cycle_chain_time = None
 
             for _pass_idx in range(max_pages):
                 any_polled = False
@@ -1749,7 +1981,10 @@ class KeeperService:
                             [(env, url) for env in page_envs],
                             report=report,
                             seen=seen,
+                            seen_paid_by_origin=seen_paid_by_origin,
                             channel_cache=channel_cache,
+                            channel_lookups_by_origin=channel_lookups_by_origin,
+                            cycle_chain_time=cycle_chain_time,
                             gas_budget=gas_budget,
                             filter_expired=filter_expired,
                             use_single_claim=use_single_claim,
@@ -1804,16 +2039,28 @@ class KeeperService:
                 return report
 
             seen: set[tuple[bytes, bytes]] = set()
+            seen_paid_by_origin: set[tuple[str, bytes, bytes]] = set()
             channel_cache: dict[bytes, _ChannelSnapshot] = {}
+            channel_lookups_by_origin: dict[str, int] = {}
             gas_budget = _CycleGasBudget(
                 getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
                 getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
             )
+            # R4-M1: Fetch the current chain head ONCE for this settlement cycle.
+            cycle_chain_time: int | None = None
+            if filter_expired:
+                try:
+                    _head_num, _head_hash, cycle_chain_time = self._fetch_cycle_head()
+                except Exception:
+                    cycle_chain_time = None
             self._settle_pass(
                 sourced,
                 report=report,
                 seen=seen,
+                seen_paid_by_origin=seen_paid_by_origin,
                 channel_cache=channel_cache,
+                channel_lookups_by_origin=channel_lookups_by_origin,
+                cycle_chain_time=cycle_chain_time,
                 gas_budget=gas_budget,
                 filter_expired=filter_expired,
                 use_single_claim=use_single_claim,
@@ -1834,7 +2081,15 @@ class KeeperService:
         gas_budget: _CycleGasBudget,
         filter_expired: bool,
         use_single_claim: bool,
+        seen_paid_by_origin: set[tuple[str, bytes, bytes]] | None = None,
+        channel_lookups_by_origin: dict[str, int] | None = None,
+        cycle_chain_time: int | None = None,
     ) -> None:
+        if seen_paid_by_origin is None:
+            seen_paid_by_origin = set()
+        if channel_lookups_by_origin is None:
+            channel_lookups_by_origin = {}
+
         anchor_num: int | None = None
         now: int | None = None
 
@@ -1844,21 +2099,20 @@ class KeeperService:
                 anchor = self._anchor_block()
                 anchor_num = int(anchor["number"])
                 now = int(self.w3.eth.get_block("latest")["timestamp"])
-                confirmed_ts = (
-                    int(anchor["timestamp"])
-                    if isinstance(anchor, Mapping) and "timestamp" in anchor
-                    else now
-                )
-                self._last_chain_time = confirmed_ts
             return anchor_num, now
 
+        max_lookups = getattr(
+            self, "max_channel_lookups_per_origin", DEFAULT_MAX_CHANNEL_LOOKUPS_PER_ORIGIN
+        )
         eligible: list[tuple[ClaimEnvelope, str | None]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
 
         for env, url in sourced:
             key = (env.channel, env.receipt.job)
-            # M-17: `seen` only contains already-paid or fully-validated keys.
-            if key in seen:
+            origin_k = self._origin_key(url)
+            # M-17: `seen` only contains fully-validated unpaid keys; already-paid deduplication
+            # is scoped per origin so one replica can never suppress another replica's ACK.
+            if key in seen or (origin_k, key[0], key[1]) in seen_paid_by_origin:
                 continue
 
             # R3-M3 Step 1: Pure offline structure, length, and commitment verification (0 RPC).
@@ -1888,12 +2142,43 @@ class KeeperService:
                 )
                 continue
 
-            # R3-M3 Step 3: Local deadline margin check against last-known confirmed chain time (0 RPC).
-            last_chain_time = getattr(self, "_last_chain_time", None)
+            # R3-M3 Step 3: Offline meter recovery & origin-meter allowlist check BEFORE any `state(channel)` RPC.
+            sep = self._domain_separator()
+            try:
+                recovered_meter = recover_signer(
+                    receipt_digest(sep, env.channel, env.receipt),
+                    env.witness_sig,
+                )
+            except ValueError:
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="local_invalid:invalid_receipt_sig",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            if not self._is_origin_meter_allowed(url, recovered_meter):
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="local_invalid:untrusted_origin_identity",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # R4-M1 Step 4: Local deadline margin check against fresh per-cycle chain head timestamp
+            # (never a stale timestamp cached across cycles or reorgs).
             if (
                 filter_expired
-                and last_chain_time is not None
-                and env.valid_until <= last_chain_time + self.deadline_margin_sec
+                and cycle_chain_time is not None
+                and env.valid_until <= cycle_chain_time + self.deadline_margin_sec
             ):
                 report.expired_filtered.append(key)
                 report.skipped.append(
@@ -1906,8 +2191,23 @@ class KeeperService:
                 )
                 continue
 
-            # R3-M3 Step 4 & H-3 & M-17: Use cached channel terms (or fetch once per cycle) and
-            # verify origin-to-(provider, meter) binding + EIP-712 signatures BEFORE any `paidJob` RPC.
+            # R3-M3 Step 5: Cap uncached `state(channel)` RPC lookups per origin per cycle.
+            if env.channel not in channel_cache and url is not None:
+                used_lookups = channel_lookups_by_origin.get(origin_k, 0)
+                if used_lookups >= max_lookups:
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=env.channel,
+                            job=env.receipt.job,
+                            reason="channel_lookup_budget_exceeded",
+                            provider_url=url,
+                        )
+                    )
+                    continue
+                channel_lookups_by_origin[origin_k] = used_lookups + 1
+
+            # H-3 & M-17 Step 6: Fetch channel terms (cached per cycle) and verify
+            # origin-to-(provider, meter) binding + EIP-712 signatures BEFORE any `paidJob` RPC.
             ch_snap = self._get_channel_state(env.channel, channel_cache)
             if not self._is_origin_identity_allowed(url, ch_snap):
                 self._record_local_invalid(env, origin=url)
@@ -1923,7 +2223,10 @@ class KeeperService:
 
             static_err = self._verify_envelope_static_rules(env, ch_snap)
             if static_err is not None:
-                self._record_local_invalid(env, origin=url)
+                if static_err == "local_invalid:channel_inactive":
+                    self._record_transient_cooldown(env, origin=url)
+                else:
+                    self._record_local_invalid(env, origin=url)
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
@@ -1934,14 +2237,31 @@ class KeeperService:
                 )
                 continue
 
-            # R3-M3 Step 5: ONLY after all offline, origin-binding, and signature checks pass,
+            # R3-M3 Step 7: ONLY after all offline, origin-binding, and signature checks pass,
             # read chain head and check `paidJob` on-chain.
             cur_anchor_num, cur_now = _ensure_chain_head()
 
             if self.contract.functions.paidJob(env.channel, env.receipt.job).call(
                 block_identifier=cur_anchor_num
             ):
-                seen.add(key)
+                # M-17: Never ACK or mark seen for an already-paid AUTH_EIP1271 row from an origin
+                # unless the origin is explicitly authorized for `(provider, meter)` AND the meter
+                # receipt signature verifies offline against `terms.meter`.
+                if ch_snap.auth_mode == AUTH_EIP1271 and url is not None:
+                    if not (
+                        self._is_origin_explicitly_authorized(url, ch_snap)
+                        and verify_receipt(sep, env.channel, env.receipt, env.witness_sig, ch_snap.meter)
+                    ):
+                        report.skipped.append(
+                            SkippedJob(
+                                channel=env.channel,
+                                job=env.receipt.job,
+                                reason="local_invalid:untrusted_origin_identity",
+                                provider_url=url,
+                            )
+                        )
+                        continue
+                seen_paid_by_origin.add((origin_k, key[0], key[1]))
                 report.already_paid.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -1959,7 +2279,21 @@ class KeeperService:
 
             # If paid at latest but not yet at anchor, avoid duplicate submission without premature ack.
             if self.contract.functions.paidJob(env.channel, env.receipt.job).call():
-                seen.add(key)
+                if ch_snap.auth_mode == AUTH_EIP1271 and url is not None:
+                    if not (
+                        self._is_origin_explicitly_authorized(url, ch_snap)
+                        and verify_receipt(sep, env.channel, env.receipt, env.witness_sig, ch_snap.meter)
+                    ):
+                        report.skipped.append(
+                            SkippedJob(
+                                channel=env.channel,
+                                job=env.receipt.job,
+                                reason="local_invalid:untrusted_origin_identity",
+                                provider_url=url,
+                            )
+                        )
+                        continue
+                seen_paid_by_origin.add((origin_k, key[0], key[1]))
                 report.already_paid.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -1985,7 +2319,9 @@ class KeeperService:
 
             live_err = self._verify_envelope_live_rules(env, ch_snap, now=cur_now)
             if live_err is not None:
-                self._record_local_invalid(env, origin=url)
+                # M-13: Live channel rules (`channel_inactive`, `expired`, `cap_exceeded`) are
+                # reorg-sensitive; use the short 5s in-memory cooldown instead of long quarantine.
+                self._record_transient_cooldown(env, origin=url)
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
@@ -2006,7 +2342,7 @@ class KeeperService:
                 except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError) as exc:
                     if _is_deterministic_error(exc):
                         self._record_failure(env, deterministic=True, origin=url, persist=True)
-                    elif _is_invalid_or_paid_error(exc):
+                    elif _is_reorg_sensitive_error(exc):
                         self._record_transient_cooldown(env, origin=url)
                     report.skipped.append(
                         SkippedJob(
@@ -2113,11 +2449,11 @@ class KeeperService:
         except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError) as exc:
             # M-13: Never inherit a deterministic batch error when direct simulation fails
             # with a transient RPC/network error. Only quarantine when the direct path itself
-            # confirms a deterministic contract revert selector; treat state-dependent
-            # `InvalidOrPaidJob` as a short-TTL in-memory cooldown (never persisted to disk).
+            # confirms a deterministic contract revert selector; treat reorg-sensitive reverts
+            # (`InvalidOrPaidJob`, `ChannelInactive`, `CapExceeded`) as a short 5s in-memory cooldown.
             if _is_deterministic_error(exc):
                 self._record_failure(env, deterministic=True, origin=url, persist=True)
-            elif _is_invalid_or_paid_error(exc):
+            elif _is_reorg_sensitive_error(exc):
                 self._record_transient_cooldown(env, origin=url)
             report.skipped.append(
                 SkippedJob(

@@ -69,14 +69,9 @@ _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
 MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
 _TDX_TEE_TYPE = 0x00000081
-_ACCEPTABLE_DCAP_STATUSES = frozenset(
-    {
-        "UpToDate",
-        "SWHardeningNeeded",
-        "ConfigurationNeeded",
-        "ConfigurationAndSWHardeningNeeded",
-    }
-)
+_ATTESTED_TDX_QUOTE_REGISTERS = frozenset({"mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3"})
+_ACCEPTABLE_DCAP_STATUSES = frozenset({"OK", "UpToDate"})
+_SW_HARDENING_DCAP_STATUSES = frozenset({"SW_HARDENING_NEEDED", "SWHardeningNeeded"})
 
 AttestationVerifier = Callable[[dict[str, Any], bytes, str, str], None]
 
@@ -267,19 +262,24 @@ def verify_dcap_tdx_attestation(
     pccs_url: str | None = None,
     collateral_provider: Callable[[bytes], Any] | None = None,
     now: int | None = None,
+    allow_sw_hardening: bool = False,
 ) -> None:
     """Cryptographically appraise an Intel TDX DCAP attestation report.
 
     Verifies:
-    1. A non-empty `expected_measurements` policy (`mrtd` / `rtmr3` / `compose_hash`
-       mapping or set) is ALWAYS required — measurement checks are never skipped.
+    1. A non-empty `expected_measurements` policy (`mrtd` / `rtmr0`..`rtmr3`
+       mapping or flat set matched against `mrtd`/`rtmr3`) is ALWAYS required —
+       measurement checks are never skipped and unauthenticated JSON fields
+       such as `compose_hash` are never accepted.
     2. Report is hardware-mode (`mode != "dev-software"`) and carries non-empty quote bytes.
     3. `meter_address`, `tls_pubkey_sha256`, and `report_data` bind
        `sha256(b"timp.attest.v1\\x00" || meter_bytes || peer_spki_sha256 || nonce)`.
     4. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, embeds the exact expected
        64-byte `report_data` (`report_data_32 || 0x00*32`), and matches the mandatory
-       `expected_measurements` policy.
-    5. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral.
+       `expected_measurements` policy against the quote's attested measurement registers.
+    5. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral
+       with an acceptable TCB status (`OK` / `UpToDate`, plus `SW_HARDENING_NEEDED` only
+       when `allow_sw_hardening=True`).
 
     Raises `ValueError` on any verification failure, missing policy, or if `dcap_qvl` is unavailable.
     """
@@ -291,12 +291,16 @@ def verify_dcap_tdx_attestation(
     normalized_flat: set[str] | None = None
     if isinstance(policy, Mapping):
         if not policy:
-            raise ValueError("expected_measurements policy is required")
+            raise ValueError(
+                "expected_measurements must specify attested quote registers (mrtd/rtmr0..rtmr3)"
+            )
         normalized_mapping = {}
         for field_name, allowed_values in policy.items():
             key = str(field_name).strip().lower()
-            if not key:
-                raise ValueError("expected_measurements policy is required")
+            if key not in _ATTESTED_TDX_QUOTE_REGISTERS:
+                raise ValueError(
+                    "expected_measurements must specify attested quote registers (mrtd/rtmr0..rtmr3)"
+                )
             if isinstance(allowed_values, str):
                 raw_vals = [allowed_values]
             elif isinstance(allowed_values, (Sequence, set, frozenset)):
@@ -313,6 +317,10 @@ def verify_dcap_tdx_attestation(
             if not norm_set:
                 raise ValueError("expected_measurements policy is required")
             normalized_mapping[key] = norm_set
+        if not normalized_mapping:
+            raise ValueError(
+                "expected_measurements must specify attested quote registers (mrtd/rtmr0..rtmr3)"
+            )
     elif isinstance(policy, (set, frozenset, list, tuple)):
         normalized_flat = {
             _normalize_measurement_hex(v)
@@ -368,29 +376,9 @@ def verify_dcap_tdx_attestation(
             "TDX quote report_data does not match expected timp.attest.v1 binding"
         )
 
-    def _extract_compose_hash() -> str | None:
-        raw_ch = report.get("compose_hash")
-        if not isinstance(raw_ch, str) or not raw_ch.strip():
-            nested = report.get("measurements")
-            if isinstance(nested, Mapping):
-                raw_ch = nested.get("compose_hash")
-        if isinstance(raw_ch, str) and raw_ch.strip():
-            return _normalize_measurement_hex(raw_ch)
-        return None
-
     if normalized_mapping is not None:
         for key, normalized_allowed in normalized_mapping.items():
-            if key == "compose_hash":
-                actual_val = _extract_compose_hash()
-                if actual_val is None:
-                    raise ValueError(
-                        "attestation report missing compose_hash required by expected_measurements"
-                    )
-            else:
-                raw_actual = parsed_quote.get(key)
-                if not isinstance(raw_actual, str):
-                    raise ValueError(f"unsupported TDX measurement field: {key!r}")
-                actual_val = raw_actual.lower()
+            actual_val = parsed_quote[key].lower()
             if actual_val not in normalized_allowed:
                 raise ValueError(
                     f"TDX quote measurement {key}={actual_val} is not in expected_measurements"
@@ -398,12 +386,9 @@ def verify_dcap_tdx_attestation(
     else:
         assert normalized_flat is not None
         candidates = {parsed_quote["mrtd"].lower(), parsed_quote["rtmr3"].lower()}
-        compose_val = _extract_compose_hash()
-        if compose_val is not None:
-            candidates.add(compose_val)
         if not (candidates & normalized_flat):
             raise ValueError(
-                "TDX quote measurements (mrtd/rtmr3/compose_hash) are not in expected_measurements"
+                "TDX quote measurements (mrtd/rtmr3) are not in expected_measurements"
             )
 
     try:
@@ -437,7 +422,12 @@ def verify_dcap_tdx_attestation(
     status = getattr(verified, "status", None)
     if status is None and isinstance(verified, Mapping):
         status = verified.get("status")
-    if status is not None and str(status) not in _ACCEPTABLE_DCAP_STATUSES:
+    allowed_statuses = (
+        _ACCEPTABLE_DCAP_STATUSES | _SW_HARDENING_DCAP_STATUSES
+        if allow_sw_hardening
+        else _ACCEPTABLE_DCAP_STATUSES
+    )
+    if status is not None and str(status) not in allowed_statuses:
         raise ValueError(f"Intel TDX DCAP quote verification status rejected: {status!r}")
 
 
@@ -3803,6 +3793,19 @@ class BuyerProxyServer(ThreadingHTTPServer):
             isinstance(reconcile_chain_id, bool) or not isinstance(reconcile_chain_id, int)
         ):
             raise ValueError("reconcile_chain_id must be an integer")
+        rpc_by_chain_map: dict[int, Web3 | str] = (
+            {int(chain_id): rpc for chain_id, rpc in rpc_by_chain.items()}
+            if rpc_by_chain is not None
+            else {}
+        )
+        if reconcile_rpc is not None and reconcile_chain_id is None:
+            if not rpc_by_chain_map or all(
+                existing is not reconcile_rpc and existing != reconcile_rpc
+                for existing in rpc_by_chain_map.values()
+            ):
+                raise ValueError(
+                    "reconcile_chain_id is required when reconcile_rpc is configured"
+                )
 
         self.wallet = wallet
         self.api_key = api_key
@@ -3820,11 +3823,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
             int(reconcile_chain_id) if reconcile_chain_id is not None else None
         )
         self._pinned_reconcile_rpc_chain_id: int | None = self.reconcile_chain_id
-        self.rpc_by_chain: dict[int, Web3 | str] = (
-            {int(chain_id): rpc for chain_id, rpc in rpc_by_chain.items()}
-            if rpc_by_chain is not None
-            else {}
-        )
+        self.rpc_by_chain: dict[int, Web3 | str] = rpc_by_chain_map
         self.reconcile_interval = float(reconcile_interval)
         self.reconcile_confirmations = reconcile_confirmations
         self.reconcile_from_block = int(reconcile_from_block)
@@ -3838,7 +3837,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
         rpc = self.rpc_by_chain.get(int(chain_id))
         if rpc is not None:
             return rpc
-        return self.reconcile_rpc
+        if self.reconcile_rpc is not None and self.reconcile_chain_id == int(chain_id):
+            return self.reconcile_rpc
+        return None
 
     def _get_reconcile_rpcs(self) -> list[tuple[int, Web3]]:
         """Return configured `(expected_chain_id, Web3)` pairs for strict chain-pinned reconciliation."""
@@ -3852,13 +3853,15 @@ class BuyerProxyServer(ThreadingHTTPServer):
             existing is not self.reconcile_rpc and existing != self.reconcile_rpc
             for existing in raw_configured
         ):
+            if self._pinned_reconcile_rpc_chain_id is None:
+                raise ValueError(
+                    "reconcile_chain_id is required when reconcile_rpc is configured"
+                )
             w3 = (
                 Web3(Web3.HTTPProvider(self.reconcile_rpc))
                 if isinstance(self.reconcile_rpc, str)
                 else self.reconcile_rpc
             )
-            if self._pinned_reconcile_rpc_chain_id is None:
-                self._pinned_reconcile_rpc_chain_id = int(w3.eth.chain_id)
             pairs.append((int(self._pinned_reconcile_rpc_chain_id), w3))
         return pairs
 

@@ -76,6 +76,9 @@ ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 DELIVERED_EVENT_TOPIC0: bytes = keccak(text="Delivered(bytes32,bytes32,bytes32,uint128)")
 DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES = 1_048_576
 DEFAULT_MAX_UPSTREAM_ERROR_BYTES = 8_192
+DEFAULT_MAX_HEADER_LINE_BYTES = 8_192
+DEFAULT_MAX_TOTAL_HEADER_BYTES = 16_384
+DEFAULT_MAX_HEADER_COUNT = 64
 # Exact delivery encryption overhead: AAD(116) + SealedBox(48) + XChaCha20-Poly1305(24+16) = 204 bytes
 _DELIVERY_ENCRYPTION_OVERHEAD_BYTES = 204
 _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES = 256
@@ -3141,14 +3144,72 @@ class ProviderServer(ThreadingHTTPServer):
         return f"{scheme}://{display_host}:{port}"
 
 
-class _DeadlineBufferedReader:
-    """Socket `rfile` wrapper enforcing a total wall-clock deadline across HTTP reads (M-16)."""
+class _HeaderLimitError(Exception):
+    """Raised when HTTP request line or headers exceed size/count limits (M-16)."""
 
-    def __init__(self, rfile: Any, conn: Any, deadline: float, max_timeout: float) -> None:
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+class _DeadlineBufferedReader:
+    """Socket `rfile` wrapper enforcing a total wall-clock deadline and header caps (M-16).
+
+    Avoids delegating to `io.BufferedReader.readline()` / `read()`, which loop in C
+    across multiple `recv()` calls and would let slow-progress header trickling reset
+    the per-call socket inactivity timeout. All reads step one `read1()` at a time
+    through an internal buffer, updating `self._conn.settimeout(...)` before every
+    underlying socket read and raising `TimeoutError` immediately once
+    `time.monotonic() >= self._deadline`.
+    """
+
+    def __init__(
+        self,
+        rfile: Any,
+        conn: Any,
+        deadline: float,
+        max_timeout: float,
+        *,
+        max_header_line_bytes: int = DEFAULT_MAX_HEADER_LINE_BYTES,
+        max_total_header_bytes: int = DEFAULT_MAX_TOTAL_HEADER_BYTES,
+        max_header_count: int = DEFAULT_MAX_HEADER_COUNT,
+    ) -> None:
         self._rfile = rfile
         self._conn = conn
         self._deadline = deadline
         self._max_timeout = max_timeout
+        self._max_header_line_bytes = max_header_line_bytes
+        self._max_total_header_bytes = max_total_header_bytes
+        self._max_header_count = max_header_count
+        self._buf = bytearray()
+        self._header_phase = True
+        self._request_line_done = False
+        self._header_bytes = 0
+        self._header_count = 0
+
+    def reset_request(
+        self,
+        *,
+        deadline: float,
+        max_header_line_bytes: int = DEFAULT_MAX_HEADER_LINE_BYTES,
+        max_total_header_bytes: int = DEFAULT_MAX_TOTAL_HEADER_BYTES,
+        max_header_count: int = DEFAULT_MAX_HEADER_COUNT,
+    ) -> None:
+        """Reset deadline and header accounting for the next HTTP request on this connection."""
+        self._deadline = deadline
+        self._max_header_line_bytes = max_header_line_bytes
+        self._max_total_header_bytes = max_total_header_bytes
+        self._max_header_count = max_header_count
+        self._header_phase = True
+        self._request_line_done = False
+        self._header_bytes = 0
+        self._header_count = 0
+
+    def end_header_phase(self) -> None:
+        """Mark HTTP header parsing complete; deadline enforcement continues for body reads."""
+        self._header_phase = False
 
     def _apply_deadline(self) -> None:
         remaining = self._deadline - time.monotonic()
@@ -3156,27 +3217,155 @@ class _DeadlineBufferedReader:
             raise TimeoutError("total HTTP request deadline exceeded")
         self._conn.settimeout(min(self._max_timeout, max(0.05, remaining)))
 
-    def readline(self, size: int = -1) -> bytes:
-        self._apply_deadline()
-        data = self._rfile.readline(size)
-        if time.monotonic() >= self._deadline:
-            raise TimeoutError("total HTTP request deadline exceeded")
-        return data
-
-    def read(self, size: int = -1) -> bytes:
-        self._apply_deadline()
-        data = self._rfile.read(size)
-        if time.monotonic() >= self._deadline:
-            raise TimeoutError("total HTTP request deadline exceeded")
-        return data
-
-    def read1(self, size: int = -1) -> bytes:
+    def _read1_raw(self, size: int) -> bytes:
         self._apply_deadline()
         fn = getattr(self._rfile, "read1", self._rfile.read)
-        data = fn(size)
+        chunk = fn(size)
         if time.monotonic() >= self._deadline:
             raise TimeoutError("total HTTP request deadline exceeded")
-        return data
+        return chunk
+
+    def _account_header_line(self, line: bytes) -> None:
+        if not self._header_phase or not line:
+            return
+        was_request_line = not self._request_line_done
+        if len(line) > self._max_header_line_bytes:
+            if was_request_line:
+                raise _HeaderLimitError(
+                    HTTPStatus.REQUEST_URI_TOO_LONG,
+                    "request_uri_too_long",
+                    f"HTTP request line exceeds {self._max_header_line_bytes} bytes",
+                )
+            raise _HeaderLimitError(
+                HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "header_line_too_long",
+                f"HTTP header line exceeds {self._max_header_line_bytes} bytes",
+            )
+        self._header_bytes += len(line)
+        if self._header_bytes > self._max_total_header_bytes:
+            raise _HeaderLimitError(
+                HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "headers_too_large",
+                f"total HTTP headers exceed {self._max_total_header_bytes} bytes",
+            )
+        if was_request_line:
+            self._request_line_done = True
+        elif line in (b"\r\n", b"\n"):
+            self._header_phase = False
+        else:
+            self._header_count += 1
+            if self._header_count > self._max_header_count:
+                raise _HeaderLimitError(
+                    HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    "too_many_headers",
+                    f"HTTP header count exceeds {self._max_header_count}",
+                )
+
+    def _check_partial_header_limits(self) -> None:
+        if not self._header_phase:
+            return
+        if len(self._buf) > self._max_header_line_bytes:
+            if not self._request_line_done:
+                raise _HeaderLimitError(
+                    HTTPStatus.REQUEST_URI_TOO_LONG,
+                    "request_uri_too_long",
+                    f"HTTP request line exceeds {self._max_header_line_bytes} bytes",
+                )
+            raise _HeaderLimitError(
+                HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "header_line_too_long",
+                f"HTTP header line exceeds {self._max_header_line_bytes} bytes",
+            )
+        if self._header_bytes + len(self._buf) > self._max_total_header_bytes:
+            raise _HeaderLimitError(
+                HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "headers_too_large",
+                f"total HTTP headers exceed {self._max_total_header_bytes} bytes",
+            )
+
+    def readline(self, size: int = -1) -> bytes:
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("total HTTP request deadline exceeded")
+        if size == 0:
+            return b""
+
+        search_pos = 0
+        while True:
+            nl = self._buf.find(b"\n", search_pos)
+            if nl != -1:
+                end = nl + 1
+                if size >= 0 and end > size:
+                    end = size
+                line = bytes(self._buf[:end])
+                del self._buf[:end]
+                self._account_header_line(line)
+                return line
+
+            # No newline yet: all bytes in self._buf belong to the current line.
+            self._check_partial_header_limits()
+
+            if size >= 0 and len(self._buf) >= size:
+                line = bytes(self._buf[:size])
+                del self._buf[:size]
+                self._account_header_line(line)
+                return line
+
+            search_pos = len(self._buf)
+            to_read = 4096
+            if size >= 0:
+                to_read = min(to_read, size - len(self._buf))
+                if to_read <= 0:
+                    line = bytes(self._buf[:size])
+                    del self._buf[:size]
+                    self._account_header_line(line)
+                    return line
+            chunk = self._read1_raw(to_read)
+            if not chunk:
+                line = bytes(self._buf)
+                self._buf.clear()
+                self._account_header_line(line)
+                return line
+            self._buf.extend(chunk)
+
+    def read1(self, size: int = -1) -> bytes:
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("total HTTP request deadline exceeded")
+        if size == 0:
+            return b""
+        if self._buf:
+            if size < 0 or size >= len(self._buf):
+                data = bytes(self._buf)
+                self._buf.clear()
+            else:
+                data = bytes(self._buf[:size])
+                del self._buf[:size]
+            return data
+        return self._read1_raw(4096 if size < 0 else size)
+
+    def read(self, size: int = -1) -> bytes:
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("total HTTP request deadline exceeded")
+        if size == 0:
+            return b""
+        chunks: list[bytes] = []
+        total = 0
+        if self._buf:
+            if size < 0 or size >= len(self._buf):
+                chunks.append(bytes(self._buf))
+                total = len(self._buf)
+                self._buf.clear()
+            else:
+                chunks.append(bytes(self._buf[:size]))
+                del self._buf[:size]
+                return chunks[0]
+        while size < 0 or total < size:
+            to_read = 4096 if size < 0 else min(4096, size - total)
+            chunk = self._read1_raw(to_read)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
 
     def close(self) -> None:
         self._rfile.close()
@@ -3190,6 +3379,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         # Record total HTTP-stage wall-clock deadline immediately after TLS handshake (M-16).
+        self._handled_requests = 0
         self._request_deadline = time.monotonic() + self.server.request_total_timeout_sec
         initial_timeout = min(
             self.server.socket_timeout_sec,
@@ -3204,29 +3394,85 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             self.server.socket_timeout_sec,
         )
 
+    def _send_early_error(self, status: int, code: str, message: str) -> None:
+        self.close_connection = True
+        if getattr(self, "request_version", "HTTP/0.9") in ("", "HTTP/0.9"):
+            self.request_version = "HTTP/1.1"
+        try:
+            self.connection.settimeout(min(1.0, self.server.socket_timeout_sec))
+            self._send_json(status, {"error": code, "message": message})
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def handle_one_request(self) -> None:
+        """Read and dispatch one HTTP request under a single wall-clock deadline and header caps (M-16)."""
+        if self._handled_requests > 0:
+            self._request_deadline = time.monotonic() + self.server.request_total_timeout_sec
+        self._handled_requests += 1
+        if isinstance(self.rfile, _DeadlineBufferedReader):
+            self.rfile.reset_request(
+                deadline=self._request_deadline,
+                max_header_line_bytes=DEFAULT_MAX_HEADER_LINE_BYTES,
+                max_total_header_bytes=DEFAULT_MAX_TOTAL_HEADER_BYTES,
+                max_header_count=DEFAULT_MAX_HEADER_COUNT,
+            )
+        try:
+            self.raw_requestline = self.rfile.readline(DEFAULT_MAX_HEADER_LINE_BYTES + 1)
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if len(self.raw_requestline) > DEFAULT_MAX_HEADER_LINE_BYTES:
+                self.requestline = ""
+                self.command = ""
+                self._send_early_error(
+                    HTTPStatus.REQUEST_URI_TOO_LONG,
+                    "request_uri_too_long",
+                    f"HTTP request line exceeds {DEFAULT_MAX_HEADER_LINE_BYTES} bytes",
+                )
+                return
+            if not self.parse_request():
+                return
+            if isinstance(self.rfile, _DeadlineBufferedReader):
+                self.rfile.end_header_phase()
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.connection.settimeout(self.server.socket_timeout_sec)
+                self.send_error(HTTPStatus.NOT_IMPLEMENTED, f"Unsupported method ({self.command!r})")
+                return
+            method = getattr(self, mname)
+            method()
+            self.wfile.flush()
+        except _HeaderLimitError as exc:
+            self._send_early_error(exc.status, exc.code, exc.message)
+            return
+        except (TimeoutError, socket.timeout):
+            self._send_early_error(
+                HTTPStatus.REQUEST_TIMEOUT,
+                "request_timeout",
+                "total HTTP request deadline exceeded",
+            )
+            return
+
     def parse_request(self) -> bool:
         if time.monotonic() >= self._request_deadline:
-            self.close_connection = True
-            if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
-                self.request_version = "HTTP/1.1"
-            self._send_json(
+            self._send_early_error(
                 HTTPStatus.REQUEST_TIMEOUT,
-                {"error": "request_timeout", "message": "total HTTP request deadline exceeded"},
+                "request_timeout",
+                "total HTTP request deadline exceeded",
             )
             return False
         try:
             return super().parse_request()
+        except _HeaderLimitError as exc:
+            self._send_early_error(exc.status, exc.code, exc.message)
+            return False
         except (TimeoutError, socket.timeout):
-            self.close_connection = True
-            if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
-                self.request_version = "HTTP/1.1"
-            try:
-                self._send_json(
-                    HTTPStatus.REQUEST_TIMEOUT,
-                    {"error": "request_timeout", "message": "timed out reading HTTP headers"},
-                )
-            except OSError:
-                pass
+            self._send_early_error(
+                HTTPStatus.REQUEST_TIMEOUT,
+                "request_timeout",
+                "timed out reading HTTP headers",
+            )
             return False
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
