@@ -842,6 +842,7 @@ class KeeperService:
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
         self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
         self._poll_cursors: dict[str, str | None] = {}
+        self._deferred_page_offsets: dict[str, int] = {}
         self._origin_page_limits: dict[str, int] = {}
         self._origin_clean_pages: dict[str, int] = {}
         self._cached_domain_separator: bytes | None = None
@@ -937,11 +938,22 @@ class KeeperService:
                         if now_ts - ts > ttl:
                             trimmed = True
                             continue
-                        loaded[key] = {
+                        # M-13: Drop legacy persisted entries caused by reorg-sensitive reverts.
+                        reason = str(v.get("reason", ""))
+                        if reason and (
+                            any(name in reason for name in _REORG_SENSITIVE_REVERT_NAMES)
+                            or any(sel.hex() in reason.lower() for sel in REORG_SENSITIVE_REVERT_SELECTORS)
+                        ):
+                            trimmed = True
+                            continue
+                        entry: dict[str, Any] = {
                             "origin": str(v.get("origin", "")),
                             "ts": ts,
                             "count": int(v.get("count", getattr(self, "max_transient_retries", 3))),
                         }
+                        if reason:
+                            entry["reason"] = reason
+                        loaded[key] = entry
                     elif isinstance(v, (int, float)) and not isinstance(v, bool):
                         loaded[key] = {
                             "origin": "",
@@ -1309,6 +1321,7 @@ class KeeperService:
         remaining_bytes: int,
         remaining_rows: int,
         seen_cursors: set[str] | None = None,
+        page_meta: dict[str, Any] | None = None,
     ) -> tuple[list[ClaimEnvelope], bool, int, int]:
         """Fetch at most ONE bounded page from `<provider_url>/v1/outbox`.
 
@@ -1442,6 +1455,7 @@ class KeeperService:
             raise ValueError(f"unexpected /v1/outbox payload type: {type(payload).__name__}")
 
         envelopes: list[ClaimEnvelope] = []
+        item_cursors: list[str | None] = []
         hit_row_cap = False
         for item in raw_items:
             if len(envelopes) >= remaining_rows:
@@ -1450,10 +1464,19 @@ class KeeperService:
             try:
                 if isinstance(item, Mapping) and "envelope" in item and isinstance(item["envelope"], Mapping):
                     envelopes.append(envelope_from_dict(item["envelope"]))
+                    raw_item_cursor = item.get("cursor")
+                    item_cursors.append(
+                        raw_item_cursor if isinstance(raw_item_cursor, str) and raw_item_cursor else None
+                    )
                 else:
                     envelopes.append(envelope_from_dict(item))
+                    item_cursors.append(None)
             except Exception:
                 continue
+
+        if page_meta is not None:
+            page_meta["start_cursor"] = cursor
+            page_meta["item_cursors"] = item_cursors
 
         if not next_cursor or next_cursor in seen_cursors:
             if not hit_row_cap:
@@ -1895,6 +1918,10 @@ class KeeperService:
             if cursors is None:
                 cursors = {}
                 self._poll_cursors = cursors
+            deferred_offsets: dict[str, int] | None = getattr(self, "_deferred_page_offsets", None)
+            if deferred_offsets is None:
+                deferred_offsets = {}
+                self._deferred_page_offsets = deferred_offsets
 
             origin_states: list[dict[str, Any]] = []
             for url in urls:
@@ -1952,6 +1979,8 @@ class KeeperService:
                         continue
 
                     url = state["url"]
+                    base = f"{url.rstrip('/')}/v1/outbox"
+                    page_meta: dict[str, Any] = {}
                     t0 = time.monotonic()
                     try:
                         page_envs, has_more, page_bytes, requests_used = self._poll_outbox_page(
@@ -1960,6 +1989,7 @@ class KeeperService:
                             remaining_bytes=remaining_bytes,
                             remaining_rows=remaining_rows,
                             seen_cursors=state["seen_cursors"],
+                            page_meta=page_meta,
                         )
                     except Exception as exc:
                         state["elapsed"] += time.monotonic() - t0
@@ -1976,8 +2006,17 @@ class KeeperService:
                     if not has_more:
                         state["done"] = True
 
+                    item_cursors: list[str | None] = page_meta.get("item_cursors", [])
+                    start_cursor: str | None = page_meta.get("start_cursor")
+                    base_offset = 0
+                    saved_offset = deferred_offsets.pop(base, 0)
+                    if saved_offset > 0 and saved_offset < len(page_envs):
+                        page_envs = page_envs[saved_offset:]
+                        item_cursors = item_cursors[saved_offset:]
+                        base_offset = saved_offset
+
                     if page_envs:
-                        self._settle_pass(
+                        first_deferred_idx = self._settle_pass(
                             [(env, url) for env in page_envs],
                             report=report,
                             seen=seen,
@@ -1989,6 +2028,31 @@ class KeeperService:
                             filter_expired=filter_expired,
                             use_single_claim=use_single_claim,
                         )
+                        if first_deferred_idx is not None:
+                            # R5-M1: Preserve the first deferred cursor/offset so the next
+                            # settle_once() cycle resumes there instead of re-scanning the same
+                            # capped channels forever and starving later payable claims.
+                            prev_item_cursor = (
+                                item_cursors[first_deferred_idx - 1]
+                                if first_deferred_idx > 0 and first_deferred_idx - 1 < len(item_cursors)
+                                else None
+                            )
+                            if prev_item_cursor:
+                                cursors[base] = prev_item_cursor
+                                deferred_offsets.pop(base, None)
+                            elif first_deferred_idx == 0 and base_offset == 0:
+                                if start_cursor is not None:
+                                    cursors[base] = start_cursor
+                                else:
+                                    cursors.pop(base, None)
+                                deferred_offsets.pop(base, None)
+                            else:
+                                if start_cursor is not None:
+                                    cursors[base] = start_cursor
+                                else:
+                                    cursors.pop(base, None)
+                                deferred_offsets[base] = base_offset + first_deferred_idx
+                            state["done"] = True
                         if not gas_budget.can_afford_cycle(1):
                             break
 
@@ -2084,7 +2148,7 @@ class KeeperService:
         seen_paid_by_origin: set[tuple[str, bytes, bytes]] | None = None,
         channel_lookups_by_origin: dict[str, int] | None = None,
         cycle_chain_time: int | None = None,
-    ) -> None:
+    ) -> int | None:
         if seen_paid_by_origin is None:
             seen_paid_by_origin = set()
         if channel_lookups_by_origin is None:
@@ -2106,8 +2170,9 @@ class KeeperService:
         )
         eligible: list[tuple[ClaimEnvelope, str | None]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
+        first_deferred_idx: int | None = None
 
-        for env, url in sourced:
+        for idx, (env, url) in enumerate(sourced):
             key = (env.channel, env.receipt.job)
             origin_k = self._origin_key(url)
             # M-17: `seen` only contains fully-validated unpaid keys; already-paid deduplication
@@ -2173,28 +2238,33 @@ class KeeperService:
                 )
                 continue
 
-            # R4-M1 Step 4: Local deadline margin check against fresh per-cycle chain head timestamp
-            # (never a stale timestamp cached across cycles or reorgs).
-            if (
+            # R4-M1 / R5-L1 Step 4: Check deadline margin against fresh per-cycle chain head
+            # timestamp. Rows inside the margin will not be broadcast, but we still check
+            # confirmed `paidJob` (for origin-authorized channels within lookup cap) so
+            # externally settled jobs inside the margin get ACKed instead of expiring.
+            expiring_soon = bool(
                 filter_expired
                 and cycle_chain_time is not None
                 and env.valid_until <= cycle_chain_time + self.deadline_margin_sec
-            ):
-                report.expired_filtered.append(key)
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason="expiring_soon",
-                        provider_url=url,
-                    )
-                )
-                continue
+            )
 
-            # R3-M3 Step 5: Cap uncached `state(channel)` RPC lookups per origin per cycle.
+            # R3-M3 / R5-M1 Step 5: Cap uncached `state(channel)` RPC lookups per origin per cycle.
             if env.channel not in channel_cache and url is not None:
                 used_lookups = channel_lookups_by_origin.get(origin_k, 0)
                 if used_lookups >= max_lookups:
+                    if expiring_soon:
+                        report.expired_filtered.append(key)
+                        report.skipped.append(
+                            SkippedJob(
+                                channel=env.channel,
+                                job=env.receipt.job,
+                                reason="expiring_soon",
+                                provider_url=url,
+                            )
+                        )
+                        continue
+                    if first_deferred_idx is None:
+                        first_deferred_idx = idx
                     report.skipped.append(
                         SkippedJob(
                             channel=env.channel,
@@ -2206,9 +2276,22 @@ class KeeperService:
                     continue
                 channel_lookups_by_origin[origin_k] = used_lookups + 1
 
-            # H-3 & M-17 Step 6: Fetch channel terms (cached per cycle) and verify
+            # H-3, M-13 & M-17 Step 6: Fetch channel terms (cached per cycle) and verify
             # origin-to-(provider, meter) binding + EIP-712 signatures BEFORE any `paidJob` RPC.
             ch_snap = self._get_channel_state(env.channel, channel_cache)
+            if ch_snap.buyer == ZERO_ADDRESS:
+                # M-13: An absent channel (e.g., unconfirmed or reorged) has zeroed terms;
+                # apply the short 5s cooldown instead of long identity-mismatch quarantine.
+                self._record_transient_cooldown(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="local_invalid:channel_inactive",
+                        provider_url=url,
+                    )
+                )
+                continue
             if not self._is_origin_identity_allowed(url, ch_snap):
                 self._record_local_invalid(env, origin=url)
                 report.skipped.append(
@@ -2275,6 +2358,19 @@ class KeeperService:
                     to_ack.setdefault(url, []).append(
                         self._known_settlement_ack_entry(env.channel, env.receipt.job)
                     )
+                continue
+
+            # R5-L1: Inside deadline margin and not confirmed paid — do not broadcast.
+            if expiring_soon:
+                report.expired_filtered.append(key)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="expiring_soon",
+                        provider_url=url,
+                    )
+                )
                 continue
 
             # If paid at latest but not yet at anchor, avoid duplicate submission without premature ack.
@@ -2393,6 +2489,8 @@ class KeeperService:
                 report.acknowledged.extend(acked)
             except Exception as exc:
                 report.provider_errors[url] = str(exc)
+
+        return first_deferred_idx
 
     def _try_direct_claim(
         self,

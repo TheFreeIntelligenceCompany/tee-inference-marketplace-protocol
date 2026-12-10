@@ -47,3 +47,90 @@ Import directly from `timp` or `timp.wire`:
 - **Pricing**: `compute_charge`
 - **Encryption**: `delivery_aad`, `encrypt_delivery`, `decrypt_delivery`
 - **JSON Transport**: `envelope_to_dict`, `envelope_from_dict`, `terms_to_dict`, `terms_from_dict`, `voucher_to_dict`, `voucher_from_dict`
+
+## Quickstart: Single-Command Devnet
+
+`timp.devnet` (wrapped by `./devnet.sh`) boots a complete, self-contained local TIMP v1 stack inside a fresh temporary directory and cleans up all processes and state on exit:
+
+1. Compiles `contracts/` via `forge build` if Foundry artifacts are missing.
+2. Starts a local Cancun `anvil` node (`chain_id=31337`), deploys `MockUSDC` and `DeliveryChannel`, and funds a fresh buyer account with ETH + USDC.
+3. Launches a TLS-enabled `ProviderServer` with a persistent temporary cert/key, bearer-authenticated `/v1/outbox`, and either `DeterministicDevBackend` (default) or an OpenAI-compatible upstream (`--upstream-url`).
+4. Enrolls the provider's TLS SPKI pin in `BuyerWallet` (`allow_unverified_dev_attestation=True` for local devnet) and opens a funded channel on-chain.
+5. Starts an OpenAI-compatible `BuyerProxyServer` (Bearer token `timp-dev-key`, SPKI-pinned HTTPS to the provider, and chain-pinned background reconciliation).
+6. Runs `KeeperService` bound to the devnet provider's TLS SPKI pin, outbox bearer header, and `(provider, meter)` identity.
+
+> **Note:** Run the devnet, Anvil, and test suites on your Mac Studio, Linux box, or dedicated dev host (not a battery/laptop environment).
+
+### Interactive Devnet
+
+```bash
+# From protocol/
+./devnet.sh
+```
+
+Or invoke the Python module directly:
+
+```bash
+uv run --python 3.12 python -m timp.devnet \
+  --anvil-port 8545 \
+  --provider-port 8788 \
+  --proxy-port 8787 \
+  --deposit 1000000 \
+  --keeper-interval 3.0
+```
+
+Send an OpenAI-compatible request through the SPKI-pinned buyer proxy (zero on-chain transactions on the inference hot path):
+
+```bash
+curl -s -D - http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer timp-dev-key" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: devnet-demo-001" \
+  -d '{
+    "model": "timp-dev-v1",
+    "messages": [{"role": "user", "content": "Hello TIMP devnet!"}],
+    "max_completion_tokens": 32,
+    "temperature": 0
+  }'
+```
+
+### Connecting a Real OpenAI-Compatible Upstream (vLLM, SGLang, OpenRouter)
+
+```bash
+TIMP_UPSTREAM_API_KEY="sk-or-..." ./devnet.sh \
+  --upstream-url https://openrouter.ai/api/v1 \
+  --upstream-model meta-llama/llama-3.3-70b-instruct:tee
+```
+
+### Automated Live Smoke Test (`--smoke`)
+
+Runs a full end-to-end live verification on ephemeral ports (2 OpenAI `/v1/chat/completions` calls with `Idempotency-Key`, 0 pre-settlement block delta, idempotent retry without double-charge, keeper batch settlement + outbox drain, and `RecoveryReader` decryption from on-chain `RecoveryData` logs), prints a JSON report, and exits `0`:
+
+```bash
+./devnet.sh --smoke
+```
+
+## Testing & Fuzzing
+
+Run Foundry contract tests/fuzzing and Python unit/integration suites on your Mac Studio, Linux host, or CI runner:
+
+```bash
+# 1. Solidity unit & fuzz tests (from protocol/contracts/)
+cd protocol/contracts
+forge build
+forge test -vv
+forge test --fuzz-runs 1000
+
+# 2. Python protocol unit & security regression tests (from protocol/)
+cd protocol
+uv run --python 3.12 python -m unittest discover -s tests -p "test_*.py" -v
+
+# Focused runs (recommended during iteration)
+uv run --python 3.12 python -m unittest tests.test_wire -v
+uv run --python 3.12 python -m unittest tests.test_journal -v
+uv run --python 3.12 python -m unittest tests.test_security_regressions -v
+uv run --python 3.12 python -m unittest tests.test_e2e_anvil -v
+
+# 3. Single-command devnet live smoke test
+./devnet.sh --smoke
+```

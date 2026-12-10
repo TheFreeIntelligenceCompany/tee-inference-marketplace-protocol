@@ -3407,6 +3407,9 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         """Read and dispatch one HTTP request under a single wall-clock deadline and header caps (M-16)."""
+        self.requestline = ""
+        self.request_version = self.default_request_version
+        self.command = ""
         if self._handled_requests > 0:
             self._request_deadline = time.monotonic() + self.server.request_total_timeout_sec
         self._handled_requests += 1
