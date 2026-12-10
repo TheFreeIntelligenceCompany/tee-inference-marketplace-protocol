@@ -72,8 +72,8 @@ services:
       TIMP_HOST: "0.0.0.0"
       TIMP_PORT: "8080"
       TIMP_TLS_ENABLED: ${TIMP_TLS_ENABLED:-1}
-      TIMP_TLS_CERT_PATH: ${TIMP_TLS_CERT_PATH:-}
-      TIMP_TLS_KEY_PATH: ${TIMP_TLS_KEY_PATH:-}
+      TIMP_TLS_CERT_PATH: ${TIMP_TLS_CERT_PATH:-/data/tls/cert.pem}
+      TIMP_TLS_KEY_PATH: ${TIMP_TLS_KEY_PATH:-/data/tls/key.pem}
       TIMP_TLS_SAN_DNS: ${TIMP_TLS_SAN_DNS:-localhost}
       TIMP_SIGNER_MODE: ${TIMP_SIGNER_MODE:-dstack}
       DSTACK_SOCKET: /var/run/dstack.sock
@@ -96,10 +96,12 @@ services:
       TIMP_OUTBOX_TOKEN: ${TIMP_OUTBOX_TOKEN:-}
       TIMP_MAX_CONCURRENT_REQUESTS: ${TIMP_MAX_CONCURRENT_REQUESTS:-64}
       TIMP_SOCKET_TIMEOUT_SEC: ${TIMP_SOCKET_TIMEOUT_SEC:-30}
+      TIMP_HANDSHAKE_TIMEOUT_SEC: ${TIMP_HANDSHAKE_TIMEOUT_SEC:-5}
       TIMP_JOURNAL_PATH: /data/provider.db
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
       - provider_data:/data
+      - provider_tls:/data/tls
     networks:
       - enclave_internal
       - default
@@ -117,3 +119,4 @@ networks:
 volumes:
   hf_cache:
   provider_data:
+  provider_tls:

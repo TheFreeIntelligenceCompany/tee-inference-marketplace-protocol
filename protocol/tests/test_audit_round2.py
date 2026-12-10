@@ -416,6 +416,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                     server.base_url,
                     expected_meter_addr=fx["meter_signer"].address,
                     timeout=5.0,
+                    allow_unverified_dev_attestation=True,
                 )
                 self.assertEqual(spki, server.tls_pubkey_sha256)
                 self.assertEqual(report["report_data_scheme"], REPORT_DATA_SCHEME_V1)
@@ -451,6 +452,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                         server.base_url,
                         expected_meter_addr=fx["meter_signer"].address,
                         timeout=5.0,
+                        allow_unverified_dev_attestation=True,
                     )
                 self.assertIn("does not match", str(ctx_mitm.exception).lower())
             finally:
@@ -541,6 +543,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
             sender=provider_addr,
             deadline_margin_sec=10,
             confirmations=0,
+            allow_any_origin_identity=True,
         )
 
         # Build a suite of invalid envelopes from an untrusted outbox:
@@ -1177,6 +1180,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                     url_a: {"Authorization": "Bearer secret-provider-A"},
                     url_b: {"Authorization": "Bearer secret-provider-B"},
                 },
+                allow_any_origin_identity=True,
             )
             self.assertEqual(keeper.poll_outbox(url_a), [])
             self.assertEqual(keeper.poll_outbox(url_b), [])

@@ -497,6 +497,30 @@ class RecoveryReader:
         self.verify_canonical(anchor)
         return result
 
+    def get_delivered_amount(
+        self,
+        channel_id: bytes | str,
+        job_id: bytes | str,
+        *,
+        from_block: int = 0,
+        to_block: int | None = None,
+    ) -> int | None:
+        """Return the canonical `Delivered.amount` for `(channel_id, job_id)`, or None if not found."""
+        channel = _normalize_bytes32(channel_id, "channel_id")
+        job = _normalize_bytes32(job_id, "job_id")
+        anchor = self.anchor_block()
+        end_block = int(anchor.number) if to_block is None else min(int(to_block), int(anchor.number))
+        logs = self._get_logs_range(
+            self.contract.events.Delivered,
+            from_block=from_block,
+            to_block=end_block,
+            argument_filters={"channel": channel, "job": job},
+        )
+        self.verify_canonical(anchor)
+        if not logs:
+            return None
+        return int(logs[0].args.amount)
+
     def recover_channel(
         self,
         channel_id: bytes | str,

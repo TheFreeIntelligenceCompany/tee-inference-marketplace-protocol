@@ -37,7 +37,7 @@ COPY pyproject.toml README.md /app/
 COPY timp /app/timp
 
 RUN pip install --no-cache-dir . \
-    && mkdir -p /data
+    && mkdir -p /data /data/tls
 
 EXPOSE 8080
 

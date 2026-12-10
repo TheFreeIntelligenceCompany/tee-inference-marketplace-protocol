@@ -188,6 +188,36 @@ contract ReturnBombERC1271Wallet is IERC1271 {
     }
 }
 
+/// @dev Honest EIP-1271 wallet that consumes ~65k gas (within the 100k batch cap) before approving.
+contract NearCapERC1271Wallet is IERC1271 {
+    bytes4 private constant MAGIC = 0x1626ba7e;
+
+    function isValidSignature(bytes32 hash, bytes calldata) external view returns (bytes4) {
+        uint256 startGas = gasleft();
+        bytes32 acc = hash;
+        uint256 i;
+        while (startGas - gasleft() < 65_000) {
+            acc = keccak256(abi.encodePacked(acc, i));
+            unchecked {
+                ++i;
+            }
+        }
+        if (acc != bytes32(0)) return MAGIC;
+        return MAGIC;
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+}
+
 /// @dev Honest EIP-1271 wallet that requires >100k gas (exceeds batch cap, succeeds via direct claim).
 contract HighGasHonestERC1271Wallet is IERC1271 {
     bytes4 private constant MAGIC = 0x1626ba7e;
@@ -927,6 +957,52 @@ contract DeliveryChannelTest {
         require(acceptedLarge == 1, "max-package row settled");
         require(!channel.paidJob(chGrief, bytes32("l1-grief-job")), "griefer skipped");
         require(channel.paidJob(first, bytes32("l1-max-pkg")), "l1-max-pkg paid");
+    }
+
+    function testL1SettleManyConstrainedGasProtectsLaterShortEIP1271Row() public {
+        GasGriefingERC1271Wallet griefer = new GasGriefingERC1271Wallet();
+        NearCapERC1271Wallet honest1271 = new NearCapERC1271Wallet();
+
+        token.mint(address(griefer), 10_000);
+        token.mint(address(honest1271), 10_000);
+
+        bytes32 chGrief = griefer.approveAndOpen(
+            token, channel, bytes32("l1-1271-grief"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
+        bytes32 chHonest = honest1271.approveAndOpen(
+            token, channel, bytes32("l1-1271-honest"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 10_000
+        );
+
+        DeliveryChannel.Entry[] memory batch = new DeliveryChannel.Entry[](2);
+        batch[0] = _makeEntry(
+            chGrief,
+            bytes32("l1-grief-first"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+        batch[1] = _makeEntry(
+            chHonest,
+            bytes32("l1-short-1271"),
+            [uint32(0), 0, 1_000, 0],
+            1_500,
+            deadline,
+            WALLET_OWNER_KEY,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+
+        // Under constrained gas (280k), the 160k+ base remaining-row reserve caps the earlier
+        // griefer so the later short EIP-1271 row still retains enough gas to settle.
+        uint256 accepted = channel.settleMany{gas: 280_000}(batch);
+        require(accepted == 1, "later short EIP-1271 row settled");
+        require(!channel.paidJob(chGrief, bytes32("l1-grief-first")), "griefer skipped");
+        require(channel.paidJob(chHonest, bytes32("l1-short-1271")), "l1-short-1271 paid");
     }
 
     // -------------------------------------------------------------------------

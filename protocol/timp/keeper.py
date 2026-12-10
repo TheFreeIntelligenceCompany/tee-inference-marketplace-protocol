@@ -5,15 +5,20 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import http.client
 import json
 from pathlib import Path
+import secrets
+import ssl
 import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 from web3.contract import Contract
@@ -44,10 +49,14 @@ DEFAULT_MAX_GAS_PER_CYCLE = 24_000_000
 DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE = 12_000_000
 MAX_OUTBOX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_OUTBOX_PAGES = 50
+DEFAULT_OUTBOX_PAGE_LIMIT = 32
 DEFAULT_MAX_PAGES_PER_ORIGIN = 5
 DEFAULT_MAX_BYTES_PER_ORIGIN = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_MAX_ROWS_PER_ORIGIN = 256
 DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN = 5.0
+DEFAULT_MAX_QUARANTINE_PER_ORIGIN = 1024
+DEFAULT_QUARANTINE_TTL_SEC = 3600.0
+_MAX_SETTLED_COORDS_CACHE = 4096
 
 INVALID_AUTHORIZATION_SELECTOR: bytes = keccak(text="InvalidAuthorization()")[:4]
 
@@ -88,12 +97,19 @@ def _canonical_origin(url: str) -> str:
 
 
 class _SafeRedirectHandler(HTTPRedirectHandler):
-    """Blocks cross-origin and HTTPS-to-HTTP redirects on authenticated requests."""
+    """Blocks cross-origin/HTTPS-to-HTTP redirects on authenticated requests and enforces poll deadlines."""
 
-    def __init__(self, *, authenticated: bool, allowed_origin: str) -> None:
+    def __init__(
+        self,
+        *,
+        authenticated: bool,
+        allowed_origin: str,
+        deadline: float | None = None,
+    ) -> None:
         super().__init__()
         self._authenticated = authenticated
         self._allowed_origin = allowed_origin
+        self._deadline = deadline
 
     def redirect_request(
         self,
@@ -104,6 +120,8 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> Request | None:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise TimeoutError("per-origin poll time budget exceeded during redirect")
         resolved_url = urljoin(req.full_url, newurl)
         orig_parsed = urlsplit(req.full_url)
         new_parsed = urlsplit(resolved_url)
@@ -130,6 +148,83 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
 
+def _extract_cert_spki_sha256(cert_der: bytes) -> bytes:
+    """Compute the SHA-256 digest of an X.509 certificate's SubjectPublicKeyInfo (DER)."""
+    cert = x509.load_der_x509_certificate(cert_der)
+    spki_der = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return hashlib.sha256(spki_der).digest()
+
+
+def _build_pinned_ssl_context() -> ssl.SSLContext:
+    """Build a TLS >= 1.2 context for self-signed enclave HTTPS authenticated by SPKI pin."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection verifying peer certificate SPKI SHA-256 immediately after handshake."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        expected_spki_sha256: bytes | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._expected_spki_sha256 = expected_spki_sha256
+
+    def connect(self) -> None:
+        super().connect()
+        if self._expected_spki_sha256 is not None:
+            if self.sock is None:
+                raise ssl.SSLError("TLS connection failed to establish socket")
+            peer_der = self.sock.getpeercert(binary_form=True)
+            if not peer_der:
+                self.close()
+                raise ssl.SSLError("provider TLS peer did not present a certificate")
+            peer_spki = _extract_cert_spki_sha256(peer_der)
+            if not secrets.compare_digest(peer_spki, self._expected_spki_sha256):
+                self.close()
+                raise ssl.SSLError("provider TLS certificate SPKI SHA-256 pin mismatch")
+
+
+class _PinnedHTTPSHandler(HTTPSHandler):
+    """urllib HTTPSHandler enforcing per-origin SPKI SHA-256 pins and optional SSLContext."""
+
+    def __init__(
+        self,
+        *,
+        origin_tls_pins: Mapping[str, bytes] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(context=ssl_context)
+        self._origin_tls_pins = dict(origin_tls_pins) if origin_tls_pins else {}
+        self._custom_ssl_context = ssl_context
+
+    def https_open(self, req: Request) -> Any:
+        origin = _canonical_origin(req.full_url)
+        pin = self._origin_tls_pins.get(origin)
+        if pin is not None:
+            ctx = self._custom_ssl_context if self._custom_ssl_context is not None else _build_pinned_ssl_context()
+            return self.do_open(
+                _PinnedHTTPSConnection,
+                req,
+                context=ctx,
+                expected_spki_sha256=pin,
+            )
+        ctx = self._custom_ssl_context if self._custom_ssl_context is not None else ssl.create_default_context()
+        return self.do_open(http.client.HTTPSConnection, req, context=ctx)
+
+
+class _ResponseTooLargeError(ValueError):
+    """Raised when an HTTP response body exceeds its configured byte limit."""
+
+
 def _is_deterministic_error(exc: Exception) -> bool:
     """Return True if `exc` carries a deterministic `BilateralChannel` custom error."""
     data = getattr(exc, "data", None)
@@ -154,11 +249,49 @@ def _is_deterministic_error(exc: Exception) -> bool:
     return False
 
 
-def _read_bounded(stream: Any, max_bytes: int) -> bytes:
-    data = stream.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError(f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)")
-    return bytes(data)
+def _set_stream_timeout(stream: Any, timeout: float) -> None:
+    """Best-effort update of underlying socket timeout on a urllib/http.client response."""
+    candidates = [
+        getattr(stream, "fp", None),
+        getattr(getattr(stream, "fp", None), "raw", None),
+        getattr(getattr(getattr(stream, "fp", None), "raw", None), "_sock", None),
+    ]
+    for obj in candidates:
+        sock = getattr(obj, "_sock", obj)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(max(0.01, timeout))
+                return
+            except Exception:
+                continue
+
+
+def _read_bounded(stream: Any, max_bytes: int, *, deadline: float | None = None) -> bytes:
+    """Read at most `max_bytes` from `stream`, enforcing an optional monotonic `deadline`."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = min(65_536, max_bytes + 1)
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("per-origin poll time budget exceeded while reading response")
+            _set_stream_timeout(stream, remaining)
+        to_read = min(chunk_size, (max_bytes + 1) - total)
+        if to_read <= 0:
+            raise _ResponseTooLargeError(
+                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)"
+            )
+        chunk = stream.read(to_read)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise _ResponseTooLargeError(
+                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)"
+            )
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
 
 
 def _envelope_fingerprint(env: ClaimEnvelope) -> str:
@@ -169,22 +302,32 @@ def _envelope_fingerprint(env: ClaimEnvelope) -> str:
 def _estimate_entry_gas(env: ClaimEnvelope) -> int:
     """Conservative upper-bound gas estimate for a single `DeliveryChannel.Entry`."""
     return (
-        140_000
+        180_000
         + len(env.encrypted) * 24
         + len(env.voucher_sig) * 16
         + len(env.witness_sig) * 16
     )
 
 
+def _parse_hex_bytes32(value: Any) -> bytes:
+    """Strictly parse an untrusted JSON 32-byte hex string (exact 64 hex chars, optional 0x)."""
+    if not isinstance(value, str):
+        raise ValueError(f"expected hex string for bytes32, got {type(value).__name__}")
+    raw_hex = value[2:] if value.startswith(("0x", "0X")) else value
+    if len(raw_hex) != 64:
+        raise ValueError(f"expected 64 hex chars for bytes32, got {len(raw_hex)}")
+    return bytes.fromhex(raw_hex)
+
+
 def _normalize_bytes32(value: bytes | bytearray | str) -> bytes:
     if isinstance(value, str):
-        raw_hex = value[2:] if value.startswith(("0x", "0X")) else value
-        raw = bytes.fromhex(raw_hex)
-    else:
+        return _parse_hex_bytes32(value)
+    if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
-    if len(raw) != 32:
-        raise ValueError(f"expected 32 bytes, got {len(raw)}")
-    return raw
+        if len(raw) != 32:
+            raise ValueError(f"expected 32 bytes, got {len(raw)}")
+        return raw
+    raise ValueError(f"expected bytes or hex string for bytes32, got {type(value).__name__}")
 
 
 @dataclass(frozen=True)
@@ -377,6 +520,11 @@ class KeeperService:
         max_gas_per_provider_per_cycle: int | None = DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE,
         origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
         auth_headers: Mapping[str, str] | None = None,
+        allowed_identities_by_origin: Mapping[str, Iterable[tuple[str, str]]] | None = None,
+        allow_any_origin_identity: bool = False,
+        origin_tls_pins: Mapping[str, str | bytes] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        outbox_page_limit: int = DEFAULT_OUTBOX_PAGE_LIMIT,
         max_pages_per_origin: int = DEFAULT_MAX_PAGES_PER_ORIGIN,
         max_bytes_per_origin: int = DEFAULT_MAX_BYTES_PER_ORIGIN,
         max_rows_per_origin: int = DEFAULT_MAX_ROWS_PER_ORIGIN,
@@ -384,6 +532,8 @@ class KeeperService:
         confirmations: int | None = None,
         quarantine_path: str | Path | None = None,
         max_transient_retries: int = 3,
+        max_quarantine_per_origin: int = DEFAULT_MAX_QUARANTINE_PER_ORIGIN,
+        quarantine_ttl_sec: float = DEFAULT_QUARANTINE_TTL_SEC,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -393,12 +543,18 @@ class KeeperService:
             raise ValueError("confirmations must be None or a non-negative integer")
         if max_transient_retries < 1:
             raise ValueError("max_transient_retries must be >= 1")
+        if max_quarantine_per_origin < 1:
+            raise ValueError("max_quarantine_per_origin must be >= 1")
+        if quarantine_ttl_sec <= 0:
+            raise ValueError("quarantine_ttl_sec must be positive")
         if max_gas_per_cycle is not None and (isinstance(max_gas_per_cycle, bool) or max_gas_per_cycle <= 0):
             raise ValueError("max_gas_per_cycle must be None or a positive integer")
         if max_gas_per_provider_per_cycle is not None and (
             isinstance(max_gas_per_provider_per_cycle, bool) or max_gas_per_provider_per_cycle <= 0
         ):
             raise ValueError("max_gas_per_provider_per_cycle must be None or a positive integer")
+        if outbox_page_limit < 1 or outbox_page_limit > 1000:
+            raise ValueError("outbox_page_limit must be in [1, 1000]")
         if max_pages_per_origin < 1 or max_pages_per_origin > MAX_OUTBOX_PAGES:
             raise ValueError(f"max_pages_per_origin must be in [1, {MAX_OUTBOX_PAGES}]")
         if max_bytes_per_origin < 1 or max_bytes_per_origin > MAX_OUTBOX_RESPONSE_BYTES:
@@ -419,6 +575,7 @@ class KeeperService:
         self.gas_limit = gas_limit
         self.max_gas_per_cycle = max_gas_per_cycle
         self.max_gas_per_provider_per_cycle = max_gas_per_provider_per_cycle
+        self.outbox_page_limit = outbox_page_limit
         self.max_pages_per_origin = max_pages_per_origin
         self.max_bytes_per_origin = max_bytes_per_origin
         self.max_rows_per_origin = max_rows_per_origin
@@ -438,11 +595,36 @@ class KeeperService:
             only_origin = next(iter(distinct_origins))
             self.origin_auth_headers[only_origin] = dict(auth_headers)
 
+        self.allow_any_origin_identity: bool = bool(allow_any_origin_identity)
+        self.allowed_identities_by_origin: dict[str, set[tuple[str, str]]] = {}
+        if allowed_identities_by_origin is not None:
+            for origin_url, pairs in allowed_identities_by_origin.items():
+                canon = _canonical_origin(origin_url)
+                bucket = self.allowed_identities_by_origin.setdefault(canon, set())
+                for prov, mtr in pairs:
+                    bucket.add((to_checksum_address(prov).lower(), to_checksum_address(mtr).lower()))
+
+        self.origin_tls_pins: dict[str, str] = {}
+        self._origin_tls_pin_bytes: dict[str, bytes] = {}
+        if origin_tls_pins is not None:
+            for origin_url, pin_val in origin_tls_pins.items():
+                canon = _canonical_origin(origin_url)
+                pin_bytes = _normalize_bytes32(pin_val)
+                self.origin_tls_pins[canon] = pin_bytes.hex()
+                self._origin_tls_pin_bytes[canon] = pin_bytes
+        self.ssl_context = ssl_context
+
         self.confirmations = confirmations
         self.max_transient_retries = max_transient_retries
+        self.max_quarantine_per_origin = max_quarantine_per_origin
+        self.quarantine_ttl_sec = float(quarantine_ttl_sec)
         self._quarantine_path = Path(quarantine_path) if quarantine_path is not None else None
-        self._quarantine: dict[str, int] = {}
+        self._quarantine: dict[str, Any] = {}
+        self._memory_quarantine: dict[str, dict[str, float]] = {}
+        self._quarantine_dirty: bool = False
+        self._defer_quarantine_flush: bool = False
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
+        self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
         self._poll_cursors: dict[str, str | None] = {}
         self._cached_domain_separator: bytes | None = None
         self._load_quarantine()
@@ -471,37 +653,242 @@ class KeeperService:
     # Quarantine & Confirmation Anchor Helpers
     # ------------------------------------------------------------------
 
-    def _load_quarantine(self) -> None:
-        if self._quarantine_path is None or not self._quarantine_path.exists():
-            return
+    @staticmethod
+    def _origin_key(url: str | None) -> str:
+        if not url:
+            return ""
         try:
-            data = json.loads(self._quarantine_path.read_text(encoding="utf-8"))
+            return _canonical_origin(url)
+        except ValueError:
+            return url
+
+    def _quarantine_ttl(self) -> float:
+        return float(getattr(self, "quarantine_ttl_sec", DEFAULT_QUARANTINE_TTL_SEC))
+
+    def _max_quarantine_cap(self) -> int:
+        return int(getattr(self, "max_quarantine_per_origin", DEFAULT_MAX_QUARANTINE_PER_ORIGIN))
+
+    def _load_quarantine(self) -> None:
+        qpath = getattr(self, "_quarantine_path", None)
+        if qpath is None or not qpath.exists():
+            return
+        now_ts = time.time()
+        ttl = self._quarantine_ttl()
+        max_cap = self._max_quarantine_cap()
+        loaded: dict[str, dict[str, Any]] = {}
+        try:
+            data = json.loads(qpath.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                self._quarantine = {str(k): int(v) for k, v in data.items()}
+                for k, v in data.items():
+                    key = str(k)
+                    if isinstance(v, Mapping):
+                        ts = float(v.get("ts", now_ts))
+                        if now_ts - ts > ttl:
+                            continue
+                        loaded[key] = {
+                            "origin": str(v.get("origin", "")),
+                            "ts": ts,
+                            "count": int(v.get("count", getattr(self, "max_transient_retries", 3))),
+                        }
+                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                        loaded[key] = {
+                            "origin": "",
+                            "ts": now_ts,
+                            "count": int(v),
+                        }
         except Exception:
             self._quarantine = {}
+            return
+        # Enforce per-origin cap on loaded entries (keep newest).
+        by_origin: dict[str, list[tuple[float, str]]] = {}
+        for key, rec in loaded.items():
+            by_origin.setdefault(rec["origin"], []).append((float(rec["ts"]), key))
+        for origin_entries in by_origin.values():
+            if len(origin_entries) > max_cap:
+                origin_entries.sort()
+                for _ts, drop_key in origin_entries[: len(origin_entries) - max_cap]:
+                    loaded.pop(drop_key, None)
+        self._quarantine = loaded
 
     def _save_quarantine(self) -> None:
-        if self._quarantine_path is None:
+        qpath = getattr(self, "_quarantine_path", None)
+        if qpath is None:
             return
-        self._quarantine_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._quarantine_path.with_suffix(".tmp")
+        qpath.parent.mkdir(parents=True, exist_ok=True)
+        tmp = qpath.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._quarantine, sort_keys=True), encoding="utf-8")
-        tmp.replace(self._quarantine_path)
+        tmp.replace(qpath)
+
+    def _flush_quarantine(self) -> None:
+        if not getattr(self, "_quarantine_dirty", False):
+            return
+        self._prune_expired_quarantine()
+        self._save_quarantine()
+        self._quarantine_dirty = False
+
+    def _prune_expired_quarantine(self, now_ts: float | None = None) -> None:
+        now = time.time() if now_ts is None else now_ts
+        ttl = self._quarantine_ttl()
+        persisted = getattr(self, "_quarantine", None)
+        if isinstance(persisted, dict):
+            expired_keys = [
+                k
+                for k, v in persisted.items()
+                if isinstance(v, Mapping) and (now - float(v.get("ts", now)) > ttl)
+            ]
+            for k in expired_keys:
+                persisted.pop(k, None)
+                self._quarantine_dirty = True
+        mem = getattr(self, "_memory_quarantine", None)
+        if isinstance(mem, dict):
+            for origin_k, bucket in list(mem.items()):
+                expired_mem = [k for k, ts in bucket.items() if now - ts > ttl]
+                for k in expired_mem:
+                    bucket.pop(k, None)
+                if not bucket:
+                    mem.pop(origin_k, None)
 
     def _quarantine_key(self, env: ClaimEnvelope) -> str:
         return f"{env.channel.hex()}:{env.receipt.job.hex()}:{_envelope_fingerprint(env)}"
 
-    def is_quarantined(self, env: ClaimEnvelope) -> bool:
-        return self._quarantine.get(self._quarantine_key(env), 0) >= self.max_transient_retries
-
-    def _record_failure(self, env: ClaimEnvelope, *, deterministic: bool) -> None:
+    def is_quarantined(self, env: ClaimEnvelope, *, origin: str | None = None) -> bool:
         key = self._quarantine_key(env)
-        if deterministic:
-            self._quarantine[key] = self.max_transient_retries
-        else:
-            self._quarantine[key] = self._quarantine.get(key, 0) + 1
-        self._save_quarantine()
+        now = time.time()
+        ttl = self._quarantine_ttl()
+
+        # Check bounded in-memory pre-auth / local-validation quarantine first.
+        mem = getattr(self, "_memory_quarantine", None)
+        if isinstance(mem, dict):
+            origin_k = self._origin_key(origin)
+            bucket = mem.get(origin_k)
+            if bucket is not None and key in bucket:
+                if now - bucket[key] <= ttl:
+                    return True
+                bucket.pop(key, None)
+
+        # Check persisted deterministic quarantine.
+        persisted = getattr(self, "_quarantine", None)
+        if isinstance(persisted, dict) and key in persisted:
+            entry = persisted[key]
+            threshold = getattr(self, "max_transient_retries", 3)
+            if isinstance(entry, Mapping):
+                ts = float(entry.get("ts", now))
+                if now - ts > ttl:
+                    persisted.pop(key, None)
+                    self._quarantine_dirty = True
+                    return False
+                return int(entry.get("count", threshold)) >= threshold
+            if isinstance(entry, (int, float)):
+                return int(entry) >= threshold
+        return False
+
+    def _record_local_invalid(self, env: ClaimEnvelope, *, origin: str | None = None) -> None:
+        """Record a pre-auth / local-validation invalid envelope in bounded memory only (never disk)."""
+        mem = getattr(self, "_memory_quarantine", None)
+        if mem is None:
+            mem = {}
+            self._memory_quarantine = mem
+        origin_k = self._origin_key(origin)
+        bucket = mem.setdefault(origin_k, {})
+        now = time.time()
+        ttl = self._quarantine_ttl()
+        max_cap = self._max_quarantine_cap()
+        key = self._quarantine_key(env)
+
+        # Evict expired entries in this origin's bucket first.
+        expired = [k for k, ts in bucket.items() if now - ts > ttl]
+        for k in expired:
+            bucket.pop(k, None)
+
+        bucket.pop(key, None)
+        while len(bucket) >= max_cap:
+            oldest_key = next(iter(bucket))
+            bucket.pop(oldest_key, None)
+        bucket[key] = now
+
+    def _record_failure(
+        self,
+        env: ClaimEnvelope,
+        *,
+        deterministic: bool,
+        origin: str | None = None,
+        persist: bool = True,
+    ) -> None:
+        """Quarantine an envelope ONLY on confirmed deterministic failures; transient errors never quarantine."""
+        if not deterministic:
+            return
+        if not persist:
+            self._record_local_invalid(env, origin=origin)
+            return
+
+        persisted = getattr(self, "_quarantine", None)
+        if persisted is None:
+            persisted = {}
+            self._quarantine = persisted
+        origin_k = self._origin_key(origin)
+        now = time.time()
+        ttl = self._quarantine_ttl()
+        max_cap = self._max_quarantine_cap()
+        key = self._quarantine_key(env)
+
+        # Prune expired entries and enforce per-origin cap (evicting oldest for this origin).
+        same_origin: list[tuple[float, str]] = []
+        for existing_k, existing_v in list(persisted.items()):
+            if isinstance(existing_v, Mapping):
+                ts = float(existing_v.get("ts", now))
+                if now - ts > ttl:
+                    persisted.pop(existing_k, None)
+                    continue
+                if existing_v.get("origin", "") == origin_k and existing_k != key:
+                    same_origin.append((ts, existing_k))
+            elif origin_k == "" and existing_k != key:
+                same_origin.append((0.0, existing_k))
+
+        if len(same_origin) >= max_cap:
+            same_origin.sort()
+            for _ts, drop_k in same_origin[: len(same_origin) - max_cap + 1]:
+                persisted.pop(drop_k, None)
+
+        persisted[key] = {
+            "origin": origin_k,
+            "ts": now,
+            "count": getattr(self, "max_transient_retries", 3),
+        }
+        self._quarantine_dirty = True
+        if not getattr(self, "_defer_quarantine_flush", False):
+            self._flush_quarantine()
+
+    def _remember_settled_coords(
+        self,
+        key: tuple[bytes, bytes],
+        tx_hash: bytes,
+        block_number: int,
+        block_hash: bytes,
+    ) -> None:
+        coords = getattr(self, "_settled_coords", None)
+        if coords is None:
+            coords = {}
+            self._settled_coords = coords
+        coords.pop(key, None)
+        while len(coords) >= _MAX_SETTLED_COORDS_CACHE:
+            coords.pop(next(iter(coords)), None)
+        coords[key] = (tx_hash, block_number, block_hash)
+
+    def _known_settlement_ack_entry(
+        self,
+        ch: bytes,
+        jb: bytes,
+    ) -> tuple[bytes, bytes, bytes | None, int | None, bytes | None]:
+        """Return actual receipt coordinates if known; never substitute the confirmation anchor."""
+        key = (ch, jb)
+        pending = getattr(self, "_pending_acks", {}).get(key)
+        if pending is not None:
+            return (ch, jb, pending.tx_hash, pending.block_number, pending.block_hash)
+        coords = getattr(self, "_settled_coords", {}).get(key)
+        if coords is not None:
+            tx_h, blk_num, blk_hash = coords
+            return (ch, jb, tx_h, blk_num, blk_hash)
+        return (ch, jb, None, None, None)
 
     def _anchor_block(self) -> Any:
         if self.confirmations is None:
@@ -514,11 +901,14 @@ class KeeperService:
         return self.w3.eth.get_block(target)
 
     def reconcile_pending(self) -> list[tuple[bytes, bytes]]:
-        """Finalize acks for confirmed settlements and drop reorged/orphaned ones."""
+        """Finalize acks for confirmed settlements and drop reorged/orphaned ones, isolated per origin."""
         if not self._pending_acks:
             return []
-        anchor = self._anchor_block()
-        anchor_num = int(anchor["number"])
+        try:
+            anchor = self._anchor_block()
+            anchor_num = int(anchor["number"])
+        except Exception:
+            return []
         confirmed_acks: list[tuple[bytes, bytes]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
         reorged_keys: list[tuple[bytes, bytes]] = []
@@ -534,9 +924,15 @@ class KeeperService:
                 reorged_keys.append(key)
                 continue
             if pending.block_number <= anchor_num:
-                if self.contract.functions.paidJob(pending.channel, pending.job).call(
-                    block_identifier=anchor_num
-                ):
+                try:
+                    is_paid = bool(
+                        self.contract.functions.paidJob(pending.channel, pending.job).call(
+                            block_identifier=anchor_num
+                        )
+                    )
+                except Exception:
+                    continue
+                if is_paid:
                     to_ack.setdefault(pending.provider_url, []).append(
                         (
                             pending.channel,
@@ -551,7 +947,10 @@ class KeeperService:
             self._pending_acks.pop(key, None)
 
         for url, ack_items in to_ack.items():
-            acked = self.ack_outbox_items(url, ack_items)
+            try:
+                acked = self.ack_outbox_items(url, ack_items)
+            except Exception:
+                continue
             for key in acked:
                 self._pending_acks.pop(key, None)
             confirmed_acks.extend(acked)
@@ -570,22 +969,153 @@ class KeeperService:
             return dict(scoped) if scoped else {}
         return {}
 
-    def _open_http(self, req: Request, *, timeout: float, authenticated: bool, allowed_origin: str) -> Any:
+    def _open_http(
+        self,
+        req: Request,
+        *,
+        timeout: float,
+        authenticated: bool,
+        allowed_origin: str,
+        deadline: float | None = None,
+    ) -> Any:
+        pin_bytes = getattr(self, "_origin_tls_pin_bytes", None)
+        if pin_bytes is None:
+            raw_pins = getattr(self, "origin_tls_pins", None)
+            if isinstance(raw_pins, Mapping) and raw_pins:
+                pin_bytes = {_canonical_origin(k): _normalize_bytes32(v) for k, v in raw_pins.items()}
+            else:
+                pin_bytes = {}
+        ssl_ctx = getattr(self, "ssl_context", None)
         opener = build_opener(
-            _SafeRedirectHandler(authenticated=authenticated, allowed_origin=allowed_origin)
+            _SafeRedirectHandler(
+                authenticated=authenticated,
+                allowed_origin=allowed_origin,
+                deadline=deadline,
+            ),
+            _PinnedHTTPSHandler(origin_tls_pins=pin_bytes, ssl_context=ssl_ctx),
         )
         return opener.open(req, timeout=timeout)
 
-    def poll_outbox(self, provider_url: str) -> list[ClaimEnvelope]:
-        """Fetch pending `ClaimEnvelope` items from `<provider_url>/v1/outbox` within per-origin budgets.
+    def _poll_outbox_page(
+        self,
+        provider_url: str,
+        *,
+        remaining_time: float,
+        remaining_bytes: int,
+        remaining_rows: int,
+        seen_cursors: set[str] | None = None,
+    ) -> tuple[list[ClaimEnvelope], bool, int]:
+        """Fetch at most ONE bounded page from `<provider_url>/v1/outbox`.
 
-        Enforces per-origin page, byte, row, and wall-time budgets and retains pagination cursors
-        across cycles so one slow or huge provider cannot delay healthy providers.
-        Malformed individual rows are isolated and skipped rather than aborting valid rows.
+        Enforces socket + body read deadlines bounded by `remaining_time`, and on byte-cap
+        overflow automatically halves `limit` (down to 1) and retries the same cursor.
+        Returns `(envelopes, has_more_pages, bytes_read)`.
         """
         base = f"{provider_url.rstrip('/')}/v1/outbox"
         origin = _canonical_origin(base)
         auth_hdrs = self._headers_for_url(base)
+        cursors: dict[str, str | None] | None = getattr(self, "_poll_cursors", None)
+        if cursors is None:
+            cursors = {}
+            self._poll_cursors = cursors
+
+        cursor: str | None = cursors.get(base)
+        if seen_cursors is None:
+            seen_cursors = {cursor} if cursor else set()
+
+        if remaining_time <= 0 or remaining_bytes <= 0 or remaining_rows <= 0:
+            if cursor is not None:
+                cursors[base] = cursor
+            return [], False, 0
+
+        deadline = time.monotonic() + remaining_time
+        default_page_limit = getattr(self, "outbox_page_limit", DEFAULT_OUTBOX_PAGE_LIMIT)
+        page_limit = min(remaining_rows, default_page_limit)
+        page_byte_cap = min(MAX_OUTBOX_RESPONSE_BYTES, remaining_bytes)
+
+        raw_body: bytes | None = None
+        while True:
+            time_left = deadline - time.monotonic()
+            if time_left <= 0:
+                if cursor is not None:
+                    cursors[base] = cursor
+                return [], False, 0
+
+            query: dict[str, str] = {"limit": str(page_limit)}
+            if cursor:
+                query["cursor"] = cursor
+            url = f"{base}?{urlencode(query)}"
+            req = Request(url, headers={"Accept": "application/json", **auth_hdrs}, method="GET")
+            req_timeout = min(self.http_timeout, max(0.05, time_left))
+
+            with self._open_http(
+                req,
+                timeout=req_timeout,
+                authenticated=bool(auth_hdrs),
+                allowed_origin=origin,
+                deadline=deadline,
+            ) as resp:
+                try:
+                    raw_body = _read_bounded(resp, page_byte_cap, deadline=deadline)
+                    break
+                except _ResponseTooLargeError:
+                    if page_limit > 1:
+                        page_limit = max(1, page_limit // 2)
+                        continue
+                    raise
+
+        payload = json.loads(raw_body.decode("utf-8"))
+        bytes_read = len(raw_body)
+
+        next_cursor: str | None = None
+        if isinstance(payload, list):
+            raw_items = payload
+        elif isinstance(payload, Mapping):
+            raw_items = (
+                payload.get("envelopes")
+                or payload.get("items")
+                or payload.get("outbox")
+                or []
+            )
+            nc = payload.get("next_cursor")
+            if isinstance(nc, str) and nc:
+                next_cursor = nc
+        else:
+            raise ValueError(f"unexpected /v1/outbox payload type: {type(payload).__name__}")
+
+        envelopes: list[ClaimEnvelope] = []
+        hit_row_cap = False
+        for item in raw_items:
+            if len(envelopes) >= remaining_rows:
+                hit_row_cap = True
+                break
+            try:
+                if isinstance(item, Mapping) and "envelope" in item and isinstance(item["envelope"], Mapping):
+                    envelopes.append(envelope_from_dict(item["envelope"]))
+                else:
+                    envelopes.append(envelope_from_dict(item))
+            except Exception:
+                continue
+
+        if not next_cursor or next_cursor in seen_cursors:
+            if not hit_row_cap:
+                cursors.pop(base, None)
+            elif cursor is not None:
+                cursors[base] = cursor
+            return envelopes, False, bytes_read
+
+        seen_cursors.add(next_cursor)
+        cursors[base] = next_cursor
+        return envelopes, True, bytes_read
+
+    def poll_outbox(self, provider_url: str) -> list[ClaimEnvelope]:
+        """Fetch pending `ClaimEnvelope` items from `<provider_url>/v1/outbox` within per-origin budgets.
+
+        Enforces per-origin page, byte, row, and wall-time budgets, adaptive page sizing on byte-cap
+        overflow, and retains pagination cursors across cycles so one slow or huge provider cannot
+        delay healthy providers. Malformed individual rows are isolated and skipped.
+        """
+        base = f"{provider_url.rstrip('/')}/v1/outbox"
         max_pages = getattr(self, "max_pages_per_origin", DEFAULT_MAX_PAGES_PER_ORIGIN)
         max_bytes = getattr(self, "max_bytes_per_origin", DEFAULT_MAX_BYTES_PER_ORIGIN)
         max_rows = getattr(self, "max_rows_per_origin", DEFAULT_MAX_ROWS_PER_ORIGIN)
@@ -596,8 +1126,8 @@ class KeeperService:
             self._poll_cursors = cursors
 
         envelopes: list[ClaimEnvelope] = []
-        cursor: str | None = cursors.get(base)
-        seen_cursors: set[str] = {cursor} if cursor else set()
+        initial_cursor = cursors.get(base)
+        seen_cursors: set[str] = {initial_cursor} if initial_cursor else set()
         started = time.monotonic()
         bytes_read = 0
         pages_fetched = 0
@@ -607,76 +1137,24 @@ class KeeperService:
             remaining_bytes = max_bytes - bytes_read
             remaining_rows = max_rows - len(envelopes)
             if remaining_time <= 0 or remaining_bytes <= 0 or remaining_rows <= 0:
-                if cursor is not None:
-                    cursors[base] = cursor
                 break
-
-            query: dict[str, str] = {"limit": str(min(remaining_rows, 1000))}
-            if cursor:
-                query["cursor"] = cursor
-            url = f"{base}?{urlencode(query)}"
-            req = Request(url, headers={"Accept": "application/json", **auth_hdrs}, method="GET")
-            req_timeout = min(self.http_timeout, max(0.05, remaining_time))
-            page_byte_cap = min(MAX_OUTBOX_RESPONSE_BYTES, remaining_bytes)
-
-            with self._open_http(
-                req,
-                timeout=req_timeout,
-                authenticated=bool(auth_hdrs),
-                allowed_origin=origin,
-            ) as resp:
-                try:
-                    raw_body = _read_bounded(resp, page_byte_cap)
-                except ValueError:
-                    if pages_fetched > 0:
-                        if cursor is not None:
-                            cursors[base] = cursor
-                        break
-                    raise
-                payload = json.loads(raw_body.decode("utf-8"))
-
-            bytes_read += len(raw_body)
-            pages_fetched += 1
-
-            next_cursor: str | None = None
-            if isinstance(payload, list):
-                raw_items = payload
-            elif isinstance(payload, Mapping):
-                raw_items = (
-                    payload.get("envelopes")
-                    or payload.get("items")
-                    or payload.get("outbox")
-                    or []
+            try:
+                page_envs, has_more, page_bytes = self._poll_outbox_page(
+                    provider_url,
+                    remaining_time=remaining_time,
+                    remaining_bytes=remaining_bytes,
+                    remaining_rows=remaining_rows,
+                    seen_cursors=seen_cursors,
                 )
-                nc = payload.get("next_cursor")
-                if isinstance(nc, str) and nc:
-                    next_cursor = nc
-            else:
-                raise ValueError(f"unexpected /v1/outbox payload type: {type(payload).__name__}")
-
-            hit_row_cap = False
-            for item in raw_items:
-                if len(envelopes) >= max_rows:
-                    hit_row_cap = True
+            except ValueError:
+                if pages_fetched > 0:
                     break
-                try:
-                    if isinstance(item, Mapping) and "envelope" in item and isinstance(item["envelope"], Mapping):
-                        envelopes.append(envelope_from_dict(item["envelope"]))
-                    else:
-                        envelopes.append(envelope_from_dict(item))
-                except Exception:
-                    continue
-
-            if not next_cursor or next_cursor in seen_cursors:
-                if not hit_row_cap:
-                    cursors.pop(base, None)
-                elif cursor is not None:
-                    cursors[base] = cursor
+                raise
+            envelopes.extend(page_envs)
+            bytes_read += page_bytes
+            pages_fetched += 1
+            if not has_more:
                 break
-
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
-            cursors[base] = cursor
 
         return envelopes
 
@@ -722,20 +1200,22 @@ class KeeperService:
             **auth_hdrs,
         }
         req = Request(url, data=body, headers=headers, method="POST")
+        ack_deadline = time.monotonic() + self.http_timeout
         try:
             with self._open_http(
                 req,
                 timeout=self.http_timeout,
                 authenticated=bool(auth_hdrs),
                 allowed_origin=origin,
+                deadline=ack_deadline,
             ) as resp:
                 if not (200 <= resp.status < 300):
                     return []
-                raw = _read_bounded(resp, 65_536)
+                raw = _read_bounded(resp, 65_536, deadline=ack_deadline)
                 if not raw:
                     return []
                 data = json.loads(raw.decode("utf-8"))
-        except (HTTPError, URLError, ValueError, UnicodeDecodeError):
+        except Exception:
             return []
 
         if not isinstance(data, Mapping):
@@ -751,11 +1231,9 @@ class KeeperService:
                 continue
             raw_ch = entry.get("channel")
             raw_jb = entry.get("job")
-            if raw_ch is None or raw_jb is None:
-                continue
             try:
-                ch = _normalize_bytes32(raw_ch)
-                jb = _normalize_bytes32(raw_jb)
+                ch = _parse_hex_bytes32(raw_ch)
+                jb = _parse_hex_bytes32(raw_jb)
             except ValueError:
                 continue
             key = (ch, jb)
@@ -870,20 +1348,37 @@ class KeeperService:
             return "local_invalid:cap_exceeded"
         return None
 
+    def _is_origin_identity_allowed(self, url: str | None, ch: _ChannelSnapshot) -> bool:
+        """Enforce H-3 origin-to-(provider, meter) binding unless explicitly disabled for dev/tests."""
+        if url is None or getattr(self, "allow_any_origin_identity", False):
+            return True
+        allowed_map = getattr(self, "allowed_identities_by_origin", None)
+        if not isinstance(allowed_map, Mapping):
+            return False
+        try:
+            origin = _canonical_origin(url)
+        except ValueError:
+            return False
+        allowed_pairs = allowed_map.get(origin)
+        if not allowed_pairs:
+            return False
+        return (ch.provider.lower(), ch.meter.lower()) in allowed_pairs
+
     def _simulate_and_estimate(
         self,
         fn: Any,
         *,
         check_return_nonzero: bool = False,
+        min_gas: int = 0,
     ) -> tuple[Any, int]:
-        """Simulate `fn` via `eth_call` and strictly estimate gas. Never falls back to blind broadcast."""
-        sim_result = fn.call({"from": self.sender})
-        if check_return_nonzero and int(sim_result) == 0:
-            return sim_result, 0
+        """Estimate gas and simulate `fn` via `eth_call` at the exact broadcast gas limit."""
         estimated = int(fn.estimate_gas({"from": self.sender}))
         if estimated > self.gas_limit:
             raise ValueError(f"estimated gas {estimated} exceeds gas_limit {self.gas_limit}")
-        gas_to_use = min(max(int(estimated * 1.25), estimated + 50_000), self.gas_limit)
+        gas_to_use = min(max(int(estimated * 1.25), estimated + 50_000, int(min_gas)), self.gas_limit)
+        sim_result = fn.call({"from": self.sender, "gas": gas_to_use})
+        if check_return_nonzero and int(sim_result) == 0:
+            return sim_result, 0
         return sim_result, gas_to_use
 
     def _broadcast_tx(self, fn: Any, gas: int) -> Any:
@@ -898,7 +1393,7 @@ class KeeperService:
         return self.w3.eth.wait_for_transaction_receipt(tx_hash)
 
     def _send_tx(self, fn: Any, *, strict_gas_estimate: bool = True) -> Any:
-        """Simulate via `eth_call`, estimate gas strictly, and broadcast only on success."""
+        """Simulate via `eth_call` at exact broadcast gas limit and broadcast only on success."""
         _sim, gas_to_use = self._simulate_and_estimate(fn)
         return self._broadcast_tx(fn, gas_to_use)
 
@@ -938,26 +1433,126 @@ class KeeperService:
         filter_expired: bool = True,
         use_single_claim: bool = True,
     ) -> SettlementReport:
-        """Poll configured provider outboxes (within per-origin budgets) and settle earliest-expiry claims."""
-        sourced: list[tuple[ClaimEnvelope, str | None]] = []
-        provider_errors: dict[str, str] = {}
-        if envelopes is not None:
-            sourced.extend((env, None) for env in envelopes)
-        else:
+        """Interleave bounded per-origin polling (1 page/pass) with earliest-expiry settlement."""
+        prev_defer = getattr(self, "_defer_quarantine_flush", False)
+        self._defer_quarantine_flush = True
+        try:
+            if envelopes is not None:
+                return self._settle_sourced(
+                    [(env, None) for env in envelopes],
+                    filter_expired=filter_expired,
+                    use_single_claim=use_single_claim,
+                )
+
+            report = SettlementReport()
+            try:
+                report.acknowledged.extend(self.reconcile_pending())
+            except Exception:
+                pass
+
             urls = list(provider_urls) if provider_urls is not None else self.provider_urls
+            if not urls:
+                return report
+
+            max_pages = getattr(self, "max_pages_per_origin", DEFAULT_MAX_PAGES_PER_ORIGIN)
+            max_bytes = getattr(self, "max_bytes_per_origin", DEFAULT_MAX_BYTES_PER_ORIGIN)
+            max_rows = getattr(self, "max_rows_per_origin", DEFAULT_MAX_ROWS_PER_ORIGIN)
+            max_poll_time = getattr(self, "max_poll_time_per_origin", DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN)
+            cursors: dict[str, str | None] | None = getattr(self, "_poll_cursors", None)
+            if cursors is None:
+                cursors = {}
+                self._poll_cursors = cursors
+
+            origin_states: list[dict[str, Any]] = []
             for url in urls:
-                try:
-                    for env in self.poll_outbox(url):
-                        sourced.append((env, url))
-                except Exception as exc:
-                    provider_errors[url] = str(exc)
-        report = self._settle_sourced(
-            sourced,
-            filter_expired=filter_expired,
-            use_single_claim=use_single_claim,
-        )
-        report.provider_errors.update(provider_errors)
-        return report
+                base = f"{url.rstrip('/')}/v1/outbox"
+                init_cursor = cursors.get(base)
+                origin_states.append(
+                    {
+                        "url": url,
+                        "pages": 0,
+                        "bytes": 0,
+                        "rows": 0,
+                        "elapsed": 0.0,
+                        "done": False,
+                        "seen_cursors": {init_cursor} if init_cursor else set(),
+                    }
+                )
+
+            seen: set[tuple[bytes, bytes]] = set()
+            channel_cache: dict[bytes, _ChannelSnapshot] = {}
+            gas_budget = _CycleGasBudget(
+                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+            )
+
+            for _pass_idx in range(max_pages):
+                pass_sourced: list[tuple[ClaimEnvelope, str | None]] = []
+                any_polled = False
+
+                for state in origin_states:
+                    if state["done"]:
+                        continue
+                    remaining_time = max_poll_time - state["elapsed"]
+                    remaining_bytes = max_bytes - state["bytes"]
+                    remaining_rows = max_rows - state["rows"]
+                    if (
+                        state["pages"] >= max_pages
+                        or remaining_time <= 0
+                        or remaining_bytes <= 0
+                        or remaining_rows <= 0
+                    ):
+                        state["done"] = True
+                        continue
+
+                    url = state["url"]
+                    t0 = time.monotonic()
+                    try:
+                        page_envs, has_more, page_bytes = self._poll_outbox_page(
+                            url,
+                            remaining_time=remaining_time,
+                            remaining_bytes=remaining_bytes,
+                            remaining_rows=remaining_rows,
+                            seen_cursors=state["seen_cursors"],
+                        )
+                    except Exception as exc:
+                        state["elapsed"] += time.monotonic() - t0
+                        state["done"] = True
+                        if state["pages"] == 0:
+                            report.provider_errors[url] = str(exc)
+                        continue
+
+                    state["elapsed"] += time.monotonic() - t0
+                    state["pages"] += 1
+                    state["bytes"] += page_bytes
+                    state["rows"] += len(page_envs)
+                    any_polled = True
+                    for env in page_envs:
+                        pass_sourced.append((env, url))
+                    if not has_more:
+                        state["done"] = True
+
+                if pass_sourced:
+                    self._settle_pass(
+                        pass_sourced,
+                        report=report,
+                        seen=seen,
+                        channel_cache=channel_cache,
+                        gas_budget=gas_budget,
+                        filter_expired=filter_expired,
+                        use_single_claim=use_single_claim,
+                    )
+
+                if not any_polled or all(s["done"] for s in origin_states):
+                    break
+                if not gas_budget.can_afford_cycle(1):
+                    break
+
+            return report
+        finally:
+            self._defer_quarantine_flush = prev_defer
+            if not prev_defer:
+                self._flush_quarantine()
 
     def settle_envelopes(
         self,
@@ -982,58 +1577,67 @@ class KeeperService:
         filter_expired: bool,
         use_single_claim: bool,
     ) -> SettlementReport:
-        report = SettlementReport()
-        # First reconcile any previously mined provisional settlements.
-        report.acknowledged.extend(self.reconcile_pending())
-        if not sourced:
-            return report
+        prev_defer = getattr(self, "_defer_quarantine_flush", False)
+        self._defer_quarantine_flush = True
+        try:
+            report = SettlementReport()
+            # First reconcile any previously mined provisional settlements (isolated per origin).
+            try:
+                report.acknowledged.extend(self.reconcile_pending())
+            except Exception:
+                pass
+            if not sourced:
+                return report
 
+            seen: set[tuple[bytes, bytes]] = set()
+            channel_cache: dict[bytes, _ChannelSnapshot] = {}
+            gas_budget = _CycleGasBudget(
+                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+            )
+            self._settle_pass(
+                sourced,
+                report=report,
+                seen=seen,
+                channel_cache=channel_cache,
+                gas_budget=gas_budget,
+                filter_expired=filter_expired,
+                use_single_claim=use_single_claim,
+            )
+            return report
+        finally:
+            self._defer_quarantine_flush = prev_defer
+            if not prev_defer:
+                self._flush_quarantine()
+
+    def _settle_pass(
+        self,
+        sourced: Sequence[tuple[ClaimEnvelope, str | None]],
+        *,
+        report: SettlementReport,
+        seen: set[tuple[bytes, bytes]],
+        channel_cache: dict[bytes, _ChannelSnapshot],
+        gas_budget: _CycleGasBudget,
+        filter_expired: bool,
+        use_single_claim: bool,
+    ) -> None:
         anchor = self._anchor_block()
         anchor_num = int(anchor["number"])
         now = int(self.w3.eth.get_block("latest")["timestamp"])
         eligible: list[tuple[ClaimEnvelope, str | None]] = []
-        seen: set[tuple[bytes, bytes]] = set()
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
-        channel_cache: dict[bytes, _ChannelSnapshot] = {}
-        gas_budget = _CycleGasBudget(
-            getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
-            getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
-        )
 
         for env, url in sourced:
             key = (env.channel, env.receipt.job)
+            # M-17: `seen` only contains already-paid or fully-validated keys.
             if key in seen:
                 continue
-            seen.add(key)
 
-            if self.is_quarantined(env):
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason="quarantined",
-                        provider_url=url,
-                    )
-                )
-                continue
-
-            # Pure offline commitment verification (zero RPC calls, zero gas).
-            commit_err = self._verify_envelope_commitments(env)
-            if commit_err is not None:
-                self._record_failure(env, deterministic=True)
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason=commit_err,
-                        provider_url=url,
-                    )
-                )
-                continue
-
+            # M-13: Check canonical paidJob BEFORE quarantine so an already-paid job is reconciled and ACKed.
             if self.contract.functions.paidJob(env.channel, env.receipt.job).call(
                 block_identifier=anchor_num
             ):
+                seen.add(key)
                 report.already_paid.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -1045,18 +1649,45 @@ class KeeperService:
                 )
                 if url is not None:
                     to_ack.setdefault(url, []).append(
-                        (env.channel, env.receipt.job, None, anchor_num, bytes(anchor["hash"]))
+                        self._known_settlement_ack_entry(env.channel, env.receipt.job)
                     )
                 continue
 
             # If paid at latest but not yet at anchor, avoid duplicate submission without premature ack.
             if self.contract.functions.paidJob(env.channel, env.receipt.job).call():
+                seen.add(key)
                 report.already_paid.append(key)
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
                         job=env.receipt.job,
                         reason="pending_finality",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            if self.is_quarantined(env, origin=url):
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="quarantined",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # Pure offline commitment verification (zero RPC calls, zero gas).
+            # M-18: pre-auth / local-validation failures stay in bounded memory only (never disk).
+            commit_err = self._verify_envelope_commitments(env)
+            if commit_err is not None:
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason=commit_err,
                         provider_url=url,
                     )
                 )
@@ -1074,11 +1705,24 @@ class KeeperService:
                 )
                 continue
 
-            # Channel-bound local signature, billing, and capacity verification (read-only).
+            # H-3: Enforce origin-to-(provider, meter) identity binding BEFORE simulating or spending gas.
             ch_snap = self._get_channel_state(env.channel, channel_cache)
+            if not self._is_origin_identity_allowed(url, ch_snap):
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="local_invalid:untrusted_origin_identity",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # Channel-bound local signature, billing, and capacity verification (read-only).
             local_err = self._verify_envelope_channel_rules(env, ch_snap, now=now)
             if local_err is not None:
-                self._record_failure(env, deterministic=True)
+                self._record_local_invalid(env, origin=url)
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
@@ -1089,6 +1733,8 @@ class KeeperService:
                 )
                 continue
 
+            # M-17: Deduplicate `(channel, job)` ONLY after all validation checks pass.
+            seen.add(key)
             eligible.append((env, url))
 
         # Schedule claims globally by earliest expiry first.
@@ -1121,10 +1767,11 @@ class KeeperService:
                 )
 
         for url, ack_items in to_ack.items():
-            acked = self.ack_outbox_items(url, ack_items)
-            report.acknowledged.extend(acked)
-
-        return report
+            try:
+                acked = self.ack_outbox_items(url, ack_items)
+                report.acknowledged.extend(acked)
+            except Exception as exc:
+                report.provider_errors[url] = str(exc)
 
     def _try_direct_claim(
         self,
@@ -1158,7 +1805,7 @@ class KeeperService:
             )
             if url is not None:
                 to_ack.setdefault(url, []).append(
-                    (env.channel, env.receipt.job, None, anchor_num, bytes(anchor["hash"]))
+                    self._known_settlement_ack_entry(env.channel, env.receipt.job)
                 )
             return True
 
@@ -1178,12 +1825,12 @@ class KeeperService:
         fn = self.contract.functions.claim(*env.as_claim_args())
         try:
             _sim, gas_to_use = self._simulate_and_estimate(fn)
-        except (ContractLogicError, Web3Exception, ValueError) as exc:
-            deterministic = _is_deterministic_error(exc) or (
-                len(fallback_revert_data) >= 4
-                and fallback_revert_data[:4] in DETERMINISTIC_REVERT_SELECTORS
-            )
-            self._record_failure(env, deterministic=deterministic)
+        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError) as exc:
+            # M-13: Never inherit a deterministic batch error when direct simulation fails
+            # with a transient RPC/network error. Only quarantine when the direct path itself
+            # confirms a deterministic contract revert selector.
+            if _is_deterministic_error(exc):
+                self._record_failure(env, deterministic=True, origin=url, persist=True)
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
@@ -1222,8 +1869,8 @@ class KeeperService:
 
         try:
             receipt = self._broadcast_tx(fn, gas_to_use)
-        except (ContractLogicError, Web3Exception, ValueError):
-            self._record_failure(env, deterministic=False)
+        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
+            # M-13: Never permanently quarantine on transient RPC/broadcast errors.
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
@@ -1242,7 +1889,8 @@ class KeeperService:
         gas_budget.record([(env, url)], gas_used)
 
         if receipt["status"] != 1:
-            self._record_failure(env, deterministic=False)
+            # M-13: Do not permanently quarantine on unknown receipt reverts; next cycle will
+            # check paidJob or confirm any deterministic revert via direct simulation.
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
@@ -1288,9 +1936,14 @@ class KeeperService:
 
         entries = [env.as_claim_args() for env, _ in batch]
         fn = self.contract.functions.settleMany(entries)
+        batch_min_gas = 100_000 + sum(_estimate_entry_gas(env) for env, _ in batch)
         try:
-            accepted, gas_to_use = self._simulate_and_estimate(fn, check_return_nonzero=True)
-        except (ContractLogicError, Web3Exception, ValueError):
+            accepted, gas_to_use = self._simulate_and_estimate(
+                fn,
+                check_return_nonzero=True,
+                min_gas=batch_min_gas,
+            )
+        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
             if len(batch) > 1:
                 mid = len(batch) // 2
                 self._submit_batch(
@@ -1377,7 +2030,7 @@ class KeeperService:
 
         try:
             receipt = self._broadcast_tx(fn, gas_to_use)
-        except (ContractLogicError, Web3Exception, ValueError):
+        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
             if len(batch) > 1:
                 mid = len(batch) // 2
                 self._submit_batch(
@@ -1396,7 +2049,7 @@ class KeeperService:
                 )
                 return
             env, url = batch[0]
-            self._record_failure(env, deterministic=False)
+            # M-13: Never permanently quarantine on transient broadcast errors.
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
@@ -1433,7 +2086,7 @@ class KeeperService:
                 )
                 return
             for idx, (env, url) in enumerate(batch):
-                self._record_failure(env, deterministic=False)
+                # M-13: Never permanently quarantine on unknown receipt reverts.
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
@@ -1484,6 +2137,8 @@ class KeeperService:
             ch = bytes(args["channel"])
             jb = bytes(args["job"])
             url = url_by_key.get((ch, jb))
+            # L-2: Record exact receipt inclusion coordinates (blockNumber, blockHash).
+            self._remember_settled_coords((ch, jb), tx_hash, block_number, block_hash)
             report.delivered.append(
                 SettledJob(
                     channel=ch,
@@ -1498,7 +2153,7 @@ class KeeperService:
                 if is_confirmed:
                     to_ack.setdefault(url, []).append((ch, jb, tx_hash, block_number, block_hash))
                 else:
-                    # Record provisional settlement; send hint (provider keeps capacity reserved)
+                    # Record provisional settlement with actual receipt coordinates; send hint
                     # and wait until confirmation anchor before finalizing ack.
                     self._pending_acks[(ch, jb)] = PendingSettlement(
                         channel=ch,
@@ -1508,7 +2163,10 @@ class KeeperService:
                         block_hash=block_hash,
                         provider_url=url,
                     )
-                    self.ack_outbox_items(url, [(ch, jb, tx_hash, block_number, block_hash)])
+                    try:
+                        self.ack_outbox_items(url, [(ch, jb, tx_hash, block_number, block_hash)])
+                    except Exception:
+                        pass
 
         if hasattr(self.contract.events, "Skipped"):
             skipped_logs = self.contract.events.Skipped().process_receipt(receipt, errors=DISCARD)
@@ -1537,7 +2195,7 @@ class KeeperService:
                         )
                     )
                     if url is not None:
-                        to_ack.setdefault(url, []).append((ch, jb, None, anchor_num, bytes(anchor["hash"])))
+                        to_ack.setdefault(url, []).append(self._known_settlement_ack_entry(ch, jb))
                     continue
                 if self.contract.functions.paidJob(ch, jb).call():
                     report.already_paid.append((ch, jb))
@@ -1554,13 +2212,10 @@ class KeeperService:
                     )
                     continue
 
-                # M-13: Batch EIP-1271 checks are capped at 100k gas; attempt uncapped direct
-                # `claim()` (simulated first) before permanently quarantining InvalidAuthorization.
-                if (
-                    env is not None
-                    and len(revert_bytes) >= 4
-                    and revert_bytes[:4] == INVALID_AUTHORIZATION_SELECTOR
-                ):
+                # M-13: Always confirm Skipped rows via direct `claim()` simulation before
+                # quarantining (handles capped batch EIP-1271 checks and batch gas skips, and
+                # ensures transient RPC errors never inherit batch revert selectors).
+                if env is not None:
                     self._try_direct_claim(
                         env,
                         url,
@@ -1574,9 +2229,6 @@ class KeeperService:
                     )
                     continue
 
-                if env is not None:
-                    deterministic = len(revert_bytes) >= 4 and revert_bytes[:4] in DETERMINISTIC_REVERT_SELECTORS
-                    self._record_failure(env, deterministic=deterministic)
                 report.skipped.append(
                     SkippedJob(
                         channel=ch,

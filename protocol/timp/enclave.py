@@ -26,15 +26,19 @@ import time
 from typing import Any
 
 from coincurve import PrivateKey as SigningKey
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from eth_utils import keccak, to_checksum_address
 
 from timp.wire import HALF_ORDER, address_from_privkey, sign_digest
 
 DEFAULT_DSTACK_SOCKET = "/var/run/dstack.sock"
 DEFAULT_ATTESTATION_TTL_SECONDS = 300
+DEFAULT_DSTACK_TLS_KEY_PATH = "timp/v1/tls-key"
 REPORT_DATA_SCHEME_V0 = "timp.attest.v0"
 REPORT_DATA_SCHEME_V1 = "timp.attest.v1"
 _REPORT_DATA_PREFIX_V1 = b"timp.attest.v1\x00"
+_SECP256R1_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 
 
 def _require_nonce(nonce: bytes) -> bytes:
@@ -170,6 +174,8 @@ class LocalDevSigner(MeterSigner):
         body = {
             "mode": "dev-software",
             "hardware_attested": False,
+            "quote_collected": False,
+            "appraisal": "dev_software_unverified",
             "verification_status": "dev_software_unverified",
             "meter_address": self._address,
             "model_id": self.model_id,
@@ -222,6 +228,47 @@ def _derive_secp256k1_from_seed(seed: bytes, context: bytes) -> SigningKey:
         counter += 1
         if counter > 64:
             raise RuntimeError("failed to derive valid secp256k1 key from dstack seed")
+
+
+def _derive_p256_pem_from_seed(seed: bytes, context: bytes) -> bytes:
+    """Deterministically derive a valid ECDSA P-256 private key PEM from enclave root seed."""
+    counter = 0
+    while True:
+        candidate = hashlib.sha256(
+            b"TIMP/DstackTlsKey/v1/" + context + counter.to_bytes(4, "big") + seed
+        ).digest()
+        scalar = int.from_bytes(candidate, "big")
+        if 0 < scalar < _SECP256R1_ORDER:
+            try:
+                priv_key = ec.derive_private_key(scalar, ec.SECP256R1())
+                return priv_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            except Exception:
+                pass
+        counter += 1
+        if counter > 64:
+            raise RuntimeError("failed to derive valid P-256 TLS key from dstack seed")
+
+
+def _extract_dstack_seed(resp: dict[str, Any]) -> bytes:
+    """Extract raw key derivation seed bytes from a dstack GetKey / DeriveKey response."""
+    raw_key = resp.get("key") or resp.get("derived_key") or resp.get("asUint8Array")
+    if isinstance(raw_key, str):
+        raw_clean = raw_key[2:] if raw_key.startswith(("0x", "0X")) else raw_key
+        try:
+            seed = bytes.fromhex(raw_clean)
+        except ValueError:
+            seed = base64.b64decode(raw_key)
+    elif isinstance(raw_key, list):
+        seed = bytes(raw_key)
+    else:
+        raise RuntimeError("dstack key derivation response missing key material")
+    if len(seed) < 32:
+        raise RuntimeError(f"dstack derived key too short ({len(seed)} bytes)")
+    return seed
 
 
 class DstackTdxSigner(MeterSigner):
@@ -302,19 +349,7 @@ class DstackTdxSigner(MeterSigner):
             ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
             {"path": self.key_path, "purpose": self.key_subject, "subject": self.key_subject},
         )
-        raw_key = resp.get("key") or resp.get("derived_key") or resp.get("asUint8Array")
-        if isinstance(raw_key, str):
-            raw_clean = raw_key[2:] if raw_key.startswith(("0x", "0X")) else raw_key
-            try:
-                seed = bytes.fromhex(raw_clean)
-            except ValueError:
-                seed = base64.b64decode(raw_key)
-        elif isinstance(raw_key, list):
-            seed = bytes(raw_key)
-        else:
-            raise RuntimeError("dstack key derivation response missing key material")
-        if len(seed) < 32:
-            raise RuntimeError(f"dstack derived key too short ({len(seed)} bytes)")
+        seed = _extract_dstack_seed(resp)
 
         context = f"{self.key_path}:{self.key_subject}".encode("utf-8")
         self._key = _derive_secp256k1_from_seed(seed, context)
@@ -323,6 +358,25 @@ class DstackTdxSigner(MeterSigner):
         if isinstance(chain, list):
             self._key_chain = [str(item) for item in chain]
         return self._key
+
+    def derive_tls_key_pem(
+        self,
+        *,
+        key_path: str = DEFAULT_DSTACK_TLS_KEY_PATH,
+        key_subject: str = "timp-tls-p256",
+    ) -> bytes:
+        """Deterministically derive an ECDSA P-256 TLS private key PEM via dstack GetKey.
+
+        Using a stable dstack root-derived key ensures the enclave's TLS SPKI pin
+        survives container restarts without invalidating buyer-pinned channels.
+        """
+        resp = self._dstack_post(
+            ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
+            {"path": key_path, "purpose": key_subject, "subject": key_subject},
+        )
+        seed = _extract_dstack_seed(resp)
+        context = f"{key_path}:{key_subject}".encode("utf-8")
+        return _derive_p256_pem_from_seed(seed, context)
 
     @property
     def address(self) -> str:
@@ -425,8 +479,10 @@ class DstackTdxSigner(MeterSigner):
         gpu_evidence = self._collect_gpu_evidence(report_data_32.hex())
         return {
             "mode": "dstack-tdx",
-            "hardware_attested": quote_collected,
+            "hardware_attested": False,
+            "quote_collected": quote_collected,
             "tdx_quote_collected": quote_collected,
+            "appraisal": "unverified_by_enclave",
             "verification_status": (
                 "evidence_collected_unverified" if quote_collected else "missing_or_invalid_quote"
             ),
@@ -450,6 +506,7 @@ class DstackTdxSigner(MeterSigner):
 __all__ = [
     "DEFAULT_ATTESTATION_TTL_SECONDS",
     "DEFAULT_DSTACK_SOCKET",
+    "DEFAULT_DSTACK_TLS_KEY_PATH",
     "DstackTdxSigner",
     "LocalDevSigner",
     "MeterSigner",

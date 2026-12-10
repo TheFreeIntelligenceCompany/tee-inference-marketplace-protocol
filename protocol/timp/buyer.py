@@ -12,6 +12,8 @@ Implements:
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -22,6 +24,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import ssl
+import struct
 import threading
 import time
 from typing import Any
@@ -65,6 +68,21 @@ _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
 MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
+_TDX_TEE_TYPE = 0x00000081
+_ACCEPTABLE_DCAP_STATUSES = frozenset(
+    {
+        "UpToDate",
+        "SWHardeningNeeded",
+        "ConfigurationNeeded",
+        "ConfigurationAndSWHardeningNeeded",
+    }
+)
+
+AttestationVerifier = Callable[[dict[str, Any], bytes, str, str], None]
+
+
+class TLSPinMismatchError(RuntimeError):
+    """Raised when a provider presents a TLS SPKI SHA-256 different from the pinned key."""
 
 
 def _read_bounded(stream: Any, max_bytes: int, label: str = "response") -> bytes:
@@ -151,6 +169,202 @@ def _build_pinned_ssl_context(*, cafile: str | None = None) -> ssl.SSLContext:
     return ctx
 
 
+def _decode_quote_bytes(raw_quote: Any) -> bytes | None:
+    """Decode a TDX quote payload from bytes, hex, or base64; return None if missing/invalid."""
+    if isinstance(raw_quote, (bytes, bytearray)):
+        return bytes(raw_quote) if raw_quote else None
+    if not isinstance(raw_quote, str):
+        return None
+    cleaned = raw_quote.strip()
+    if not cleaned:
+        return None
+    hex_body = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
+    try:
+        decoded = bytes.fromhex(hex_body)
+        return decoded if decoded else None
+    except ValueError:
+        pass
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+        return decoded if decoded else None
+    except Exception:
+        return None
+
+
+def _parse_tdx_quote_body(quote_bytes: bytes) -> dict[str, Any]:
+    """Parse structural fields and measurements from an Intel TDX DCAP Quote (v4 or v5)."""
+    if len(quote_bytes) < 48:
+        raise ValueError(f"TDX quote too short for header ({len(quote_bytes)} bytes)")
+    version, _att_key_type, tee_type = struct.unpack_from("<HHI", quote_bytes, 0)
+    if version not in (4, 5):
+        raise ValueError(f"unsupported TDX quote version {version}; expected 4 or 5")
+    if tee_type != _TDX_TEE_TYPE:
+        raise ValueError(
+            f"unexpected quote TEE type 0x{tee_type:08x}; expected Intel TDX 0x{_TDX_TEE_TYPE:08x}"
+        )
+
+    if version == 4:
+        body_offset = 48
+        body_size = 584
+    else:
+        if len(quote_bytes) < 54:
+            raise ValueError("TDX quote v5 too short for body descriptor")
+        body_type, body_size = struct.unpack_from("<HI", quote_bytes, 48)
+        if body_type not in (2, 3) or body_size < 584:
+            raise ValueError(
+                f"unsupported TDX quote v5 body_type={body_type} body_size={body_size}"
+            )
+        body_offset = 54
+
+    sig_len_offset = body_offset + body_size
+    if len(quote_bytes) < sig_len_offset + 4:
+        raise ValueError(
+            f"TDX quote truncated before signature length ({len(quote_bytes)} bytes)"
+        )
+    sig_len = struct.unpack_from("<I", quote_bytes, sig_len_offset)[0]
+    if sig_len == 0 or len(quote_bytes) < sig_len_offset + 4 + sig_len:
+        raise ValueError(
+            f"TDX quote signature missing or truncated (sig_len={sig_len}, total={len(quote_bytes)})"
+        )
+
+    body = quote_bytes[body_offset : body_offset + body_size]
+    return {
+        "version": version,
+        "tee_type": tee_type,
+        "mrseam": body[16:64].hex(),
+        "mrsignerseam": body[64:112].hex(),
+        "mrtd": body[136:184].hex(),
+        "mrconfigid": body[184:232].hex(),
+        "mrowner": body[232:280].hex(),
+        "mrownerconfig": body[280:328].hex(),
+        "rtmr0": body[328:376].hex(),
+        "rtmr1": body[376:424].hex(),
+        "rtmr2": body[424:472].hex(),
+        "rtmr3": body[472:520].hex(),
+        "report_data": body[520:584],
+    }
+
+
+def _normalize_measurement_hex(value: str) -> str:
+    cleaned = value.strip().lower()
+    return cleaned[2:] if cleaned.startswith("0x") else cleaned
+
+
+def verify_dcap_tdx_attestation(
+    report: dict[str, Any],
+    nonce: bytes,
+    expected_meter_address: str,
+    peer_tls_pubkey_sha256: str,
+    *,
+    approved_measurements: Mapping[str, Sequence[str]] | None = None,
+    pccs_url: str | None = None,
+    collateral_provider: Callable[[bytes], Any] | None = None,
+    now: int | None = None,
+) -> None:
+    """Cryptographically appraise an Intel TDX DCAP attestation report.
+
+    Verifies:
+    1. Report is hardware-mode (`mode != "dev-software"`) and carries non-empty quote bytes.
+    2. `meter_address`, `tls_pubkey_sha256`, and `report_data` bind
+       `sha256(b"timp.attest.v1\\x00" || meter_bytes || peer_spki_sha256 || nonce)`.
+    3. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, embeds the exact expected
+       64-byte `report_data` (`report_data_32 || 0x00*32`), and matches any
+       `approved_measurements` allowlist (`mrtd`, `rtmr0`..`rtmr3`, etc.).
+    4. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral.
+
+    Raises `ValueError` on any verification failure or if `dcap_qvl` is unavailable.
+    """
+    if not isinstance(report, Mapping):
+        raise ValueError("attestation report must be a mapping")
+    mode = str(report.get("mode", "")).strip()
+    if mode == "dev-software":
+        raise ValueError("dev-software attestation is not valid for DCAP TDX verification")
+
+    quote_bytes = _decode_quote_bytes(report.get("tdx_quote") or report.get("quote"))
+    if quote_bytes is None:
+        raise ValueError("attestation report missing valid TDX quote bytes")
+
+    meter_cs = to_checksum_address(expected_meter_address)
+    meter_bytes = bytes.fromhex(meter_cs[2:])
+    spki_bytes = _normalize_bytes32(peer_tls_pubkey_sha256, "peer_tls_pubkey_sha256")
+    nonce_b = bytes(nonce)
+    if not (1 <= len(nonce_b) <= 64):
+        raise ValueError("attestation nonce must be between 1 and 64 bytes")
+
+    expected_rd_32 = hashlib.sha256(
+        b"timp.attest.v1\x00" + meter_bytes + spki_bytes + nonce_b
+    ).digest()
+    expected_rd_64 = expected_rd_32 + (b"\x00" * 32)
+
+    raw_meter = report.get("meter_address")
+    if raw_meter is None or to_checksum_address(str(raw_meter)) != meter_cs:
+        raise ValueError("attestation report meter_address mismatch")
+    raw_spki = report.get("tls_pubkey_sha256")
+    if raw_spki is None or not secrets.compare_digest(
+        _normalize_bytes32(raw_spki, "attestation.tls_pubkey_sha256"), spki_bytes
+    ):
+        raise ValueError("attestation report tls_pubkey_sha256 mismatch")
+    raw_rd = report.get("report_data")
+    if raw_rd is None:
+        raise ValueError("attestation report missing report_data")
+    rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
+    if len(rd_bytes) not in (32, 64) or not secrets.compare_digest(rd_bytes[:32], expected_rd_32):
+        raise ValueError("attestation report report_data does not match timp.attest.v1 binding")
+
+    parsed_quote = _parse_tdx_quote_body(quote_bytes)
+    quote_rd = parsed_quote["report_data"]
+    if not secrets.compare_digest(quote_rd, expected_rd_64):
+        raise ValueError(
+            "TDX quote report_data does not match expected timp.attest.v1 binding"
+        )
+
+    if approved_measurements is not None:
+        for field_name, allowed_values in approved_measurements.items():
+            key = field_name.lower()
+            actual_val = parsed_quote.get(key)
+            if not isinstance(actual_val, str):
+                raise ValueError(f"unsupported TDX measurement field: {field_name!r}")
+            normalized_allowed = {_normalize_measurement_hex(v) for v in allowed_values}
+            if actual_val.lower() not in normalized_allowed:
+                raise ValueError(
+                    f"TDX quote measurement {key}={actual_val} is not in approved_measurements"
+                )
+
+    try:
+        import dcap_qvl  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ValueError(
+            "dcap_qvl is required for cryptographic Intel TDX DCAP quote verification "
+            "(install dcap-qvl or provide a custom attestation_verifier)"
+        ) from exc
+
+    ts = int(time.time()) if now is None else int(now)
+    try:
+        if collateral_provider is not None:
+            collateral = collateral_provider(quote_bytes)
+            verified = dcap_qvl.verify(quote_bytes, collateral, ts)
+        elif hasattr(dcap_qvl, "get_collateral_and_verify"):
+            if pccs_url is not None:
+                res = dcap_qvl.get_collateral_and_verify(quote_bytes, pccs_url)
+            else:
+                res = dcap_qvl.get_collateral_and_verify(quote_bytes)
+            verified = asyncio.run(res) if asyncio.iscoroutine(res) else res
+        else:
+            raise ValueError(
+                "dcap_qvl lacks get_collateral_and_verify and no collateral_provider was supplied"
+            )
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Intel TDX DCAP quote verification failed: {exc}") from exc
+
+    status = getattr(verified, "status", None)
+    if status is None and isinstance(verified, Mapping):
+        status = verified.get("status")
+    if status is not None and str(status) not in _ACCEPTABLE_DCAP_STATUSES:
+        raise ValueError(f"Intel TDX DCAP quote verification status rejected: {status!r}")
+
+
 def verify_provider_tls_attestation(
     provider_url: str,
     *,
@@ -158,19 +372,33 @@ def verify_provider_tls_attestation(
     timeout: float = 15.0,
     nonce: bytes | None = None,
     cafile: str | None = None,
+    attestation_verifier: AttestationVerifier | None = None,
+    allow_unverified_dev_attestation: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Fetch `/v1/attestation?nonce=...` over HTTPS and pin the peer's TLS SPKI SHA-256.
+    """Fetch `/v1/attestation?nonce=...` over HTTPS, appraise attestation, and pin peer SPKI SHA-256.
 
     Verifies:
-    1. Provider URL uses `https://`.
-    2. Peer presents a TLS certificate whose SPKI SHA-256 matches `tls_pubkey_sha256`
+    1. When `allow_unverified_dev_attestation=False` (default): `attestation_verifier` MUST be
+       supplied (fails closed with `ValueError` if None), `mode == "dev-software"` and missing
+       quote bytes are rejected, and `attestation_verifier(report, nonce, expected_meter_address,
+       peer_tls_pubkey_sha256)` MUST succeed before trusting or pinning the peer TLS key.
+    2. Provider URL uses `https://`.
+    3. Peer presents a TLS certificate whose SPKI SHA-256 matches `tls_pubkey_sha256`
        in the attestation report returned over that exact TLS connection.
-    3. Echoed `nonce` matches the freshly generated request nonce.
-    4. `meter_address` matches `expected_meter_addr` when supplied.
-    5. When `report_data` is present, it binds `(meter_address, nonce, tls_pubkey_sha256)`.
+    4. Echoed `nonce` matches the freshly generated request nonce.
+    5. `meter_address` is present and matches `expected_meter_addr` when supplied.
+    6. `report_data` is present and equals
+       `sha256(b"timp.attest.v1\\x00" + meter_bytes + peer_spki_sha256 + nonce)`.
 
     Returns `(peer_spki_sha256, attestation_report)`.
     """
+    if not allow_unverified_dev_attestation and attestation_verifier is None:
+        raise ValueError(
+            "attestation_verifier is required when allow_unverified_dev_attestation=False; "
+            "provide a cryptographic quote/measurement verifier or explicitly opt in with "
+            "allow_unverified_dev_attestation=True for local dev/testing"
+        )
+
     parsed = urlsplit(provider_url.rstrip("/"))
     if parsed.scheme.lower() != "https":
         raise ValueError(
@@ -229,14 +457,14 @@ def verify_provider_tls_attestation(
     if not secrets.compare_digest(attested_nonce, nonce_b):
         raise RuntimeError("provider attestation nonce mismatch")
 
-    # 2. Verify meter address when present or expected.
+    # 2. Verify meter address is present and matches expected_meter_addr when supplied.
     raw_meter = report.get("meter_address")
-    meter_checksum: str | None = None
-    if raw_meter is not None:
-        meter_checksum = to_checksum_address(str(raw_meter))
+    if raw_meter is None:
+        raise RuntimeError("provider attestation missing 'meter_address'")
+    meter_checksum = to_checksum_address(str(raw_meter))
     if expected_meter_addr is not None:
         expected_cs = to_checksum_address(expected_meter_addr)
-        if meter_checksum is None or meter_checksum != expected_cs:
+        if meter_checksum != expected_cs:
             raise RuntimeError(
                 f"provider attestation meter_address mismatch: expected {expected_cs}, got {meter_checksum}"
             )
@@ -251,36 +479,44 @@ def verify_provider_tls_attestation(
             "provider TLS certificate SPKI SHA-256 does not match attested tls_pubkey_sha256"
         )
 
-    # 4. Verify report_data binding when present.
+    # 4. Require report_data binding under timp.attest.v1:
+    #    sha256(b"timp.attest.v1\x00" || meter_bytes || peer_spki_sha256 || nonce).
     raw_rd = report.get("report_data")
-    if raw_rd is not None:
-        rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
-        if len(rd_bytes) not in (32, 64):
-            raise RuntimeError(f"provider attestation report_data has invalid length {len(rd_bytes)}")
-        rd_32 = rd_bytes[:32]
-        if meter_checksum is None:
-            raise RuntimeError("provider attestation has report_data but missing meter_address")
-        addr_bytes = bytes.fromhex(meter_checksum[2:])
-        # Primary timp.attest.v1 scheme (timp.enclave.compute_report_data):
-        # sha256(b"timp.attest.v1\x00" || meter_address || tls_pubkey_sha256 || nonce)
-        expected_rd_v1 = hashlib.sha256(
-            b"timp.attest.v1\x00" + addr_bytes + peer_spki_sha256 + nonce_b
-        ).digest()
-        expected_rd_a = hashlib.sha256(addr_bytes + nonce_b + peer_spki_sha256).digest()
-        expected_rd_b = hashlib.sha256(addr_bytes + peer_spki_sha256 + nonce_b).digest()
-        if not (
-            secrets.compare_digest(rd_32, expected_rd_v1)
-            or secrets.compare_digest(rd_32, expected_rd_a)
-            or secrets.compare_digest(rd_32, expected_rd_b)
-        ):
-            raise RuntimeError(
-                "provider attestation report_data does not bind (meter_address, nonce, tls_pubkey_sha256)"
+    if raw_rd is None:
+        raise RuntimeError("provider attestation missing 'report_data'")
+    rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
+    if len(rd_bytes) not in (32, 64):
+        raise RuntimeError(f"provider attestation report_data has invalid length {len(rd_bytes)}")
+    rd_32 = rd_bytes[:32]
+    addr_bytes = bytes.fromhex(meter_checksum[2:])
+    expected_rd_v1 = hashlib.sha256(
+        b"timp.attest.v1\x00" + addr_bytes + peer_spki_sha256 + nonce_b
+    ).digest()
+    if not secrets.compare_digest(rd_32, expected_rd_v1):
+        raise RuntimeError(
+            "provider attestation report_data does not bind (meter_address, tls_pubkey_sha256, nonce) under timp.attest.v1"
+        )
+    raw_rd64 = report.get("report_data_64")
+    if raw_rd64 is not None:
+        rd64_bytes = _parse_hex_bytes(raw_rd64, name="attestation.report_data_64")
+        if len(rd64_bytes) != 64 or not secrets.compare_digest(rd64_bytes[:32], rd_32):
+            raise RuntimeError("provider attestation report_data_64 mismatch")
+
+    # 5. Cryptographic attestation appraisal BEFORE trusting or pinning the peer TLS key.
+    peer_spki_hex = "0x" + peer_spki_sha256.hex()
+    if not allow_unverified_dev_attestation:
+        if str(report.get("mode", "")).strip() == "dev-software":
+            raise ValueError(
+                "refusing unverified dev-software attestation when allow_unverified_dev_attestation=False"
             )
-        raw_rd64 = report.get("report_data_64")
-        if raw_rd64 is not None:
-            rd64_bytes = _parse_hex_bytes(raw_rd64, name="attestation.report_data_64")
-            if len(rd64_bytes) != 64 or not secrets.compare_digest(rd64_bytes[:32], rd_32):
-                raise RuntimeError("provider attestation report_data_64 mismatch")
+        if _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is None:
+            raise ValueError(
+                "provider attestation missing hardware quote bytes when allow_unverified_dev_attestation=False"
+            )
+        assert attestation_verifier is not None
+        attestation_verifier(report, nonce_b, meter_checksum, peer_spki_hex)
+    elif attestation_verifier is not None:
+        attestation_verifier(report, nonce_b, meter_checksum, peer_spki_hex)
 
     return peer_spki_sha256, report
 
@@ -327,6 +563,7 @@ class ChannelRecord:
     closed: bool = False
     auth_mode: int = AUTH_EOA_ONLY
     tls_spki_sha256: bytes | None = None
+    opened_block: int = 0
 
     @property
     def terms(self) -> ChannelTerms:
@@ -398,6 +635,8 @@ class ChannelOpenIntent:
     status: str
     created_at: int
     updated_at: int
+    confirmations: int = 0
+    opened_block: int | None = None
 
 
 class InsufficientChannelCapacityError(ValueError):
@@ -423,11 +662,15 @@ class BuyerWallet:
         reader_private_key: X25519PrivateKey | bytes | None = None,
         *,
         allow_insecure_http: bool = False,
+        attestation_verifier: AttestationVerifier | None = None,
+        allow_unverified_dev_attestation: bool = False,
     ) -> None:
         self._evm_sk, self._evm_privkey_bytes = _parse_evm_privkey(evm_private_key)
         self.buyer_address: str = address_from_privkey(self._evm_sk)
         self.db_path = str(db_path)
         self.allow_insecure_http: bool = bool(allow_insecure_http)
+        self.attestation_verifier: AttestationVerifier | None = attestation_verifier
+        self.allow_unverified_dev_attestation: bool = bool(allow_unverified_dev_attestation)
         self._pinned_spki: dict[tuple[str, str], bytes] = {}
         if reader_private_key is None and self.db_path != ":memory:":
             raise ValueError(
@@ -483,7 +726,8 @@ class BuyerWallet:
                 salt            BLOB NOT NULL,
                 closed          INTEGER NOT NULL DEFAULT 0,
                 auth_mode       INTEGER NOT NULL DEFAULT 0,
-                tls_spki_sha256 BLOB
+                tls_spki_sha256 BLOB,
+                opened_block    INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS vouchers (
@@ -492,7 +736,9 @@ class BuyerWallet:
                 ceiling       TEXT NOT NULL,
                 valid_until   INTEGER NOT NULL,
                 voucher_sig   BLOB NOT NULL,
-                status        TEXT NOT NULL CHECK(status IN ('pending', 'delivered', 'settled', 'expired')),
+                status        TEXT NOT NULL CHECK(
+                    status IN ('pending', 'delivered', 'settled_pending_amount', 'settled', 'expired')
+                ),
                 actual_charge TEXT,
                 created_at    INTEGER NOT NULL,
                 PRIMARY KEY (channel_id, job_id),
@@ -534,8 +780,13 @@ class BuyerWallet:
                 open_nonce          INTEGER,
                 open_tx_hash        TEXT,
                 tls_spki_sha256     BLOB,
+                confirmations       INTEGER NOT NULL DEFAULT 0,
+                opened_block        INTEGER,
                 status              TEXT NOT NULL CHECK(
-                    status IN ('pending', 'approve_sent', 'approved', 'open_sent', 'confirmed', 'failed')
+                    status IN (
+                        'pending', 'approve_sent', 'approved', 'open_sent',
+                        'confirmed', 'failed', 'abandoned'
+                    )
                 ),
                 created_at          INTEGER NOT NULL,
                 updated_at          INTEGER NOT NULL
@@ -554,6 +805,114 @@ class BuyerWallet:
             self._db.execute("ALTER TABLE channels ADD COLUMN auth_mode INTEGER NOT NULL DEFAULT 0")
         if "tls_spki_sha256" not in existing_cols:
             self._db.execute("ALTER TABLE channels ADD COLUMN tls_spki_sha256 BLOB")
+        if "opened_block" not in existing_cols:
+            self._db.execute("ALTER TABLE channels ADD COLUMN opened_block INTEGER NOT NULL DEFAULT 0")
+
+        # Migrate vouchers CHECK constraint if pre-existing DB lacks 'settled_pending_amount'.
+        vouchers_ddl_row = self._db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vouchers'"
+        ).fetchone()
+        if vouchers_ddl_row is not None and "settled_pending_amount" not in str(vouchers_ddl_row["sql"]):
+            self._db.execute("PRAGMA foreign_keys=OFF")
+            try:
+                self._db.executescript(
+                    """
+                    ALTER TABLE vouchers RENAME TO vouchers_old;
+                    CREATE TABLE vouchers (
+                        channel_id    BLOB NOT NULL,
+                        job_id        BLOB NOT NULL UNIQUE,
+                        ceiling       TEXT NOT NULL,
+                        valid_until   INTEGER NOT NULL,
+                        voucher_sig   BLOB NOT NULL,
+                        status        TEXT NOT NULL CHECK(
+                            status IN ('pending', 'delivered', 'settled_pending_amount', 'settled', 'expired')
+                        ),
+                        actual_charge TEXT,
+                        created_at    INTEGER NOT NULL,
+                        PRIMARY KEY (channel_id, job_id),
+                        FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                    );
+                    INSERT INTO vouchers (
+                        channel_id, job_id, ceiling, valid_until, voucher_sig,
+                        status, actual_charge, created_at
+                    )
+                    SELECT channel_id, job_id, ceiling, valid_until, voucher_sig,
+                           status, actual_charge, created_at
+                    FROM vouchers_old;
+                    DROP TABLE vouchers_old;
+                    CREATE INDEX IF NOT EXISTS idx_vouchers_channel_status
+                        ON vouchers(channel_id, status);
+                    """
+                )
+            finally:
+                self._db.execute("PRAGMA foreign_keys=ON")
+
+        # Migrate channel_open_intents for confirmations, opened_block, and 'abandoned' status.
+        intent_cols = {
+            str(row["name"])
+            for row in self._db.execute("PRAGMA table_info(channel_open_intents)").fetchall()
+        }
+        if "confirmations" not in intent_cols:
+            self._db.execute(
+                "ALTER TABLE channel_open_intents ADD COLUMN confirmations INTEGER NOT NULL DEFAULT 0"
+            )
+        if "opened_block" not in intent_cols:
+            self._db.execute("ALTER TABLE channel_open_intents ADD COLUMN opened_block INTEGER")
+        intents_ddl_row = self._db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'channel_open_intents'"
+        ).fetchone()
+        if intents_ddl_row is not None and "abandoned" not in str(intents_ddl_row["sql"]):
+            self._db.execute("PRAGMA foreign_keys=OFF")
+            try:
+                self._db.executescript(
+                    """
+                    ALTER TABLE channel_open_intents RENAME TO channel_open_intents_old;
+                    CREATE TABLE channel_open_intents (
+                        intent_id           TEXT PRIMARY KEY,
+                        chain_id            INTEGER NOT NULL,
+                        contract            TEXT NOT NULL,
+                        token_address       TEXT NOT NULL,
+                        provider_url        TEXT NOT NULL,
+                        model               TEXT NOT NULL DEFAULT '',
+                        buyer               TEXT NOT NULL,
+                        salt                BLOB NOT NULL,
+                        terms_json          TEXT NOT NULL,
+                        deposit             TEXT NOT NULL,
+                        expected_channel_id BLOB NOT NULL UNIQUE,
+                        approve_nonce       INTEGER,
+                        approve_tx_hash     TEXT,
+                        open_nonce          INTEGER,
+                        open_tx_hash        TEXT,
+                        tls_spki_sha256     BLOB,
+                        confirmations       INTEGER NOT NULL DEFAULT 0,
+                        opened_block        INTEGER,
+                        status              TEXT NOT NULL CHECK(
+                            status IN (
+                                'pending', 'approve_sent', 'approved', 'open_sent',
+                                'confirmed', 'failed', 'abandoned'
+                            )
+                        ),
+                        created_at          INTEGER NOT NULL,
+                        updated_at          INTEGER NOT NULL
+                    );
+                    INSERT INTO channel_open_intents (
+                        intent_id, chain_id, contract, token_address, provider_url, model,
+                        buyer, salt, terms_json, deposit, expected_channel_id,
+                        approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                        tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                    )
+                    SELECT intent_id, chain_id, contract, token_address, provider_url, model,
+                           buyer, salt, terms_json, deposit, expected_channel_id,
+                           approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                           tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                    FROM channel_open_intents_old;
+                    DROP TABLE channel_open_intents_old;
+                    CREATE INDEX IF NOT EXISTS idx_channel_open_intents_chain_status
+                        ON channel_open_intents(chain_id, status);
+                    """
+                )
+            finally:
+                self._db.execute("PRAGMA foreign_keys=ON")
 
     def close(self) -> None:
         with self._lock:
@@ -593,6 +952,7 @@ class BuyerWallet:
             closed=bool(row["closed"]),
             auth_mode=int(row["auth_mode"]),
             tls_spki_sha256=bytes(raw_spki) if raw_spki is not None else None,
+            opened_block=int(row["opened_block"]) if "opened_block" in row.keys() and row["opened_block"] is not None else 0,
         )
 
     @staticmethod
@@ -647,7 +1007,94 @@ class BuyerWallet:
             status=str(row["status"]),
             created_at=int(row["created_at"]),
             updated_at=int(row["updated_at"]),
+            confirmations=int(row["confirmations"]) if "confirmations" in row.keys() and row["confirmations"] is not None else 0,
+            opened_block=int(row["opened_block"]) if "opened_block" in row.keys() and row["opened_block"] is not None else None,
         )
+
+    def enroll_provider_tls_pin(
+        self,
+        provider_url: str,
+        *,
+        expected_meter_addr: str | None = None,
+        timeout: float = 15.0,
+        nonce: bytes | None = None,
+        cafile: str | None = None,
+        attestation_verifier: AttestationVerifier | None = None,
+        allow_unverified_dev_attestation: bool | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Verify HTTPS provider attestation and enroll (or cryptographically rotate) its TLS SPKI pin.
+
+        - Enforces cryptographic attestation appraisal when `allow_unverified_dev_attestation=False`.
+        - For M-22 authenticated pin rotation: if a pin already exists for `(provider_url, meter_addr)`
+          and the provider presents a new TLS SPKI, updating the pin is ONLY permitted when an
+          `attestation_verifier` is configured and cryptographically verifies a fresh hardware quote
+          for the exact same `meter_address` and new TLS key.
+        """
+        verifier = attestation_verifier if attestation_verifier is not None else self.attestation_verifier
+        allow_dev = (
+            self.allow_unverified_dev_attestation
+            if allow_unverified_dev_attestation is None
+            else bool(allow_unverified_dev_attestation)
+        )
+        spki, report = verify_provider_tls_attestation(
+            provider_url,
+            expected_meter_addr=expected_meter_addr,
+            timeout=timeout,
+            nonce=nonce,
+            cafile=cafile,
+            attestation_verifier=verifier,
+            allow_unverified_dev_attestation=allow_dev,
+        )
+        normalized_url = provider_url.rstrip("/")
+        meter_key = (
+            to_checksum_address(expected_meter_addr)
+            if expected_meter_addr is not None
+            else to_checksum_address(str(report["meter_address"]))
+        )
+        with self._lock:
+            existing_pin = self._pinned_spki.get((normalized_url, meter_key))
+            if existing_pin is None:
+                row = self._db.execute(
+                    """
+                    SELECT tls_spki_sha256
+                    FROM channels
+                    WHERE provider_url = ? AND meter_addr = ? AND closed = 0 AND tls_spki_sha256 IS NOT NULL
+                    LIMIT 1
+                    """,
+                    (normalized_url, meter_key),
+                ).fetchone()
+                if row is not None and row["tls_spki_sha256"] is not None:
+                    existing_pin = bytes(row["tls_spki_sha256"])
+
+            if existing_pin is not None and not secrets.compare_digest(existing_pin, spki):
+                # M-22: Authenticated pin rotation requires cryptographic quote verification
+                # by a configured attestation_verifier for the exact same meter_address.
+                if (
+                    verifier is None
+                    or str(report.get("mode", "")).strip() == "dev-software"
+                    or _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is None
+                ):
+                    raise ValueError(
+                        "provider TLS SPKI changed; refusing pin rotation without cryptographic "
+                        "attestation_verifier quote verification for the same meter_address"
+                    )
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._db.execute(
+                        """
+                        UPDATE channels
+                        SET tls_spki_sha256 = ?
+                        WHERE provider_url = ? AND meter_addr = ? AND closed = 0
+                        """,
+                        (spki, normalized_url, meter_key),
+                    )
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    self._db.execute("ROLLBACK")
+                    raise
+
+            self._pinned_spki[(normalized_url, meter_key)] = spki
+        return spki, report
 
     def verify_provider_attestation(
         self,
@@ -657,25 +1104,19 @@ class BuyerWallet:
         timeout: float = 15.0,
         nonce: bytes | None = None,
         cafile: str | None = None,
+        attestation_verifier: AttestationVerifier | None = None,
+        allow_unverified_dev_attestation: bool | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
-        """Verify HTTPS provider TLS SPKI against `/v1/attestation?nonce=...` and cache the pin."""
-        spki, report = verify_provider_tls_attestation(
+        """Alias for `enroll_provider_tls_pin`."""
+        return self.enroll_provider_tls_pin(
             provider_url,
             expected_meter_addr=expected_meter_addr,
             timeout=timeout,
             nonce=nonce,
             cafile=cafile,
+            attestation_verifier=attestation_verifier,
+            allow_unverified_dev_attestation=allow_unverified_dev_attestation,
         )
-        meter_key = (
-            to_checksum_address(expected_meter_addr)
-            if expected_meter_addr is not None
-            else to_checksum_address(str(report["meter_address"]))
-            if report.get("meter_address") is not None
-            else ""
-        )
-        with self._lock:
-            self._pinned_spki[(provider_url.rstrip("/"), meter_key)] = spki
-        return spki, report
 
     def get_pinned_spki(self, provider_url: str, meter_addr: str) -> bytes | None:
         key = (provider_url.rstrip("/"), to_checksum_address(meter_addr))
@@ -699,6 +1140,7 @@ class BuyerWallet:
         reader_pk: bytes | None = None,
         auth_mode: int = AUTH_EOA_ONLY,
         tls_spki_sha256: bytes | str | None = None,
+        opened_block: int = 0,
     ) -> ChannelRecord:
         """Record an already-funded channel in the local SQLite ledger."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
@@ -709,6 +1151,8 @@ class BuyerWallet:
             if tls_spki_sha256 is not None
             else None
         )
+        if isinstance(opened_block, bool) or not isinstance(opened_block, int) or opened_block < 0:
+            raise ValueError("opened_block must be a non-negative integer")
         terms = ChannelTerms(
             provider=provider_addr,
             meter=meter_addr,
@@ -730,8 +1174,8 @@ class BuyerWallet:
                         channel_id, chain_id, contract, provider_url, provider_addr,
                         meter_addr, reader_pk, rate_uncached, rate_cached, rate_visible,
                         rate_reason, deposit, deadline, model, salt, closed, auth_mode,
-                        tls_spki_sha256
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                        tls_spki_sha256, opened_block
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (
                         ch_id,
@@ -751,6 +1195,7 @@ class BuyerWallet:
                         salt_b,
                         terms.auth_mode,
                         spki_b,
+                        int(opened_block),
                     ),
                 )
                 self._db.execute("COMMIT")
@@ -782,6 +1227,7 @@ class BuyerWallet:
         approve_tx_hash: str | None = None,
         open_nonce: int | None = None,
         open_tx_hash: str | None = None,
+        opened_block: int | None = None,
     ) -> None:
         now = int(time.time())
         sets = ["updated_at = ?"]
@@ -801,6 +1247,9 @@ class BuyerWallet:
         if open_tx_hash is not None:
             sets.append("open_tx_hash = ?")
             params.append(open_tx_hash)
+        if opened_block is not None:
+            sets.append("opened_block = ?")
+            params.append(int(opened_block))
         params.append(intent_id)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -862,6 +1311,7 @@ class BuyerWallet:
     def _activate_open_intent(self, intent: ChannelOpenIntent) -> ChannelRecord:
         """Idempotently activate a verified channel from its durable open intent."""
         now = int(time.time())
+        opened_block = int(intent.opened_block) if intent.opened_block is not None else 0
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -871,8 +1321,8 @@ class BuyerWallet:
                         channel_id, chain_id, contract, provider_url, provider_addr,
                         meter_addr, reader_pk, rate_uncached, rate_cached, rate_visible,
                         rate_reason, deposit, deadline, model, salt, closed, auth_mode,
-                        tls_spki_sha256
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                        tls_spki_sha256, opened_block
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (
                         intent.expected_channel_id,
@@ -892,6 +1342,7 @@ class BuyerWallet:
                         intent.salt,
                         intent.terms.auth_mode,
                         intent.tls_spki_sha256,
+                        opened_block,
                     ),
                 )
                 self._db.execute(
@@ -980,7 +1431,7 @@ class BuyerWallet:
         scheme = parsed_url.scheme.lower()
         tls_spki_sha256: bytes | None = None
         if scheme == "https":
-            tls_spki_sha256, _ = self.verify_provider_attestation(
+            tls_spki_sha256, _ = self.enroll_provider_tls_pin(
                 provider_url,
                 expected_meter_addr=meter_addr,
                 timeout=min(float(tx_timeout), 30.0),
@@ -1033,8 +1484,8 @@ class BuyerWallet:
                         intent_id, chain_id, contract, token_address, provider_url, model,
                         buyer, salt, terms_json, deposit, expected_channel_id,
                         approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
-                        tls_spki_sha256, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, 'pending', ?, ?)
+                        tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, 'pending', ?, ?)
                     """,
                     (
                         resolved_intent_id,
@@ -1049,6 +1500,7 @@ class BuyerWallet:
                         str(int(deposit)),
                         ch_id,
                         tls_spki_sha256,
+                        int(confirmations),
                         now,
                         now,
                     ),
@@ -1099,11 +1551,13 @@ class BuyerWallet:
             if int(open_receipt.status) != 1:
                 self._update_open_intent(resolved_intent_id, status="failed")
                 raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
+            open_block_num = int(open_receipt["blockNumber"])
+            self._update_open_intent(resolved_intent_id, opened_block=open_block_num)
 
         # 3. Activate channel ONLY after confirmation depth + on-chain state(channel) verification.
         if not self._wait_for_confirmations(
             w3,
-            int(open_receipt["blockNumber"]),
+            open_block_num,
             confirmations=confirmations,
             timeout=tx_timeout,
         ):
@@ -1133,17 +1587,23 @@ class BuyerWallet:
         self,
         rpc_or_w3: Web3 | str,
         *,
-        confirmations: int = 0,
+        confirmations: int | None = None,
         tx_timeout: int = 120,
         wait_for_confirmations: bool = False,
     ) -> dict[str, int]:
         """Resume unfinished `channel_open_intents` for the RPC's chain ID.
 
-        Activates channels only after confirmation depth + on-chain `state(channel)` verification.
-        Never mints a duplicate random salt when an intent is already journaled.
+        - Uses each intent's persisted `confirmations` depth (or `max(intent.confirmations, confirmations)`
+          when `confirmations` is explicitly supplied).
+        - Marks intents `'abandoned'` when no tx was mined AND either the buyer's on-chain nonce
+          has already moved past the recorded tx nonce or current chain time >= `deadline`.
+        - Activates channels only after confirmation depth + on-chain `state(channel)` verification.
+        - Never mints a duplicate random salt when an intent is already journaled.
         """
-        if isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0:
-            raise ValueError("confirmations must be a non-negative integer")
+        if confirmations is not None and (
+            isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0
+        ):
+            raise ValueError("confirmations must be None or a non-negative integer")
         w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
 
@@ -1151,7 +1611,7 @@ class BuyerWallet:
             rows = self._db.execute(
                 """
                 SELECT * FROM channel_open_intents
-                WHERE chain_id = ? AND status NOT IN ('confirmed', 'failed')
+                WHERE chain_id = ? AND status NOT IN ('confirmed', 'failed', 'abandoned')
                 ORDER BY created_at ASC
                 """,
                 (rpc_chain_id,),
@@ -1161,10 +1621,27 @@ class BuyerWallet:
         confirmed_count = 0
         pending_count = 0
         failed_count = 0
+        abandoned_count = 0
+        if not intents:
+            return {
+                "confirmed": 0,
+                "pending": 0,
+                "failed": 0,
+                "abandoned": 0,
+            }
+
+        latest_block = w3.eth.get_block("latest")
+        chain_time = int(latest_block["timestamp"])
+        onchain_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
 
         for intent in intents:
+            effective_confs = (
+                intent.confirmations
+                if confirmations is None
+                else max(intent.confirmations, confirmations)
+            )
             # 1. If already confirmed on-chain at anchor depth, activate immediately.
-            if self._verify_onchain_channel_state(w3, intent, confirmations=confirmations):
+            if self._verify_onchain_channel_state(w3, intent, confirmations=effective_confs):
                 self._activate_open_intent(intent)
                 confirmed_count += 1
                 continue
@@ -1177,20 +1654,30 @@ class BuyerWallet:
                 try:
                     receipt = w3.eth.get_transaction_receipt(intent.open_tx_hash)
                 except TransactionNotFound:
-                    pending_count += 1
+                    if (
+                        (intent.open_nonce is not None and onchain_nonce > intent.open_nonce)
+                        or chain_time >= intent.terms.deadline
+                    ):
+                        self._update_open_intent(intent.intent_id, status="abandoned")
+                        abandoned_count += 1
+                    else:
+                        pending_count += 1
                     continue
                 if int(receipt.status) != 1:
                     self._update_open_intent(intent.intent_id, status="failed")
                     failed_count += 1
                     continue
                 receipt_block = int(receipt["blockNumber"])
-                if int(w3.eth.block_number) - receipt_block < confirmations:
+                if intent.opened_block is None:
+                    self._update_open_intent(intent.intent_id, opened_block=receipt_block)
+                    intent = self._get_open_intent(intent.intent_id)
+                if int(w3.eth.block_number) - receipt_block < effective_confs:
                     if not wait_for_confirmations or not self._wait_for_confirmations(
-                        w3, receipt_block, confirmations=confirmations, timeout=tx_timeout
+                        w3, receipt_block, confirmations=effective_confs, timeout=tx_timeout
                     ):
                         pending_count += 1
                         continue
-                if self._verify_onchain_channel_state(w3, intent, confirmations=confirmations):
+                if self._verify_onchain_channel_state(w3, intent, confirmations=effective_confs):
                     self._activate_open_intent(intent)
                     confirmed_count += 1
                 else:
@@ -1202,7 +1689,14 @@ class BuyerWallet:
                 try:
                     approve_receipt = w3.eth.get_transaction_receipt(intent.approve_tx_hash)
                 except TransactionNotFound:
-                    pending_count += 1
+                    if (
+                        (intent.approve_nonce is not None and onchain_nonce > intent.approve_nonce)
+                        or chain_time >= intent.terms.deadline
+                    ):
+                        self._update_open_intent(intent.intent_id, status="abandoned")
+                        abandoned_count += 1
+                    else:
+                        pending_count += 1
                     continue
                 if int(approve_receipt.status) != 1:
                     self._update_open_intent(intent.intent_id, status="failed")
@@ -1211,7 +1705,12 @@ class BuyerWallet:
                 self._update_open_intent(intent.intent_id, status="approved")
                 intent = self._get_open_intent(intent.intent_id)
 
-            # 4. Pending or approved without open_tx_hash: complete approve (if needed) + open.
+            # 4. Pending or approved without open_tx_hash: abandon if past deadline, else complete.
+            if chain_time >= intent.terms.deadline:
+                self._update_open_intent(intent.intent_id, status="abandoned")
+                abandoned_count += 1
+                continue
+
             with self._lock:
                 nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
                 if intent.status == "pending":
@@ -1264,20 +1763,26 @@ class BuyerWallet:
                     continue
 
             receipt_block = int(open_receipt["blockNumber"])
-            if int(w3.eth.block_number) - receipt_block < confirmations:
+            self._update_open_intent(intent.intent_id, opened_block=receipt_block)
+            if int(w3.eth.block_number) - receipt_block < effective_confs:
                 if not wait_for_confirmations or not self._wait_for_confirmations(
-                    w3, receipt_block, confirmations=confirmations, timeout=tx_timeout
+                    w3, receipt_block, confirmations=effective_confs, timeout=tx_timeout
                 ):
                     pending_count += 1
                     continue
             refreshed = self._get_open_intent(intent.intent_id)
-            if self._verify_onchain_channel_state(w3, refreshed, confirmations=confirmations):
+            if self._verify_onchain_channel_state(w3, refreshed, confirmations=effective_confs):
                 self._activate_open_intent(refreshed)
                 confirmed_count += 1
             else:
                 pending_count += 1
 
-        return {"confirmed": confirmed_count, "pending": pending_count, "failed": failed_count}
+        return {
+            "confirmed": confirmed_count,
+            "pending": pending_count,
+            "failed": failed_count,
+            "abandoned": abandoned_count,
+        }
 
     # ------------------------------------------------------------------
     # Channel Queries & Accounting
@@ -1304,33 +1809,37 @@ class BuyerWallet:
         return self._row_to_voucher(row) if row is not None else None
 
     def _committed_unlocked(self, ch_id: bytes) -> int:
-        # Keep the FULL ceiling reserved for both 'pending' and 'delivered' vouchers
-        # until canonical on-chain settlement ('settled') or confirmed unpaid expiry ('expired').
+        # Keep the FULL ceiling reserved for 'pending', 'delivered', and 'settled_pending_amount'
+        # vouchers until canonical on-chain settlement with confirmed Delivered amount ('settled')
+        # or confirmed unpaid expiry ('expired').
         rows = self._db.execute(
             """
             SELECT status, ceiling, actual_charge
             FROM vouchers
-            WHERE channel_id = ? AND status IN ('pending', 'delivered', 'settled')
+            WHERE channel_id = ? AND status IN ('pending', 'delivered', 'settled_pending_amount', 'settled')
             """,
             (ch_id,),
         ).fetchall()
         total = 0
         for row in rows:
-            if row["status"] in ("pending", "delivered") or row["actual_charge"] is None:
+            if (
+                row["status"] in ("pending", "delivered", "settled_pending_amount")
+                or row["actual_charge"] is None
+            ):
                 total += int(row["ceiling"])
             else:
                 total += int(row["actual_charge"])
         return total
 
     def outstanding_ceiling(self, channel_id: bytes | str) -> int:
-        """Return total ceiling currently reserved by unsettled ('pending' + 'delivered') vouchers."""
+        """Return total ceiling currently reserved by unsettled/pending-amount vouchers."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         with self._lock:
             rows = self._db.execute(
                 """
                 SELECT ceiling
                 FROM vouchers
-                WHERE channel_id = ? AND status IN ('pending', 'delivered')
+                WHERE channel_id = ? AND status IN ('pending', 'delivered', 'settled_pending_amount')
                 """,
                 (ch_id,),
             ).fetchall()
@@ -1774,9 +2283,35 @@ class BuyerWallet:
                     """
                     UPDATE vouchers
                     SET status = 'settled', actual_charge = ?
-                    WHERE channel_id = ? AND job_id = ? AND status IN ('pending', 'delivered', 'expired')
+                    WHERE channel_id = ? AND job_id = ?
+                      AND status IN ('pending', 'delivered', 'settled_pending_amount', 'expired')
                     """,
                     (str(int(actual_charge)), ch_id, jb_id),
+                )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def mark_settled_pending_amount(self, channel_id: bytes | str, job_id: bytes | str) -> None:
+        """Mark a job as paid on-chain while exact Delivered event amount is not yet confirmed.
+
+        Keeps the full voucher ceiling reserved and retains the row in future reconciliation
+        passes until the canonical `Delivered` event amount is fetched.
+        """
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        jb_id = _normalize_bytes32(job_id, "job_id")
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    """
+                    UPDATE vouchers
+                    SET status = 'settled_pending_amount'
+                    WHERE channel_id = ? AND job_id = ?
+                      AND status IN ('pending', 'delivered', 'expired')
+                    """,
+                    (ch_id, jb_id),
                 )
                 self._db.execute("COMMIT")
             except BaseException:
@@ -1790,13 +2325,18 @@ class BuyerWallet:
         confirmations: int | None = None,
         from_block: int = 0,
     ) -> dict[str, int]:
-        """Chain-scoped reconciliation of `'pending'` and `'delivered'` vouchers against canonical state.
+        """Chain-scoped reconciliation of unsettled vouchers against canonical on-chain state.
 
-        1. Queries `eth_chainId` from the supplied RPC and selects ONLY rows matching `c.chain_id = ?`.
+        1. Queries `eth_chainId` from the supplied RPC and selects ONLY rows matching `c.chain_id = ?`
+           with status in `('pending', 'delivered', 'settled_pending_amount')`.
         2. Pins a confirmed anchor block `(number, hash, timestamp)`.
-        3. For each `'pending'` or `'delivered'` voucher:
-           - If `paidJob(channel, job)` is True at the anchor, stages `'settled'` with the
-             canonical `Delivered` event amount (releasing `ceiling - actual` headroom).
+        3. For each selected voucher:
+           - If `paidJob(channel, job)` is True at the anchor, queries `Delivered` event logs
+             (widening from `opened_block` to `anchor_num`, and falling back to `0..anchor_num`
+             if not found). If the `Delivered` event is fetched, stages `'settled'` with the
+             exact paid `amount`. If the event cannot be fetched (e.g., transient RPC error or
+             log range miss), stages `'settled_pending_amount'` so full ceiling remains reserved
+             and the row is NOT excluded from future reconciliation passes.
            - Otherwise, if `valid_until <= anchor.timestamp`, stages `'expired'` (releasing
              unused reservation for unpaid expired vouchers).
         4. Rechecks that the anchor block hash is still canonical BEFORE committing any updates.
@@ -1810,7 +2350,7 @@ class BuyerWallet:
                 raise ValueError("confirmations must be None or a non-negative integer")
             head = int(w3.eth.block_number)
             if head < confirmations:
-                return {"settled": 0, "expired": 0}
+                return {"settled": 0, "settled_pending_amount": 0, "expired": 0}
             anchor = w3.eth.get_block(head - confirmations)
         anchor_num = int(anchor["number"])
         anchor_hash = bytes(anchor["hash"])
@@ -1819,10 +2359,11 @@ class BuyerWallet:
         with self._lock:
             rows = self._db.execute(
                 """
-                SELECT v.channel_id, v.job_id, v.ceiling, v.valid_until, v.actual_charge, c.contract
+                SELECT v.channel_id, v.job_id, v.ceiling, v.valid_until, v.status,
+                       v.actual_charge, c.contract, c.opened_block
                 FROM vouchers v
                 JOIN channels c ON c.channel_id = v.channel_id
-                WHERE c.chain_id = ? AND v.status IN ('pending', 'delivered')
+                WHERE c.chain_id = ? AND v.status IN ('pending', 'delivered', 'settled_pending_amount')
                 """,
                 (rpc_chain_id,),
             ).fetchall()
@@ -1832,9 +2373,8 @@ class BuyerWallet:
         for row in rows:
             ch_id = bytes(row["channel_id"])
             jb_id = bytes(row["job_id"])
-            ceiling = int(row["ceiling"])
             valid_until = int(row["valid_until"])
-            prior_actual = int(row["actual_charge"]) if row["actual_charge"] is not None else None
+            opened_block = int(row["opened_block"]) if row["opened_block"] is not None else 0
             contract_addr = to_checksum_address(str(row["contract"]))
             contract = contracts.get(contract_addr)
             if contract is None:
@@ -1845,23 +2385,34 @@ class BuyerWallet:
                 contract.functions.paidJob(ch_id, jb_id).call(block_identifier=anchor_num)
             )
             if is_paid:
-                amount = prior_actual if prior_actual is not None else ceiling
+                delivered_amount: int | None = None
+                search_start = opened_block if opened_block > 0 else max(0, int(from_block))
                 try:
                     logs = contract.events.Delivered().get_logs(
-                        from_block=from_block,
+                        from_block=search_start,
                         to_block=anchor_num,
                         argument_filters={"channel": ch_id, "job": jb_id},
                     )
+                    if not logs and search_start > 0:
+                        logs = contract.events.Delivered().get_logs(
+                            from_block=0,
+                            to_block=anchor_num,
+                            argument_filters={"channel": ch_id, "job": jb_id},
+                        )
                     if logs:
-                        amount = int(logs[0]["args"]["amount"])
+                        delivered_amount = int(logs[0]["args"]["amount"])
                 except Exception:
-                    pass
-                pending_updates.append(("settled", ch_id, jb_id, amount))
+                    delivered_amount = None
+
+                if delivered_amount is not None:
+                    pending_updates.append(("settled", ch_id, jb_id, delivered_amount))
+                else:
+                    pending_updates.append(("settled_pending_amount", ch_id, jb_id, None))
             elif valid_until <= anchor_ts:
                 pending_updates.append(("expired", ch_id, jb_id, None))
 
         if not pending_updates:
-            return {"settled": 0, "expired": 0}
+            return {"settled": 0, "settled_pending_amount": 0, "expired": 0}
 
         # Recheck anchor block hash canonicality BEFORE committing any status changes.
         recheck = w3.eth.get_block(anchor_num)
@@ -1871,17 +2422,25 @@ class BuyerWallet:
             )
 
         settled_count = 0
+        pending_amount_count = 0
         expired_count = 0
         for action, ch_id, jb_id, amount in pending_updates:
             if action == "settled":
                 assert amount is not None
                 self.mark_settled(ch_id, jb_id, amount)
                 settled_count += 1
+            elif action == "settled_pending_amount":
+                self.mark_settled_pending_amount(ch_id, jb_id)
+                pending_amount_count += 1
             else:
                 self.mark_expired(ch_id, jb_id, now=anchor_ts, paid_onchain=False)
                 expired_count += 1
 
-        return {"settled": settled_count, "expired": expired_count}
+        return {
+            "settled": settled_count,
+            "settled_pending_amount": pending_amount_count,
+            "expired": expired_count,
+        }
 
     def reconcile_channels(
         self,
@@ -1952,6 +2511,8 @@ def default_provider_infer(
     expected_meter_addr: str | None = None,
     allow_insecure_http: bool = False,
     cafile: str | None = None,
+    attestation_verifier: AttestationVerifier | None = None,
+    allow_unverified_dev_attestation: bool = False,
 ) -> dict[str, Any]:
     """POST a voucher-authorized inference request to `<provider_url>/v1/infer`.
 
@@ -1999,6 +2560,8 @@ def default_provider_infer(
                 expected_meter_addr=expected_meter_addr,
                 timeout=timeout,
                 cafile=cafile,
+                attestation_verifier=attestation_verifier,
+                allow_unverified_dev_attestation=allow_unverified_dev_attestation,
             )
         else:
             pin = _normalize_bytes32(pin, "expected_spki_sha256")
@@ -2020,7 +2583,7 @@ def default_provider_infer(
                 raise RuntimeError("provider TLS peer did not present a certificate")
             peer_spki = extract_cert_spki_sha256(peer_der)
             if not secrets.compare_digest(peer_spki, pin):
-                raise RuntimeError(
+                raise TLSPinMismatchError(
                     "provider TLS certificate SPKI SHA-256 pin mismatch; aborting before sending prompt"
                 )
             conn.request(
@@ -2271,11 +2834,12 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         model: str,
     ) -> tuple[dict[str, Any], int] | None:
         """Attempt canonical on-chain recovery for a pending idempotent job if already settled."""
-        if self.server.reconcile_rpc is None:
+        rpc = self.server._get_rpc_for_chain(channel.chain_id)
+        if rpc is None:
             return None
         try:
             reader = RecoveryReader(
-                self.server.reconcile_rpc,
+                rpc,
                 channel.contract,
                 confirmations=self.server.reconcile_confirmations,
             )
@@ -2289,11 +2853,16 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             )
             if not is_paid:
                 return None
+            from_block = (
+                channel.opened_block
+                if channel.opened_block > 0
+                else self.server.reconcile_from_block
+            )
             recovered = reader.recover(
                 channel.channel_id,
                 job_id,
                 self.server.wallet.reader_sk,
-                from_block=self.server.reconcile_from_block,
+                from_block=from_block,
             )
             self.server.wallet.mark_settled(channel.channel_id, job_id, recovered.amount)
             completion = _normalize_completion_payload(
@@ -2302,6 +2871,19 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             return completion, recovered.amount
         except Exception:
             return None
+
+    def _effective_attestation_verifier(self) -> AttestationVerifier | None:
+        return (
+            self.server.attestation_verifier
+            if self.server.attestation_verifier is not None
+            else self.server.wallet.attestation_verifier
+        )
+
+    def _effective_allow_dev_attestation(self) -> bool:
+        return bool(
+            self.server.allow_unverified_dev_attestation
+            or self.server.wallet.allow_unverified_dev_attestation
+        )
 
     def _ensure_provider_transport_pinned(self, channel: ChannelRecord) -> bytes | None:
         """Enforce HTTPS + SPKI attestation pinning before forwarding prompts."""
@@ -2319,10 +2901,12 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 channel.provider_url, channel.meter_addr
             )
             if pin is None:
-                pin, _ = self.server.wallet.verify_provider_attestation(
+                pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
                     timeout=self.server.provider_timeout,
+                    attestation_verifier=self._effective_attestation_verifier(),
+                    allow_unverified_dev_attestation=self._effective_allow_dev_attestation(),
                 )
             return pin
         raise RuntimeError(f"unsupported provider URL scheme: {scheme!r}")
@@ -2365,6 +2949,20 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             return
         if path != "/v1/chat/completions":
             self._send_error_json(404, f"unknown endpoint: {path}")
+            return
+
+        raw_idem_header = self.headers.get("Idempotency-Key")
+        idempotency_key = (
+            raw_idem_header.strip()
+            if isinstance(raw_idem_header, str) and raw_idem_header.strip()
+            else None
+        )
+        if self.server.require_idempotency_key and idempotency_key is None:
+            self._send_error_json(
+                400,
+                "missing required Idempotency-Key header",
+                "idempotency_key_required",
+            )
             return
 
         try:
@@ -2412,12 +3010,6 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "cache_salt must be a string")
             return
 
-        raw_idem_header = self.headers.get("Idempotency-Key")
-        idempotency_key = (
-            raw_idem_header.strip()
-            if isinstance(raw_idem_header, str) and raw_idem_header.strip()
-            else None
-        )
         request_fingerprint = compute_request_fingerprint(
             model=model,
             messages=messages,
@@ -2601,16 +3193,44 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             infer_payload["cache_salt"] = raw_cache_salt
 
         allow_http = self.server.allow_insecure_http or self.server.wallet.allow_insecure_http
+        verifier = self._effective_attestation_verifier()
+        allow_dev_attest = self._effective_allow_dev_attestation()
         try:
             if self.server.provider_caller is default_provider_infer:
-                provider_resp = default_provider_infer(
-                    selected.provider_url,
-                    infer_payload,
-                    timeout=self.server.provider_timeout,
-                    expected_spki_sha256=pinned_spki,
-                    expected_meter_addr=selected.meter_addr,
-                    allow_insecure_http=allow_http,
-                )
+                try:
+                    provider_resp = default_provider_infer(
+                        selected.provider_url,
+                        infer_payload,
+                        timeout=self.server.provider_timeout,
+                        expected_spki_sha256=pinned_spki,
+                        expected_meter_addr=selected.meter_addr,
+                        allow_insecure_http=allow_http,
+                        attestation_verifier=verifier,
+                        allow_unverified_dev_attestation=allow_dev_attest,
+                    )
+                except TLSPinMismatchError:
+                    # M-22: Only allow authenticated pin rotation if attestation_verifier is
+                    # configured and cryptographically verifies a fresh hardware quote for the
+                    # exact same meter_address and new TLS key.
+                    if verifier is None:
+                        raise
+                    rotated_pin, _ = self.server.wallet.enroll_provider_tls_pin(
+                        selected.provider_url,
+                        expected_meter_addr=selected.meter_addr,
+                        timeout=self.server.provider_timeout,
+                        attestation_verifier=verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
+                    provider_resp = default_provider_infer(
+                        selected.provider_url,
+                        infer_payload,
+                        timeout=self.server.provider_timeout,
+                        expected_spki_sha256=rotated_pin,
+                        expected_meter_addr=selected.meter_addr,
+                        allow_insecure_http=allow_http,
+                        attestation_verifier=verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
             else:
                 provider_resp = self.server.provider_caller(
                     selected.provider_url,
@@ -2672,7 +3292,11 @@ class BuyerProxyServer(ThreadingHTTPServer):
         provider_caller: Callable[..., dict[str, Any]] = default_provider_infer,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
         allow_insecure_http: bool = False,
+        require_idempotency_key: bool = True,
+        attestation_verifier: AttestationVerifier | None = None,
+        allow_unverified_dev_attestation: bool = False,
         reconcile_rpc: Web3 | str | None = None,
+        rpc_by_chain: Mapping[int, Web3 | str] | None = None,
         reconcile_interval: float = 30.0,
         reconcile_confirmations: int | None = None,
         reconcile_from_block: int = 0,
@@ -2695,7 +3319,15 @@ class BuyerProxyServer(ThreadingHTTPServer):
         self.provider_caller = provider_caller
         self.prompt_estimator = prompt_estimator
         self.allow_insecure_http = bool(allow_insecure_http)
+        self.require_idempotency_key = bool(require_idempotency_key)
+        self.attestation_verifier: AttestationVerifier | None = attestation_verifier
+        self.allow_unverified_dev_attestation = bool(allow_unverified_dev_attestation)
         self.reconcile_rpc = reconcile_rpc
+        self.rpc_by_chain: dict[int, Web3 | str] = (
+            {int(chain_id): rpc for chain_id, rpc in rpc_by_chain.items()}
+            if rpc_by_chain is not None
+            else {}
+        )
         self.reconcile_interval = float(reconcile_interval)
         self.reconcile_confirmations = reconcile_confirmations
         self.reconcile_from_block = int(reconcile_from_block)
@@ -2705,6 +3337,21 @@ class BuyerProxyServer(ThreadingHTTPServer):
         self._reconcile_thread: threading.Thread | None = None
         super().__init__(server_address, _BuyerProxyHandler)
 
+    def _get_rpc_for_chain(self, chain_id: int) -> Web3 | str | None:
+        rpc = self.rpc_by_chain.get(int(chain_id))
+        if rpc is not None:
+            return rpc
+        return self.reconcile_rpc
+
+    def _get_reconcile_rpcs(self) -> list[Web3 | str]:
+        rpcs: list[Web3 | str] = list(self.rpc_by_chain.values())
+        if self.reconcile_rpc is not None and all(
+            existing is not self.reconcile_rpc and existing != self.reconcile_rpc
+            for existing in rpcs
+        ):
+            rpcs.append(self.reconcile_rpc)
+        return rpcs
+
     @property
     def base_url(self) -> str:
         host, port = self.server_address[:2]
@@ -2712,23 +3359,35 @@ class BuyerProxyServer(ThreadingHTTPServer):
         return f"http://{display_host}:{port}"
 
     def reconcile_once(self) -> dict[str, int]:
-        """Run one pass of unfinished channel-open resumption and voucher reconciliation."""
-        if self.reconcile_rpc is None:
-            return {"settled": 0, "expired": 0}
-        open_confs = self.reconcile_confirmations if self.reconcile_confirmations is not None else 0
-        try:
-            self.wallet.resume_open_intents(
-                self.reconcile_rpc,
-                confirmations=open_confs,
-                wait_for_confirmations=False,
-            )
-        except Exception:
-            pass
-        return self.wallet.reconcile_expired(
-            self.reconcile_rpc,
-            confirmations=self.reconcile_confirmations,
-            from_block=self.reconcile_from_block,
-        )
+        """Run one pass of unfinished channel-open resumption and voucher reconciliation across all configured chains."""
+        rpcs = self._get_reconcile_rpcs()
+        totals = {"settled": 0, "settled_pending_amount": 0, "expired": 0}
+        if not rpcs:
+            return totals
+        for rpc in rpcs:
+            try:
+                self.wallet.resume_open_intents(
+                    rpc,
+                    confirmations=self.reconcile_confirmations,
+                    wait_for_confirmations=False,
+                )
+            except Exception:
+                pass
+            try:
+                res = self.wallet.reconcile_expired(
+                    rpc,
+                    confirmations=self.reconcile_confirmations,
+                    from_block=self.reconcile_from_block,
+                )
+                totals["settled"] += int(res.get("settled", 0))
+                totals["settled_pending_amount"] += int(res.get("settled_pending_amount", 0))
+                totals["expired"] += int(res.get("expired", 0))
+            except Exception:
+                # Isolate transient per-chain RPC errors so other chains still reconcile.
+                if len(rpcs) == 1:
+                    raise
+                continue
+        return totals
 
     def _reconcile_loop(self) -> None:
         while not self._reconcile_stop.wait(self.reconcile_interval):
@@ -2742,7 +3401,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         """Start serving requests (and optional startup/periodic reconciliation) in daemon threads."""
         if self._thread is not None and self._thread.is_alive():
             return self._thread
-        if self.reconcile_rpc is not None:
+        if self._get_reconcile_rpcs():
             if self.reconcile_on_startup:
                 try:
                     self.reconcile_once()

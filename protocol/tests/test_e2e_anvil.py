@@ -145,17 +145,21 @@ def _http_post_json(
     payload: dict[str, Any],
     *,
     bearer: str,
+    idempotency_key: str | None = None,
     timeout: float = 15.0,
 ) -> tuple[int, dict[str, str], dict[str, Any]]:
     body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {bearer}",
+    }
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
     req = Request(
         url,
         data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {bearer}",
-        },
+        headers=headers,
         method="POST",
     )
     with urlopen(req, timeout=timeout) as resp:
@@ -290,7 +294,7 @@ class TestEndToEndAnvil(unittest.TestCase):
                 ]
                 observed_jobs: list[dict[str, Any]] = []
 
-                for prompt in prompts:
+                for idx, prompt in enumerate(prompts):
                     status, headers, body = _http_post_json(
                         f"{buyer_proxy.base_url}/v1/chat/completions",
                         {
@@ -300,6 +304,7 @@ class TestEndToEndAnvil(unittest.TestCase):
                             "temperature": 0,
                         },
                         bearer=api_key,
+                        idempotency_key=f"e2e-req-{idx}-{secrets.token_hex(6)}",
                     )
                     self.assertEqual(status, 200)
                     self.assertEqual(body["object"], "chat.completion")
@@ -330,6 +335,9 @@ class TestEndToEndAnvil(unittest.TestCase):
                     max_batch=8,
                     deadline_margin_sec=10,
                     auth_headers={"Authorization": f"Bearer {outbox_token}"},
+                    allowed_identities_by_origin={
+                        provider_server.base_url: [(provider_addr, meter_signer.address)],
+                    },
                     confirmations=1,
                 )
                 polled = keeper.poll_outbox(provider_server.base_url)

@@ -49,11 +49,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from eth_utils import keccak, to_checksum_address
+from nacl.public import PublicKey as X25519PublicKey
+from nacl.public import SealedBox
 
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
 from timp.wire import (
-    AUTH_EIP1271,
     AUTH_EOA_ONLY,
+    MAX_PACKAGE,
     RATE_DENOMINATOR,
     ChannelTerms,
     ClaimEnvelope,
@@ -74,6 +76,11 @@ ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 DELIVERED_EVENT_TOPIC0: bytes = keccak(text="Delivered(bytes32,bytes32,bytes32,uint128)")
 DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES = 1_048_576
 DEFAULT_MAX_UPSTREAM_ERROR_BYTES = 8_192
+# Exact delivery encryption overhead: AAD(116) + SealedBox(48) + XChaCha20-Poly1305(24+16) = 204 bytes
+_DELIVERY_ENCRYPTION_OVERHEAD_BYTES = 204
+_DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES = 256
+# Conservative worst-case UTF-8 + JSON-escape expansion per generated output token
+_MAX_BYTES_PER_OUTPUT_TOKEN = 16
 
 # Minimal ABI subset of BilateralChannel / DeliveryChannel needed for confirmed reads.
 CHANNEL_CONTRACT_ABI: list[dict[str, Any]] = [
@@ -145,12 +152,20 @@ def generate_ephemeral_tls_cert(
     san_dns: Sequence[str] = ("localhost",),
     san_ips: Sequence[str] = ("127.0.0.1", "::1"),
     valid_days: int = 7,
+    private_key_pem: bytes | None = None,
 ) -> tuple[bytes, bytes, bytes]:
-    """Generate an ephemeral self-signed ECDSA P-256 X.509 cert for enclave TLS termination.
+    """Generate a self-signed ECDSA P-256 X.509 cert for enclave TLS termination.
+
+    If `private_key_pem` is provided (e.g. derived deterministically from dstack or
+    loaded from persistent storage), the certificate is signed with that key so the
+    SPKI pin stays stable across restarts.
 
     Returns `(cert_pem, key_pem, spki_sha256)`.
     """
-    key = ec.generate_private_key(ec.SECP256R1())
+    if private_key_pem is not None:
+        key: Any = serialization.load_pem_private_key(private_key_pem, password=None)
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
     now = datetime.datetime.now(datetime.timezone.utc)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     san_entries: list[x509.GeneralName] = []
@@ -231,6 +246,35 @@ def _require_nonneg_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
     return value
+
+
+def validate_x25519_reader_key(reader_pk: bytes) -> None:
+    """Validate an X25519 buyer reader public key with the actual PyNaCl SealedBox primitive.
+
+    Rejects all-zero, malformed, or low-order curve points before reserving capacity
+    or spending inference compute.
+    """
+    if not isinstance(reader_pk, (bytes, bytearray)) or len(reader_pk) != 32:
+        raise ProviderError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_reader_key",
+            "buyer reader public key must be 32 bytes",
+        )
+    raw = bytes(reader_pk)
+    if raw == b"\x00" * 32:
+        raise ProviderError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_reader_key",
+            "buyer reader public key must not be all-zero",
+        )
+    try:
+        SealedBox(X25519PublicKey(raw)).encrypt(b"")
+    except Exception as exc:
+        raise ProviderError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_reader_key",
+            f"buyer reader public key rejected by X25519 sealing primitive: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -498,13 +542,23 @@ class AdmissionJournal:
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self.db.execute(
+                cur = self.db.execute(
                     """
                     UPDATE jobs SET status = 'failed', updated_at = ?
                     WHERE channel = ? AND job = ? AND status = 'reserved'
                     """,
                     (ts, channel, job),
                 )
+                if cur.rowcount > 0:
+                    self.db.execute(
+                        """
+                        UPDATE channels
+                        SET reservation_gen = reservation_gen + 1,
+                            updated_at = ?
+                        WHERE channel = ?
+                        """,
+                        (ts, channel),
+                    )
                 self.db.execute("COMMIT")
             except BaseException:
                 self.db.execute("ROLLBACK")
@@ -765,6 +819,8 @@ class AdmissionJournal:
         block_number: int | None = None,
         block_hash: str | None = None,
         confirmed_spent: int | None = None,
+        anchor_block_number: int | None = None,
+        anchor_block_hash: str | None = None,
         now: int | None = None,
     ) -> bool:
         """Mark a committed claim envelope as canonically settled on-chain.
@@ -774,10 +830,20 @@ class AdmissionJournal:
         in the same `BEGIN IMMEDIATE` transaction so concurrent admissions with older
         on-chain snapshots cannot reuse freed capacity.
 
+        Settlement inclusion provenance (`tx_hash`, `settled_block`, `settled_block_hash`)
+        is kept strictly separate from confirmation-anchor coordinates
+        (`anchor_block_number`, `anchor_block_hash`) and never falls back to unverified
+        provisional hints.
+
         Never transitions an in-progress `'reserved'` job so an ack cannot race
         against `commit_envelope()`.
         """
         ts = int(time.time()) if now is None else int(now)
+        # Only persist inclusion coordinates when a verified tx_hash is provided;
+        # never mix provisional_tx_hash with unrelated block coordinates.
+        incl_tx = tx_hash
+        incl_blk = block_number if incl_tx is not None else None
+        incl_hash = block_hash if incl_tx is not None else None
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -790,16 +856,22 @@ class AdmissionJournal:
                     UPDATE claim_envelopes
                     SET settled = 1,
                         expired = 0,
-                        tx_hash = COALESCE(?, tx_hash, provisional_tx_hash),
-                        settled_block = COALESCE(?, settled_block, provisional_block),
-                        settled_block_hash = COALESCE(?, settled_block_hash, provisional_block_hash),
+                        tx_hash = COALESCE(?, tx_hash),
+                        settled_block = CASE
+                            WHEN ? IS NOT NULL THEN ?
+                            ELSE settled_block
+                        END,
+                        settled_block_hash = CASE
+                            WHEN ? IS NOT NULL THEN ?
+                            ELSE settled_block_hash
+                        END,
                         provisional_tx_hash = NULL,
                         provisional_block = NULL,
                         provisional_block_hash = NULL,
                         settled_at = COALESCE(settled_at, ?)
                     WHERE channel = ? AND job = ?
                     """,
-                    (tx_hash, block_number, block_hash, ts, channel, job),
+                    (incl_tx, incl_tx, incl_blk, incl_tx, incl_hash, ts, channel, job),
                 )
                 if cur.rowcount > 0:
                     jobs_cur = self.db.execute(
@@ -830,11 +902,20 @@ class AdmissionJournal:
                                 new_spent = max(stored_spent, int(confirmed_spent))
                             else:
                                 new_spent = stored_spent + job_charge
-                            blk = int(block_number) if block_number is not None else 0
-                            new_block = max(stored_block, blk)
+                            eff_anchor_blk = (
+                                int(anchor_block_number)
+                                if anchor_block_number is not None
+                                else (int(block_number) if block_number is not None else 0)
+                            )
+                            eff_anchor_hash = (
+                                anchor_block_hash
+                                if anchor_block_hash is not None
+                                else block_hash
+                            )
+                            new_block = max(stored_block, eff_anchor_blk)
                             new_block_hash = (
-                                block_hash
-                                if (blk >= stored_block and block_hash)
+                                eff_anchor_hash
+                                if (eff_anchor_blk >= stored_block and eff_anchor_hash)
                                 else ch_row["confirmed_block_hash"]
                             )
                             self.db.execute(
@@ -855,41 +936,184 @@ class AdmissionJournal:
                 self.db.execute("ROLLBACK")
                 raise
 
-    def mark_expired(self, now: int) -> int:
-        """Retire expired reservations and committed envelopes past `valid_until`.
+    def channels_with_expirable_jobs(self, now: int) -> list[bytes]:
+        """Return distinct channels that currently have active jobs past `valid_until`."""
+        ts = int(now)
+        with self._lock:
+            rows = self.db.execute(
+                """
+                SELECT DISTINCT channel
+                FROM jobs
+                WHERE status IN ('reserved', 'committed', 'settling') AND valid_until <= ?
+                """,
+                (ts,),
+            ).fetchall()
+        return [bytes(r["channel"]) for r in rows]
+
+    def retire_expired(
+        self,
+        now: int,
+        *,
+        confirmed_spent: int | None = None,
+        confirmed_block: int | None = None,
+        confirmed_block_hash: str | None = None,
+        channel_anchors: Mapping[bytes, tuple[int | None, int | None, str | None]] | None = None,
+        channels: Sequence[bytes] | set[bytes] | None = None,
+    ) -> int:
+        """Atomically retire expired reservations and advance spend floor & generation (H-1).
+
+        Whenever any reservation is retired/released for a channel, this method
+        atomically increments `channels.reservation_gen` AND updates `confirmed_spent`,
+        `confirmed_block`, and `confirmed_block_hash` (from `channel_anchors` or the
+        confirmed anchor arguments) inside the same `BEGIN IMMEDIATE` transaction so
+        concurrent admissions holding pre-expiry snapshots are rejected.
 
         Committed envelopes remain in `claim_envelopes` with `expired = 1` for audit
         history while being excluded from the active outbox page and reservation totals.
         Terminal provisional hints on expired envelopes are cleared.
         """
         ts = int(now)
+        channel_filter: list[bytes] | None = (
+            [bytes(c) for c in channels] if channels is not None else None
+        )
+        if channel_filter is not None and len(channel_filter) == 0:
+            return 0
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                cur_jobs = self.db.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'expired', updated_at = ?
-                    WHERE status IN ('reserved', 'committed', 'settling') AND valid_until <= ?
-                    """,
-                    (ts, ts),
-                )
-                self.db.execute(
-                    """
-                    UPDATE claim_envelopes
-                    SET expired = 1,
-                        provisional_tx_hash = NULL,
-                        provisional_block = NULL,
-                        provisional_block_hash = NULL
-                    WHERE settled = 0 AND expired = 0 AND valid_until <= ?
-                    """,
-                    (ts,),
-                )
+                if channel_filter is not None:
+                    placeholders = ",".join("?" for _ in channel_filter)
+                    affected_rows = self.db.execute(
+                        f"""
+                        SELECT DISTINCT channel
+                        FROM jobs
+                        WHERE status IN ('reserved', 'committed', 'settling')
+                          AND valid_until <= ?
+                          AND channel IN ({placeholders})
+                        """,
+                        (ts, *channel_filter),
+                    ).fetchall()
+                    cur_jobs = self.db.execute(
+                        f"""
+                        UPDATE jobs
+                        SET status = 'expired', updated_at = ?
+                        WHERE status IN ('reserved', 'committed', 'settling')
+                          AND valid_until <= ?
+                          AND channel IN ({placeholders})
+                        """,
+                        (ts, ts, *channel_filter),
+                    )
+                    self.db.execute(
+                        f"""
+                        UPDATE claim_envelopes
+                        SET expired = 1,
+                            provisional_tx_hash = NULL,
+                            provisional_block = NULL,
+                            provisional_block_hash = NULL
+                        WHERE settled = 0 AND expired = 0 AND valid_until <= ?
+                          AND channel IN ({placeholders})
+                        """,
+                        (ts, *channel_filter),
+                    )
+                else:
+                    affected_rows = self.db.execute(
+                        """
+                        SELECT DISTINCT channel
+                        FROM jobs
+                        WHERE status IN ('reserved', 'committed', 'settling') AND valid_until <= ?
+                        """,
+                        (ts,),
+                    ).fetchall()
+                    cur_jobs = self.db.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'expired', updated_at = ?
+                        WHERE status IN ('reserved', 'committed', 'settling') AND valid_until <= ?
+                        """,
+                        (ts, ts),
+                    )
+                    self.db.execute(
+                        """
+                        UPDATE claim_envelopes
+                        SET expired = 1,
+                            provisional_tx_hash = NULL,
+                            provisional_block = NULL,
+                            provisional_block_hash = NULL
+                        WHERE settled = 0 AND expired = 0 AND valid_until <= ?
+                        """,
+                        (ts,),
+                    )
+
+                for row in affected_rows:
+                    ch = bytes(row["channel"])
+                    ch_row = self.db.execute(
+                        """
+                        SELECT confirmed_spent, confirmed_block, confirmed_block_hash
+                        FROM channels WHERE channel = ?
+                        """,
+                        (ch,),
+                    ).fetchone()
+                    if ch_row is None:
+                        continue
+                    stored_spent = int(ch_row["confirmed_spent"])
+                    stored_block = int(ch_row["confirmed_block"])
+                    if channel_anchors is not None and ch in channel_anchors:
+                        ch_spent, ch_blk, ch_hash = channel_anchors[ch]
+                    else:
+                        ch_spent, ch_blk, ch_hash = (
+                            confirmed_spent,
+                            confirmed_block,
+                            confirmed_block_hash,
+                        )
+                    new_spent = (
+                        max(stored_spent, int(ch_spent))
+                        if ch_spent is not None
+                        else stored_spent
+                    )
+                    blk = int(ch_blk) if ch_blk is not None else 0
+                    new_block = max(stored_block, blk)
+                    new_block_hash = (
+                        ch_hash
+                        if (blk >= stored_block and ch_hash)
+                        else ch_row["confirmed_block_hash"]
+                    )
+                    self.db.execute(
+                        """
+                        UPDATE channels
+                        SET confirmed_spent = ?,
+                            confirmed_block = ?,
+                            confirmed_block_hash = ?,
+                            reservation_gen = reservation_gen + 1,
+                            updated_at = ?
+                        WHERE channel = ?
+                        """,
+                        (str(new_spent), new_block, new_block_hash, ts, ch),
+                    )
                 self.db.execute("COMMIT")
                 return cur_jobs.rowcount
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
+
+    def mark_expired(
+        self,
+        now: int,
+        *,
+        confirmed_spent: int | None = None,
+        confirmed_block: int | None = None,
+        confirmed_block_hash: str | None = None,
+        channel_anchors: Mapping[bytes, tuple[int | None, int | None, str | None]] | None = None,
+        channels: Sequence[bytes] | set[bytes] | None = None,
+    ) -> int:
+        """Backwards-compatible alias for `retire_expired()`."""
+        return self.retire_expired(
+            now,
+            confirmed_spent=confirmed_spent,
+            confirmed_block=confirmed_block,
+            confirmed_block_hash=confirmed_block_hash,
+            channel_anchors=channel_anchors,
+            channels=channels,
+        )
 
     def channel_summary(self, channel: bytes) -> dict[str, Any] | None:
         """Return confirmed deposit, anchor coordinates, generation, and reservation totals."""
@@ -1356,6 +1580,10 @@ class ChannelVerifier(ABC):
         """Return confirmed anchor block timestamp for safely retiring expired envelopes."""
         return self.current_timestamp()
 
+    def confirmed_anchor(self) -> tuple[int, int, str | None]:
+        """Return `(timestamp, block_number, block_hash_hex)` for the confirmed chain anchor."""
+        return self.confirmed_timestamp(), 0, None
+
     def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
         """Return True if `block_hash` is still canonical at `block_number`."""
         return True
@@ -1400,7 +1628,14 @@ class ChannelVerifier(ABC):
         block_hash: str | None = None,
     ) -> tuple[str | None, int | None, str | None]:
         """Verify or derive canonical delivery tx metadata for a paid `(channel, job)`."""
-        return tx_hash, block_number, block_hash
+        if tx_hash is None or block_number is None or block_hash is None:
+            return None, None, None
+        ok, verified_blk, verified_blk_hash = self.verify_provisional_tx(
+            channel, job, tx_hash, block_number=block_number, block_hash=block_hash
+        )
+        if not ok:
+            return None, None, None
+        return tx_hash, verified_blk, verified_blk_hash
 
 
 class StaticChannelVerifier(ChannelVerifier):
@@ -1498,6 +1733,10 @@ class Web3ChannelVerifier(ChannelVerifier):
 
     def confirmed_timestamp(self) -> int:
         return int(self._anchor_block().timestamp)
+
+    def confirmed_anchor(self) -> tuple[int, int, str | None]:
+        anchor = self._anchor_block()
+        return int(anchor.timestamp), int(anchor.number), "0x" + bytes(anchor.hash).hex()
 
     def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
         try:
@@ -1691,6 +1930,10 @@ class ProviderConfig:
             raise ValueError("cache_salt_secret must be at least 16 bytes")
         if self.max_output_tokens is not None and self.max_output_tokens <= 0:
             raise ValueError("max_output_tokens must be a positive integer or None")
+        if self.allow_eip1271:
+            raise ValueError(
+                "TIMP v1 provider only supports AUTH_EOA_ONLY channels; allow_eip1271 cannot be enabled"
+            )
 
 
 class ProviderService:
@@ -1728,6 +1971,7 @@ class ProviderService:
         self._attestation_timestamps: deque[float] = deque()
         self._confirmed_ts_lock = threading.Lock()
         self._last_confirmed_timestamp: int | None = None
+        self._last_confirmed_anchor: tuple[int, int, str | None] | None = None
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
         if verify_domain_on_init:
@@ -1813,7 +2057,6 @@ class ProviderService:
     ) -> dict[str, Any]:
         """Return a meter-signed provider quote (and optional attestation bundle)."""
         now = self.clock()
-        supported_modes = [AUTH_EOA_ONLY, AUTH_EIP1271] if self.config.allow_eip1271 else [AUTH_EOA_ONLY]
         quote_body = {
             "protocol": "TIMP/1",
             "chain_id": self.config.chain_id,
@@ -1823,7 +2066,7 @@ class ProviderService:
             "model_id": self.config.model_id,
             "rates": list(self.config.rates),
             "reader_required": True,
-            "supported_auth_modes": supported_modes,
+            "supported_auth_modes": [AUTH_EOA_ONLY],
             "min_margin_seconds": self.config.min_margin_seconds,
             "tls_pubkey_sha256": (
                 "0x" + self._tls_pubkey_sha256.hex() if self._tls_pubkey_sha256 is not None else None
@@ -1937,7 +2180,7 @@ class ProviderService:
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
 
-        # 0b. Pre-flight ceiling affordability check & output token cap before dispatching inference
+        # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self.backend.estimate_prompt_tokens(messages)
         max_in_rate = max(self.config.rates[0], self.config.rates[1])
         max_out_rate = max(self.config.rates[2], self.config.rates[3])
@@ -1962,6 +2205,32 @@ class ProviderService:
                     "voucher ceiling leaves no budget for output generation tokens",
                 )
             effective_max_tokens = min(effective_max_tokens, affordable_out)
+
+        # Cap output tokens so serialized + encrypted delivery payload cannot exceed MAX_PACKAGE (M-1)
+        available_content_bytes = (
+            MAX_PACKAGE
+            - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
+            - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
+            - len(model.encode("utf-8"))
+        )
+        package_max_tokens = available_content_bytes // _MAX_BYTES_PER_OUTPUT_TOKEN
+        if package_max_tokens <= 0:
+            raise ProviderError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "package_size_out_of_bounds",
+                "model metadata leaves no payload budget within MAX_PACKAGE",
+            )
+        effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        min_in_rate = min(self.config.rates[0], self.config.rates[1])
+        min_out_rate = min(self.config.rates[2], self.config.rates[3])
+        min_possible_charge = (est_prompt_tokens * min_in_rate + 1 * min_out_rate) // RATE_DENOMINATOR
+        if min_possible_charge <= 0:
+            raise ProviderError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "zero_charge",
+                "minimum possible charge for request floors to zero",
+            )
 
         max_possible_charge = (max_prompt_num + effective_max_tokens * max_out_rate) // RATE_DENOMINATOR
         if max_possible_charge <= 0:
@@ -2005,7 +2274,8 @@ class ProviderService:
                     "reader_mismatch",
                     "reader_pk does not match channel terms.reader",
                 )
-            if state.terms.auth_mode != AUTH_EOA_ONLY and not self.config.allow_eip1271:
+            validate_x25519_reader_key(state.terms.reader)
+            if state.terms.auth_mode != AUTH_EOA_ONLY:
                 raise ProviderError(
                     HTTPStatus.FORBIDDEN,
                     "unsupported_auth_mode",
@@ -2186,18 +2456,27 @@ class ProviderService:
             except ProviderError:
                 continue
             if state.paid_job:
-                blk_hash = (
-                    "0x" + state.anchor_block_hash.hex()
-                    if state.anchor_block_hash
-                    else item["block_hash"]
+                verified_tx, verified_blk, verified_blk_hash = self.verifier.resolve_delivered_tx(
+                    ch,
+                    jb,
+                    tx_hash=item["tx_hash"],
+                    block_number=item["block_number"],
+                    block_hash=item["block_hash"],
+                )
+                if verified_tx is None or verified_blk is None or verified_blk_hash is None:
+                    verified_tx, verified_blk, verified_blk_hash = None, None, None
+                anchor_hash_hex = (
+                    "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
                 )
                 if self.journal.ack_settled(
                     ch,
                     jb,
-                    tx_hash=item["tx_hash"],
-                    block_number=state.anchor_block_number or item["block_number"],
-                    block_hash=blk_hash,
+                    tx_hash=verified_tx,
+                    block_number=verified_blk,
+                    block_hash=verified_blk_hash,
                     confirmed_spent=state.spent,
+                    anchor_block_number=state.anchor_block_number or None,
+                    anchor_block_hash=anchor_hash_hex,
                     now=now,
                 ):
                     finalized += 1
@@ -2212,17 +2491,28 @@ class ProviderService:
                     requeued += 1
         return {"finalized": finalized, "requeued": requeued}
 
-    def _get_confirmed_timestamp_safe(self) -> int | None:
-        """Read confirmed chain timestamp without ever falling back to untrusted wall clock."""
+    def _get_confirmed_anchor_safe(self) -> tuple[int, int, str | None] | None:
+        """Read confirmed chain anchor `(timestamp, block_number, block_hash)` safely."""
         try:
-            ts = int(self.verifier.confirmed_timestamp())
+            ts, blk_num, blk_hash = self.verifier.confirmed_anchor()
+            anchor = (int(ts), max(0, int(blk_num)), blk_hash)
         except Exception:
             with self._confirmed_ts_lock:
-                return self._last_confirmed_timestamp
+                return self._last_confirmed_anchor
         with self._confirmed_ts_lock:
-            if self._last_confirmed_timestamp is None or ts > self._last_confirmed_timestamp:
-                self._last_confirmed_timestamp = ts
-            return self._last_confirmed_timestamp
+            if (
+                self._last_confirmed_anchor is None
+                or anchor[0] > self._last_confirmed_anchor[0]
+                or (anchor[0] == self._last_confirmed_anchor[0] and anchor[1] >= self._last_confirmed_anchor[1])
+            ):
+                self._last_confirmed_anchor = anchor
+                self._last_confirmed_timestamp = anchor[0]
+            return self._last_confirmed_anchor
+
+    def _get_confirmed_timestamp_safe(self) -> int | None:
+        """Read confirmed chain timestamp without ever falling back to untrusted wall clock."""
+        anchor = self._get_confirmed_anchor_safe()
+        return anchor[0] if anchor is not None else None
 
     def get_outbox(
         self,
@@ -2242,9 +2532,34 @@ class ProviderService:
         if should_reconcile:
             self.reconcile_provisional(max_items=self.config.reconcile_batch_limit)
 
-        confirmed_ts = self._get_confirmed_timestamp_safe()
-        if confirmed_ts is not None:
-            self.journal.mark_expired(confirmed_ts)
+        confirmed_anchor = self._get_confirmed_anchor_safe()
+        confirmed_ts = confirmed_anchor[0] if confirmed_anchor is not None else None
+        if confirmed_anchor is not None:
+            anchor_ts, anchor_blk, anchor_hash = confirmed_anchor
+            expirable_channels = self.journal.channels_with_expirable_jobs(anchor_ts)
+            if expirable_channels:
+                verified_anchors: dict[bytes, tuple[int | None, int | None, str | None]] = {}
+                for ch in expirable_channels:
+                    try:
+                        st = self.verifier.verify_channel(ch, b"\x00" * 32)
+                    except (ProviderError, Exception):
+                        # Never release capacity for a channel without a verified spend/anchor floor.
+                        continue
+                    ch_blk = st.anchor_block_number or anchor_blk
+                    ch_hash = (
+                        "0x" + st.anchor_block_hash.hex()
+                        if st.anchor_block_hash
+                        else anchor_hash
+                    )
+                    verified_anchors[ch] = (st.spent, ch_blk, ch_hash)
+                if verified_anchors:
+                    self.journal.retire_expired(
+                        anchor_ts,
+                        confirmed_block=anchor_blk,
+                        confirmed_block_hash=anchor_hash,
+                        channel_anchors=verified_anchors,
+                        channels=list(verified_anchors.keys()),
+                    )
 
         items = self.journal.get_outbox(
             limit=limit,
@@ -2323,18 +2638,21 @@ class ProviderService:
                     block_number=block_number,
                     block_hash=block_hash,
                 )
-                anchor_hash = (
-                    verified_blk_hash
-                    or ("0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None)
+                # Only persist tx_hash paired with its exact verified inclusion blockNumber & blockHash (L-2).
+                if verified_tx is None or verified_blk is None or verified_blk_hash is None:
+                    verified_tx, verified_blk, verified_blk_hash = None, None, None
+                anchor_hash_hex = (
+                    "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
                 )
-                settled_blk = verified_blk or state.anchor_block_number or None
                 if self.journal.ack_settled(
                     channel,
                     job,
                     tx_hash=verified_tx,
-                    block_number=settled_blk,
-                    block_hash=anchor_hash,
+                    block_number=verified_blk,
+                    block_hash=verified_blk_hash,
                     confirmed_spent=state.spent,
+                    anchor_block_number=state.anchor_block_number or None,
+                    anchor_block_hash=anchor_hash_hex,
                     now=now,
                 ):
                     acked += 1
@@ -2344,7 +2662,8 @@ class ProviderService:
                             "job": jb_hex,
                             "status": "settled",
                             "tx_hash": verified_tx,
-                            "block_number": settled_blk,
+                            "block_number": verified_blk,
+                            "block_hash": verified_blk_hash,
                         }
                     )
                 else:
@@ -2430,9 +2749,11 @@ class ProviderServer(ThreadingHTTPServer):
         tls_san_ips: Sequence[str] = ("127.0.0.1", "::1"),
         max_concurrent_requests: int = 64,
         socket_timeout_sec: float = 30.0,
+        handshake_timeout_sec: float = 5.0,
     ) -> None:
         self.service = service
         self.socket_timeout_sec = max(1.0, float(socket_timeout_sec))
+        self.handshake_timeout_sec = max(0.5, float(handshake_timeout_sec))
         self.max_concurrent_requests = max(1, int(max_concurrent_requests))
         self._request_semaphore = threading.BoundedSemaphore(self.max_concurrent_requests)
         self.tls_enabled = False
@@ -2448,28 +2769,15 @@ class ProviderServer(ThreadingHTTPServer):
                 self.server_close()
                 raise ValueError("tls_cert_path and tls_key_path must both be set or both omitted")
             try:
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-                if tls_cert_path is not None and tls_key_path is not None:
-                    cert_pem = Path(tls_cert_path).read_bytes()
-                    spki_fp = compute_spki_sha256_from_cert_pem(cert_pem)
-                    ctx.load_cert_chain(certfile=str(tls_cert_path), keyfile=str(tls_key_path))
-                else:
-                    cert_pem, key_pem, spki_fp = generate_ephemeral_tls_cert(
-                        san_dns=tls_san_dns,
-                        san_ips=tls_san_ips,
-                    )
-                    tmp_dir = Path(tempfile.mkdtemp(prefix="timp_tls_"))
-                    os.chmod(tmp_dir, 0o700)
-                    cert_file = tmp_dir / "cert.pem"
-                    key_file = tmp_dir / "key.pem"
-                    cert_file.write_bytes(cert_pem)
-                    key_file.write_bytes(key_pem)
-                    os.chmod(key_file, 0o600)
-                    self._ephemeral_tls_dir = tmp_dir
-                    ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+                ctx, spki_fp = self._ensure_tls_cert(
+                    tls_cert_path=tls_cert_path,
+                    tls_key_path=tls_key_path,
+                    tls_san_dns=tls_san_dns,
+                    tls_san_ips=tls_san_ips,
+                )
+                # Keep listening socket as raw TCP; TLS handshake runs inside bounded
+                # worker threads under `handshake_timeout_sec` (H-5 / M-16).
                 self._ssl_context = ctx
-                self.socket = ctx.wrap_socket(self.socket, server_side=True)
                 self.tls_enabled = True
                 self.tls_pubkey_sha256 = spki_fp
                 self.service.set_tls_pubkey_sha256(spki_fp)
@@ -2477,20 +2785,85 @@ class ProviderServer(ThreadingHTTPServer):
                 self.server_close()
                 raise
 
+    def _derive_signer_tls_key_pem(self) -> bytes | None:
+        """Derive a deterministic TLS key PEM from the enclave signer when supported."""
+        derive_fn = getattr(self.service.signer, "derive_tls_key_pem", None)
+        if callable(derive_fn):
+            return bytes(derive_fn())
+        return None
+
+    def _ensure_tls_cert(
+        self,
+        *,
+        tls_cert_path: str | Path | None,
+        tls_key_path: str | Path | None,
+        tls_san_dns: Sequence[str],
+        tls_san_ips: Sequence[str],
+    ) -> tuple[ssl.SSLContext, bytes]:
+        """Load or deterministically generate & persist TLS cert/key (M-22)."""
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if tls_cert_path is not None and tls_key_path is not None:
+            cert_file = Path(tls_cert_path)
+            key_file = Path(tls_key_path)
+            if cert_file.exists() and key_file.exists():
+                cert_pem = cert_file.read_bytes()
+                spki_fp = compute_spki_sha256_from_cert_pem(cert_pem)
+                ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+                return ctx, spki_fp
+            if cert_file.exists() and not key_file.exists():
+                raise ValueError("tls_cert_path exists without matching tls_key_path")
+            existing_key_pem = key_file.read_bytes() if key_file.exists() else self._derive_signer_tls_key_pem()
+            cert_pem, key_pem, spki_fp = generate_ephemeral_tls_cert(
+                san_dns=tls_san_dns,
+                san_ips=tls_san_ips,
+                private_key_pem=existing_key_pem,
+            )
+            cert_file.parent.mkdir(parents=True, exist_ok=True)
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            if not key_file.exists():
+                fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, key_pem)
+                finally:
+                    os.close(fd)
+                os.chmod(key_file, 0o600)
+            cert_file.write_bytes(cert_pem)
+            ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+            return ctx, spki_fp
+
+        derived_key_pem = self._derive_signer_tls_key_pem()
+        cert_pem, key_pem, spki_fp = generate_ephemeral_tls_cert(
+            san_dns=tls_san_dns,
+            san_ips=tls_san_ips,
+            private_key_pem=derived_key_pem,
+        )
+        tmp_dir = Path(tempfile.mkdtemp(prefix="timp_tls_"))
+        os.chmod(tmp_dir, 0o700)
+        cert_file = tmp_dir / "cert.pem"
+        key_file = tmp_dir / "key.pem"
+        cert_file.write_bytes(cert_pem)
+        key_file.write_bytes(key_pem)
+        os.chmod(key_file, 0o600)
+        self._ephemeral_tls_dir = tmp_dir
+        ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+        return ctx, spki_fp
+
     def process_request(self, request: Any, client_address: Any) -> None:
         """Enforce bounded worker concurrency before spawning a request thread."""
         if not self._request_semaphore.acquire(blocking=False):
             try:
-                request.settimeout(2.0)
-                body = b'{"error":"server_busy","message":"max concurrent requests exceeded"}'
-                response = (
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Connection: close\r\n"
-                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-                    + body
-                )
-                request.sendall(response)
+                if not self.tls_enabled:
+                    request.settimeout(2.0)
+                    body = b'{"error":"server_busy","message":"max concurrent requests exceeded"}'
+                    response = (
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                    request.sendall(response)
             except OSError:
                 pass
             finally:
@@ -2503,9 +2876,26 @@ class ProviderServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
+        conn = request
         try:
-            super().process_request_thread(request, client_address)
+            if self._ssl_context is not None:
+                try:
+                    request.settimeout(self.handshake_timeout_sec)
+                    tls_sock = self._ssl_context.wrap_socket(
+                        request,
+                        server_side=True,
+                        do_handshake_on_connect=False,
+                    )
+                    conn = tls_sock
+                    tls_sock.settimeout(self.handshake_timeout_sec)
+                    tls_sock.do_handshake()
+                except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                    return
+            self.finish_request(conn, client_address)
+        except Exception:
+            self.handle_error(conn, client_address)
         finally:
+            self.shutdown_request(conn)
             self._request_semaphore.release()
 
     def server_close(self) -> None:
@@ -2722,6 +3112,11 @@ def _build_service_from_env() -> ProviderService:
     aliases_raw = os.environ.get("TIMP_ALLOWED_MODEL_ALIASES", "")
     allowed_aliases = tuple(a.strip() for a in aliases_raw.split(",") if a.strip())
 
+    if os.environ.get("TIMP_ALLOW_EIP1271", "0") == "1":
+        raise ValueError(
+            "TIMP_ALLOW_EIP1271 is disabled in TIMP v1; provider only admits AUTH_EOA_ONLY channels"
+        )
+
     config = ProviderConfig(
         provider_address=os.environ.get("TIMP_PROVIDER_ADDRESS", signer.address),
         chain_id=int(os.environ.get("TIMP_CHAIN_ID", "31337")),
@@ -2732,7 +3127,6 @@ def _build_service_from_env() -> ProviderService:
         rates=rates,
         min_margin_seconds=int(os.environ.get("TIMP_MIN_MARGIN_SECONDS", "90")),
         outbox_bearer_token=outbox_token,
-        allow_eip1271=os.environ.get("TIMP_ALLOW_EIP1271", "0") == "1",
         allowed_model_aliases=allowed_aliases,
         max_concurrent_attestations=int(os.environ.get("TIMP_MAX_CONCURRENT_ATTESTATIONS", "2")),
         max_attestations_per_minute=int(os.environ.get("TIMP_MAX_ATTESTATIONS_PER_MINUTE", "60")),
@@ -2787,6 +3181,7 @@ def main() -> None:
     san_dns = tuple(d.strip() for d in san_dns_raw.split(",") if d.strip())
     max_concurrent = int(os.environ.get("TIMP_MAX_CONCURRENT_REQUESTS", "64"))
     socket_timeout = float(os.environ.get("TIMP_SOCKET_TIMEOUT_SEC", "30.0"))
+    handshake_timeout = float(os.environ.get("TIMP_HANDSHAKE_TIMEOUT_SEC", "5.0"))
 
     service = _build_service_from_env()
     server = ProviderServer(
@@ -2798,6 +3193,7 @@ def main() -> None:
         tls_san_dns=san_dns,
         max_concurrent_requests=max_concurrent,
         socket_timeout_sec=socket_timeout,
+        handshake_timeout_sec=handshake_timeout,
     )
     try:
         server.serve_forever()
@@ -2830,6 +3226,7 @@ __all__ = [
     "compute_spki_sha256_from_cert_pem",
     "generate_ephemeral_tls_cert",
     "main",
+    "validate_x25519_reader_key",
 ]
 
 
