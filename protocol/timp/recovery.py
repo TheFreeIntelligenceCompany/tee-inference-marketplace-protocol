@@ -304,11 +304,16 @@ class RecoveryReader:
         rpc_or_w3: Web3 | str,
         contract_address: str,
         *,
+        expected_chain_id: int | None = None,
         confirmations: int | None = None,
         abi: Sequence[dict[str, Any]] | None = None,
         chunk_size: int | None = None,
         verify_domain: bool = True,
     ) -> None:
+        if expected_chain_id is not None and (
+            isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
+        ):
+            raise ValueError("expected_chain_id must be an integer")
         if confirmations is not None and (isinstance(confirmations, bool) or confirmations < 0):
             raise ValueError("confirmations must be None or a non-negative integer")
         if chunk_size is not None and (isinstance(chunk_size, bool) or chunk_size <= 0):
@@ -323,6 +328,10 @@ class RecoveryReader:
             abi=list(abi) if abi is not None else DELIVERY_CHANNEL_ABI,
         )
         self.chain_id = int(self.w3.eth.chain_id)
+        if expected_chain_id is not None and self.chain_id != int(expected_chain_id):
+            raise ValueError(
+                f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {self.chain_id}"
+            )
         self.separator = domain_separator(self.chain_id, self.contract_address)
         if verify_domain:
             onchain_sep = bytes(self.contract.functions.domainSeparator().call())

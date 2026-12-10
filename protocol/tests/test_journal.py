@@ -380,9 +380,20 @@ class TestAdmissionJournal(unittest.TestCase):
                 self.assertEqual(len(outbox), 1)
                 self.assertEqual(envelope_from_dict(outbox[0]["envelope"]), env)
 
-                # Acknowledge settlement and verify persistence across another restart.
+                # Acknowledge settlement with complete verified provenance triple (L-2)
+                # and verify persistence across another restart.
                 tx_hex = "0x" + "cd" * 32
-                self.assertTrue(j2.ack_settled(channel, job_committed, tx_hash=tx_hex, now=3004))
+                blk_hash = "0x" + "ef" * 32
+                self.assertTrue(
+                    j2.ack_settled(
+                        channel,
+                        job_committed,
+                        tx_hash=tx_hex,
+                        block_number=100,
+                        block_hash=blk_hash,
+                        now=3004,
+                    )
+                )
 
             with AdmissionJournal(db_path) as j3:
                 self.assertEqual(j3.get_outbox(include_settled=False), [])

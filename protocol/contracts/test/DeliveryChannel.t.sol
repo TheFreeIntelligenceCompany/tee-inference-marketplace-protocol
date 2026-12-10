@@ -218,6 +218,36 @@ contract NearCapERC1271Wallet is IERC1271 {
     }
 }
 
+/// @dev Honest EIP-1271 wallet that consumes ~95k gas (near the 100k batch cap) before approving.
+contract Cold95kERC1271Wallet is IERC1271 {
+    bytes4 private constant MAGIC = 0x1626ba7e;
+
+    function isValidSignature(bytes32 hash, bytes calldata) external view returns (bytes4) {
+        uint256 startGas = gasleft();
+        bytes32 acc = hash;
+        uint256 i;
+        while (startGas - gasleft() < 95_000) {
+            acc = keccak256(abi.encodePacked(acc, i));
+            unchecked {
+                ++i;
+            }
+        }
+        if (acc != bytes32(0)) return MAGIC;
+        return MAGIC;
+    }
+
+    function approveAndOpen(
+        MockUSDC token,
+        DeliveryChannel dc,
+        bytes32 salt,
+        BilateralChannel.Terms calldata terms,
+        uint128 deposit
+    ) external returns (bytes32) {
+        token.approve(address(dc), deposit);
+        return dc.open(salt, terms, deposit);
+    }
+}
+
 /// @dev Honest EIP-1271 wallet that requires >100k gas (exceeds batch cap, succeeds via direct claim).
 contract HighGasHonestERC1271Wallet is IERC1271 {
     bytes4 private constant MAGIC = 0x1626ba7e;
@@ -997,7 +1027,7 @@ contract DeliveryChannelTest {
             RELEASE
         );
 
-        // Under constrained gas (280k), the 160k+ base remaining-row reserve caps the earlier
+        // Under constrained gas (280k), the 260k+ base remaining-row reserve caps the earlier
         // griefer so the later short EIP-1271 row still retains enough gas to settle.
         uint256 accepted = channel.settleMany{gas: 280_000}(batch);
         require(accepted == 1, "later short EIP-1271 row settled");
@@ -1303,6 +1333,105 @@ contract DeliveryChannelTest {
 
         require(channel.state(first).spent == actual, "spent equals actual");
         require(channel.credit(PROVIDER) == actual, "credit equals actual");
+    }
+}
+
+contract DeliveryChannelColdReserveTest {
+    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 private constant BUYER_KEY = 0xB123;
+    uint256 private constant METER_KEY = 0xABCD;
+    uint256 private constant WALLET_OWNER_KEY = 0xC456;
+
+    address private constant PROVIDER = address(0x1337);
+    address private constant COLD_PROVIDER = address(0xC01D);
+    bytes32 private constant READER = bytes32(uint256(42));
+    bytes32 private constant RELEASE = bytes32(uint256(266));
+
+    uint32[4] private defaultRates = [uint32(300_000), 30_000, 1_200_000, 1_200_000];
+
+    address private meter;
+    MockUSDC private token;
+    DeliveryChannel private channel;
+    uint64 private deadline;
+    bytes32 private chGrief;
+    bytes32 private chCold95k;
+
+    function setUp() public {
+        meter = vm.addr(METER_KEY);
+        token = new MockUSDC();
+        channel = new DeliveryChannel(ChannelToken(address(token)));
+        deadline = uint64(block.timestamp + 1_000);
+
+        // Deploy wallets and open channels in setUp() so both the EIP-1271 wallet address
+        // and all channel/paidJob/credit storage slots are cold at the start of the test tx.
+        GasGriefingERC1271Wallet griefer = new GasGriefingERC1271Wallet();
+        Cold95kERC1271Wallet coldWallet = new Cold95kERC1271Wallet();
+
+        token.mint(address(griefer), 10_000);
+        token.mint(address(coldWallet), 10_000);
+
+        chGrief = griefer.approveAndOpen(
+            token,
+            channel,
+            bytes32("l1-cold-grief-ch"),
+            BilateralChannel.Terms(PROVIDER, meter, READER, deadline, defaultRates, channel.AUTH_EIP1271()),
+            10_000
+        );
+        chCold95k = coldWallet.approveAndOpen(
+            token,
+            channel,
+            bytes32("l1-cold-95k-ch"),
+            BilateralChannel.Terms(COLD_PROVIDER, meter, READER, deadline, defaultRates, channel.AUTH_EIP1271()),
+            10_000
+        );
+    }
+
+    function _sign(uint256 key, bytes32 digest) private pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _makeEntry(
+        bytes32 ch,
+        bytes32 job,
+        uint256 buyerKey,
+        bytes memory encrypted
+    ) private view returns (DeliveryChannel.Entry memory e) {
+        BilateralChannel.Receipt memory receipt = BilateralChannel.Receipt({
+            job: job,
+            counters: [uint32(0), 0, 1_000, 0],
+            packageHash: keccak256(encrypted),
+            releaseHash: keccak256(abi.encodePacked(RELEASE))
+        });
+        e = DeliveryChannel.Entry({
+            channel: ch,
+            ceiling: 1_500,
+            validUntil: deadline,
+            voucher: _sign(buyerKey, channel.voucherDigest(ch, job, 1_500, deadline)),
+            receipt: receipt,
+            witness: _sign(METER_KEY, channel.receiptDigest(ch, receipt)),
+            encrypted: encrypted,
+            release: RELEASE
+        });
+    }
+
+    function testL1SettleManyConstrainedGasProtectsCold95kEIP1271Row() public {
+        DeliveryChannel.Entry[] memory batch = new DeliveryChannel.Entry[](2);
+        batch[0] = _makeEntry(chGrief, bytes32("l1-cold-grief"), BUYER_KEY, new bytes(64));
+        // Minimum-size package (40B) exercises the tightest remaining-row reserve bound
+        // (260_000 + 40 * 12 = 260_480) with a cold ~95k-gas EIP-1271 wallet and cold
+        // channels[channel], paidJob, and credit[COLD_PROVIDER] storage writes.
+        batch[1] = _makeEntry(chCold95k, bytes32("l1-cold-95k"), WALLET_OWNER_KEY, new bytes(40));
+
+        // Under constrained gas (340k), the 260k+ base remaining-row reserve caps the earlier
+        // griefer right down to the reserve floor so the final cold ~95k EIP-1271 row still
+        // retains enough gas to settle.
+        uint256 accepted = channel.settleMany{gas: 340_000}(batch);
+        require(accepted == 1, "final cold 95k EIP-1271 row settled");
+        require(!channel.paidJob(chGrief, bytes32("l1-cold-grief")), "griefer skipped");
+        require(channel.paidJob(chCold95k, bytes32("l1-cold-95k")), "l1-cold-95k paid");
+        require(channel.credit(COLD_PROVIDER) == 1_200, "cold provider credited");
     }
 }
 

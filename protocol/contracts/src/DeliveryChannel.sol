@@ -11,7 +11,10 @@ contract DeliveryChannel is BilateralChannel {
     uint256 public constant MAX_SKIP_REASON_BYTES = 256;
     uint256 public constant MAX_BATCH_VOUCHER_BYTES = 2_048;
     uint256 private constant WITNESS_SIGNATURE_BYTES = 65;
-    uint256 private constant PER_REMAINING_ENTRY_BASE_GAS = 160_000;
+    /// @dev Worst-case base gas reserve per remaining valid entry: 100k EIP-1271 cap +
+    ///      cold `channels[channel]`/`paidJob`/`credit` SLOAD/SSTORE + `ecrecover` +
+    ///      `Delivered`/`RecoveryData` base logs + inner-call/loop overhead.
+    uint256 private constant PER_REMAINING_ENTRY_BASE_GAS = 260_000;
     uint256 private constant PER_REMAINING_ENTRY_GAS_PER_BYTE = 12;
     uint256 private constant PER_SKIPPED_ENTRY_GAS_RESERVE = 10_000;
     uint256 private constant LOOP_OVERHEAD_GAS_RESERVE = 30_000;

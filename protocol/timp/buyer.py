@@ -256,7 +256,14 @@ def verify_dcap_tdx_attestation(
     expected_meter_address: str,
     peer_tls_pubkey_sha256: str,
     *,
-    approved_measurements: Mapping[str, Sequence[str]] | None = None,
+    expected_measurements: (
+        Mapping[str, Sequence[str] | set[str] | frozenset[str] | str]
+        | Sequence[str]
+        | set[str]
+        | frozenset[str]
+        | None
+    ) = None,
+    approved_measurements: Mapping[str, Sequence[str] | set[str] | frozenset[str] | str] | None = None,
     pccs_url: str | None = None,
     collateral_provider: Callable[[bytes], Any] | None = None,
     now: int | None = None,
@@ -264,16 +271,59 @@ def verify_dcap_tdx_attestation(
     """Cryptographically appraise an Intel TDX DCAP attestation report.
 
     Verifies:
-    1. Report is hardware-mode (`mode != "dev-software"`) and carries non-empty quote bytes.
-    2. `meter_address`, `tls_pubkey_sha256`, and `report_data` bind
+    1. A non-empty `expected_measurements` policy (`mrtd` / `rtmr3` / `compose_hash`
+       mapping or set) is ALWAYS required — measurement checks are never skipped.
+    2. Report is hardware-mode (`mode != "dev-software"`) and carries non-empty quote bytes.
+    3. `meter_address`, `tls_pubkey_sha256`, and `report_data` bind
        `sha256(b"timp.attest.v1\\x00" || meter_bytes || peer_spki_sha256 || nonce)`.
-    3. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, embeds the exact expected
-       64-byte `report_data` (`report_data_32 || 0x00*32`), and matches any
-       `approved_measurements` allowlist (`mrtd`, `rtmr0`..`rtmr3`, etc.).
-    4. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral.
+    4. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, embeds the exact expected
+       64-byte `report_data` (`report_data_32 || 0x00*32`), and matches the mandatory
+       `expected_measurements` policy.
+    5. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral.
 
-    Raises `ValueError` on any verification failure or if `dcap_qvl` is unavailable.
+    Raises `ValueError` on any verification failure, missing policy, or if `dcap_qvl` is unavailable.
     """
+    policy = expected_measurements if expected_measurements is not None else approved_measurements
+    if policy is None:
+        raise ValueError("expected_measurements policy is required")
+
+    normalized_mapping: dict[str, set[str]] | None = None
+    normalized_flat: set[str] | None = None
+    if isinstance(policy, Mapping):
+        if not policy:
+            raise ValueError("expected_measurements policy is required")
+        normalized_mapping = {}
+        for field_name, allowed_values in policy.items():
+            key = str(field_name).strip().lower()
+            if not key:
+                raise ValueError("expected_measurements policy is required")
+            if isinstance(allowed_values, str):
+                raw_vals = [allowed_values]
+            elif isinstance(allowed_values, (Sequence, set, frozenset)):
+                raw_vals = list(allowed_values)
+            else:
+                raise ValueError(
+                    f"expected_measurements[{field_name!r}] must be a hex string or collection of hex strings"
+                )
+            norm_set = {
+                _normalize_measurement_hex(v)
+                for v in raw_vals
+                if isinstance(v, str) and v.strip()
+            }
+            if not norm_set:
+                raise ValueError("expected_measurements policy is required")
+            normalized_mapping[key] = norm_set
+    elif isinstance(policy, (set, frozenset, list, tuple)):
+        normalized_flat = {
+            _normalize_measurement_hex(v)
+            for v in policy
+            if isinstance(v, str) and v.strip()
+        }
+        if not normalized_flat:
+            raise ValueError("expected_measurements policy is required")
+    else:
+        raise ValueError("expected_measurements policy is required")
+
     if not isinstance(report, Mapping):
         raise ValueError("attestation report must be a mapping")
     mode = str(report.get("mode", "")).strip()
@@ -318,17 +368,43 @@ def verify_dcap_tdx_attestation(
             "TDX quote report_data does not match expected timp.attest.v1 binding"
         )
 
-    if approved_measurements is not None:
-        for field_name, allowed_values in approved_measurements.items():
-            key = field_name.lower()
-            actual_val = parsed_quote.get(key)
-            if not isinstance(actual_val, str):
-                raise ValueError(f"unsupported TDX measurement field: {field_name!r}")
-            normalized_allowed = {_normalize_measurement_hex(v) for v in allowed_values}
-            if actual_val.lower() not in normalized_allowed:
+    def _extract_compose_hash() -> str | None:
+        raw_ch = report.get("compose_hash")
+        if not isinstance(raw_ch, str) or not raw_ch.strip():
+            nested = report.get("measurements")
+            if isinstance(nested, Mapping):
+                raw_ch = nested.get("compose_hash")
+        if isinstance(raw_ch, str) and raw_ch.strip():
+            return _normalize_measurement_hex(raw_ch)
+        return None
+
+    if normalized_mapping is not None:
+        for key, normalized_allowed in normalized_mapping.items():
+            if key == "compose_hash":
+                actual_val = _extract_compose_hash()
+                if actual_val is None:
+                    raise ValueError(
+                        "attestation report missing compose_hash required by expected_measurements"
+                    )
+            else:
+                raw_actual = parsed_quote.get(key)
+                if not isinstance(raw_actual, str):
+                    raise ValueError(f"unsupported TDX measurement field: {key!r}")
+                actual_val = raw_actual.lower()
+            if actual_val not in normalized_allowed:
                 raise ValueError(
-                    f"TDX quote measurement {key}={actual_val} is not in approved_measurements"
+                    f"TDX quote measurement {key}={actual_val} is not in expected_measurements"
                 )
+    else:
+        assert normalized_flat is not None
+        candidates = {parsed_quote["mrtd"].lower(), parsed_quote["rtmr3"].lower()}
+        compose_val = _extract_compose_hash()
+        if compose_val is not None:
+            candidates.add(compose_val)
+        if not (candidates & normalized_flat):
+            raise ValueError(
+                "TDX quote measurements (mrtd/rtmr3/compose_hash) are not in expected_measurements"
+            )
 
     try:
         import dcap_qvl  # type: ignore[import-not-found]
@@ -593,6 +669,7 @@ class VoucherRecord:
     status: str
     actual_charge: int | None
     created_at: int
+    amount_verified: bool = True
 
 
 @dataclass(frozen=True)
@@ -672,6 +749,7 @@ class BuyerWallet:
         self.attestation_verifier: AttestationVerifier | None = attestation_verifier
         self.allow_unverified_dev_attestation: bool = bool(allow_unverified_dev_attestation)
         self._pinned_spki: dict[tuple[str, str], bytes] = {}
+        self._pinned_appraisal_mode: dict[tuple[str, str], str] = {}
         if reader_private_key is None and self.db_path != ":memory:":
             raise ValueError(
                 "reader_private_key is required for persistent BuyerWallet to avoid stranding "
@@ -706,213 +784,363 @@ class BuyerWallet:
                 )
 
     def _init_schema(self) -> None:
-        self._db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS channels (
-                channel_id      BLOB PRIMARY KEY,
-                chain_id        INTEGER NOT NULL,
-                contract        TEXT NOT NULL,
-                provider_url    TEXT NOT NULL,
-                provider_addr   TEXT NOT NULL,
-                meter_addr      TEXT NOT NULL,
-                reader_pk       BLOB NOT NULL,
-                rate_uncached   INTEGER NOT NULL,
-                rate_cached     INTEGER NOT NULL,
-                rate_visible    INTEGER NOT NULL,
-                rate_reason     INTEGER NOT NULL,
-                deposit         TEXT NOT NULL,
-                deadline        INTEGER NOT NULL,
-                model           TEXT NOT NULL DEFAULT '',
-                salt            BLOB NOT NULL,
-                closed          INTEGER NOT NULL DEFAULT 0,
-                auth_mode       INTEGER NOT NULL DEFAULT 0,
-                tls_spki_sha256 BLOB,
-                opened_block    INTEGER NOT NULL DEFAULT 0
-            );
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channels (
+                    channel_id      BLOB PRIMARY KEY,
+                    chain_id        INTEGER NOT NULL,
+                    contract        TEXT NOT NULL,
+                    provider_url    TEXT NOT NULL,
+                    provider_addr   TEXT NOT NULL,
+                    meter_addr      TEXT NOT NULL,
+                    reader_pk       BLOB NOT NULL,
+                    rate_uncached   INTEGER NOT NULL,
+                    rate_cached     INTEGER NOT NULL,
+                    rate_visible    INTEGER NOT NULL,
+                    rate_reason     INTEGER NOT NULL,
+                    deposit         TEXT NOT NULL,
+                    deadline        INTEGER NOT NULL,
+                    model           TEXT NOT NULL DEFAULT '',
+                    salt            BLOB NOT NULL,
+                    closed          INTEGER NOT NULL DEFAULT 0,
+                    auth_mode       INTEGER NOT NULL DEFAULT 0,
+                    tls_spki_sha256 BLOB,
+                    opened_block    INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            self._db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS provider_tls_pins (
+                    provider_url    TEXT NOT NULL,
+                    meter_addr      TEXT NOT NULL,
+                    tls_spki_sha256 BLOB NOT NULL,
+                    appraisal_mode  TEXT NOT NULL CHECK(
+                        appraisal_mode IN ('verified_dcap', 'dev_unverified', 'legacy_unverified')
+                    ),
+                    updated_at      INTEGER NOT NULL,
+                    PRIMARY KEY (provider_url, meter_addr)
+                )
+                """
+            )
+            self._db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vouchers (
+                    channel_id      BLOB NOT NULL,
+                    job_id          BLOB NOT NULL UNIQUE,
+                    ceiling         TEXT NOT NULL,
+                    valid_until     INTEGER NOT NULL,
+                    voucher_sig     BLOB NOT NULL,
+                    status          TEXT NOT NULL CHECK(
+                        status IN ('pending', 'delivered', 'settled_pending_amount', 'settled', 'expired')
+                    ),
+                    actual_charge   TEXT,
+                    created_at      INTEGER NOT NULL,
+                    amount_verified INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (channel_id, job_id),
+                    FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                )
+                """
+            )
+            self._db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_vouchers_channel_status
+                    ON vouchers(channel_id, status)
+                """
+            )
+            self._db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                    idempotency_key     TEXT PRIMARY KEY,
+                    request_fingerprint TEXT NOT NULL,
+                    request_salt        BLOB NOT NULL,
+                    channel_id          BLOB NOT NULL,
+                    job_id              BLOB NOT NULL,
+                    voucher_json        TEXT NOT NULL,
+                    voucher_sig         BLOB NOT NULL,
+                    status              TEXT NOT NULL CHECK(status IN ('pending', 'delivered')),
+                    response_json       TEXT,
+                    actual_charge       TEXT,
+                    created_at          INTEGER NOT NULL,
+                    FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                )
+                """
+            )
+            self._db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_open_intents (
+                    intent_id           TEXT PRIMARY KEY,
+                    chain_id            INTEGER NOT NULL,
+                    contract            TEXT NOT NULL,
+                    token_address       TEXT NOT NULL,
+                    provider_url        TEXT NOT NULL,
+                    model               TEXT NOT NULL DEFAULT '',
+                    buyer               TEXT NOT NULL,
+                    salt                BLOB NOT NULL,
+                    terms_json          TEXT NOT NULL,
+                    deposit             TEXT NOT NULL,
+                    expected_channel_id BLOB NOT NULL UNIQUE,
+                    approve_nonce       INTEGER,
+                    approve_tx_hash     TEXT,
+                    open_nonce          INTEGER,
+                    open_tx_hash        TEXT,
+                    tls_spki_sha256     BLOB,
+                    confirmations       INTEGER NOT NULL DEFAULT 0,
+                    opened_block        INTEGER,
+                    status              TEXT NOT NULL CHECK(
+                        status IN (
+                            'pending', 'approve_sent', 'approved', 'open_sent',
+                            'needs_rebroadcast', 'confirmed', 'failed', 'abandoned'
+                        )
+                    ),
+                    created_at          INTEGER NOT NULL,
+                    updated_at          INTEGER NOT NULL
+                )
+                """
+            )
+            self._db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_channel_open_intents_chain_status
+                    ON channel_open_intents(chain_id, status)
+                """
+            )
+            self._db.execute("COMMIT")
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
 
-            CREATE TABLE IF NOT EXISTS vouchers (
-                channel_id    BLOB NOT NULL,
-                job_id        BLOB NOT NULL UNIQUE,
-                ceiling       TEXT NOT NULL,
-                valid_until   INTEGER NOT NULL,
-                voucher_sig   BLOB NOT NULL,
-                status        TEXT NOT NULL CHECK(
-                    status IN ('pending', 'delivered', 'settled_pending_amount', 'settled', 'expired')
-                ),
-                actual_charge TEXT,
-                created_at    INTEGER NOT NULL,
-                PRIMARY KEY (channel_id, job_id),
-                FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
-            );
+        # Safe atomic additive migrations for pre-existing databases.
+        now = int(time.time())
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            existing_cols = {
+                str(row["name"])
+                for row in self._db.execute("PRAGMA table_info(channels)").fetchall()
+            }
+            if "auth_mode" not in existing_cols:
+                self._db.execute("ALTER TABLE channels ADD COLUMN auth_mode INTEGER NOT NULL DEFAULT 0")
+            if "tls_spki_sha256" not in existing_cols:
+                self._db.execute("ALTER TABLE channels ADD COLUMN tls_spki_sha256 BLOB")
+            if "opened_block" not in existing_cols:
+                self._db.execute("ALTER TABLE channels ADD COLUMN opened_block INTEGER NOT NULL DEFAULT 0")
 
-            CREATE INDEX IF NOT EXISTS idx_vouchers_channel_status
-                ON vouchers(channel_id, status);
+            # Migrate pre-existing provider_tls_pins lacking appraisal_mode column.
+            pin_cols = {
+                str(row["name"])
+                for row in self._db.execute("PRAGMA table_info(provider_tls_pins)").fetchall()
+            }
+            if "appraisal_mode" not in pin_cols:
+                self._db.execute(
+                    "ALTER TABLE provider_tls_pins ADD COLUMN appraisal_mode TEXT NOT NULL DEFAULT 'legacy_unverified'"
+                )
+            if "updated_at" not in pin_cols:
+                self._db.execute(
+                    f"ALTER TABLE provider_tls_pins ADD COLUMN updated_at INTEGER NOT NULL DEFAULT {now}"
+                )
 
-            CREATE TABLE IF NOT EXISTS idempotency_records (
-                idempotency_key     TEXT PRIMARY KEY,
-                request_fingerprint TEXT NOT NULL,
-                request_salt        BLOB NOT NULL,
-                channel_id          BLOB NOT NULL,
-                job_id              BLOB NOT NULL,
-                voucher_json        TEXT NOT NULL,
-                voucher_sig         BLOB NOT NULL,
-                status              TEXT NOT NULL CHECK(status IN ('pending', 'delivered')),
-                response_json       TEXT,
-                actual_charge       TEXT,
-                created_at          INTEGER NOT NULL,
-                FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
-            );
+            # Backfill legacy channel TLS pins into provider_tls_pins as 'legacy_unverified'.
+            self._db.execute(
+                """
+                INSERT OR IGNORE INTO provider_tls_pins (
+                    provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                )
+                SELECT provider_url, meter_addr, tls_spki_sha256, 'legacy_unverified', ?
+                FROM channels
+                WHERE tls_spki_sha256 IS NOT NULL
+                """,
+                (now,),
+            )
 
-            CREATE TABLE IF NOT EXISTS channel_open_intents (
-                intent_id           TEXT PRIMARY KEY,
-                chain_id            INTEGER NOT NULL,
-                contract            TEXT NOT NULL,
-                token_address       TEXT NOT NULL,
-                provider_url        TEXT NOT NULL,
-                model               TEXT NOT NULL DEFAULT '',
-                buyer               TEXT NOT NULL,
-                salt                BLOB NOT NULL,
-                terms_json          TEXT NOT NULL,
-                deposit             TEXT NOT NULL,
-                expected_channel_id BLOB NOT NULL UNIQUE,
-                approve_nonce       INTEGER,
-                approve_tx_hash     TEXT,
-                open_nonce          INTEGER,
-                open_tx_hash        TEXT,
-                tls_spki_sha256     BLOB,
-                confirmations       INTEGER NOT NULL DEFAULT 0,
-                opened_block        INTEGER,
-                status              TEXT NOT NULL CHECK(
-                    status IN (
-                        'pending', 'approve_sent', 'approved', 'open_sent',
-                        'confirmed', 'failed', 'abandoned'
-                    )
-                ),
-                created_at          INTEGER NOT NULL,
-                updated_at          INTEGER NOT NULL
-            );
+            intent_cols = {
+                str(row["name"])
+                for row in self._db.execute("PRAGMA table_info(channel_open_intents)").fetchall()
+            }
+            if "confirmations" not in intent_cols:
+                self._db.execute(
+                    "ALTER TABLE channel_open_intents ADD COLUMN confirmations INTEGER NOT NULL DEFAULT 0"
+                )
+            if "opened_block" not in intent_cols:
+                self._db.execute("ALTER TABLE channel_open_intents ADD COLUMN opened_block INTEGER")
+            self._db.execute("COMMIT")
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
 
-            CREATE INDEX IF NOT EXISTS idx_channel_open_intents_chain_status
-                ON channel_open_intents(chain_id, status);
-            """
-        )
-        # Safe additive migrations for pre-existing databases.
-        existing_cols = {
-            str(row["name"])
-            for row in self._db.execute("PRAGMA table_info(channels)").fetchall()
-        }
-        if "auth_mode" not in existing_cols:
-            self._db.execute("ALTER TABLE channels ADD COLUMN auth_mode INTEGER NOT NULL DEFAULT 0")
-        if "tls_spki_sha256" not in existing_cols:
-            self._db.execute("ALTER TABLE channels ADD COLUMN tls_spki_sha256 BLOB")
-        if "opened_block" not in existing_cols:
-            self._db.execute("ALTER TABLE channels ADD COLUMN opened_block INTEGER NOT NULL DEFAULT 0")
-
-        # Migrate vouchers CHECK constraint if pre-existing DB lacks 'settled_pending_amount'.
+        # Atomic table rebuild for vouchers if pre-existing DB lacks 'settled_pending_amount',
+        # or additive migration for amount_verified on upgraded DBs.
         vouchers_ddl_row = self._db.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vouchers'"
         ).fetchone()
+        voucher_cols = {
+            str(row["name"])
+            for row in self._db.execute("PRAGMA table_info(vouchers)").fetchall()
+        }
         if vouchers_ddl_row is not None and "settled_pending_amount" not in str(vouchers_ddl_row["sql"]):
+            has_amount_verified = "amount_verified" in voucher_cols
+            amount_verified_expr = (
+                "amount_verified"
+                if has_amount_verified
+                else "CASE WHEN status = 'settled' AND (actual_charge IS NULL OR actual_charge = ceiling) THEN 0 ELSE 1 END"
+            )
             self._db.execute("PRAGMA foreign_keys=OFF")
             try:
-                self._db.executescript(
-                    """
-                    ALTER TABLE vouchers RENAME TO vouchers_old;
-                    CREATE TABLE vouchers (
-                        channel_id    BLOB NOT NULL,
-                        job_id        BLOB NOT NULL UNIQUE,
-                        ceiling       TEXT NOT NULL,
-                        valid_until   INTEGER NOT NULL,
-                        voucher_sig   BLOB NOT NULL,
-                        status        TEXT NOT NULL CHECK(
-                            status IN ('pending', 'delivered', 'settled_pending_amount', 'settled', 'expired')
-                        ),
-                        actual_charge TEXT,
-                        created_at    INTEGER NOT NULL,
-                        PRIMARY KEY (channel_id, job_id),
-                        FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
-                    );
-                    INSERT INTO vouchers (
-                        channel_id, job_id, ceiling, valid_until, voucher_sig,
-                        status, actual_charge, created_at
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._db.execute("ALTER TABLE vouchers RENAME TO vouchers_old")
+                    self._db.execute(
+                        """
+                        CREATE TABLE vouchers (
+                            channel_id      BLOB NOT NULL,
+                            job_id          BLOB NOT NULL UNIQUE,
+                            ceiling         TEXT NOT NULL,
+                            valid_until     INTEGER NOT NULL,
+                            voucher_sig     BLOB NOT NULL,
+                            status          TEXT NOT NULL CHECK(
+                                status IN ('pending', 'delivered', 'settled_pending_amount', 'settled', 'expired')
+                            ),
+                            actual_charge   TEXT,
+                            created_at      INTEGER NOT NULL,
+                            amount_verified INTEGER NOT NULL DEFAULT 1,
+                            PRIMARY KEY (channel_id, job_id),
+                            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                        )
+                        """
                     )
-                    SELECT channel_id, job_id, ceiling, valid_until, voucher_sig,
-                           status, actual_charge, created_at
-                    FROM vouchers_old;
-                    DROP TABLE vouchers_old;
-                    CREATE INDEX IF NOT EXISTS idx_vouchers_channel_status
-                        ON vouchers(channel_id, status);
-                    """
-                )
+                    self._db.execute(
+                        f"""
+                        INSERT INTO vouchers (
+                            channel_id, job_id, ceiling, valid_until, voucher_sig,
+                            status, actual_charge, created_at, amount_verified
+                        )
+                        SELECT channel_id, job_id, ceiling, valid_until, voucher_sig,
+                               status, actual_charge, created_at, {amount_verified_expr}
+                        FROM vouchers_old
+                        """
+                    )
+                    self._db.execute("DROP TABLE vouchers_old")
+                    self._db.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_vouchers_channel_status
+                            ON vouchers(channel_id, status)
+                        """
+                    )
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
+                    raise
             finally:
                 self._db.execute("PRAGMA foreign_keys=ON")
+        elif "amount_verified" not in voucher_cols:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "ALTER TABLE vouchers ADD COLUMN amount_verified INTEGER NOT NULL DEFAULT 1"
+                )
+                self._db.execute(
+                    """
+                    UPDATE vouchers
+                    SET amount_verified = 0
+                    WHERE status = 'settled'
+                      AND (actual_charge IS NULL OR actual_charge = ceiling)
+                    """
+                )
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
 
-        # Migrate channel_open_intents for confirmations, opened_block, and 'abandoned' status.
-        intent_cols = {
-            str(row["name"])
-            for row in self._db.execute("PRAGMA table_info(channel_open_intents)").fetchall()
-        }
-        if "confirmations" not in intent_cols:
-            self._db.execute(
-                "ALTER TABLE channel_open_intents ADD COLUMN confirmations INTEGER NOT NULL DEFAULT 0"
-            )
-        if "opened_block" not in intent_cols:
-            self._db.execute("ALTER TABLE channel_open_intents ADD COLUMN opened_block INTEGER")
+        # Atomic table rebuild for channel_open_intents if CHECK constraint lacks
+        # 'abandoned' or 'needs_rebroadcast'.
         intents_ddl_row = self._db.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'channel_open_intents'"
         ).fetchone()
-        if intents_ddl_row is not None and "abandoned" not in str(intents_ddl_row["sql"]):
+        intents_ddl = str(intents_ddl_row["sql"]) if intents_ddl_row is not None else ""
+        if intents_ddl_row is not None and (
+            "abandoned" not in intents_ddl or "needs_rebroadcast" not in intents_ddl
+        ):
             self._db.execute("PRAGMA foreign_keys=OFF")
             try:
-                self._db.executescript(
-                    """
-                    ALTER TABLE channel_open_intents RENAME TO channel_open_intents_old;
-                    CREATE TABLE channel_open_intents (
-                        intent_id           TEXT PRIMARY KEY,
-                        chain_id            INTEGER NOT NULL,
-                        contract            TEXT NOT NULL,
-                        token_address       TEXT NOT NULL,
-                        provider_url        TEXT NOT NULL,
-                        model               TEXT NOT NULL DEFAULT '',
-                        buyer               TEXT NOT NULL,
-                        salt                BLOB NOT NULL,
-                        terms_json          TEXT NOT NULL,
-                        deposit             TEXT NOT NULL,
-                        expected_channel_id BLOB NOT NULL UNIQUE,
-                        approve_nonce       INTEGER,
-                        approve_tx_hash     TEXT,
-                        open_nonce          INTEGER,
-                        open_tx_hash        TEXT,
-                        tls_spki_sha256     BLOB,
-                        confirmations       INTEGER NOT NULL DEFAULT 0,
-                        opened_block        INTEGER,
-                        status              TEXT NOT NULL CHECK(
-                            status IN (
-                                'pending', 'approve_sent', 'approved', 'open_sent',
-                                'confirmed', 'failed', 'abandoned'
-                            )
-                        ),
-                        created_at          INTEGER NOT NULL,
-                        updated_at          INTEGER NOT NULL
-                    );
-                    INSERT INTO channel_open_intents (
-                        intent_id, chain_id, contract, token_address, provider_url, model,
-                        buyer, salt, terms_json, deposit, expected_channel_id,
-                        approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
-                        tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._db.execute(
+                        "ALTER TABLE channel_open_intents RENAME TO channel_open_intents_old"
                     )
-                    SELECT intent_id, chain_id, contract, token_address, provider_url, model,
-                           buyer, salt, terms_json, deposit, expected_channel_id,
-                           approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
-                           tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
-                    FROM channel_open_intents_old;
-                    DROP TABLE channel_open_intents_old;
-                    CREATE INDEX IF NOT EXISTS idx_channel_open_intents_chain_status
-                        ON channel_open_intents(chain_id, status);
-                    """
-                )
+                    self._db.execute(
+                        """
+                        CREATE TABLE channel_open_intents (
+                            intent_id           TEXT PRIMARY KEY,
+                            chain_id            INTEGER NOT NULL,
+                            contract            TEXT NOT NULL,
+                            token_address       TEXT NOT NULL,
+                            provider_url        TEXT NOT NULL,
+                            model               TEXT NOT NULL DEFAULT '',
+                            buyer               TEXT NOT NULL,
+                            salt                BLOB NOT NULL,
+                            terms_json          TEXT NOT NULL,
+                            deposit             TEXT NOT NULL,
+                            expected_channel_id BLOB NOT NULL UNIQUE,
+                            approve_nonce       INTEGER,
+                            approve_tx_hash     TEXT,
+                            open_nonce          INTEGER,
+                            open_tx_hash        TEXT,
+                            tls_spki_sha256     BLOB,
+                            confirmations       INTEGER NOT NULL DEFAULT 0,
+                            opened_block        INTEGER,
+                            status              TEXT NOT NULL CHECK(
+                                status IN (
+                                    'pending', 'approve_sent', 'approved', 'open_sent',
+                                    'needs_rebroadcast', 'confirmed', 'failed', 'abandoned'
+                                )
+                            ),
+                            created_at          INTEGER NOT NULL,
+                            updated_at          INTEGER NOT NULL
+                        )
+                        """
+                    )
+                    self._db.execute(
+                        """
+                        INSERT INTO channel_open_intents (
+                            intent_id, chain_id, contract, token_address, provider_url, model,
+                            buyer, salt, terms_json, deposit, expected_channel_id,
+                            approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                            tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                        )
+                        SELECT intent_id, chain_id, contract, token_address, provider_url, model,
+                               buyer, salt, terms_json, deposit, expected_channel_id,
+                               approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                               tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                        FROM channel_open_intents_old
+                        """
+                    )
+                    self._db.execute("DROP TABLE channel_open_intents_old")
+                    self._db.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_channel_open_intents_chain_status
+                            ON channel_open_intents(chain_id, status)
+                        """
+                    )
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
+                    raise
             finally:
                 self._db.execute("PRAGMA foreign_keys=ON")
+
+        # Warm in-memory pin cache from persisted provider_tls_pins table.
+        pin_rows = self._db.execute(
+            "SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode FROM provider_tls_pins"
+        ).fetchall()
+        for prow in pin_rows:
+            key = (str(prow["provider_url"]).rstrip("/"), to_checksum_address(str(prow["meter_addr"])))
+            self._pinned_spki[key] = bytes(prow["tls_spki_sha256"])
+            self._pinned_appraisal_mode[key] = str(prow["appraisal_mode"])
 
     def close(self) -> None:
         with self._lock:
@@ -966,6 +1194,11 @@ class BuyerWallet:
             status=str(row["status"]),
             actual_charge=int(row["actual_charge"]) if row["actual_charge"] is not None else None,
             created_at=int(row["created_at"]),
+            amount_verified=(
+                bool(int(row["amount_verified"]))
+                if "amount_verified" in row.keys() and row["amount_verified"] is not None
+                else True
+            ),
         )
 
     @staticmethod
@@ -1051,8 +1284,35 @@ class BuyerWallet:
             if expected_meter_addr is not None
             else to_checksum_address(str(report["meter_address"]))
         )
+        is_verified_dcap = (
+            verifier is not None
+            and str(report.get("mode", "")).strip() != "dev-software"
+            and _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is not None
+        )
+        new_appraisal_mode = "verified_dcap" if is_verified_dcap else "dev_unverified"
+        if not allow_dev and new_appraisal_mode != "verified_dcap":
+            raise ValueError(
+                "cryptographic attestation_verifier verification with hardware quote is required "
+                "when allow_unverified_dev_attestation=False"
+            )
+        now = int(time.time())
         with self._lock:
-            existing_pin = self._pinned_spki.get((normalized_url, meter_key))
+            existing_pin: bytes | None = None
+            existing_mode: str | None = None
+            pin_row = self._db.execute(
+                """
+                SELECT tls_spki_sha256, appraisal_mode
+                FROM provider_tls_pins
+                WHERE provider_url = ? AND meter_addr = ?
+                """,
+                (normalized_url, meter_key),
+            ).fetchone()
+            if pin_row is not None and pin_row["tls_spki_sha256"] is not None:
+                existing_pin = bytes(pin_row["tls_spki_sha256"])
+                existing_mode = str(pin_row["appraisal_mode"])
+            else:
+                existing_pin = self._pinned_spki.get((normalized_url, meter_key))
+                existing_mode = self._pinned_appraisal_mode.get((normalized_url, meter_key))
             if existing_pin is None:
                 row = self._db.execute(
                     """
@@ -1065,35 +1325,51 @@ class BuyerWallet:
                 ).fetchone()
                 if row is not None and row["tls_spki_sha256"] is not None:
                     existing_pin = bytes(row["tls_spki_sha256"])
+                    existing_mode = "legacy_unverified"
 
-            if existing_pin is not None and not secrets.compare_digest(existing_pin, spki):
-                # M-22: Authenticated pin rotation requires cryptographic quote verification
+            pin_changed = existing_pin is not None and not secrets.compare_digest(existing_pin, spki)
+            if pin_changed and new_appraisal_mode != "verified_dcap":
+                # M-22 / H-2: Authenticated pin rotation requires cryptographic quote verification
                 # by a configured attestation_verifier for the exact same meter_address.
-                if (
-                    verifier is None
-                    or str(report.get("mode", "")).strip() == "dev-software"
-                    or _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is None
-                ):
-                    raise ValueError(
-                        "provider TLS SPKI changed; refusing pin rotation without cryptographic "
-                        "attestation_verifier quote verification for the same meter_address"
-                    )
-                self._db.execute("BEGIN IMMEDIATE")
-                try:
-                    self._db.execute(
-                        """
-                        UPDATE channels
-                        SET tls_spki_sha256 = ?
-                        WHERE provider_url = ? AND meter_addr = ? AND closed = 0
-                        """,
-                        (spki, normalized_url, meter_key),
-                    )
-                    self._db.execute("COMMIT")
-                except BaseException:
+                raise ValueError(
+                    "provider TLS SPKI changed; refusing pin rotation without cryptographic "
+                    "attestation_verifier quote verification for the same meter_address"
+                )
+
+            effective_mode = new_appraisal_mode
+            if not pin_changed and existing_mode == "verified_dcap" and new_appraisal_mode != "verified_dcap":
+                effective_mode = "verified_dcap"
+
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    """
+                    INSERT INTO provider_tls_pins (
+                        provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(provider_url, meter_addr) DO UPDATE SET
+                        tls_spki_sha256 = excluded.tls_spki_sha256,
+                        appraisal_mode = excluded.appraisal_mode,
+                        updated_at = excluded.updated_at
+                    """,
+                    (normalized_url, meter_key, spki, effective_mode, now),
+                )
+                self._db.execute(
+                    """
+                    UPDATE channels
+                    SET tls_spki_sha256 = ?
+                    WHERE provider_url = ? AND meter_addr = ? AND closed = 0
+                    """,
+                    (spki, normalized_url, meter_key),
+                )
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
-                    raise
+                raise
 
             self._pinned_spki[(normalized_url, meter_key)] = spki
+            self._pinned_appraisal_mode[(normalized_url, meter_key)] = effective_mode
         return spki, report
 
     def verify_provider_attestation(
@@ -1118,10 +1394,48 @@ class BuyerWallet:
             allow_unverified_dev_attestation=allow_unverified_dev_attestation,
         )
 
-    def get_pinned_spki(self, provider_url: str, meter_addr: str) -> bytes | None:
+    def get_pinned_spki_record(self, provider_url: str, meter_addr: str) -> tuple[bytes, str] | None:
+        """Return `(tls_spki_sha256, appraisal_mode)` for `(provider_url, meter_addr)`, or None."""
         key = (provider_url.rstrip("/"), to_checksum_address(meter_addr))
         with self._lock:
-            return self._pinned_spki.get(key)
+            row = self._db.execute(
+                """
+                SELECT tls_spki_sha256, appraisal_mode
+                FROM provider_tls_pins
+                WHERE provider_url = ? AND meter_addr = ?
+                """,
+                key,
+            ).fetchone()
+            if row is not None and row["tls_spki_sha256"] is not None:
+                spki = bytes(row["tls_spki_sha256"])
+                mode = str(row["appraisal_mode"])
+                self._pinned_spki[key] = spki
+                self._pinned_appraisal_mode[key] = mode
+                return spki, mode
+            spki_mem = self._pinned_spki.get(key)
+            if spki_mem is not None:
+                return spki_mem, self._pinned_appraisal_mode.get(key, "legacy_unverified")
+            return None
+
+    def get_pin_appraisal_mode(self, provider_url: str, meter_addr: str) -> str | None:
+        """Return persisted `appraisal_mode` for `(provider_url, meter_addr)`, or None."""
+        rec = self.get_pinned_spki_record(provider_url, meter_addr)
+        return rec[1] if rec is not None else None
+
+    def get_pinned_spki(
+        self,
+        provider_url: str,
+        meter_addr: str,
+        *,
+        require_verified: bool = False,
+    ) -> bytes | None:
+        rec = self.get_pinned_spki_record(provider_url, meter_addr)
+        if rec is None:
+            return None
+        spki, mode = rec
+        if require_verified and mode != "verified_dcap":
+            return None
+        return spki
 
     def register_channel(
         self,
@@ -1198,12 +1512,24 @@ class BuyerWallet:
                         int(opened_block),
                     ),
                 )
+                if spki_b is not None:
+                    self._db.execute(
+                        """
+                        INSERT OR IGNORE INTO provider_tls_pins (
+                            provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                        ) VALUES (?, ?, ?, 'legacy_unverified', ?)
+                        """,
+                        (provider_url.rstrip("/"), terms.meter, spki_b, int(time.time())),
+                    )
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             if spki_b is not None:
-                self._pinned_spki[(provider_url.rstrip("/"), terms.meter)] = spki_b
+                key = (provider_url.rstrip("/"), terms.meter)
+                if key not in self._pinned_spki:
+                    self._pinned_spki[key] = spki_b
+                    self._pinned_appraisal_mode[key] = "legacy_unverified"
         return self.get_channel(ch_id)
 
     def _build_and_sign_tx(self, w3: Web3, fn_call: Any, *, nonce: int, chain_id: int) -> tuple[Any, str]:
@@ -1263,6 +1589,62 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def _check_onchain_channel_at_anchor(
+        self,
+        w3: Web3,
+        intent: ChannelOpenIntent,
+        *,
+        anchor_num: int,
+        anchor_hash: bytes,
+    ) -> str:
+        """Inspect `DeliveryChannel.state(expected_channel_id)` at `anchor_num` and verify anchor hash.
+
+        Returns:
+        - `"funded"`: active channel matching buyer, deposit, and immutable terms.
+        - `"empty"`: `state.buyer == 0x0` (channel not funded at this confirmed anchor).
+        - `"other"`: nonzero buyer but closed or mismatched buyer/deposit.
+        """
+        channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
+        onchain = channel_contract.functions.state(intent.expected_channel_id).call(
+            block_identifier=anchor_num
+        )
+        onchain_terms, buyer, deposited, _spent, closed = onchain
+        recheck = w3.eth.get_block(anchor_num)
+        if bytes(recheck["hash"]) != anchor_hash:
+            raise RuntimeError(
+                f"reorg detected: anchor block {anchor_num} hash changed during channel state check"
+            )
+        buyer_cs = to_checksum_address(buyer)
+        if buyer_cs == "0x0000000000000000000000000000000000000000":
+            return "empty"
+        if buyer_cs != to_checksum_address(intent.buyer):
+            return "other"
+        if int(deposited) != intent.deposit or bool(closed):
+            return "other"
+        if (
+            to_checksum_address(onchain_terms[0]) != intent.terms.provider
+            or to_checksum_address(onchain_terms[1]) != intent.terms.meter
+            or bytes(onchain_terms[2]) != intent.terms.reader
+            or int(onchain_terms[3]) != intent.terms.deadline
+            or tuple(int(r) for r in onchain_terms[4]) != intent.terms.rates
+            or int(onchain_terms[5]) != intent.terms.auth_mode
+        ):
+            raise RuntimeError(
+                f"on-chain terms mismatch for channel 0x{intent.expected_channel_id.hex()}"
+            )
+        return "funded"
+
+    @staticmethod
+    def _tx_in_mempool(w3: Web3, tx_hash: str) -> bool:
+        """Return True if the node reports `tx_hash` as known/in-mempool, False otherwise."""
+        get_tx = getattr(w3.eth, "get_transaction", None)
+        if get_tx is None:
+            return False
+        try:
+            return get_tx(tx_hash) is not None
+        except TransactionNotFound:
+            return False
+
     def _verify_onchain_channel_state(
         self,
         w3: Web3,
@@ -1279,34 +1661,12 @@ class BuyerWallet:
         anchor_num = head - confirmations
         anchor = w3.eth.get_block(anchor_num)
         anchor_hash = bytes(anchor["hash"])
-
-        channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
-        onchain = channel_contract.functions.state(intent.expected_channel_id).call(
-            block_identifier=anchor_num
+        return (
+            self._check_onchain_channel_at_anchor(
+                w3, intent, anchor_num=anchor_num, anchor_hash=anchor_hash
+            )
+            == "funded"
         )
-        onchain_terms, buyer, deposited, _spent, closed = onchain
-        if to_checksum_address(buyer) != to_checksum_address(intent.buyer):
-            return False
-        if int(deposited) != intent.deposit or bool(closed):
-            return False
-        if (
-            to_checksum_address(onchain_terms[0]) != intent.terms.provider
-            or to_checksum_address(onchain_terms[1]) != intent.terms.meter
-            or bytes(onchain_terms[2]) != intent.terms.reader
-            or int(onchain_terms[3]) != intent.terms.deadline
-            or tuple(int(r) for r in onchain_terms[4]) != intent.terms.rates
-            or int(onchain_terms[5]) != intent.terms.auth_mode
-        ):
-            raise RuntimeError(
-                f"on-chain terms mismatch for channel 0x{intent.expected_channel_id.hex()}"
-            )
-
-        recheck = w3.eth.get_block(anchor_num)
-        if bytes(recheck["hash"]) != anchor_hash:
-            raise RuntimeError(
-                f"reorg detected: anchor block {anchor_num} hash changed during channel activation"
-            )
-        return True
 
     def _activate_open_intent(self, intent: ChannelOpenIntent) -> ChannelRecord:
         """Idempotently activate a verified channel from its durable open intent."""
@@ -1353,14 +1713,29 @@ class BuyerWallet:
                     """,
                     (now, intent.intent_id),
                 )
+                if intent.tls_spki_sha256 is not None:
+                    self._db.execute(
+                        """
+                        INSERT OR IGNORE INTO provider_tls_pins (
+                            provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                        ) VALUES (?, ?, ?, 'legacy_unverified', ?)
+                        """,
+                        (
+                            intent.provider_url.rstrip("/"),
+                            intent.terms.meter,
+                            intent.tls_spki_sha256,
+                            now,
+                        ),
+                    )
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             if intent.tls_spki_sha256 is not None:
-                self._pinned_spki[(intent.provider_url.rstrip("/"), intent.terms.meter)] = (
-                    intent.tls_spki_sha256
-                )
+                key = (intent.provider_url.rstrip("/"), intent.terms.meter)
+                if key not in self._pinned_spki:
+                    self._pinned_spki[key] = intent.tls_spki_sha256
+                    self._pinned_appraisal_mode[key] = "legacy_unverified"
         return self.get_channel(intent.expected_channel_id)
 
     def _wait_for_confirmations(
@@ -1587,17 +1962,27 @@ class BuyerWallet:
         self,
         rpc_or_w3: Web3 | str,
         *,
+        expected_chain_id: int | None = None,
         confirmations: int | None = None,
         tx_timeout: int = 120,
         wait_for_confirmations: bool = False,
+        rebroadcast_unseen: bool = False,
     ) -> dict[str, int]:
         """Resume unfinished `channel_open_intents` for the RPC's chain ID.
 
+        - Verifies `int(w3.eth.chain_id) == int(expected_chain_id)` when `expected_chain_id`
+          is supplied, raising `ValueError("rpc_chain_id_mismatch")` on mismatch.
         - Uses each intent's persisted `confirmations` depth (or `max(intent.confirmations, confirmations)`
           when `confirmations` is explicitly supplied).
-        - Marks intents `'abandoned'` when no tx was mined AND either the buyer's on-chain nonce
-          has already moved past the recorded tx nonce or current chain time >= `deadline`.
-        - Activates channels only after confirmation depth + on-chain `state(channel)` verification.
+        - Before abandoning any intent, ALWAYS inspects `DeliveryChannel.state(expected_channel_id)`
+          at the confirmed anchor; if the channel is funded on-chain (e.g. via a same-nonce
+          replacement tx), promotes it to active instead of abandoning.
+        - Marks intents `'abandoned'` ONLY when `state(expected_channel_id).buyer == 0x0` at the
+          confirmed anchor AND either `confirmed_nonce > tx_nonce` (read at confirmation depth, NOT
+          `latest`) or `confirmed_timestamp >= deadline`.
+        - If a crash occurred after journaling `open_tx_hash`/`approve_tx_hash` before broadcast
+          (tx absent from node/mempool and `latest_nonce == recorded_nonce`), marks `'needs_rebroadcast'`
+          (or cleanly re-broadcasts with the exact same salt/terms/deposit when `rebroadcast_unseen=True`).
         - Never mints a duplicate random salt when an intent is already journaled.
         """
         if confirmations is not None and (
@@ -1606,6 +1991,13 @@ class BuyerWallet:
             raise ValueError("confirmations must be None or a non-negative integer")
         w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
+        if expected_chain_id is not None:
+            if isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int):
+                raise ValueError("expected_chain_id must be an integer")
+            if rpc_chain_id != int(expected_chain_id):
+                raise ValueError(
+                    f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {rpc_chain_id}"
+                )
 
         with self._lock:
             rows = self._db.execute(
@@ -1622,17 +2014,17 @@ class BuyerWallet:
         pending_count = 0
         failed_count = 0
         abandoned_count = 0
+        needs_rebroadcast_count = 0
         if not intents:
             return {
                 "confirmed": 0,
                 "pending": 0,
                 "failed": 0,
                 "abandoned": 0,
+                "needs_rebroadcast": 0,
             }
 
-        latest_block = w3.eth.get_block("latest")
-        chain_time = int(latest_block["timestamp"])
-        onchain_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
+        latest_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
 
         for intent in intents:
             effective_confs = (
@@ -1640,80 +2032,137 @@ class BuyerWallet:
                 if confirmations is None
                 else max(intent.confirmations, confirmations)
             )
-            # 1. If already confirmed on-chain at anchor depth, activate immediately.
-            if self._verify_onchain_channel_state(w3, intent, confirmations=effective_confs):
+            head = int(w3.eth.block_number)
+            if head < effective_confs:
+                pending_count += 1
+                continue
+            anchor_num = head - effective_confs
+            anchor = w3.eth.get_block(anchor_num)
+            anchor_hash = bytes(anchor["hash"])
+            confirmed_timestamp = int(anchor["timestamp"])
+            confirmed_nonce = int(w3.eth.get_transaction_count(self.buyer_address, anchor_num))
+
+            # 1. ALWAYS check on-chain DeliveryChannel.state(expected_channel_id) at confirmed anchor.
+            #    If funded (e.g. via original tx or same-nonce replacement), activate immediately!
+            anchor_state = self._check_onchain_channel_at_anchor(
+                w3, intent, anchor_num=anchor_num, anchor_hash=anchor_hash
+            )
+            if anchor_state == "funded":
                 self._activate_open_intent(intent)
                 confirmed_count += 1
                 continue
 
             channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
             token_contract = w3.eth.contract(address=intent.token_address, abi=ERC20_ABI)
+            rebroadcast_now = False
 
-            # 2. If `open` was already broadcast, check its receipt/confirmation depth.
+            # 2. If `open` was journaled, check its receipt/confirmation depth.
             if intent.open_tx_hash is not None:
                 try:
                     receipt = w3.eth.get_transaction_receipt(intent.open_tx_hash)
                 except TransactionNotFound:
-                    if (
-                        (intent.open_nonce is not None and onchain_nonce > intent.open_nonce)
-                        or chain_time >= intent.terms.deadline
-                    ):
+                    can_abandon = anchor_state == "empty" and (
+                        (intent.open_nonce is not None and confirmed_nonce > intent.open_nonce)
+                        or confirmed_timestamp >= intent.terms.deadline
+                    )
+                    if can_abandon:
                         self._update_open_intent(intent.intent_id, status="abandoned")
                         abandoned_count += 1
+                        continue
+                    tx_absent = not self._tx_in_mempool(w3, intent.open_tx_hash)
+                    if (
+                        tx_absent
+                        and intent.open_nonce is not None
+                        and latest_nonce == intent.open_nonce
+                    ):
+                        if rebroadcast_unseen:
+                            rebroadcast_now = True
+                        else:
+                            if intent.status != "needs_rebroadcast":
+                                self._update_open_intent(
+                                    intent.intent_id, status="needs_rebroadcast"
+                                )
+                            needs_rebroadcast_count += 1
+                            continue
+                    else:
+                        pending_count += 1
+                        continue
+                if not rebroadcast_now:
+                    if int(receipt.status) != 1:
+                        self._update_open_intent(intent.intent_id, status="failed")
+                        failed_count += 1
+                        continue
+                    receipt_block = int(receipt["blockNumber"])
+                    if intent.opened_block is None:
+                        self._update_open_intent(intent.intent_id, opened_block=receipt_block)
+                        intent = self._get_open_intent(intent.intent_id)
+                    if int(w3.eth.block_number) - receipt_block < effective_confs:
+                        if not wait_for_confirmations or not self._wait_for_confirmations(
+                            w3, receipt_block, confirmations=effective_confs, timeout=tx_timeout
+                        ):
+                            pending_count += 1
+                            continue
+                    if self._verify_onchain_channel_state(w3, intent, confirmations=effective_confs):
+                        self._activate_open_intent(intent)
+                        confirmed_count += 1
                     else:
                         pending_count += 1
                     continue
-                if int(receipt.status) != 1:
-                    self._update_open_intent(intent.intent_id, status="failed")
-                    failed_count += 1
-                    continue
-                receipt_block = int(receipt["blockNumber"])
-                if intent.opened_block is None:
-                    self._update_open_intent(intent.intent_id, opened_block=receipt_block)
-                    intent = self._get_open_intent(intent.intent_id)
-                if int(w3.eth.block_number) - receipt_block < effective_confs:
-                    if not wait_for_confirmations or not self._wait_for_confirmations(
-                        w3, receipt_block, confirmations=effective_confs, timeout=tx_timeout
-                    ):
-                        pending_count += 1
-                        continue
-                if self._verify_onchain_channel_state(w3, intent, confirmations=effective_confs):
-                    self._activate_open_intent(intent)
-                    confirmed_count += 1
-                else:
-                    pending_count += 1
-                continue
 
-            # 3. If `approve` was broadcast, verify its receipt before sending `open`.
-            if intent.approve_tx_hash is not None and intent.status == "approve_sent":
+            # 3. If `approve` was journaled (without open_tx_hash), verify its receipt before `open`.
+            if (
+                not rebroadcast_now
+                and intent.approve_tx_hash is not None
+                and intent.open_tx_hash is None
+                and intent.status in ("approve_sent", "needs_rebroadcast")
+            ):
                 try:
                     approve_receipt = w3.eth.get_transaction_receipt(intent.approve_tx_hash)
                 except TransactionNotFound:
-                    if (
-                        (intent.approve_nonce is not None and onchain_nonce > intent.approve_nonce)
-                        or chain_time >= intent.terms.deadline
-                    ):
+                    can_abandon = anchor_state == "empty" and (
+                        (intent.approve_nonce is not None and confirmed_nonce > intent.approve_nonce)
+                        or confirmed_timestamp >= intent.terms.deadline
+                    )
+                    if can_abandon:
                         self._update_open_intent(intent.intent_id, status="abandoned")
                         abandoned_count += 1
+                        continue
+                    tx_absent = not self._tx_in_mempool(w3, intent.approve_tx_hash)
+                    if (
+                        tx_absent
+                        and intent.approve_nonce is not None
+                        and latest_nonce == intent.approve_nonce
+                    ):
+                        if rebroadcast_unseen:
+                            rebroadcast_now = True
+                        else:
+                            if intent.status != "needs_rebroadcast":
+                                self._update_open_intent(
+                                    intent.intent_id, status="needs_rebroadcast"
+                                )
+                            needs_rebroadcast_count += 1
+                            continue
                     else:
                         pending_count += 1
-                    continue
-                if int(approve_receipt.status) != 1:
-                    self._update_open_intent(intent.intent_id, status="failed")
-                    failed_count += 1
-                    continue
-                self._update_open_intent(intent.intent_id, status="approved")
-                intent = self._get_open_intent(intent.intent_id)
+                        continue
+                if not rebroadcast_now:
+                    if int(approve_receipt.status) != 1:
+                        self._update_open_intent(intent.intent_id, status="failed")
+                        failed_count += 1
+                        continue
+                    self._update_open_intent(intent.intent_id, status="approved")
+                    intent = self._get_open_intent(intent.intent_id)
 
-            # 4. Pending or approved without open_tx_hash: abandon if past deadline, else complete.
-            if chain_time >= intent.terms.deadline:
+            # 4. Pending, approved, or clean re-broadcast of unseen pre-broadcast crash:
+            #    abandon if past confirmed deadline and unfunded, else complete with same salt/terms.
+            if confirmed_timestamp >= intent.terms.deadline and anchor_state == "empty":
                 self._update_open_intent(intent.intent_id, status="abandoned")
                 abandoned_count += 1
                 continue
 
             with self._lock:
                 nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
-                if intent.status == "pending":
+                if intent.status in ("pending", "approve_sent", "needs_rebroadcast"):
                     allowance = int(
                         token_contract.functions.allowance(self.buyer_address, intent.contract).call()
                     )
@@ -1782,6 +2231,7 @@ class BuyerWallet:
             "pending": pending_count,
             "failed": failed_count,
             "abandoned": abandoned_count,
+            "needs_rebroadcast": needs_rebroadcast_count,
         }
 
     # ------------------------------------------------------------------
@@ -2237,7 +2687,7 @@ class BuyerWallet:
         now: int | None = None,
         paid_onchain: bool = False,
     ) -> None:
-        """Mark an unsettled ('pending' or 'delivered') voucher expired strictly after `valid_until`."""
+        """Mark an unsettled ('pending', 'delivered', or 'settled_pending_amount') voucher expired strictly after `valid_until`."""
         if paid_onchain:
             raise ValueError("cannot mark a voucher expired when it is paid on-chain")
         ch_id = _normalize_bytes32(channel_id, "channel_id")
@@ -2254,7 +2704,7 @@ class BuyerWallet:
                     """,
                     (ch_id, jb_id),
                 ).fetchone()
-                if row is not None and row["status"] in ("pending", "delivered"):
+                if row is not None and row["status"] in ("pending", "delivered", "settled_pending_amount"):
                     if ts < int(row["valid_until"]):
                         raise ValueError(
                             f"voucher has not expired yet (now={ts} < valid_until={int(row['valid_until'])})"
@@ -2263,7 +2713,8 @@ class BuyerWallet:
                         """
                         UPDATE vouchers
                         SET status = 'expired'
-                        WHERE channel_id = ? AND job_id = ? AND status IN ('pending', 'delivered')
+                        WHERE channel_id = ? AND job_id = ?
+                          AND status IN ('pending', 'delivered', 'settled_pending_amount')
                         """,
                         (ch_id, jb_id),
                     )
@@ -2273,7 +2724,7 @@ class BuyerWallet:
                 raise
 
     def mark_settled(self, channel_id: bytes | str, job_id: bytes | str, actual_charge: int) -> None:
-        """Record canonical on-chain settlement of a job (even if previously marked expired)."""
+        """Record canonical on-chain settlement of a job (even if previously marked expired or unverified legacy settled)."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         jb_id = _normalize_bytes32(job_id, "job_id")
         with self._lock:
@@ -2282,9 +2733,12 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     UPDATE vouchers
-                    SET status = 'settled', actual_charge = ?
+                    SET status = 'settled', actual_charge = ?, amount_verified = 1
                     WHERE channel_id = ? AND job_id = ?
-                      AND status IN ('pending', 'delivered', 'settled_pending_amount', 'expired')
+                      AND (
+                          status IN ('pending', 'delivered', 'settled_pending_amount', 'expired')
+                          OR (status = 'settled' AND amount_verified = 0)
+                      )
                     """,
                     (str(int(actual_charge)), ch_id, jb_id),
                 )
@@ -2307,9 +2761,12 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     UPDATE vouchers
-                    SET status = 'settled_pending_amount'
+                    SET status = 'settled_pending_amount', amount_verified = 0
                     WHERE channel_id = ? AND job_id = ?
-                      AND status IN ('pending', 'delivered', 'expired')
+                      AND (
+                          status IN ('pending', 'delivered', 'expired')
+                          OR (status = 'settled' AND amount_verified = 0)
+                      )
                     """,
                     (ch_id, jb_id),
                 )
@@ -2322,27 +2779,37 @@ class BuyerWallet:
         self,
         rpc_or_w3: Web3 | str,
         *,
+        expected_chain_id: int | None = None,
         confirmations: int | None = None,
         from_block: int = 0,
     ) -> dict[str, int]:
-        """Chain-scoped reconciliation of unsettled vouchers against canonical on-chain state.
+        """Chain-scoped reconciliation of unsettled and unverified legacy vouchers against canonical on-chain state.
 
-        1. Queries `eth_chainId` from the supplied RPC and selects ONLY rows matching `c.chain_id = ?`
-           with status in `('pending', 'delivered', 'settled_pending_amount')`.
+        1. Queries `eth_chainId` from the supplied RPC, verifies `int(w3.eth.chain_id) == int(expected_chain_id)`
+           when `expected_chain_id` is supplied (raising `ValueError("rpc_chain_id_mismatch")` on mismatch),
+           and selects ONLY rows matching `c.chain_id = ?` with status in
+           `('pending', 'delivered', 'settled_pending_amount')` OR `(status = 'settled' AND amount_verified = 0)`.
         2. Pins a confirmed anchor block `(number, hash, timestamp)`.
         3. For each selected voucher:
            - If `paidJob(channel, job)` is True at the anchor, queries `Delivered` event logs
              (widening from `opened_block` to `anchor_num`, and falling back to `0..anchor_num`
              if not found). If the `Delivered` event is fetched, stages `'settled'` with the
-             exact paid `amount`. If the event cannot be fetched (e.g., transient RPC error or
-             log range miss), stages `'settled_pending_amount'` so full ceiling remains reserved
-             and the row is NOT excluded from future reconciliation passes.
+             exact paid `amount` and marks `amount_verified = 1`. If the event cannot be fetched
+             (e.g., transient RPC error or log range miss), stages `'settled_pending_amount'` so
+             full ceiling remains reserved and the row is NOT excluded from future reconciliation passes.
            - Otherwise, if `valid_until <= anchor.timestamp`, stages `'expired'` (releasing
-             unused reservation for unpaid expired vouchers).
+             unused reservation for unpaid expired vouchers, including reorged `settled_pending_amount` rows).
         4. Rechecks that the anchor block hash is still canonical BEFORE committing any updates.
         """
         w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
+        if expected_chain_id is not None:
+            if isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int):
+                raise ValueError("expected_chain_id must be an integer")
+            if rpc_chain_id != int(expected_chain_id):
+                raise ValueError(
+                    f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {rpc_chain_id}"
+                )
         if confirmations is None:
             anchor = w3.eth.get_block("finalized")
         else:
@@ -2360,10 +2827,14 @@ class BuyerWallet:
             rows = self._db.execute(
                 """
                 SELECT v.channel_id, v.job_id, v.ceiling, v.valid_until, v.status,
-                       v.actual_charge, c.contract, c.opened_block
+                       v.actual_charge, v.amount_verified, c.contract, c.opened_block
                 FROM vouchers v
                 JOIN channels c ON c.channel_id = v.channel_id
-                WHERE c.chain_id = ? AND v.status IN ('pending', 'delivered', 'settled_pending_amount')
+                WHERE c.chain_id = ?
+                  AND (
+                      v.status IN ('pending', 'delivered', 'settled_pending_amount')
+                      OR (v.status = 'settled' AND v.amount_verified = 0)
+                  )
                 """,
                 (rpc_chain_id,),
             ).fetchall()
@@ -2446,12 +2917,14 @@ class BuyerWallet:
         self,
         rpc_or_w3: Web3 | str,
         *,
+        expected_chain_id: int | None = None,
         confirmations: int | None = None,
         from_block: int = 0,
     ) -> dict[str, int]:
-        """Reconcile all `'pending'` and `'delivered'` vouchers for the RPC's chain."""
+        """Reconcile all unsettled and unverified legacy vouchers for the RPC's chain."""
         return self.reconcile_expired(
             rpc_or_w3,
+            expected_chain_id=expected_chain_id,
             confirmations=confirmations,
             from_block=from_block,
         )
@@ -2841,6 +3314,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             reader = RecoveryReader(
                 rpc,
                 channel.contract,
+                expected_chain_id=channel.chain_id,
                 confirmations=self.server.reconcile_confirmations,
             )
             if reader.chain_id != channel.chain_id:
@@ -2886,7 +3360,12 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         )
 
     def _ensure_provider_transport_pinned(self, channel: ChannelRecord) -> bytes | None:
-        """Enforce HTTPS + SPKI attestation pinning before forwarding prompts."""
+        """Enforce HTTPS + SPKI attestation pinning before forwarding prompts.
+
+        When `allow_unverified_dev_attestation=False` (default), refuses to trust or reuse
+        any pin whose persisted `appraisal_mode != "verified_dcap"` and forces fresh full
+        cryptographic appraisal via `attestation_verifier` before sending any prompt.
+        """
         scheme = urlsplit(channel.provider_url).scheme.lower()
         allow_http = self.server.allow_insecure_http or self.server.wallet.allow_insecure_http
         if scheme == "http":
@@ -2897,16 +3376,25 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 )
             return None
         if scheme == "https":
-            pin = channel.tls_spki_sha256 or self.server.wallet.get_pinned_spki(
+            allow_dev = self._effective_allow_dev_attestation()
+            pin_record = self.server.wallet.get_pinned_spki_record(
                 channel.provider_url, channel.meter_addr
             )
-            if pin is None:
+            pin: bytes | None = None
+            appraisal_mode: str | None = None
+            if pin_record is not None:
+                pin, appraisal_mode = pin_record
+            elif channel.tls_spki_sha256 is not None:
+                pin = channel.tls_spki_sha256
+                appraisal_mode = "legacy_unverified"
+
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap"):
                 pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
                     timeout=self.server.provider_timeout,
                     attestation_verifier=self._effective_attestation_verifier(),
-                    allow_unverified_dev_attestation=self._effective_allow_dev_attestation(),
+                    allow_unverified_dev_attestation=allow_dev,
                 )
             return pin
         raise RuntimeError(f"unsupported provider URL scheme: {scheme!r}")
@@ -3296,6 +3784,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         attestation_verifier: AttestationVerifier | None = None,
         allow_unverified_dev_attestation: bool = False,
         reconcile_rpc: Web3 | str | None = None,
+        reconcile_chain_id: int | None = None,
         rpc_by_chain: Mapping[int, Web3 | str] | None = None,
         reconcile_interval: float = 30.0,
         reconcile_confirmations: int | None = None,
@@ -3310,6 +3799,10 @@ class BuyerProxyServer(ThreadingHTTPServer):
             raise ValueError("voucher_ttl must be positive")
         if reconcile_interval < 0:
             raise ValueError("reconcile_interval must be non-negative")
+        if reconcile_chain_id is not None and (
+            isinstance(reconcile_chain_id, bool) or not isinstance(reconcile_chain_id, int)
+        ):
+            raise ValueError("reconcile_chain_id must be an integer")
 
         self.wallet = wallet
         self.api_key = api_key
@@ -3323,6 +3816,10 @@ class BuyerProxyServer(ThreadingHTTPServer):
         self.attestation_verifier: AttestationVerifier | None = attestation_verifier
         self.allow_unverified_dev_attestation = bool(allow_unverified_dev_attestation)
         self.reconcile_rpc = reconcile_rpc
+        self.reconcile_chain_id: int | None = (
+            int(reconcile_chain_id) if reconcile_chain_id is not None else None
+        )
+        self._pinned_reconcile_rpc_chain_id: int | None = self.reconcile_chain_id
         self.rpc_by_chain: dict[int, Web3 | str] = (
             {int(chain_id): rpc for chain_id, rpc in rpc_by_chain.items()}
             if rpc_by_chain is not None
@@ -3343,14 +3840,27 @@ class BuyerProxyServer(ThreadingHTTPServer):
             return rpc
         return self.reconcile_rpc
 
-    def _get_reconcile_rpcs(self) -> list[Web3 | str]:
-        rpcs: list[Web3 | str] = list(self.rpc_by_chain.values())
+    def _get_reconcile_rpcs(self) -> list[tuple[int, Web3]]:
+        """Return configured `(expected_chain_id, Web3)` pairs for strict chain-pinned reconciliation."""
+        pairs: list[tuple[int, Web3]] = []
+        raw_configured: list[Web3 | str] = []
+        for chain_id, rpc in self.rpc_by_chain.items():
+            w3 = Web3(Web3.HTTPProvider(rpc)) if isinstance(rpc, str) else rpc
+            pairs.append((int(chain_id), w3))
+            raw_configured.append(rpc)
         if self.reconcile_rpc is not None and all(
             existing is not self.reconcile_rpc and existing != self.reconcile_rpc
-            for existing in rpcs
+            for existing in raw_configured
         ):
-            rpcs.append(self.reconcile_rpc)
-        return rpcs
+            w3 = (
+                Web3(Web3.HTTPProvider(self.reconcile_rpc))
+                if isinstance(self.reconcile_rpc, str)
+                else self.reconcile_rpc
+            )
+            if self._pinned_reconcile_rpc_chain_id is None:
+                self._pinned_reconcile_rpc_chain_id = int(w3.eth.chain_id)
+            pairs.append((int(self._pinned_reconcile_rpc_chain_id), w3))
+        return pairs
 
     @property
     def base_url(self) -> str:
@@ -3364,10 +3874,11 @@ class BuyerProxyServer(ThreadingHTTPServer):
         totals = {"settled": 0, "settled_pending_amount": 0, "expired": 0}
         if not rpcs:
             return totals
-        for rpc in rpcs:
+        for expected_chain_id, w3 in rpcs:
             try:
                 self.wallet.resume_open_intents(
-                    rpc,
+                    w3,
+                    expected_chain_id=expected_chain_id,
                     confirmations=self.reconcile_confirmations,
                     wait_for_confirmations=False,
                 )
@@ -3375,7 +3886,8 @@ class BuyerProxyServer(ThreadingHTTPServer):
                 pass
             try:
                 res = self.wallet.reconcile_expired(
-                    rpc,
+                    w3,
+                    expected_chain_id=expected_chain_id,
                     confirmations=self.reconcile_confirmations,
                     from_block=self.reconcile_from_block,
                 )
@@ -3401,7 +3913,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         """Start serving requests (and optional startup/periodic reconciliation) in daemon threads."""
         if self._thread is not None and self._thread.is_alive():
             return self._thread
-        if self._get_reconcile_rpcs():
+        if self.rpc_by_chain or self.reconcile_rpc is not None:
             if self.reconcile_on_startup:
                 try:
                     self.reconcile_once()

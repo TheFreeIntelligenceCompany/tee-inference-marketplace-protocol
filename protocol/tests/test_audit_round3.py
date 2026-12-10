@@ -105,7 +105,7 @@ class _ControllableVerifier(ChannelVerifier):
         self.channels: dict[bytes, ChannelState] = {}
         self.paid_jobs: set[tuple[bytes, bytes]] = set()
         self.anchor_block = 100
-        self.anchor_hash = "0x" + "aa" * 32
+        self.anchor_hash = b"\xaa" * 32
         self.on_verify: Any = None
 
     def register(self, state: ChannelState) -> None:
@@ -135,7 +135,7 @@ class _ControllableVerifier(ChannelVerifier):
         return self.clock()
 
     def confirmed_anchor(self) -> tuple[int, int, str | None]:
-        return (self.clock(), self.anchor_block, self.anchor_hash)
+        return (self.clock(), self.anchor_block, "0x" + self.anchor_hash.hex())
 
 
 def _make_provider_stack(

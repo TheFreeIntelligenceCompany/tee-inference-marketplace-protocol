@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 import hashlib
 import http.client
 import json
+import logging
+import os
 from pathlib import Path
 import secrets
 import ssl
@@ -56,14 +58,22 @@ DEFAULT_MAX_ROWS_PER_ORIGIN = 256
 DEFAULT_MAX_POLL_SECONDS_PER_ORIGIN = 5.0
 DEFAULT_MAX_QUARANTINE_PER_ORIGIN = 1024
 DEFAULT_QUARANTINE_TTL_SEC = 3600.0
+DEFAULT_TRANSIENT_COOLDOWN_SEC = 30.0
+MAX_QUARANTINE_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_ADAPTIVE_PAGE_RECOVERY_CLEAN_PAGES = 3
+_ADAPTIVE_PAGE_STEP_UP = 2
 _MAX_SETTLED_COORDS_CACHE = 4096
 
-INVALID_AUTHORIZATION_SELECTOR: bytes = keccak(text="InvalidAuthorization()")[:4]
+logger = logging.getLogger(__name__)
 
+INVALID_AUTHORIZATION_SELECTOR: bytes = keccak(text="InvalidAuthorization()")[:4]
+INVALID_OR_PAID_JOB_SELECTOR: bytes = keccak(text="InvalidOrPaidJob()")[:4]
+
+# M-13: State-dependent `InvalidOrPaidJob` is excluded from permanent/deterministic quarantine
+# because a competing payment can be reorganized out before voucher expiry.
 _DETERMINISTIC_REVERT_NAMES: tuple[str, ...] = (
     "ChannelInactive",
     "InvalidClaimWindow",
-    "InvalidOrPaidJob",
     "InvalidAuthorization",
     "InvalidReceipt",
     "InvalidPackageSize",
@@ -96,20 +106,29 @@ def _canonical_origin(url: str) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-class _SafeRedirectHandler(HTTPRedirectHandler):
-    """Blocks cross-origin/HTTPS-to-HTTP redirects on authenticated requests and enforces poll deadlines."""
+class _NoCrossOriginRedirectHandler(HTTPRedirectHandler):
+    """Rejects all HTTP redirects immediately without reading/draining the redirect response body."""
 
     def __init__(
         self,
         *,
-        authenticated: bool,
-        allowed_origin: str,
+        authenticated: bool = False,
+        allowed_origin: str = "",
         deadline: float | None = None,
     ) -> None:
         super().__init__()
         self._authenticated = authenticated
         self._allowed_origin = allowed_origin
         self._deadline = deadline
+
+    @staticmethod
+    def _reject_redirect(fp: Any) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise URLError("redirects_disabled")
 
     def redirect_request(
         self,
@@ -120,32 +139,23 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> Request | None:
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            raise TimeoutError("per-origin poll time budget exceeded during redirect")
-        resolved_url = urljoin(req.full_url, newurl)
-        orig_parsed = urlsplit(req.full_url)
-        new_parsed = urlsplit(resolved_url)
-        orig_origin = _canonical_origin(req.full_url)
-        new_origin = _canonical_origin(resolved_url)
+        self._reject_redirect(fp)
+        return None
 
-        if self._authenticated:
-            if orig_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
-                raise HTTPError(
-                    resolved_url,
-                    code,
-                    "blocked HTTPS-to-HTTP redirect on authenticated request",
-                    headers,
-                    fp,
-                )
-            if new_origin != self._allowed_origin or new_origin != orig_origin:
-                raise HTTPError(
-                    resolved_url,
-                    code,
-                    f"blocked cross-origin redirect from {orig_origin} to {new_origin} on authenticated request",
-                    headers,
-                    fp,
-                )
-        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+    def http_error_302(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        self._reject_redirect(fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_SafeRedirectHandler = _NoCrossOriginRedirectHandler
 
 
 def _extract_cert_spki_sha256(cert_der: bytes) -> bytes:
@@ -224,6 +234,30 @@ class _PinnedHTTPSHandler(HTTPSHandler):
 class _ResponseTooLargeError(ValueError):
     """Raised when an HTTP response body exceeds its configured byte limit."""
 
+    def __init__(self, message: str, *, bytes_read: int = 0) -> None:
+        super().__init__(message)
+        self.bytes_read = bytes_read
+
+
+def _is_invalid_or_paid_error(exc: Exception) -> bool:
+    """Return True if `exc` carries the state-dependent `InvalidOrPaidJob()` revert."""
+    data = getattr(exc, "data", None)
+    if isinstance(data, (bytes, bytearray)) and len(data) >= 4:
+        if bytes(data[:4]) == INVALID_OR_PAID_JOB_SELECTOR:
+            return True
+    elif isinstance(data, str):
+        raw_hex = data[2:] if data.startswith(("0x", "0X")) else data
+        if len(raw_hex) >= 8:
+            try:
+                if bytes.fromhex(raw_hex[:8]) == INVALID_OR_PAID_JOB_SELECTOR:
+                    return True
+            except ValueError:
+                pass
+    msg = str(exc)
+    if "InvalidOrPaidJob" in msg or INVALID_OR_PAID_JOB_SELECTOR.hex() in msg.lower():
+        return True
+    return False
+
 
 def _is_deterministic_error(exc: Exception) -> bool:
     """Return True if `exc` carries a deterministic `BilateralChannel` custom error."""
@@ -280,7 +314,8 @@ def _read_bounded(stream: Any, max_bytes: int, *, deadline: float | None = None)
         to_read = min(chunk_size, (max_bytes + 1) - total)
         if to_read <= 0:
             raise _ResponseTooLargeError(
-                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)"
+                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)",
+                bytes_read=total,
             )
         chunk = stream.read(to_read)
         if not chunk:
@@ -288,7 +323,8 @@ def _read_bounded(stream: Any, max_bytes: int, *, deadline: float | None = None)
         total += len(chunk)
         if total > max_bytes:
             raise _ResponseTooLargeError(
-                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)"
+                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes)",
+                bytes_read=total,
             )
         chunks.append(bytes(chunk))
     return b"".join(chunks)
@@ -302,7 +338,7 @@ def _envelope_fingerprint(env: ClaimEnvelope) -> str:
 def _estimate_entry_gas(env: ClaimEnvelope) -> int:
     """Conservative upper-bound gas estimate for a single `DeliveryChannel.Entry`."""
     return (
-        180_000
+        280_000
         + len(env.encrypted) * 24
         + len(env.voucher_sig) * 16
         + len(env.witness_sig) * 16
@@ -618,14 +654,19 @@ class KeeperService:
         self.max_transient_retries = max_transient_retries
         self.max_quarantine_per_origin = max_quarantine_per_origin
         self.quarantine_ttl_sec = float(quarantine_ttl_sec)
+        self.transient_cooldown_sec = DEFAULT_TRANSIENT_COOLDOWN_SEC
         self._quarantine_path = Path(quarantine_path) if quarantine_path is not None else None
         self._quarantine: dict[str, Any] = {}
         self._memory_quarantine: dict[str, dict[str, float]] = {}
+        self._transient_cooldown: dict[str, dict[str, float]] = {}
         self._quarantine_dirty: bool = False
         self._defer_quarantine_flush: bool = False
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
         self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
         self._poll_cursors: dict[str, str | None] = {}
+        self._origin_page_limits: dict[str, int] = {}
+        self._origin_clean_pages: dict[str, int] = {}
+        self._last_chain_time: int | None = None
         self._cached_domain_separator: bytes | None = None
         self._load_quarantine()
 
@@ -665,6 +706,9 @@ class KeeperService:
     def _quarantine_ttl(self) -> float:
         return float(getattr(self, "quarantine_ttl_sec", DEFAULT_QUARANTINE_TTL_SEC))
 
+    def _transient_cooldown_ttl(self) -> float:
+        return float(getattr(self, "transient_cooldown_sec", DEFAULT_TRANSIENT_COOLDOWN_SEC))
+
     def _max_quarantine_cap(self) -> int:
         return int(getattr(self, "max_quarantine_per_origin", DEFAULT_MAX_QUARANTINE_PER_ORIGIN))
 
@@ -672,18 +716,49 @@ class KeeperService:
         qpath = getattr(self, "_quarantine_path", None)
         if qpath is None or not qpath.exists():
             return
+        try:
+            file_size = os.path.getsize(qpath)
+        except OSError:
+            self._quarantine = {}
+            return
+        if file_size > MAX_QUARANTINE_FILE_BYTES:
+            logger.warning(
+                "Quarantine file %s exceeds %d bytes (%d bytes); resetting to fresh bounded state",
+                qpath,
+                MAX_QUARANTINE_FILE_BYTES,
+                file_size,
+            )
+            self._quarantine = {}
+            self._quarantine_dirty = True
+            self._flush_quarantine()
+            return
+
         now_ts = time.time()
         ttl = self._quarantine_ttl()
         max_cap = self._max_quarantine_cap()
         loaded: dict[str, dict[str, Any]] = {}
+        trimmed = False
         try:
-            data = json.loads(qpath.read_text(encoding="utf-8"))
+            with open(qpath, "rb") as fh:
+                raw_bytes = fh.read(MAX_QUARANTINE_FILE_BYTES + 1)
+            if len(raw_bytes) > MAX_QUARANTINE_FILE_BYTES:
+                logger.warning(
+                    "Quarantine file %s grew past %d bytes during read; resetting to fresh bounded state",
+                    qpath,
+                    MAX_QUARANTINE_FILE_BYTES,
+                )
+                self._quarantine = {}
+                self._quarantine_dirty = True
+                self._flush_quarantine()
+                return
+            data = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(data, dict):
                 for k, v in data.items():
                     key = str(k)
                     if isinstance(v, Mapping):
                         ts = float(v.get("ts", now_ts))
                         if now_ts - ts > ttl:
+                            trimmed = True
                             continue
                         loaded[key] = {
                             "origin": str(v.get("origin", "")),
@@ -696,6 +771,11 @@ class KeeperService:
                             "ts": now_ts,
                             "count": int(v),
                         }
+                        trimmed = True
+                    else:
+                        trimmed = True
+            else:
+                trimmed = True
         except Exception:
             self._quarantine = {}
             return
@@ -708,7 +788,11 @@ class KeeperService:
                 origin_entries.sort()
                 for _ts, drop_key in origin_entries[: len(origin_entries) - max_cap]:
                     loaded.pop(drop_key, None)
+                    trimmed = True
         self._quarantine = loaded
+        if trimmed:
+            self._quarantine_dirty = True
+            self._flush_quarantine()
 
     def _save_quarantine(self) -> None:
         qpath = getattr(self, "_quarantine_path", None)
@@ -747,6 +831,15 @@ class KeeperService:
                     bucket.pop(k, None)
                 if not bucket:
                     mem.pop(origin_k, None)
+        cooldown_ttl = self._transient_cooldown_ttl()
+        cooldown = getattr(self, "_transient_cooldown", None)
+        if isinstance(cooldown, dict):
+            for origin_k, bucket in list(cooldown.items()):
+                expired_cd = [k for k, ts in bucket.items() if now - ts > cooldown_ttl]
+                for k in expired_cd:
+                    bucket.pop(k, None)
+                if not bucket:
+                    cooldown.pop(origin_k, None)
 
     def _quarantine_key(self, env: ClaimEnvelope) -> str:
         return f"{env.channel.hex()}:{env.receipt.job.hex()}:{_envelope_fingerprint(env)}"
@@ -755,16 +848,26 @@ class KeeperService:
         key = self._quarantine_key(env)
         now = time.time()
         ttl = self._quarantine_ttl()
+        origin_k = self._origin_key(origin)
 
         # Check bounded in-memory pre-auth / local-validation quarantine first.
         mem = getattr(self, "_memory_quarantine", None)
         if isinstance(mem, dict):
-            origin_k = self._origin_key(origin)
             bucket = mem.get(origin_k)
             if bucket is not None and key in bucket:
                 if now - bucket[key] <= ttl:
                     return True
                 bucket.pop(key, None)
+
+        # Check short-TTL in-memory state-dependent cooldown (e.g. InvalidOrPaidJob).
+        cooldown = getattr(self, "_transient_cooldown", None)
+        if isinstance(cooldown, dict):
+            cd_ttl = self._transient_cooldown_ttl()
+            cd_bucket = cooldown.get(origin_k)
+            if cd_bucket is not None and key in cd_bucket:
+                if now - cd_bucket[key] <= cd_ttl:
+                    return True
+                cd_bucket.pop(key, None)
 
         # Check persisted deterministic quarantine.
         persisted = getattr(self, "_quarantine", None)
@@ -781,6 +884,29 @@ class KeeperService:
             if isinstance(entry, (int, float)):
                 return int(entry) >= threshold
         return False
+
+    def _record_transient_cooldown(self, env: ClaimEnvelope, *, origin: str | None = None) -> None:
+        """Record a short-TTL in-memory cooldown for state-dependent reverts (never persisted)."""
+        cooldown = getattr(self, "_transient_cooldown", None)
+        if cooldown is None:
+            cooldown = {}
+            self._transient_cooldown = cooldown
+        origin_k = self._origin_key(origin)
+        bucket = cooldown.setdefault(origin_k, {})
+        now = time.time()
+        cd_ttl = self._transient_cooldown_ttl()
+        max_cap = self._max_quarantine_cap()
+        key = self._quarantine_key(env)
+
+        expired = [k for k, ts in bucket.items() if now - ts > cd_ttl]
+        for k in expired:
+            bucket.pop(k, None)
+
+        bucket.pop(key, None)
+        while len(bucket) >= max_cap:
+            oldest_key = next(iter(bucket))
+            bucket.pop(oldest_key, None)
+        bucket[key] = now
 
     def _record_local_invalid(self, env: ClaimEnvelope, *, origin: str | None = None) -> None:
         """Record a pre-auth / local-validation invalid envelope in bounded memory only (never disk)."""
@@ -987,7 +1113,7 @@ class KeeperService:
                 pin_bytes = {}
         ssl_ctx = getattr(self, "ssl_context", None)
         opener = build_opener(
-            _SafeRedirectHandler(
+            _NoCrossOriginRedirectHandler(
                 authenticated=authenticated,
                 allowed_origin=allowed_origin,
                 deadline=deadline,
@@ -1004,12 +1130,13 @@ class KeeperService:
         remaining_bytes: int,
         remaining_rows: int,
         seen_cursors: set[str] | None = None,
-    ) -> tuple[list[ClaimEnvelope], bool, int]:
+    ) -> tuple[list[ClaimEnvelope], bool, int, int]:
         """Fetch at most ONE bounded page from `<provider_url>/v1/outbox`.
 
-        Enforces socket + body read deadlines bounded by `remaining_time`, and on byte-cap
-        overflow automatically halves `limit` (down to 1) and retries the same cursor.
-        Returns `(envelopes, has_more_pages, bytes_read)`.
+        Enforces socket + body read deadlines bounded by `remaining_time`, accounts for ALL
+        adaptive retry attempts' bytes and requests toward per-origin budgets, and persists
+        learned per-origin adaptive page sizes across cycles.
+        Returns `(envelopes, has_more_pages, bytes_read, requests_used)`.
         """
         base = f"{provider_url.rstrip('/')}/v1/outbox"
         origin = _canonical_origin(base)
@@ -1019,6 +1146,15 @@ class KeeperService:
             cursors = {}
             self._poll_cursors = cursors
 
+        page_limits: dict[str, int] | None = getattr(self, "_origin_page_limits", None)
+        if page_limits is None:
+            page_limits = {}
+            self._origin_page_limits = page_limits
+        clean_pages: dict[str, int] | None = getattr(self, "_origin_clean_pages", None)
+        if clean_pages is None:
+            clean_pages = {}
+            self._origin_clean_pages = clean_pages
+
         cursor: str | None = cursors.get(base)
         if seen_cursors is None:
             seen_cursors = {cursor} if cursor else set()
@@ -1026,20 +1162,25 @@ class KeeperService:
         if remaining_time <= 0 or remaining_bytes <= 0 or remaining_rows <= 0:
             if cursor is not None:
                 cursors[base] = cursor
-            return [], False, 0
+            return [], False, 0, 0
 
         deadline = time.monotonic() + remaining_time
         default_page_limit = getattr(self, "outbox_page_limit", DEFAULT_OUTBOX_PAGE_LIMIT)
-        page_limit = min(remaining_rows, default_page_limit)
-        page_byte_cap = min(MAX_OUTBOX_RESPONSE_BYTES, remaining_bytes)
+        learned_limit = page_limits.get(origin, default_page_limit)
+        page_limit = min(remaining_rows, max(1, min(default_page_limit, learned_limit)))
 
         raw_body: bytes | None = None
+        total_bytes_read = 0
+        requests_used = 0
+        halved_this_page = False
+
         while True:
             time_left = deadline - time.monotonic()
-            if time_left <= 0:
+            attempt_byte_cap = min(MAX_OUTBOX_RESPONSE_BYTES, remaining_bytes - total_bytes_read)
+            if time_left <= 0 or attempt_byte_cap <= 0:
                 if cursor is not None:
                     cursors[base] = cursor
-                return [], False, 0
+                return [], False, total_bytes_read, requests_used
 
             query: dict[str, str] = {"limit": str(page_limit)}
             if cursor:
@@ -1048,6 +1189,7 @@ class KeeperService:
             req = Request(url, headers={"Accept": "application/json", **auth_hdrs}, method="GET")
             req_timeout = min(self.http_timeout, max(0.05, time_left))
 
+            requests_used += 1
             with self._open_http(
                 req,
                 timeout=req_timeout,
@@ -1056,16 +1198,46 @@ class KeeperService:
                 deadline=deadline,
             ) as resp:
                 try:
-                    raw_body = _read_bounded(resp, page_byte_cap, deadline=deadline)
+                    raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+                    if raw_cl is not None:
+                        try:
+                            cl_val = int(raw_cl)
+                        except ValueError:
+                            cl_val = -1
+                        if cl_val > attempt_byte_cap:
+                            raise _ResponseTooLargeError(
+                                f"HTTP response Content-Length ({cl_val}) exceeded maximum allowed size ({attempt_byte_cap} bytes)",
+                                bytes_read=0,
+                            )
+                    raw_body = _read_bounded(resp, attempt_byte_cap, deadline=deadline)
+                    total_bytes_read += len(raw_body)
                     break
-                except _ResponseTooLargeError:
+                except _ResponseTooLargeError as exc:
+                    total_bytes_read += exc.bytes_read
+                    clean_pages[origin] = 0
                     if page_limit > 1:
                         page_limit = max(1, page_limit // 2)
+                        # M-20: Persist halved page limit immediately across cycles.
+                        page_limits[origin] = page_limit
+                        halved_this_page = True
                         continue
+                    page_limits[origin] = 1
                     raise
 
+        if halved_this_page:
+            page_limits[origin] = page_limit
+            clean_pages[origin] = 0
+        elif learned_limit < default_page_limit:
+            streak = clean_pages.get(origin, 0) + 1
+            if streak >= _ADAPTIVE_PAGE_RECOVERY_CLEAN_PAGES:
+                page_limits[origin] = min(default_page_limit, learned_limit + _ADAPTIVE_PAGE_STEP_UP)
+                clean_pages[origin] = 0
+            else:
+                clean_pages[origin] = streak
+        else:
+            clean_pages[origin] = 0
+
         payload = json.loads(raw_body.decode("utf-8"))
-        bytes_read = len(raw_body)
 
         next_cursor: str | None = None
         if isinstance(payload, list):
@@ -1102,11 +1274,11 @@ class KeeperService:
                 cursors.pop(base, None)
             elif cursor is not None:
                 cursors[base] = cursor
-            return envelopes, False, bytes_read
+            return envelopes, False, total_bytes_read, requests_used
 
         seen_cursors.add(next_cursor)
         cursors[base] = next_cursor
-        return envelopes, True, bytes_read
+        return envelopes, True, total_bytes_read, requests_used
 
     def poll_outbox(self, provider_url: str) -> list[ClaimEnvelope]:
         """Fetch pending `ClaimEnvelope` items from `<provider_url>/v1/outbox` within per-origin budgets.
@@ -1139,7 +1311,7 @@ class KeeperService:
             if remaining_time <= 0 or remaining_bytes <= 0 or remaining_rows <= 0:
                 break
             try:
-                page_envs, has_more, page_bytes = self._poll_outbox_page(
+                page_envs, has_more, page_bytes, requests_used = self._poll_outbox_page(
                     provider_url,
                     remaining_time=remaining_time,
                     remaining_bytes=remaining_bytes,
@@ -1152,7 +1324,7 @@ class KeeperService:
                 raise
             envelopes.extend(page_envs)
             bytes_read += page_bytes
-            pages_fetched += 1
+            pages_fetched += requests_used
             if not has_more:
                 break
 
@@ -1308,7 +1480,23 @@ class KeeperService:
         return snap
 
     def _verify_envelope_commitments(self, env: ClaimEnvelope) -> str | None:
-        """Pure offline checks requiring zero RPC calls."""
+        """Pure offline structure, length, and commitment checks requiring zero RPC calls."""
+        if (
+            not isinstance(env.channel, (bytes, bytearray))
+            or len(env.channel) != 32
+            or not isinstance(env.receipt.job, (bytes, bytearray))
+            or len(env.receipt.job) != 32
+            or not isinstance(env.receipt.package_hash, (bytes, bytearray))
+            or len(env.receipt.package_hash) != 32
+            or not isinstance(env.receipt.release_hash, (bytes, bytearray))
+            or len(env.receipt.release_hash) != 32
+            or not isinstance(env.release_key, (bytes, bytearray))
+            or len(env.release_key) != 32
+            or not isinstance(env.encrypted, (bytes, bytearray))
+        ):
+            return "local_invalid:malformed_fields"
+        if env.ceiling <= 0 or env.valid_until <= 0:
+            return "local_invalid:invalid_voucher_fields"
         if not (MIN_PACKAGE <= len(env.encrypted) <= MAX_PACKAGE):
             return "local_invalid:package_size"
         if keccak(env.encrypted) != env.receipt.package_hash:
@@ -1317,20 +1505,16 @@ class KeeperService:
             return "local_invalid:release_hash"
         return None
 
-    def _verify_envelope_channel_rules(
+    def _verify_envelope_static_rules(
         self,
         env: ClaimEnvelope,
         ch: _ChannelSnapshot,
-        *,
-        now: int,
     ) -> str | None:
-        """Local verification against cached on-chain channel terms and EIP-712 signatures."""
-        if ch.buyer == ZERO_ADDRESS or ch.closed:
+        """Verify immutable channel terms, EIP-712 signatures, and charge bounds (valid even if already paid)."""
+        if ch.buyer == ZERO_ADDRESS:
             return "local_invalid:channel_inactive"
         if env.valid_until > ch.deadline:
             return "local_invalid:valid_until_after_deadline"
-        if env.valid_until <= now:
-            return "local_invalid:expired"
         if ch.auth_mode not in (AUTH_EOA_ONLY, AUTH_EIP1271):
             return "local_invalid:invalid_auth_mode"
 
@@ -1344,9 +1528,36 @@ class KeeperService:
         actual = compute_charge(env.receipt.counters, ch.rates)
         if actual <= 0 or actual > env.ceiling:
             return "local_invalid:invalid_charge"
+        return None
+
+    def _verify_envelope_live_rules(
+        self,
+        env: ClaimEnvelope,
+        ch: _ChannelSnapshot,
+        *,
+        now: int,
+    ) -> str | None:
+        """Verify mutable/time-dependent channel state for an unpaid envelope."""
+        if ch.closed:
+            return "local_invalid:channel_inactive"
+        if env.valid_until <= now:
+            return "local_invalid:expired"
         if env.ceiling > ch.deposited - ch.spent:
             return "local_invalid:cap_exceeded"
         return None
+
+    def _verify_envelope_channel_rules(
+        self,
+        env: ClaimEnvelope,
+        ch: _ChannelSnapshot,
+        *,
+        now: int,
+    ) -> str | None:
+        """Local verification against cached on-chain channel terms and EIP-712 signatures."""
+        static_err = self._verify_envelope_static_rules(env, ch)
+        if static_err is not None:
+            return static_err
+        return self._verify_envelope_live_rules(env, ch, now=now)
 
     def _is_origin_identity_allowed(self, url: str | None, ch: _ChannelSnapshot) -> bool:
         """Enforce H-3 origin-to-(provider, meter) binding unless explicitly disabled for dev/tests."""
@@ -1487,12 +1698,15 @@ class KeeperService:
             )
 
             for _pass_idx in range(max_pages):
-                pass_sourced: list[tuple[ClaimEnvelope, str | None]] = []
                 any_polled = False
 
+                # M-15: True per-origin round-robin: poll 1 bounded page from Origin A ->
+                # immediately settle Origin A's eligible claims -> move to Origin B -> etc.
                 for state in origin_states:
                     if state["done"]:
                         continue
+                    if not gas_budget.can_afford_cycle(1):
+                        break
                     remaining_time = max_poll_time - state["elapsed"]
                     remaining_bytes = max_bytes - state["bytes"]
                     remaining_rows = max_rows - state["rows"]
@@ -1508,7 +1722,7 @@ class KeeperService:
                     url = state["url"]
                     t0 = time.monotonic()
                     try:
-                        page_envs, has_more, page_bytes = self._poll_outbox_page(
+                        page_envs, has_more, page_bytes, requests_used = self._poll_outbox_page(
                             url,
                             remaining_time=remaining_time,
                             remaining_bytes=remaining_bytes,
@@ -1523,25 +1737,25 @@ class KeeperService:
                         continue
 
                     state["elapsed"] += time.monotonic() - t0
-                    state["pages"] += 1
+                    state["pages"] += requests_used
                     state["bytes"] += page_bytes
                     state["rows"] += len(page_envs)
                     any_polled = True
-                    for env in page_envs:
-                        pass_sourced.append((env, url))
                     if not has_more:
                         state["done"] = True
 
-                if pass_sourced:
-                    self._settle_pass(
-                        pass_sourced,
-                        report=report,
-                        seen=seen,
-                        channel_cache=channel_cache,
-                        gas_budget=gas_budget,
-                        filter_expired=filter_expired,
-                        use_single_claim=use_single_claim,
-                    )
+                    if page_envs:
+                        self._settle_pass(
+                            [(env, url) for env in page_envs],
+                            report=report,
+                            seen=seen,
+                            channel_cache=channel_cache,
+                            gas_budget=gas_budget,
+                            filter_expired=filter_expired,
+                            use_single_claim=use_single_claim,
+                        )
+                        if not gas_budget.can_afford_cycle(1):
+                            break
 
                 if not any_polled or all(s["done"] for s in origin_states):
                     break
@@ -1621,9 +1835,23 @@ class KeeperService:
         filter_expired: bool,
         use_single_claim: bool,
     ) -> None:
-        anchor = self._anchor_block()
-        anchor_num = int(anchor["number"])
-        now = int(self.w3.eth.get_block("latest")["timestamp"])
+        anchor_num: int | None = None
+        now: int | None = None
+
+        def _ensure_chain_head() -> tuple[int, int]:
+            nonlocal anchor_num, now
+            if anchor_num is None or now is None:
+                anchor = self._anchor_block()
+                anchor_num = int(anchor["number"])
+                now = int(self.w3.eth.get_block("latest")["timestamp"])
+                confirmed_ts = (
+                    int(anchor["timestamp"])
+                    if isinstance(anchor, Mapping) and "timestamp" in anchor
+                    else now
+                )
+                self._last_chain_time = confirmed_ts
+            return anchor_num, now
+
         eligible: list[tuple[ClaimEnvelope, str | None]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
 
@@ -1633,9 +1861,85 @@ class KeeperService:
             if key in seen:
                 continue
 
-            # M-13: Check canonical paidJob BEFORE quarantine so an already-paid job is reconciled and ACKed.
+            # R3-M3 Step 1: Pure offline structure, length, and commitment verification (0 RPC).
+            # M-18: pre-auth / local-validation failures stay in bounded memory only (never disk).
+            commit_err = self._verify_envelope_commitments(env)
+            if commit_err is not None:
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason=commit_err,
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # R3-M3 Step 2: Check local in-memory, short-TTL cooldown, and persisted quarantine (0 RPC).
+            if self.is_quarantined(env, origin=url):
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="quarantined",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # R3-M3 Step 3: Local deadline margin check against last-known confirmed chain time (0 RPC).
+            last_chain_time = getattr(self, "_last_chain_time", None)
+            if (
+                filter_expired
+                and last_chain_time is not None
+                and env.valid_until <= last_chain_time + self.deadline_margin_sec
+            ):
+                report.expired_filtered.append(key)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="expiring_soon",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # R3-M3 Step 4 & H-3 & M-17: Use cached channel terms (or fetch once per cycle) and
+            # verify origin-to-(provider, meter) binding + EIP-712 signatures BEFORE any `paidJob` RPC.
+            ch_snap = self._get_channel_state(env.channel, channel_cache)
+            if not self._is_origin_identity_allowed(url, ch_snap):
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="local_invalid:untrusted_origin_identity",
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            static_err = self._verify_envelope_static_rules(env, ch_snap)
+            if static_err is not None:
+                self._record_local_invalid(env, origin=url)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason=static_err,
+                        provider_url=url,
+                    )
+                )
+                continue
+
+            # R3-M3 Step 5: ONLY after all offline, origin-binding, and signature checks pass,
+            # read chain head and check `paidJob` on-chain.
+            cur_anchor_num, cur_now = _ensure_chain_head()
+
             if self.contract.functions.paidJob(env.channel, env.receipt.job).call(
-                block_identifier=anchor_num
+                block_identifier=cur_anchor_num
             ):
                 seen.add(key)
                 report.already_paid.append(key)
@@ -1667,33 +1971,7 @@ class KeeperService:
                 )
                 continue
 
-            if self.is_quarantined(env, origin=url):
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason="quarantined",
-                        provider_url=url,
-                    )
-                )
-                continue
-
-            # Pure offline commitment verification (zero RPC calls, zero gas).
-            # M-18: pre-auth / local-validation failures stay in bounded memory only (never disk).
-            commit_err = self._verify_envelope_commitments(env)
-            if commit_err is not None:
-                self._record_local_invalid(env, origin=url)
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason=commit_err,
-                        provider_url=url,
-                    )
-                )
-                continue
-
-            if filter_expired and env.valid_until <= now + self.deadline_margin_sec:
+            if filter_expired and env.valid_until <= cur_now + self.deadline_margin_sec:
                 report.expired_filtered.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -1705,33 +1983,40 @@ class KeeperService:
                 )
                 continue
 
-            # H-3: Enforce origin-to-(provider, meter) identity binding BEFORE simulating or spending gas.
-            ch_snap = self._get_channel_state(env.channel, channel_cache)
-            if not self._is_origin_identity_allowed(url, ch_snap):
+            live_err = self._verify_envelope_live_rules(env, ch_snap, now=cur_now)
+            if live_err is not None:
                 self._record_local_invalid(env, origin=url)
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
                         job=env.receipt.job,
-                        reason="local_invalid:untrusted_origin_identity",
+                        reason=live_err,
                         provider_url=url,
                     )
                 )
                 continue
 
-            # Channel-bound local signature, billing, and capacity verification (read-only).
-            local_err = self._verify_envelope_channel_rules(env, ch_snap, now=now)
-            if local_err is not None:
-                self._record_local_invalid(env, origin=url)
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason=local_err,
-                        provider_url=url,
+            # M-17: For AUTH_EIP1271 rows where voucher_sig cannot be verified offline,
+            # require `eth_call` simulation to succeed BEFORE marking `(channel, job)` as seen.
+            if ch_snap.auth_mode == AUTH_EIP1271:
+                try:
+                    self.contract.functions.claim(*env.as_claim_args()).call(
+                        {"from": self.sender, "gas": self.gas_limit}
                     )
-                )
-                continue
+                except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError) as exc:
+                    if _is_deterministic_error(exc):
+                        self._record_failure(env, deterministic=True, origin=url, persist=True)
+                    elif _is_invalid_or_paid_error(exc):
+                        self._record_transient_cooldown(env, origin=url)
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=env.channel,
+                            job=env.receipt.job,
+                            reason="simulation_failed",
+                            provider_url=url,
+                        )
+                    )
+                    continue
 
             # M-17: Deduplicate `(channel, job)` ONLY after all validation checks pass.
             seen.add(key)
@@ -1828,9 +2113,12 @@ class KeeperService:
         except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError) as exc:
             # M-13: Never inherit a deterministic batch error when direct simulation fails
             # with a transient RPC/network error. Only quarantine when the direct path itself
-            # confirms a deterministic contract revert selector.
+            # confirms a deterministic contract revert selector; treat state-dependent
+            # `InvalidOrPaidJob` as a short-TTL in-memory cooldown (never persisted to disk).
             if _is_deterministic_error(exc):
                 self._record_failure(env, deterministic=True, origin=url, persist=True)
+            elif _is_invalid_or_paid_error(exc):
+                self._record_transient_cooldown(env, origin=url)
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
