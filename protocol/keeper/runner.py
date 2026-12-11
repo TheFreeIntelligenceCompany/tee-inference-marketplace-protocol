@@ -1,0 +1,276 @@
+"""Always-on TIMP Keeper runner with a public read-only JSON status & metrics API.
+
+Runs `KeeperService.settle_once()` on a configurable poll interval and exposes:
+  - GET /healthz     -> liveness check
+  - GET /api/status  -> public, secret-free JSON telemetry for dashboards/frontends
+
+Security:
+  - NEVER exposes RPC URLs (which may contain API keys), private keys, or outbox tokens.
+  - Read-only GET/OPTIONS only, with CORS enabled (`Access-Control-Allow-Origin: *`).
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+from pathlib import Path
+from eth_account import Account
+from web3 import Web3
+
+from timp.buyer import DELIVERY_CHANNEL_ABI
+from timp.keeper import KeeperConfig, KeeperService
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    return int(raw) if raw is not None and raw.strip() else default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    return float(raw) if raw is not None and raw.strip() else default
+
+
+def _env_opt_float(name: str) -> float | None:
+    raw = os.environ.get(name)
+    return float(raw) if raw is not None and raw.strip() else None
+
+
+def _env_opt_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    return int(raw) if raw is not None and raw.strip() else None
+
+
+class _KeeperTelemetry:
+    def __init__(self, *, chain_id: int, contract_address: str, keeper_address: str, provider_urls: list[str], registry_url: str | None) -> None:
+        self._lock = threading.Lock()
+        self.started_at = int(time.time())
+        self.chain_id = chain_id
+        self.contract_address = contract_address
+        self.keeper_address = keeper_address
+        self.provider_urls = provider_urls
+        self.registry_url = registry_url
+        self.cycles_total = 0
+        self.batches_settled = 0
+        self.jobs_settled = 0
+        self.total_charge_micro_usdc = 0
+        self.total_deferred = 0
+        self.last_cycle_at: int | None = None
+        self.last_error: str | None = None
+        self.recent_settlements: deque[dict[str, Any]] = deque(maxlen=25)
+
+    def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
+        now = int(time.time())
+        tx_hashes = list(getattr(report, "tx_hashes", []) or [])
+        delivered = int(getattr(report, "delivered_count", 0) or 0)
+        deferred = int(getattr(report, "deferred_count", 0) or 0)
+        charge = int(getattr(report, "total_charge_micro_usdc", 0) or 0)
+        errors = list(getattr(report, "errors", []) or [])
+
+        settlement_entries: list[dict[str, Any]] = []
+        for tx_hash in tx_hashes:
+            entry: dict[str, Any] = {
+                "tx_hash": str(tx_hash),
+                "timestamp": now,
+                "jobs_in_cycle": delivered,
+            }
+            if web3 is not None:
+                try:
+                    rcpt = web3.eth.get_transaction_receipt(tx_hash)
+                    entry["block_number"] = int(rcpt["blockNumber"])
+                    entry["gas_used"] = int(rcpt["gasUsed"])
+                    entry["effective_gas_price_wei"] = int(rcpt.get("effectiveGasPrice", 0))
+                except Exception:
+                    pass
+            settlement_entries.append(entry)
+
+        with self._lock:
+            self.cycles_total += 1
+            self.last_cycle_at = now
+            self.batches_settled += len(tx_hashes)
+            self.jobs_settled += delivered
+            self.total_charge_micro_usdc += charge
+            self.total_deferred += deferred
+            self.last_error = str(errors[-1])[:200] if errors else None
+            for entry in settlement_entries:
+                self.recent_settlements.appendleft(entry)
+
+    def record_error(self, exc: Exception) -> None:
+        with self._lock:
+            self.cycles_total += 1
+            self.last_cycle_at = int(time.time())
+            self.last_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            now = int(time.time())
+            recent = list(self.recent_settlements)
+            gas_samples = [
+                r["gas_used"] / max(1, r.get("jobs_in_cycle", 1))
+                for r in recent
+                if isinstance(r.get("gas_used"), int)
+            ]
+            avg_gas_per_job = int(sum(gas_samples) / len(gas_samples)) if gas_samples else None
+            return {
+                "status": "ok" if self.last_error is None else "degraded",
+                "uptime_seconds": max(0, now - self.started_at),
+                "started_at": self.started_at,
+                "chain_id": self.chain_id,
+                "contract_address": self.contract_address,
+                "keeper_address": self.keeper_address,
+                "provider_urls": list(self.provider_urls),
+                "registry_url": self.registry_url,
+                "metrics": {
+                    "cycles_total": self.cycles_total,
+                    "batches_settled": self.batches_settled,
+                    "jobs_settled": self.jobs_settled,
+                    "total_charge_micro_usdc": self.total_charge_micro_usdc,
+                    "total_deferred": self.total_deferred,
+                    "avg_gas_per_job": avg_gas_per_job,
+                    "last_cycle_at": self.last_cycle_at,
+                    "last_error": self.last_error,
+                },
+                "recent_settlements": recent,
+            }
+
+
+def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
+    class _StatusHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path in ("/", "/healthz"):
+                snap = telemetry.snapshot()
+                self._send_json(200, {"status": snap["status"], "uptime_seconds": snap["uptime_seconds"]})
+                return
+            if path == "/api/status":
+                self._send_json(200, telemetry.snapshot())
+                return
+            self._send_json(404, {"error": "not_found"})
+
+    return _StatusHandler
+
+
+def main() -> int:
+    rpc_url = os.environ["TIMP_RPC_URL"]
+    contract_address = os.environ["TIMP_CONTRACT_ADDRESS"]
+    keeper_private_key = os.environ["TIMP_KEEPER_PRIVATE_KEY"]
+    provider_url = os.environ["TIMP_PROVIDER_URL"]
+    outbox_token = os.environ["TIMP_OUTBOX_TOKEN"]
+    provider_tls_spki = os.environ.get("TIMP_PROVIDER_TLS_SPKI") or None
+    registry_url = os.environ.get("TIMP_REGISTRY_URL") or None
+    state_dir = os.environ.get("TIMP_KEEPER_STATE_DIR", "/data/keeper")
+    poll_interval_s = _env_float("TIMP_POLL_INTERVAL_SECONDS", 15.0)
+    port = _env_int("PORT", 8080)
+
+    os.makedirs(state_dir, exist_ok=True)
+    web3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
+    chain_id = int(web3.eth.chain_id)
+    keeper_addr = Account.from_key(keeper_private_key).address
+    contract = web3.eth.contract(
+        address=Web3.to_checksum_address(contract_address),
+        abi=DELIVERY_CHANNEL_ABI,
+    )
+
+    origin = provider_url.rstrip("/")
+    allowed_provider = os.environ.get("TIMP_ALLOWED_PROVIDER_ADDRESS")
+    allowed_meter = os.environ.get("TIMP_ALLOWED_METER_ADDRESS")
+    allowed_identities = (
+        {origin: [(Web3.to_checksum_address(allowed_provider), Web3.to_checksum_address(allowed_meter))]}
+        if allowed_provider and allowed_meter
+        else None
+    )
+
+    config = KeeperConfig(
+        min_batch_size=_env_int("TIMP_MIN_BATCH_SIZE", 8),
+        max_batch_wait_seconds=_env_float("TIMP_MAX_BATCH_WAIT_SECONDS", 300.0),
+        deadline_urgency_seconds=_env_float("TIMP_DEADLINE_URGENCY_SECONDS", 300.0),
+        max_gas_cost_wei=_env_opt_int("TIMP_MAX_GAS_COST_WEI"),
+        min_batch_value_micro_usdc=_env_int("TIMP_MIN_BATCH_VALUE_MICRO_USDC", 0),
+        eth_usd_price=_env_opt_float("TIMP_ETH_USD_PRICE"),
+        max_gas_to_value_ratio=_env_opt_float("TIMP_MAX_GAS_TO_VALUE_RATIO"),
+    )
+
+    keeper = KeeperService(
+        w3=web3,
+        contract=contract,
+        private_key=keeper_private_key,
+        provider_urls=[origin],
+        origin_auth_headers={origin: {"Authorization": f"Bearer {outbox_token}"}},
+        origin_tls_pins={origin: provider_tls_spki} if provider_tls_spki else None,
+        allowed_identities_by_origin=allowed_identities,
+        allow_any_origin_identity=(allowed_identities is None),
+        quarantine_path=Path(state_dir) / "quarantine.json",
+        tx_state_path=Path(state_dir) / "tx_state.json",
+        expected_chain_id=chain_id,
+        config=config,
+    )
+
+    telemetry = _KeeperTelemetry(
+        chain_id=chain_id,
+        contract_address=contract_address,
+        keeper_address=keeper_addr,
+        provider_urls=[provider_url.rstrip("/")],
+        registry_url=registry_url,
+    )
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _make_handler(telemetry))
+    http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    http_thread.start()
+    print(f"[timp-keeper] status API listening on :{port} (chain={chain_id}, keeper={keeper_addr})", flush=True)
+
+    try:
+        while not stop_event.is_set():
+            try:
+                report = keeper.settle_once()
+                telemetry.record_cycle(report, web3=web3)
+            except Exception as exc:
+                telemetry.record_error(exc)
+                print(f"[timp-keeper] cycle error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            stop_event.wait(timeout=max(1.0, poll_interval_s))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

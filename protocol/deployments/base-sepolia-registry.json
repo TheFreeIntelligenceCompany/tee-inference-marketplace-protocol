@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "provider_id": "phala-tdx-base-sepolia-1",
+      "url": "https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network",
+      "models": [
+        "deepseek/deepseek-v4.1-flash-1017"
+      ],
+      "chain_id": 84532,
+      "contract_address": "0xA54538446Add7a6cCbb62087eA9a433eA712806e",
+      "expected_mrtd": "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+      "expected_rtmr3": "b3eb0137857d7ec16af6776219e15cf7c8708caaace92154d2a39d87512b17b14423607d6196cfd7f933869b4a941c4e",
+      "expected_tls_pubkey_sha256": "0xaffe9f788dde935df691d0d10640b0d2e458206a362309e1472ea5a04694f00f",
+      "expected_meter_address": "0x205cD21c5DC3D79a78296E4Ac1461183358679fF",
+      "price_per_1m_input_micro_usdc": 500000,
+      "price_per_1m_output_micro_usdc": 1500000,
+      "priority": 10,
+      "gpu_model": null,
+      "require_gpu_attestation": false,
+      "region": "phala-pha1-prod5"
+    }
+  ],
+  "updated_at": "2026-12-11T19:06:18Z",
+  "signer": "0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7",
+  "signature": "0xbef16b33154b8f82d5de93e09d2f93fe0923d338b021509a4e3b1a08feb4591a3fe0c207e203c4c82358080f103022db78e72a770c3de288996d40db7eecfc3d1c"
+}
