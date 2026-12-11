@@ -178,6 +178,16 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         "TIMP_ALLOW_INSECURE_HTTP"
     )
 
+    attestation_verifier = None
+    raw_measurements = os.environ.get("TIMP_EXPECTED_MEASUREMENTS", "").strip()
+    if raw_measurements:
+        from timp.buyer import make_dcap_tdx_attestation_verifier
+
+        parsed_measurements = json.loads(raw_measurements)
+        attestation_verifier = make_dcap_tdx_attestation_verifier(
+            expected_measurements=parsed_measurements
+        )
+
     return TimpConfig(
         rpc_url=str(rpc_url).strip(),
         contract_address=str(contract).strip(),
@@ -189,6 +199,7 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         expected_chain_id=expected_chain_id,
         budget_micro_usdc=budget_micro_usdc,
         confirmations=int(confirmations),
+        attestation_verifier=attestation_verifier,
         allow_unverified_dev_attestation=allow_dev_attestation,
         allow_insecure_http=allow_insecure_http,
     )
@@ -433,9 +444,10 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         allow_remote_bind: bool = False,
     ) -> None:
         host, _port = server_address
-        if not allow_remote_bind and not is_loopback_host(host):
+        if not is_loopback_host(host):
             raise ValueError(
-                f"refusing to bind non-loopback host {host!r} without explicit --allow-remote-bind"
+                f"refusing to bind plaintext HTTP proxy to non-loopback host {host!r}; "
+                "bind to 127.0.0.1/localhost/::1 and front with TLS/SSH/Tailscale for remote access"
             )
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("api_key must be a non-empty string")
@@ -489,15 +501,15 @@ def _format_usdc(micro: int) -> str:
 def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     host = str(args.host)
     port = int(args.port)
-    allow_remote_bind = bool(args.allow_remote_bind)
-    if not allow_remote_bind and not is_loopback_host(host):
+    if not is_loopback_host(host):
         raise ValueError(
-            f"refusing to bind non-loopback host {host!r}; pass --allow-remote-bind explicitly"
+            f"refusing to bind plaintext HTTP proxy to non-loopback host {host!r}; "
+            "bind to 127.0.0.1/localhost/::1 and front with TLS/SSH/Tailscale for remote access"
         )
 
     token, is_ephemeral = _resolve_proxy_token(
         args.bearer_token_file,
-        allow_ephemeral=is_loopback_host(host),
+        allow_ephemeral=True,
     )
 
     server = AutoPilotProxyServer(
@@ -505,7 +517,6 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
         client,
         api_key=token,
         default_max_tokens=int(args.default_max_tokens),
-        allow_remote_bind=allow_remote_bind,
     )
 
     stop_event = threading.Event()
@@ -744,13 +755,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start the Auto-Pilot OpenAI-compatible HTTP proxy.",
     )
     _add_common_args(p_up, suppress_defaults=True)
-    p_up.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_up.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
     p_up.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
-    p_up.add_argument(
-        "--allow-remote-bind",
-        action="store_true",
-        help="Explicitly allow binding to a non-loopback host.",
-    )
     p_up.add_argument(
         "--bearer-token-file",
         default=None,

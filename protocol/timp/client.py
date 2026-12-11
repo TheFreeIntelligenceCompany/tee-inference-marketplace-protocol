@@ -108,9 +108,9 @@ class ProviderInferenceError(TimpClientError):
 class TimpConfig:
     """Configuration for `TimpClient`."""
 
-    rpc_url: str
+    rpc_url: str = field(repr=False)
     contract_address: str
-    provider_urls: tuple[str, ...]
+    provider_urls: tuple[str, ...] = field(repr=False)
     private_key: str = field(repr=False)
     db_path: str | Path = _DEFAULT_DB_PATH
     reader_key_path: str | Path | None = None
@@ -653,8 +653,18 @@ class TimpClient:
             if existing is not None:
                 return existing
 
+            already_committed = sum(
+                int(ch.deposited) for ch in self._wallet.list_channels(active_only=True)
+            )
+            remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
+            if min_capacity > remaining_budget:
+                raise InsufficientBudgetError(
+                    f"required capacity {min_capacity} micro-USDC exceeds remaining cumulative "
+                    f"budget ({remaining_budget} of {self.config.budget_micro_usdc} micro-USDC)"
+                )
+
             target_deposit = min(
-                self.config.budget_micro_usdc,
+                remaining_budget,
                 max(min_capacity * 4, min_capacity),
             )
             usdc_balance = self._get_usdc_balance()

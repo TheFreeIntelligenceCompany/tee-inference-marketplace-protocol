@@ -530,6 +530,14 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
     if reader_key_path:
         kwargs["reader_key_path"] = reader_key_path
 
+    raw_measurements = source.get("TIMP_EXPECTED_MEASUREMENTS", "").strip()
+    if raw_measurements:
+        from timp.buyer import make_dcap_tdx_attestation_verifier
+
+        kwargs["attestation_verifier"] = make_dcap_tdx_attestation_verifier(
+            expected_measurements=json.loads(raw_measurements)
+        )
+
     return TimpConfig(**kwargs)
 
 
