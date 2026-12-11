@@ -446,12 +446,11 @@ def verify_dcap_tdx_attestation(
 def make_dcap_tdx_attestation_verifier(
     *,
     expected_measurements: Mapping[str, Any] | Sequence[str] | set[str],
+    pccs_url: str | None = None,
     collateral_provider: Callable[[bytes], Any] | None = None,
-    dcap_verifier: Callable[..., Any] | None = None,
     allow_sw_hardening: bool = False,
 ) -> AttestationVerifier:
     """Return an `AttestationVerifier` bound to `expected_measurements` for `BuyerWallet`/`TimpConfig`."""
-    # Validate measurement policy eagerly at construction time (fail closed).
     if not expected_measurements:
         raise ValueError("expected_measurements policy is required")
 
@@ -462,13 +461,13 @@ def make_dcap_tdx_attestation_verifier(
         peer_tls_pubkey_sha256: str,
     ) -> None:
         verify_dcap_tdx_attestation(
-            report,
+            dict(report),
             nonce,
             expected_meter_addr,
             peer_tls_pubkey_sha256,
             expected_measurements=expected_measurements,
+            pccs_url=pccs_url,
             collateral_provider=collateral_provider,
-            dcap_verifier=dcap_verifier,
             allow_sw_hardening=allow_sw_hardening,
         )
 
