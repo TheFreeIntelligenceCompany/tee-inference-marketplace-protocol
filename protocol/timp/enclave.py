@@ -22,6 +22,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -308,6 +309,7 @@ class DstackTdxSigner(MeterSigner):
         self._key: SigningKey | None = None
         self._address: str | None = None
         self._key_chain: list[str] = []
+        self._key_lock = threading.Lock()
 
     def _dstack_post(self, endpoints: tuple[str, ...], payload: dict[str, Any]) -> dict[str, Any]:
         if not os.path.exists(self.socket_path):
@@ -328,8 +330,11 @@ class DstackTdxSigner(MeterSigner):
                 )
                 resp = conn.getresponse()
                 raw = resp.read()
-                if resp.status == 404:
-                    last_error = RuntimeError(f"dstack endpoint {endpoint} returned 404")
+                if resp.status in (400, 404, 422):
+                    last_error = RuntimeError(
+                        f"dstack endpoint {endpoint} returned HTTP {resp.status}: "
+                        f"{raw.decode('utf-8', 'replace')}"
+                    )
                     continue
                 if resp.status >= 400:
                     raise RuntimeError(
@@ -345,19 +350,24 @@ class DstackTdxSigner(MeterSigner):
     def _ensure_key(self) -> SigningKey:
         if self._key is not None:
             return self._key
-        resp = self._dstack_post(
-            ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
-            {"path": self.key_path, "purpose": self.key_subject, "subject": self.key_subject},
-        )
-        seed = _extract_dstack_seed(resp)
+        with self._key_lock:
+            if self._key is not None:
+                return self._key
+            resp = self._dstack_post(
+                ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
+                {"path": self.key_path, "purpose": self.key_subject, "subject": self.key_subject},
+            )
+            seed = _extract_dstack_seed(resp)
 
-        context = f"{self.key_path}:{self.key_subject}".encode("utf-8")
-        self._key = _derive_secp256k1_from_seed(seed, context)
-        self._address = address_from_privkey(self._key)
-        chain = resp.get("signature_chain") or resp.get("certificate_chain") or []
-        if isinstance(chain, list):
-            self._key_chain = [str(item) for item in chain]
-        return self._key
+            context = f"{self.key_path}:{self.key_subject}".encode("utf-8")
+            key = _derive_secp256k1_from_seed(seed, context)
+            address = address_from_privkey(key)
+            chain = resp.get("signature_chain") or resp.get("certificate_chain") or []
+            if isinstance(chain, list):
+                self._key_chain = [str(item) for item in chain]
+            self._address = address
+            self._key = key
+            return key
 
     def derive_tls_key_pem(
         self,
@@ -402,7 +412,7 @@ class DstackTdxSigner(MeterSigner):
             }
         try:
             proc = subprocess.run(
-                [binary, "collect-evidence", "--nonce", report_data_hex, "--format", "json"],
+                [binary, "--format", "json", "collect-evidence", "--device", "gpu", "--nonce", report_data_hex],
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,

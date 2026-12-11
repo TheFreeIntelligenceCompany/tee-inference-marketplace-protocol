@@ -89,6 +89,41 @@ contract FalseReturnToken is ChannelToken {
     }
 }
 
+/// @dev USDC-style token that can blacklist recipient addresses.
+contract BlacklistableToken is ChannelToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(address => bool) public blacklisted;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function setBlacklisted(address account, bool status) external {
+        blacklisted[account] = status;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(!blacklisted[to], "blacklisted");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        require(!blacklisted[from] && !blacklisted[to], "blacklisted");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
 /// @dev Smart contract buyer wallet implementing EIP-1271.
 contract MockERC1271Wallet is IERC1271 {
     bytes4 private constant MAGIC = 0x1626ba7e;
@@ -1167,6 +1202,84 @@ contract DeliveryChannelTest {
         require(token.balanceOf(address(channel)) == 100_000, "second channel still escrowed");
     }
 
+    function testWithdrawToRescuesCreditAndValidatesInputs() public {
+        address cleanRecipient = address(0xCAFE);
+
+        // Zero credit reverts even with a valid recipient
+        vm.prank(PROVIDER);
+        vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
+        channel.withdrawTo(cleanRecipient);
+
+        // Accrue 1,200 micro-USDC credit to PROVIDER
+        DeliveryChannel.Entry memory e = _makeEntry(
+            first, bytes32("wt-job"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+        require(channel.credit(PROVIDER) == 1_200, "provider credit accrued");
+
+        // Zero recipient reverts with InvalidIdentity and preserves credit
+        vm.prank(PROVIDER);
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.withdrawTo(address(0));
+        require(channel.credit(PROVIDER) == 1_200, "credit preserved after zero-recipient revert");
+
+        // Withdraw to cleanRecipient succeeds, emits Withdrawn & WithdrawnTo, and zeros credit
+        vm.prank(PROVIDER);
+        vm.expectEmit(true, false, false, true, address(channel));
+        emit BilateralChannel.Withdrawn(PROVIDER, 1_200);
+        vm.expectEmit(true, true, false, true, address(channel));
+        emit BilateralChannel.WithdrawnTo(PROVIDER, cleanRecipient, 1_200);
+        channel.withdrawTo(cleanRecipient);
+
+        require(channel.credit(PROVIDER) == 0, "provider credit zeroed");
+        require(token.balanceOf(cleanRecipient) == 1_200, "recipient received credit");
+        require(token.balanceOf(PROVIDER) == 0, "original provider balance unchanged");
+
+        // Second withdrawal reverts with NothingToWithdraw
+        vm.prank(PROVIDER);
+        vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
+        channel.withdrawTo(cleanRecipient);
+    }
+
+    function testWithdrawToRescuesBlacklistedAddress() public {
+        BlacklistableToken blToken = new BlacklistableToken();
+        DeliveryChannel dc = new DeliveryChannel(blToken);
+        blToken.mint(buyer, 5_000);
+
+        vm.startPrank(buyer);
+        blToken.approve(address(dc), 5_000);
+        bytes32 ch = dc.open(bytes32("bl-ch"), _terms(PROVIDER, meter), 5_000);
+        vm.stopPrank();
+
+        bytes memory pkg = new bytes(64);
+        BilateralChannel.Receipt memory receipt = BilateralChannel.Receipt({
+            job: bytes32("bl-job"),
+            counters: [uint32(0), 0, 1_000, 0],
+            packageHash: keccak256(pkg),
+            releaseHash: keccak256(abi.encodePacked(RELEASE))
+        });
+        bytes memory voucherSig = _sign(BUYER_KEY, dc.voucherDigest(ch, receipt.job, 2_000, deadline));
+        bytes memory witnessSig = _sign(METER_KEY, dc.receiptDigest(ch, receipt));
+        dc.claim(ch, 2_000, deadline, voucherSig, receipt, witnessSig, pkg, RELEASE);
+        require(dc.credit(PROVIDER) == 1_200, "bl provider credit");
+
+        // Blacklist PROVIDER on the token: regular withdraw() now fails and preserves credit
+        blToken.setBlacklisted(PROVIDER, true);
+        vm.prank(PROVIDER);
+        vm.expectRevert(BilateralChannel.TransferFailed.selector);
+        dc.withdraw();
+        require(dc.credit(PROVIDER) == 1_200, "credit preserved after blacklist revert");
+
+        // PROVIDER rescues funds via withdrawTo(cleanRecipient)
+        address cleanRecipient = address(0xF00D);
+        vm.prank(PROVIDER);
+        dc.withdrawTo(cleanRecipient);
+
+        require(dc.credit(PROVIDER) == 0, "bl provider credit zeroed");
+        require(blToken.balanceOf(cleanRecipient) == 1_200, "clean recipient rescued funds");
+        require(blToken.balanceOf(PROVIDER) == 0, "blacklisted provider balance zero");
+    }
+
     // -------------------------------------------------------------------------
     // Dust / Zero-Charge & Package Size Bounds
     // -------------------------------------------------------------------------
@@ -1333,6 +1446,48 @@ contract DeliveryChannelTest {
 
         require(channel.state(first).spent == actual, "spent equals actual");
         require(channel.credit(PROVIDER) == actual, "credit equals actual");
+    }
+
+    function testFuzzWithdrawToTransfersCreditAndZerosBalance(address recipient, uint16 visibleRaw) public {
+        uint32 visible = uint32(visibleRaw) + 1;
+        uint128 actual = uint128((uint256(visible) * 1_200_000) / 1_000_000);
+
+        DeliveryChannel.Entry memory e = _makeEntry(
+            first,
+            bytes32("fuzz-wt"),
+            [uint32(0), 0, visible, 0],
+            actual,
+            deadline,
+            BUYER_KEY,
+            METER_KEY,
+            new bytes(64),
+            RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+        require(channel.credit(PROVIDER) == actual, "fuzz credit accrued");
+
+        if (recipient == address(0)) {
+            vm.prank(PROVIDER);
+            vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+            channel.withdrawTo(recipient);
+            require(channel.credit(PROVIDER) == actual, "fuzz credit preserved on zero recipient");
+            return;
+        }
+
+        uint256 recipientBefore = token.balanceOf(recipient);
+        vm.prank(PROVIDER);
+        channel.withdrawTo(recipient);
+
+        require(channel.credit(PROVIDER) == 0, "fuzz credit zeroed");
+        if (recipient == address(channel)) {
+            require(token.balanceOf(recipient) == recipientBefore, "self-transfer keeps escrow balance");
+        } else {
+            require(token.balanceOf(recipient) == recipientBefore + actual, "fuzz recipient credited");
+        }
+
+        vm.prank(PROVIDER);
+        vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
+        channel.withdrawTo(recipient);
     }
 }
 

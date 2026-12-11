@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 from web3.contract import Contract
-from web3.exceptions import ContractLogicError, Web3Exception
+from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound, Web3Exception
 from web3.logs import DISCARD
 
 from .wire import (
@@ -52,6 +52,10 @@ DEFAULT_DEADLINE_MARGIN_SEC = 30
 DEFAULT_GAS_LIMIT = 6_000_000
 DEFAULT_MAX_GAS_PER_CYCLE = 24_000_000
 DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE = 12_000_000
+DEFAULT_MAX_FEE_BUMPS = 3
+DEFAULT_FEE_BUMP_FACTOR = 1.25
+DEFAULT_TX_RECEIPT_TIMEOUT_SEC = 120.0
+DEFAULT_FALLBACK_PRIORITY_FEE_WEI = 1_000_000_000  # 1 gwei
 MAX_OUTBOX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_OUTBOX_PAGES = 50
 DEFAULT_OUTBOX_PAGE_LIMIT = 32
@@ -745,6 +749,8 @@ class KeeperService:
         max_transient_retries: int = 3,
         max_quarantine_per_origin: int = DEFAULT_MAX_QUARANTINE_PER_ORIGIN,
         quarantine_ttl_sec: float = DEFAULT_QUARANTINE_TTL_SEC,
+        max_fee_bumps: int = DEFAULT_MAX_FEE_BUMPS,
+        tx_receipt_timeout_sec: float = DEFAULT_TX_RECEIPT_TIMEOUT_SEC,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -758,6 +764,10 @@ class KeeperService:
             raise ValueError("max_quarantine_per_origin must be >= 1")
         if quarantine_ttl_sec <= 0:
             raise ValueError("quarantine_ttl_sec must be positive")
+        if max_fee_bumps < 0:
+            raise ValueError("max_fee_bumps must be non-negative")
+        if tx_receipt_timeout_sec <= 0:
+            raise ValueError("tx_receipt_timeout_sec must be positive")
         if max_gas_per_cycle is not None and (isinstance(max_gas_per_cycle, bool) or max_gas_per_cycle <= 0):
             raise ValueError("max_gas_per_cycle must be None or a positive integer")
         if max_gas_per_provider_per_cycle is not None and (
@@ -832,6 +842,8 @@ class KeeperService:
         self.max_transient_retries = max_transient_retries
         self.max_quarantine_per_origin = max_quarantine_per_origin
         self.quarantine_ttl_sec = float(quarantine_ttl_sec)
+        self.max_fee_bumps = int(max_fee_bumps)
+        self.tx_receipt_timeout_sec = float(tx_receipt_timeout_sec)
         self.transient_cooldown_sec = DEFAULT_TRANSIENT_COOLDOWN_SEC
         self._quarantine_path = Path(quarantine_path) if quarantine_path is not None else None
         self._quarantine: dict[str, Any] = {}
@@ -846,6 +858,9 @@ class KeeperService:
         self._origin_page_limits: dict[str, int] = {}
         self._origin_clean_pages: dict[str, int] = {}
         self._cached_domain_separator: bytes | None = None
+        self._chain_id: int | None = None
+        self._inflight_tx: tuple[int, bytes, int, int] | None = None
+        self._last_close_errors: dict[str, str] = {}
         self._load_quarantine()
 
         self._private_key: bytes | None = None
@@ -1206,14 +1221,34 @@ class KeeperService:
         return (ch, jb, None, None, None)
 
     def _anchor_block(self) -> Any:
-        if self.confirmations is None:
+        """Fetch the configured finality anchor block (`"finalized"` or `head - confirmations`).
+
+        Retries up to 3 times with exponential backoff on transient RPC / HTTP 429 errors.
+        Never silently downgrades `"finalized"` to 0-confirmation `"latest"`.
+        """
+        max_attempts = 3
+        backoff = 0.25
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
             try:
-                return self.w3.eth.get_block("finalized")
-            except Exception:
-                return self.w3.eth.get_block("latest")
-        head = int(self.w3.eth.block_number)
-        target = max(0, head - self.confirmations)
-        return self.w3.eth.get_block(target)
+                if self.confirmations is None:
+                    return self.w3.eth.get_block("finalized")
+                head = int(self.w3.eth.block_number)
+                target = max(0, head - self.confirmations)
+                return self.w3.eth.get_block(target)
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    logger.warning(
+                        "Anchor block fetch failed (attempt %d/%d, confirmations=%r): %s",
+                        attempt + 1,
+                        max_attempts,
+                        self.confirmations,
+                        exc,
+                    )
+                    time.sleep(backoff * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
 
     def reconcile_pending(self) -> list[tuple[bytes, bytes]]:
         """Finalize acks for confirmed settlements and drop reorged/orphaned ones, isolated per origin."""
@@ -1651,6 +1686,15 @@ class KeeperService:
     # Local Pre-Verification & Transaction Submission
     # ------------------------------------------------------------------
 
+    def _get_chain_id(self) -> int:
+        """Lazily fetch and cache `eth_chainId` once per keeper instance."""
+        cached = getattr(self, "_chain_id", None)
+        if cached is not None:
+            return int(cached)
+        chain_id = int(self.w3.eth.chain_id)
+        self._chain_id = chain_id
+        return chain_id
+
     def _domain_separator(self) -> bytes:
         cached = getattr(self, "_cached_domain_separator", None)
         if cached is not None:
@@ -1658,7 +1702,7 @@ class KeeperService:
         try:
             sep = bytes(self.contract.functions.domainSeparator().call())
         except Exception:
-            sep = domain_separator(int(self.w3.eth.chain_id), self.contract.address)
+            sep = domain_separator(self._get_chain_id(), self.contract.address)
         self._cached_domain_separator = sep
         return sep
 
@@ -1837,16 +1881,229 @@ class KeeperService:
             return sim_result, 0
         return sim_result, gas_to_use
 
-    def _broadcast_tx(self, fn: Any, gas: int) -> Any:
-        tx_params: dict[str, Any] = {"from": self.sender, "gas": gas}
+    @staticmethod
+    def _bump_fee(value: int, factor: float = DEFAULT_FEE_BUMP_FACTOR) -> int:
+        """Increase a fee value by `factor` (default +25%), ensuring a strict >= 1 wei bump when > 0."""
+        if value <= 0:
+            return 0
+        return max(int(value * factor), value + 1)
+
+    def _try_get_receipt(self, tx_hash: bytes) -> Any | None:
+        """Best-effort non-blocking receipt lookup returning None if still pending."""
+        get_receipt = getattr(self.w3.eth, "get_transaction_receipt", None)
+        if get_receipt is None:
+            return None
+        try:
+            return get_receipt(tx_hash)
+        except (TransactionNotFound, Exception):
+            return None
+
+    def _try_get_nonce(self, block_identifier: str) -> int | None:
+        """Best-effort nonce lookup; returns None on minimal test stubs lacking `get_transaction_count`."""
+        get_nonce = getattr(self.w3.eth, "get_transaction_count", None)
+        if get_nonce is None:
+            return None
+        try:
+            return int(get_nonce(self.sender, block_identifier))
+        except Exception:
+            return None
+
+    def _build_fee_params(
+        self,
+        *,
+        min_max_fee: int = 0,
+        min_priority_fee: int = 0,
+    ) -> dict[str, int]:
+        """Build EIP-1559 fee params (`maxFeePerGas` = 2*baseFee + priorityFee), with legacy `gasPrice` fallback."""
+        base_fee: int | None = None
+        try:
+            latest = self.w3.eth.get_block("latest")
+            raw_base = (
+                latest.get("baseFeePerGas")
+                if isinstance(latest, Mapping)
+                else getattr(latest, "baseFeePerGas", None)
+            )
+            if raw_base is not None:
+                base_fee = int(raw_base)
+        except Exception:
+            base_fee = None
+
+        if base_fee is not None:
+            try:
+                priority_fee = int(self.w3.eth.max_priority_fee)
+            except Exception:
+                priority_fee = DEFAULT_FALLBACK_PRIORITY_FEE_WEI
+            priority_fee = max(priority_fee, min_priority_fee)
+            max_fee = max(2 * base_fee + priority_fee, min_max_fee, priority_fee)
+            return {
+                "maxFeePerGas": max_fee,
+                "maxPriorityFeePerGas": priority_fee,
+            }
+
+        # Legacy fallback only when `baseFeePerGas` is absent.
+        try:
+            gas_price = int(self.w3.eth.gas_price)
+        except Exception:
+            if min_max_fee > 0:
+                if min_priority_fee > 0:
+                    return {
+                        "maxFeePerGas": max(min_max_fee, min_priority_fee),
+                        "maxPriorityFeePerGas": min_priority_fee,
+                    }
+                return {"gasPrice": min_max_fee}
+            return {}
+        return {"gasPrice": max(gas_price, min_max_fee)}
+
+    def _send_once(self, fn: Any, tx_params: dict[str, Any]) -> bytes:
+        """Sign (if private key is configured) and broadcast a single transaction."""
         if self._private_key is not None:
-            tx_params["nonce"] = self.w3.eth.get_transaction_count(self.sender, "pending")
-            built = fn.build_transaction(tx_params)
+            params = dict(tx_params)
+            params["chainId"] = self._get_chain_id()
+            built = fn.build_transaction(params)
             signed = self.w3.eth.account.sign_transaction(built, self._private_key)
-            tx_hash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
+            return bytes(self.w3.eth.send_raw_transaction(signed.raw_transaction))
+        return bytes(fn.transact(tx_params))
+
+    def _broadcast_tx(self, fn: Any, gas: int) -> Any:
+        """Broadcast `fn` with EIP-1559 fees, durable in-flight nonce tracking, and same-nonce fee bumps.
+
+        If a previous cycle left `self._inflight_tx` pending in the mempool, checks whether it has
+        mined first; if still unmined, reuses that exact nonce with a +25% fee bump instead of
+        allocating a higher nonce. On `TimeExhausted`, rebroadcasts same-nonce replacements bumped
+        by +25% up to `max_fee_bumps` times, keeping `self._inflight_tx` populated if still pending.
+        """
+        max_fee_bumps = int(getattr(self, "max_fee_bumps", DEFAULT_MAX_FEE_BUMPS))
+        receipt_timeout = float(getattr(self, "tx_receipt_timeout_sec", DEFAULT_TX_RECEIPT_TIMEOUT_SEC))
+
+        reuse_nonce: int | None = None
+        min_max_fee = 0
+        min_priority_fee = 0
+        inflight = getattr(self, "_inflight_tx", None)
+        if inflight is not None:
+            prev_nonce, prev_tx_hash, prev_max_fee, prev_priority_fee = inflight
+            existing_receipt = self._try_get_receipt(prev_tx_hash)
+            if existing_receipt is not None:
+                self._inflight_tx = None
+            else:
+                confirmed_nonce = self._try_get_nonce("latest")
+                if confirmed_nonce is not None and confirmed_nonce > prev_nonce:
+                    self._inflight_tx = None
+                else:
+                    reuse_nonce = prev_nonce
+                    min_max_fee = self._bump_fee(prev_max_fee)
+                    min_priority_fee = self._bump_fee(prev_priority_fee)
+
+        if reuse_nonce is not None:
+            nonce: int | None = reuse_nonce
+        elif self._private_key is not None:
+            nonce = int(self.w3.eth.get_transaction_count(self.sender, "pending"))
         else:
-            tx_hash = fn.transact(tx_params)
-        return self.w3.eth.wait_for_transaction_receipt(tx_hash)
+            nonce = self._try_get_nonce("pending")
+
+        fee_params = self._build_fee_params(
+            min_max_fee=min_max_fee,
+            min_priority_fee=min_priority_fee,
+        )
+        sent_hashes: list[bytes] = []
+
+        for attempt in range(max_fee_bumps + 1):
+            tx_params: dict[str, Any] = {"from": self.sender, "gas": gas, **fee_params}
+            if nonce is not None:
+                tx_params["nonce"] = nonce
+
+            try:
+                tx_hash = self._send_once(fn, tx_params)
+            except Exception:
+                # If a prior attempt for this same nonce mined just before our replacement
+                # landed (e.g. "nonce too low"), return its receipt cleanly.
+                for prev_hash in reversed(sent_hashes):
+                    mined = self._try_get_receipt(prev_hash)
+                    if mined is not None:
+                        self._inflight_tx = None
+                        return mined
+                # If we were replacing a stale in-flight nonce from a previous cycle and it
+                # mined right before our replacement, clear it and retry once with a fresh nonce.
+                if attempt == 0 and reuse_nonce is not None:
+                    confirmed_nonce = self._try_get_nonce("latest")
+                    if confirmed_nonce is not None and confirmed_nonce > reuse_nonce:
+                        self._inflight_tx = None
+                        reuse_nonce = None
+                        nonce = (
+                            int(self.w3.eth.get_transaction_count(self.sender, "pending"))
+                            if self._private_key is not None
+                            else self._try_get_nonce("pending")
+                        )
+                        fee_params = self._build_fee_params()
+                        tx_params = {"from": self.sender, "gas": gas, **fee_params}
+                        if nonce is not None:
+                            tx_params["nonce"] = nonce
+                        tx_hash = self._send_once(fn, tx_params)
+                    else:
+                        raise
+                else:
+                    raise
+
+            sent_hashes.append(tx_hash)
+            if "maxFeePerGas" in fee_params:
+                cur_max_fee = int(fee_params["maxFeePerGas"])
+                cur_priority_fee = int(fee_params.get("maxPriorityFeePerGas", 0))
+            else:
+                cur_max_fee = int(fee_params.get("gasPrice", 0))
+                cur_priority_fee = 0
+
+            if nonce is not None:
+                self._inflight_tx = (nonce, tx_hash, cur_max_fee, cur_priority_fee)
+
+            try:
+                receipt = self.w3.eth.wait_for_transaction_receipt(
+                    tx_hash, timeout=receipt_timeout
+                )
+                self._inflight_tx = None
+                return receipt
+            except TimeExhausted:
+                # Check whether this or any earlier same-nonce tx mined right at timeout.
+                for candidate_hash in reversed(sent_hashes):
+                    late_receipt = self._try_get_receipt(candidate_hash)
+                    if late_receipt is not None:
+                        self._inflight_tx = None
+                        return late_receipt
+
+                if attempt >= max_fee_bumps:
+                    # Leave `self._inflight_tx` populated so the next cycle checks/replaces
+                    # this exact nonce before allocating a higher nonce.
+                    logger.warning(
+                        "Transaction %s (nonce=%s) timed out after %d fee bump(s); keeping in-flight",
+                        "0x" + tx_hash.hex(),
+                        nonce,
+                        attempt,
+                    )
+                    raise
+
+                next_min_max = self._bump_fee(cur_max_fee)
+                next_min_prio = self._bump_fee(cur_priority_fee)
+                fee_params = self._build_fee_params(
+                    min_max_fee=next_min_max,
+                    min_priority_fee=next_min_prio,
+                )
+                if not fee_params and next_min_max > 0:
+                    if cur_priority_fee > 0:
+                        fee_params = {
+                            "maxFeePerGas": max(next_min_max, next_min_prio),
+                            "maxPriorityFeePerGas": next_min_prio,
+                        }
+                    else:
+                        fee_params = {"gasPrice": next_min_max}
+                logger.warning(
+                    "Transaction %s (nonce=%s) timed out; rebroadcasting same-nonce replacement "
+                    "(bump %d/%d, fees=%s)",
+                    "0x" + tx_hash.hex(),
+                    nonce,
+                    attempt + 1,
+                    max_fee_bumps,
+                    fee_params,
+                )
+
+        raise TimeExhausted("transaction receipt timeout exhausted")
 
     def _send_tx(self, fn: Any, *, strict_gas_estimate: bool = True) -> Any:
         """Simulate via `eth_call` at exact broadcast gas limit and broadcast only on success."""
@@ -2457,7 +2714,19 @@ class KeeperService:
         # Schedule claims globally by earliest expiry first.
         eligible.sort(key=lambda item: item[0].valid_until)
 
+        batch_timed_out = False
         for batch in self._partition_batches(eligible):
+            if batch_timed_out:
+                for env, url in batch:
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=env.channel,
+                            job=env.receipt.job,
+                            reason="tx_timeout_pending",
+                            provider_url=url,
+                        )
+                    )
+                continue
             # Re-check chain timestamp immediately before every batch submission.
             batch_now = int(self.w3.eth.get_block("latest")["timestamp"])
             live_batch: list[tuple[ClaimEnvelope, str | None]] = []
@@ -2482,6 +2751,8 @@ class KeeperService:
                     use_single_claim=use_single_claim,
                     gas_budget=gas_budget,
                 )
+                if getattr(self, "_inflight_tx", None) is not None:
+                    batch_timed_out = True
 
         for url, ack_items in to_ack.items():
             try:
@@ -2591,6 +2862,18 @@ class KeeperService:
 
         try:
             receipt = self._broadcast_tx(fn, gas_to_use)
+        except TimeExhausted:
+            # P0 #5: Tx is still pending in the mempool and tracked in `self._inflight_tx`.
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_timeout_pending",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
         except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
             # M-13: Never permanently quarantine on transient RPC/broadcast errors.
             report.skipped.append(
@@ -2752,6 +3035,21 @@ class KeeperService:
 
         try:
             receipt = self._broadcast_tx(fn, gas_to_use)
+        except TimeExhausted:
+            # P0 #5: NEVER bisect on TimeExhausted or broadcast new nonces N+1, N+2!
+            # The pending tx is tracked in `self._inflight_tx` and will be checked/replaced
+            # on the same nonce in the next cycle.
+            for idx, (env, url) in enumerate(batch):
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="tx_timeout_pending",
+                        index=idx,
+                        provider_url=url,
+                    )
+                )
+            return
         except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
             if len(batch) > 1:
                 mid = len(batch) // 2
@@ -2971,34 +3269,49 @@ class KeeperService:
         """Call `close(channel)` for every channel in `channel_ids` that is past deadline and open."""
         now = int(self.w3.eth.get_block("latest")["timestamp"])
         closed_results: list[ClosedChannel] = []
+        close_errors: dict[str, str] = {}
 
         for raw_id in channel_ids:
-            ch = _normalize_bytes32(raw_id)
-            state = self.contract.functions.state(ch).call()
-            terms, buyer, _deposited, _spent, is_closed = state
-            deadline = int(terms[3])
-            if buyer == ZERO_ADDRESS or is_closed or now < deadline:
-                continue
+            ch_label = raw_id.hex() if isinstance(raw_id, (bytes, bytearray)) else str(raw_id)
+            try:
+                ch = _normalize_bytes32(raw_id)
+                ch_label = "0x" + ch.hex()
+                state = self.contract.functions.state(ch).call()
+                terms, buyer, _deposited, _spent, is_closed = state
+                deadline = int(terms[3])
+                if buyer == ZERO_ADDRESS or is_closed or now < deadline:
+                    continue
 
-            receipt = self._send_tx(self.contract.functions.close(ch))
-            if receipt["status"] != 1:
-                continue
-            tx_hash = bytes(receipt["transactionHash"])
-            returned = 0
-            closed_logs = self.contract.events.Closed().process_receipt(receipt, errors=DISCARD)
-            for log in closed_logs:
-                if bytes(log["args"]["channel"]) == ch:
-                    returned = int(log["args"]["returned"])
-                    break
-            closed_results.append(
-                ClosedChannel(
-                    channel=ch,
-                    returned=returned,
-                    tx_hash=tx_hash,
-                    gas_used=int(receipt["gasUsed"]),
+                receipt = self._send_tx(self.contract.functions.close(ch))
+                if receipt["status"] != 1:
+                    close_errors[ch_label] = f"close tx reverted (status={receipt['status']})"
+                    logger.warning("close_expired_channels: channel %s tx reverted", ch_label)
+                    continue
+                tx_hash = bytes(receipt["transactionHash"])
+                returned = 0
+                closed_logs = self.contract.events.Closed().process_receipt(receipt, errors=DISCARD)
+                for log in closed_logs:
+                    if bytes(log["args"]["channel"]) == ch:
+                        returned = int(log["args"]["returned"])
+                        break
+                closed_results.append(
+                    ClosedChannel(
+                        channel=ch,
+                        returned=returned,
+                        tx_hash=tx_hash,
+                        gas_used=int(receipt["gasUsed"]),
+                    )
                 )
-            )
+            except Exception as exc:
+                close_errors[ch_label] = str(exc)
+                logger.warning(
+                    "close_expired_channels: skipping channel %s after error: %s",
+                    ch_label,
+                    exc,
+                )
+                continue
 
+        self._last_close_errors = close_errors
         return closed_results
 
     # ------------------------------------------------------------------

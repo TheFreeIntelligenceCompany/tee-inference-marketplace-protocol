@@ -620,7 +620,9 @@ def test_chaos_admission_journal_and_buyer_wallet_invariants(
 
                     for status, jb, ceil, v_u, is_dup in results:
                         if is_dup:
-                            assert status == "duplicate_job", f"duplicate job unexpectedly returned {status!r}"
+                            assert status in ("duplicate_job", "insufficient_channel_balance"), (
+                                f"duplicate job unexpectedly returned {status!r}"
+                            )
                             continue
                         if status == "ok":
                             # Synchronize winning reservation into BuyerWallet

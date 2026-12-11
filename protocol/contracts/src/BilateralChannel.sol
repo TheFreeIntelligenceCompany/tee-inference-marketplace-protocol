@@ -85,6 +85,7 @@ abstract contract BilateralChannel {
     event Delivered(bytes32 indexed channel, bytes32 indexed job, bytes32 packageHash, uint128 amount);
     event Closed(bytes32 indexed channel, uint128 returned);
     event Withdrawn(address indexed account, uint256 amount);
+    event WithdrawnTo(address indexed account, address indexed recipient, uint256 amount);
 
     constructor(ChannelToken token_) {
         if (address(token_) == address(0)) revert ZeroToken();
@@ -285,14 +286,26 @@ abstract contract BilateralChannel {
     }
 
     function withdraw() external {
-        uint256 amount = credit[msg.sender];
+        uint256 amount = _withdraw(msg.sender);
+        emit Withdrawn(msg.sender, amount);
+    }
+
+    /// @notice Withdraws accrued credit to `recipient`, allowing recovery if `msg.sender` is token-blacklisted.
+    function withdrawTo(address recipient) public {
+        uint256 amount = _withdraw(recipient);
+        emit Withdrawn(msg.sender, amount);
+        emit WithdrawnTo(msg.sender, recipient, amount);
+    }
+
+    function _withdraw(address recipient) private returns (uint256 amount) {
+        if (recipient == address(0)) revert InvalidIdentity();
+        amount = credit[msg.sender];
         if (amount == 0) revert NothingToWithdraw();
 
         // Effects before external token transfer (CEI).
         credit[msg.sender] = 0;
 
-        _safeTransfer(msg.sender, amount);
-        emit Withdrawn(msg.sender, amount);
+        _safeTransfer(recipient, amount);
     }
 
     function _safeTransferFrom(address from, address to, uint256 amount) private {

@@ -20,6 +20,7 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import secrets
 import sqlite3
@@ -38,9 +39,15 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
-from web3.exceptions import TransactionNotFound
+from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound
 
-from timp.recovery import DELIVERY_CHANNEL_ABI, ERC20_ABI, RecoveryReader
+from timp.recovery import (
+    DEFAULT_LOG_CHUNK_SIZE,
+    DELIVERY_CHANNEL_ABI,
+    ERC20_ABI,
+    RecoveryReader,
+    get_logs_chunked,
+)
 from timp.wire import (
     AUTH_EIP1271,
     AUTH_EOA_ONLY,
@@ -64,6 +71,7 @@ from timp.wire import (
     voucher_to_dict,
 )
 
+_LOG = logging.getLogger(__name__)
 _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
@@ -749,6 +757,7 @@ class BuyerWallet:
         self.reader_public_key: bytes = bytes(self.reader_sk.public_key)
 
         self._lock = threading.RLock()
+        self._tx_lock = threading.Lock()
         self._db = sqlite3.connect(
             self.db_path,
             timeout=30.0,
@@ -1555,17 +1564,282 @@ class BuyerWallet:
                     self._pinned_appraisal_mode[key] = "legacy_unverified"
         return self.get_channel(ch_id)
 
-    def _build_and_sign_tx(self, w3: Web3, fn_call: Any, *, nonce: int, chain_id: int) -> tuple[Any, str]:
-        tx = fn_call.build_transaction(
-            {
-                "from": self.buyer_address,
-                "nonce": nonce,
-                "chainId": chain_id,
+    @staticmethod
+    def _bump_fee(value: int, bump_bps: int) -> int:
+        if bump_bps <= 0:
+            return value
+        return (int(value) * (10_000 + int(bump_bps)) + 9_999) // 10_000
+
+    def _build_tx_fee_params(
+        self,
+        w3: Web3,
+        *,
+        fee_bump_bps: int = 0,
+        previous_tx_hash: str | None = None,
+    ) -> dict[str, int]:
+        """Build EIP-1559 fee parameters (`maxPriorityFeePerGas`, `maxFeePerGas`),
+        falling back to legacy `gasPrice` only when `baseFeePerGas` is absent.
+
+        When `fee_bump_bps > 0` (e.g. `2000` for +20% replacement), bumps both
+        current network fees and any known previous transaction's fees by at least
+        `fee_bump_bps` to prevent `replacement transaction underpriced`.
+        """
+        prev_tx: Any = None
+        if previous_tx_hash is not None:
+            get_tx = getattr(w3.eth, "get_transaction", None)
+            if get_tx is not None:
+                try:
+                    prev_tx = get_tx(previous_tx_hash)
+                except Exception:
+                    prev_tx = None
+
+        latest_block: Any = None
+        try:
+            latest_block = w3.eth.get_block("latest")
+        except Exception:
+            latest_block = None
+
+        base_fee: Any = None
+        if latest_block is not None:
+            base_fee = (
+                latest_block.get("baseFeePerGas")
+                if isinstance(latest_block, Mapping)
+                else getattr(latest_block, "baseFeePerGas", None)
+            )
+
+        if base_fee is not None:
+            try:
+                priority_fee = int(w3.eth.max_priority_fee)
+            except Exception:
+                priority_fee = 1_000_000_000  # 1 gwei fallback
+            if priority_fee <= 0:
+                priority_fee = 1_000_000_000
+            max_fee = 2 * int(base_fee) + priority_fee
+
+            if fee_bump_bps > 0:
+                priority_fee = self._bump_fee(priority_fee, fee_bump_bps)
+                max_fee = self._bump_fee(max_fee, fee_bump_bps)
+                if prev_tx is not None:
+                    prev_prio = (
+                        prev_tx.get("maxPriorityFeePerGas")
+                        if isinstance(prev_tx, Mapping)
+                        else getattr(prev_tx, "maxPriorityFeePerGas", None)
+                    )
+                    prev_max = (
+                        prev_tx.get("maxFeePerGas")
+                        if isinstance(prev_tx, Mapping)
+                        else getattr(prev_tx, "maxFeePerGas", None)
+                    )
+                    if prev_prio is not None:
+                        priority_fee = max(priority_fee, self._bump_fee(int(prev_prio), fee_bump_bps))
+                    if prev_max is not None:
+                        max_fee = max(max_fee, self._bump_fee(int(prev_max), fee_bump_bps))
+
+            max_fee = max(max_fee, priority_fee)
+            return {
+                "maxPriorityFeePerGas": priority_fee,
+                "maxFeePerGas": max_fee,
             }
+
+        # Legacy chain fallback (no baseFeePerGas).
+        try:
+            gas_price = int(w3.eth.gas_price)
+        except Exception:
+            return {}
+        gas_price = max(1, self._bump_fee(gas_price, fee_bump_bps))
+        if prev_tx is not None and fee_bump_bps > 0:
+            prev_gp = (
+                prev_tx.get("gasPrice")
+                if isinstance(prev_tx, Mapping)
+                else getattr(prev_tx, "gasPrice", None)
+            )
+            if prev_gp is not None:
+                gas_price = max(gas_price, self._bump_fee(int(prev_gp), fee_bump_bps))
+        return {"gasPrice": gas_price}
+
+    def _build_and_sign_tx(
+        self,
+        w3: Web3,
+        fn_call: Any,
+        *,
+        nonce: int,
+        chain_id: int,
+        fee_bump_bps: int = 0,
+        previous_tx_hash: str | None = None,
+    ) -> tuple[Any, str]:
+        tx_params: dict[str, Any] = {
+            "from": self.buyer_address,
+            "nonce": nonce,
+            "chainId": chain_id,
+        }
+        tx_params.update(
+            self._build_tx_fee_params(
+                w3,
+                fee_bump_bps=fee_bump_bps,
+                previous_tx_hash=previous_tx_hash,
+            )
         )
+        tx = fn_call.build_transaction(tx_params)
         signed = w3.eth.account.sign_transaction(tx, private_key=self._evm_privkey_bytes)
         tx_hash_hex = "0x" + bytes(signed.hash).hex()
         return signed, tx_hash_hex
+
+    def _send_and_wait_tx(
+        self,
+        w3: Web3,
+        fn_call: Any,
+        *,
+        nonce: int,
+        chain_id: int,
+        tx_timeout: int,
+        on_signed: Callable[[int, str], None] | None = None,
+        initial_fee_bump_bps: int = 0,
+        previous_tx_hash: str | None = None,
+        max_replacements: int = 2,
+    ) -> tuple[Any, str]:
+        """Build, journal, send, and wait for a transaction with same-nonce +20% fee-bumped replacement."""
+        bump_bps = int(initial_fee_bump_bps)
+        prev_hash = previous_tx_hash
+        for attempt in range(max_replacements + 1):
+            if attempt > 0:
+                bump_bps = int(round(((10_000 + max(0, bump_bps)) * 1.20) - 10_000))
+            signed, tx_hash_hex = self._build_and_sign_tx(
+                w3,
+                fn_call,
+                nonce=nonce,
+                chain_id=chain_id,
+                fee_bump_bps=bump_bps,
+                previous_tx_hash=prev_hash,
+            )
+            if on_signed is not None:
+                on_signed(nonce, tx_hash_hex)
+            try:
+                tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "already known" in msg:
+                    tx_hash = tx_hash_hex
+                elif ("underpriced" in msg or "fee too low" in msg) and attempt < max_replacements:
+                    prev_hash = tx_hash_hex
+                    continue
+                elif "nonce too low" in msg and prev_hash is not None:
+                    try:
+                        existing_receipt = w3.eth.get_transaction_receipt(prev_hash)
+                        return existing_receipt, prev_hash
+                    except Exception:
+                        pass
+                    raise
+                else:
+                    raise
+
+            try:
+                receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=tx_timeout)
+                return receipt, tx_hash_hex
+            except TimeExhausted:
+                if attempt < max_replacements:
+                    prev_hash = tx_hash_hex
+                    continue
+                raise
+
+        raise RuntimeError(f"failed to confirm transaction at nonce {nonce}")
+
+    def _ensure_erc20_allowance(
+        self,
+        w3: Web3,
+        token_contract: Any,
+        *,
+        spender: str,
+        deposit: int,
+        nonce: int,
+        chain_id: int,
+        tx_timeout: int,
+        intent_id: str,
+        initial_fee_bump_bps: int = 0,
+        previous_tx_hash: str | None = None,
+    ) -> tuple[int, bool, str | None]:
+        """Ensure `allowance(buyer, spender) >= deposit`.
+
+        Skips `approve` when existing allowance already covers `deposit`. If
+        `0 < allowance < deposit` and a direct `approve(spender, deposit)`
+        reverts (e.g. USDT-style tokens), resets allowance to `0` first and
+        retries `approve(spender, deposit)`.
+
+        Returns `(next_nonce, ok, last_tx_hash_hex)`.
+        """
+        current_allowance = int(
+            token_contract.functions.allowance(self.buyer_address, spender).call()
+        )
+        if current_allowance >= int(deposit):
+            self._update_open_intent(intent_id, status="approved")
+            return nonce, True, None
+
+        def _journal_approve(used_nonce: int, tx_hex: str) -> None:
+            self._update_open_intent(
+                intent_id,
+                status="approve_sent",
+                approve_nonce=used_nonce,
+                approve_tx_hash=tx_hex,
+            )
+
+        needs_zero_reset = False
+        consumed_nonce = False
+        last_tx_hex: str | None = None
+        try:
+            approve_receipt, approve_tx_hex = self._send_and_wait_tx(
+                w3,
+                token_contract.functions.approve(spender, int(deposit)),
+                nonce=nonce,
+                chain_id=chain_id,
+                tx_timeout=tx_timeout,
+                on_signed=_journal_approve,
+                initial_fee_bump_bps=initial_fee_bump_bps,
+                previous_tx_hash=previous_tx_hash,
+            )
+            consumed_nonce = True
+            last_tx_hex = approve_tx_hex
+            if int(approve_receipt.status) == 1:
+                self._update_open_intent(intent_id, status="approved")
+                return nonce + 1, True, approve_tx_hex
+            if current_allowance > 0:
+                needs_zero_reset = True
+            else:
+                self._update_open_intent(intent_id, status="failed")
+                return nonce + 1, False, approve_tx_hex
+        except Exception as exc:
+            is_revert = isinstance(exc, ContractLogicError) or "revert" in str(exc).lower()
+            if current_allowance > 0 and is_revert:
+                needs_zero_reset = True
+            else:
+                raise
+
+        if needs_zero_reset:
+            reset_nonce = nonce + 1 if consumed_nonce else nonce
+            reset_receipt, reset_tx_hex = self._send_and_wait_tx(
+                w3,
+                token_contract.functions.approve(spender, 0),
+                nonce=reset_nonce,
+                chain_id=chain_id,
+                tx_timeout=tx_timeout,
+                on_signed=_journal_approve,
+            )
+            if int(reset_receipt.status) != 1:
+                self._update_open_intent(intent_id, status="failed")
+                return reset_nonce + 1, False, reset_tx_hex
+            approve_receipt, approve_tx_hex = self._send_and_wait_tx(
+                w3,
+                token_contract.functions.approve(spender, int(deposit)),
+                nonce=reset_nonce + 1,
+                chain_id=chain_id,
+                tx_timeout=tx_timeout,
+                on_signed=_journal_approve,
+            )
+            if int(approve_receipt.status) != 1:
+                self._update_open_intent(intent_id, status="failed")
+                return reset_nonce + 2, False, approve_tx_hex
+            self._update_open_intent(intent_id, status="approved")
+            return reset_nonce + 2, True, approve_tx_hex
+
+        return nonce, False, last_tx_hex
 
     def _update_open_intent(
         self,
@@ -1908,44 +2182,42 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+        # Release self._lock during all network RPC / tx broadcast / receipt waits so
+        # concurrent /v1/chat/completions requests never freeze while a channel tx mines.
+        with self._tx_lock:
             nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
 
-            # 1. Sign & journal approve tx hash BEFORE broadcast.
-            signed_approve, approve_tx_hex = self._build_and_sign_tx(
+            # 1. Check ERC-20 allowance; skip approve if already >= deposit.
+            open_nonce, approve_ok, approve_tx_hex = self._ensure_erc20_allowance(
                 w3,
-                token_contract.functions.approve(contract_addr, int(deposit)),
+                token_contract,
+                spender=contract_addr,
+                deposit=int(deposit),
                 nonce=nonce,
                 chain_id=chain_id,
+                tx_timeout=tx_timeout,
+                intent_id=resolved_intent_id,
             )
-            self._update_open_intent(
-                resolved_intent_id,
-                status="approve_sent",
-                approve_nonce=nonce,
-                approve_tx_hash=approve_tx_hex,
-            )
-            approve_hash = w3.eth.send_raw_transaction(signed_approve.raw_transaction)
-            approve_receipt = w3.eth.wait_for_transaction_receipt(approve_hash, timeout=tx_timeout)
-            if int(approve_receipt.status) != 1:
-                self._update_open_intent(resolved_intent_id, status="failed")
+            if not approve_ok:
                 raise RuntimeError(f"on-chain approve transaction reverted: {approve_tx_hex}")
-            self._update_open_intent(resolved_intent_id, status="approved")
 
-            # 2. Sign & journal open tx hash BEFORE broadcast.
-            open_nonce = nonce + 1
-            signed_open, open_tx_hex = self._build_and_sign_tx(
+            # 2. Sign, journal BEFORE broadcast, send & wait for open tx (EIP-1559 + replacement).
+            def _journal_open(used_nonce: int, tx_hex: str) -> None:
+                self._update_open_intent(
+                    resolved_intent_id,
+                    status="open_sent",
+                    open_nonce=used_nonce,
+                    open_tx_hash=tx_hex,
+                )
+
+            open_receipt, open_tx_hex = self._send_and_wait_tx(
                 w3,
                 channel_contract.functions.open(salt_b, terms.as_tuple(), int(deposit)),
                 nonce=open_nonce,
                 chain_id=chain_id,
+                tx_timeout=tx_timeout,
+                on_signed=_journal_open,
             )
-            self._update_open_intent(
-                resolved_intent_id,
-                status="open_sent",
-                open_nonce=open_nonce,
-                open_tx_hash=open_tx_hex,
-            )
-            open_hash = w3.eth.send_raw_transaction(signed_open.raw_transaction)
-            open_receipt = w3.eth.wait_for_transaction_receipt(open_hash, timeout=tx_timeout)
             if int(open_receipt.status) != 1:
                 self._update_open_intent(resolved_intent_id, status="failed")
                 raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
@@ -2078,6 +2350,7 @@ class BuyerWallet:
             channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
             token_contract = w3.eth.contract(address=intent.token_address, abi=ERC20_ABI)
             rebroadcast_now = False
+            rebroadcast_kind: str | None = None
 
             # 2. If `open` was journaled, check its receipt/confirmation depth.
             if intent.open_tx_hash is not None:
@@ -2100,6 +2373,7 @@ class BuyerWallet:
                     ):
                         if rebroadcast_unseen:
                             rebroadcast_now = True
+                            rebroadcast_kind = "open"
                         else:
                             if intent.status != "needs_rebroadcast":
                                 self._update_open_intent(
@@ -2158,6 +2432,7 @@ class BuyerWallet:
                     ):
                         if rebroadcast_unseen:
                             rebroadcast_now = True
+                            rebroadcast_kind = "approve"
                         else:
                             if intent.status != "needs_rebroadcast":
                                 self._update_open_intent(
@@ -2183,52 +2458,62 @@ class BuyerWallet:
                 abandoned_count += 1
                 continue
 
-            with self._lock:
-                nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
-                if intent.status in ("pending", "approve_sent", "needs_rebroadcast"):
-                    allowance = int(
-                        token_contract.functions.allowance(self.buyer_address, intent.contract).call()
-                    )
-                    if allowance < intent.deposit:
-                        signed_approve, approve_tx_hex = self._build_and_sign_tx(
-                            w3,
-                            token_contract.functions.approve(intent.contract, intent.deposit),
-                            nonce=nonce,
-                            chain_id=rpc_chain_id,
-                        )
-                        self._update_open_intent(
-                            intent.intent_id,
-                            status="approve_sent",
-                            approve_nonce=nonce,
-                            approve_tx_hash=approve_tx_hex,
-                        )
-                        approve_hash = w3.eth.send_raw_transaction(signed_approve.raw_transaction)
-                        approve_receipt = w3.eth.wait_for_transaction_receipt(
-                            approve_hash, timeout=tx_timeout
-                        )
-                        if int(approve_receipt.status) != 1:
-                            self._update_open_intent(intent.intent_id, status="failed")
-                            failed_count += 1
-                            continue
-                        nonce += 1
-                    self._update_open_intent(intent.intent_id, status="approved")
+            # Release self._lock during RPC / tx broadcast / receipt waits; serialize only
+            # on-chain EOA submissions via self._tx_lock.
+            with self._tx_lock:
+                if rebroadcast_kind == "open" and intent.open_nonce is not None:
+                    nonce = int(intent.open_nonce)
+                elif rebroadcast_kind == "approve" and intent.approve_nonce is not None:
+                    nonce = int(intent.approve_nonce)
+                else:
+                    nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
 
-                signed_open, open_tx_hex = self._build_and_sign_tx(
+                if rebroadcast_kind != "open" and intent.status in (
+                    "pending",
+                    "approve_sent",
+                    "needs_rebroadcast",
+                ):
+                    approve_bump = 2000 if rebroadcast_kind == "approve" else 0
+                    nonce, approve_ok, _ = self._ensure_erc20_allowance(
+                        w3,
+                        token_contract,
+                        spender=intent.contract,
+                        deposit=intent.deposit,
+                        nonce=nonce,
+                        chain_id=rpc_chain_id,
+                        tx_timeout=tx_timeout,
+                        intent_id=intent.intent_id,
+                        initial_fee_bump_bps=approve_bump,
+                        previous_tx_hash=intent.approve_tx_hash if rebroadcast_kind == "approve" else None,
+                    )
+                    if not approve_ok:
+                        failed_count += 1
+                        continue
+
+                open_bump = 2000 if rebroadcast_kind == "open" else 0
+
+                def _journal_resume_open(
+                    used_nonce: int, tx_hex: str, _intent_id: str = intent.intent_id
+                ) -> None:
+                    self._update_open_intent(
+                        _intent_id,
+                        status="open_sent",
+                        open_nonce=used_nonce,
+                        open_tx_hash=tx_hex,
+                    )
+
+                open_receipt, _ = self._send_and_wait_tx(
                     w3,
                     channel_contract.functions.open(
                         intent.salt, intent.terms.as_tuple(), intent.deposit
                     ),
                     nonce=nonce,
                     chain_id=rpc_chain_id,
+                    tx_timeout=tx_timeout,
+                    on_signed=_journal_resume_open,
+                    initial_fee_bump_bps=open_bump,
+                    previous_tx_hash=intent.open_tx_hash if rebroadcast_kind == "open" else None,
                 )
-                self._update_open_intent(
-                    intent.intent_id,
-                    status="open_sent",
-                    open_nonce=nonce,
-                    open_tx_hash=open_tx_hex,
-                )
-                open_hash = w3.eth.send_raw_transaction(signed_open.raw_transaction)
-                open_receipt = w3.eth.wait_for_transaction_receipt(open_hash, timeout=tx_timeout)
                 if int(open_receipt.status) != 1:
                     self._update_open_intent(intent.intent_id, status="failed")
                     failed_count += 1
@@ -2805,6 +3090,7 @@ class BuyerWallet:
         expected_chain_id: int | None = None,
         confirmations: int | None = None,
         from_block: int = 0,
+        chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
     ) -> dict[str, int]:
         """Chain-scoped reconciliation of unsettled and unverified legacy vouchers against canonical on-chain state.
 
@@ -2882,20 +3168,32 @@ class BuyerWallet:
                 delivered_amount: int | None = None
                 search_start = opened_block if opened_block > 0 else max(0, int(from_block))
                 try:
-                    logs = contract.events.Delivered().get_logs(
-                        from_block=search_start,
-                        to_block=anchor_num,
+                    logs = get_logs_chunked(
+                        contract.events.Delivered,
+                        search_start,
+                        anchor_num,
                         argument_filters={"channel": ch_id, "job": jb_id},
+                        chunk_size=chunk_size,
                     )
                     if not logs and search_start > 0:
-                        logs = contract.events.Delivered().get_logs(
-                            from_block=0,
-                            to_block=anchor_num,
-                            argument_filters={"channel": ch_id, "job": jb_id},
-                        )
+                        fallback_end = min(search_start - 1, anchor_num)
+                        if fallback_end >= 0:
+                            logs = get_logs_chunked(
+                                contract.events.Delivered,
+                                0,
+                                fallback_end,
+                                argument_filters={"channel": ch_id, "job": jb_id},
+                                chunk_size=chunk_size,
+                            )
                     if logs:
                         delivered_amount = int(logs[0]["args"]["amount"])
-                except Exception:
+                except Exception as exc:
+                    _LOG.warning(
+                        "Failed to fetch Delivered log for channel=0x%s job=0x%s after adaptive chunking: %s",
+                        ch_id.hex(),
+                        jb_id.hex(),
+                        exc,
+                    )
                     delivered_amount = None
 
                 if delivered_amount is not None:
@@ -2943,6 +3241,7 @@ class BuyerWallet:
         expected_chain_id: int | None = None,
         confirmations: int | None = None,
         from_block: int = 0,
+        chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
     ) -> dict[str, int]:
         """Reconcile all unsettled and unverified legacy vouchers for the RPC's chain."""
         return self.reconcile_expired(
@@ -2950,6 +3249,7 @@ class BuyerWallet:
             expected_chain_id=expected_chain_id,
             confirmations=confirmations,
             from_block=from_block,
+            chunk_size=chunk_size,
         )
 
 
@@ -3339,6 +3639,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 channel.contract,
                 expected_chain_id=channel.chain_id,
                 confirmations=self.server.reconcile_confirmations,
+                chunk_size=DEFAULT_LOG_CHUNK_SIZE,
             )
             if reader.chain_id != channel.chain_id:
                 return None
@@ -3857,6 +4158,8 @@ class BuyerProxyServer(ThreadingHTTPServer):
         )
         self._pinned_reconcile_rpc_chain_id: int | None = self.reconcile_chain_id
         self.rpc_by_chain: dict[int, Web3 | str] = rpc_by_chain_map
+        self._web3_cache: dict[tuple[int, str], Web3] = {}
+        self._web3_cache_lock = threading.Lock()
         self.reconcile_interval = float(reconcile_interval)
         self.reconcile_confirmations = reconcile_confirmations
         self.reconcile_from_block = int(reconcile_from_block)
@@ -3866,12 +4169,25 @@ class BuyerProxyServer(ThreadingHTTPServer):
         self._reconcile_thread: threading.Thread | None = None
         super().__init__(server_address, _BuyerProxyHandler)
 
-    def _get_rpc_for_chain(self, chain_id: int) -> Web3 | str | None:
-        rpc = self.rpc_by_chain.get(int(chain_id))
-        if rpc is not None:
+    def _get_or_create_web3(self, chain_id: int, rpc: Web3 | str) -> Web3:
+        """Return a cached `Web3` instance per `(chain_id, rpc_url)` to avoid leaking HTTP sessions."""
+        if not isinstance(rpc, str):
             return rpc
-        if self.reconcile_rpc is not None and self.reconcile_chain_id == int(chain_id):
-            return self.reconcile_rpc
+        key = (int(chain_id), rpc)
+        with self._web3_cache_lock:
+            cached = self._web3_cache.get(key)
+            if cached is None:
+                cached = Web3(Web3.HTTPProvider(rpc))
+                self._web3_cache[key] = cached
+            return cached
+
+    def _get_rpc_for_chain(self, chain_id: int) -> Web3 | None:
+        cid = int(chain_id)
+        rpc = self.rpc_by_chain.get(cid)
+        if rpc is not None:
+            return self._get_or_create_web3(cid, rpc)
+        if self.reconcile_rpc is not None and self.reconcile_chain_id == cid:
+            return self._get_or_create_web3(cid, self.reconcile_rpc)
         return None
 
     def _get_reconcile_rpcs(self) -> list[tuple[int, Web3]]:
@@ -3879,8 +4195,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
         pairs: list[tuple[int, Web3]] = []
         raw_configured: list[Web3 | str] = []
         for chain_id, rpc in self.rpc_by_chain.items():
-            w3 = Web3(Web3.HTTPProvider(rpc)) if isinstance(rpc, str) else rpc
-            pairs.append((int(chain_id), w3))
+            cid = int(chain_id)
+            w3 = self._get_or_create_web3(cid, rpc)
+            pairs.append((cid, w3))
             raw_configured.append(rpc)
         if self.reconcile_rpc is not None and all(
             existing is not self.reconcile_rpc and existing != self.reconcile_rpc
@@ -3890,12 +4207,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
                 raise ValueError(
                     "reconcile_chain_id is required when reconcile_rpc is configured"
                 )
-            w3 = (
-                Web3(Web3.HTTPProvider(self.reconcile_rpc))
-                if isinstance(self.reconcile_rpc, str)
-                else self.reconcile_rpc
-            )
-            pairs.append((int(self._pinned_reconcile_rpc_chain_id), w3))
+            cid = int(self._pinned_reconcile_rpc_chain_id)
+            w3 = self._get_or_create_web3(cid, self.reconcile_rpc)
+            pairs.append((cid, w3))
         return pairs
 
     @property

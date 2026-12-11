@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import time
 from typing import Any
 
 from eth_utils import keccak, to_checksum_address
@@ -292,6 +293,177 @@ def _normalize_bytes32(value: bytes | str, name: str) -> bytes:
     return raw
 
 
+DEFAULT_LOG_CHUNK_SIZE = 2_000
+
+_RATE_LIMIT_SUBSTRINGS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "ratelimit",
+    "throughput",
+    "compute units per second",
+)
+
+_LOG_RANGE_OR_SIZE_SUBSTRINGS = (
+    "413",
+    "payload too large",
+    "request entity too large",
+    "content too large",
+    "block range",
+    "max block range",
+    "maximum block range",
+    "exceed maximum block range",
+    "too many results",
+    "more than",
+    "query returned more than",
+    "log response size exceeded",
+    "response size",
+    "response too big",
+    "limit exceeded",
+    "exceeds max",
+    "max results",
+    "too large",
+    "too wide",
+    "range is too large",
+    "query timeout",
+)
+
+_LOG_RANGE_RPC_CODES = frozenset({-32005, -32602})
+
+
+def _extract_error_details(exc: Exception) -> tuple[int | None, int | None, str]:
+    """Extract `(http_status, rpc_code, lowered_message)` from an RPC/HTTP exception."""
+    http_status: int | None = None
+    rpc_code: int | None = None
+    parts: list[str] = [str(exc)]
+
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            http_status = code
+
+    rpc_resp = getattr(exc, "rpc_response", None)
+    if isinstance(rpc_resp, dict):
+        err = rpc_resp.get("error")
+        if isinstance(err, dict):
+            code = err.get("code")
+            if isinstance(code, int):
+                rpc_code = code
+            msg = err.get("message")
+            if isinstance(msg, str):
+                parts.append(msg)
+            data = err.get("data")
+            if data is not None:
+                parts.append(str(data))
+
+    for arg in getattr(exc, "args", ()):
+        if isinstance(arg, dict):
+            code = arg.get("code")
+            if isinstance(code, int) and rpc_code is None:
+                rpc_code = code
+            msg = arg.get("message")
+            if isinstance(msg, str):
+                parts.append(msg)
+
+    return http_status, rpc_code, " ".join(parts).lower()
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    http_status, rpc_code, msg = _extract_error_details(exc)
+    if http_status == 429 or rpc_code == 429:
+        return True
+    return any(tok in msg for tok in _RATE_LIMIT_SUBSTRINGS)
+
+
+def _is_log_range_or_size_error(exc: Exception) -> bool:
+    http_status, rpc_code, msg = _extract_error_details(exc)
+    if http_status == 413:
+        return True
+    if any(tok in msg for tok in _LOG_RANGE_OR_SIZE_SUBSTRINGS):
+        return True
+    if rpc_code in _LOG_RANGE_RPC_CODES and (
+        "log" in msg or "block" in msg or "range" in msg or "limit" in msg or "result" in msg
+    ):
+        return True
+    return False
+
+
+def _get_logs_chunked(
+    event_factory: Any,
+    from_block: int,
+    to_block: int,
+    argument_filters: dict[str, Any] | None = None,
+    chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
+    *,
+    max_429_retries: int = 5,
+    retry_backoff_base: float = 0.25,
+) -> list[Any]:
+    """Fetch logs in bounded block chunks with adaptive halving down to 1 block.
+
+    Halves `chunk_size` on RPC block-range, too-many-results, and HTTP 413/429
+    errors, with exponential backoff on HTTP 429 rate-limit responses.
+    """
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer")
+    if from_block < 0 or from_block > to_block:
+        return []
+
+    filters = argument_filters if argument_filters is not None else {}
+    logs: list[Any] = []
+    cursor = int(from_block)
+    target = int(to_block)
+    current_chunk = int(chunk_size)
+    rate_limit_retries = 0
+
+    while cursor <= target:
+        end = min(cursor + current_chunk - 1, target)
+        try:
+            event_obj = event_factory() if callable(event_factory) else event_factory
+            batch = event_obj.get_logs(
+                from_block=cursor,
+                to_block=end,
+                argument_filters=filters,
+            )
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                if rate_limit_retries < max_429_retries:
+                    backoff = min(retry_backoff_base * (2**rate_limit_retries), 4.0)
+                    rate_limit_retries += 1
+                    if current_chunk > 1:
+                        current_chunk = max(1, current_chunk // 2)
+                    time.sleep(backoff)
+                    continue
+                raise
+            if _is_log_range_or_size_error(exc) and current_chunk > 1:
+                current_chunk = max(1, current_chunk // 2)
+                rate_limit_retries = 0
+                continue
+            raise
+        logs.extend(batch)
+        rate_limit_retries = 0
+        cursor = end + 1
+
+    return logs
+
+
+def get_logs_chunked(
+    event_factory: Any,
+    from_block: int,
+    to_block: int,
+    argument_filters: dict[str, Any] | None = None,
+    chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
+) -> list[Any]:
+    """Public helper to query `eth_getLogs` in adaptive chunks (default 2,000 blocks)."""
+    return _get_logs_chunked(
+        event_factory,
+        from_block,
+        to_block,
+        argument_filters=argument_filters,
+        chunk_size=chunk_size,
+    )
+
+
 class RecoveryReader:
     """Reorg-safe reader that recovers and decrypts deliveries from `DeliveryChannel` logs.
 
@@ -307,7 +479,7 @@ class RecoveryReader:
         expected_chain_id: int | None = None,
         confirmations: int | None = None,
         abi: Sequence[dict[str, Any]] | None = None,
-        chunk_size: int | None = None,
+        chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
         verify_domain: bool = True,
     ) -> None:
         if expected_chain_id is not None and (
@@ -316,7 +488,7 @@ class RecoveryReader:
             raise ValueError("expected_chain_id must be an integer")
         if confirmations is not None and (isinstance(confirmations, bool) or confirmations < 0):
             raise ValueError("confirmations must be None or a non-negative integer")
-        if chunk_size is not None and (isinstance(chunk_size, bool) or chunk_size <= 0):
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
             raise ValueError("chunk_size must be a positive integer")
 
         self.w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
@@ -365,29 +537,13 @@ class RecoveryReader:
         to_block: int,
         argument_filters: dict[str, Any],
     ) -> list[Any]:
-        if from_block < 0 or from_block > to_block:
-            return []
-        if self.chunk_size is None or (to_block - from_block) < self.chunk_size:
-            return list(
-                event_factory().get_logs(
-                    from_block=from_block,
-                    to_block=to_block,
-                    argument_filters=argument_filters,
-                )
-            )
-        logs: list[Any] = []
-        cursor = from_block
-        while cursor <= to_block:
-            end = min(cursor + self.chunk_size - 1, to_block)
-            logs.extend(
-                event_factory().get_logs(
-                    from_block=cursor,
-                    to_block=end,
-                    argument_filters=argument_filters,
-                )
-            )
-            cursor = end + 1
-        return logs
+        return _get_logs_chunked(
+            event_factory,
+            from_block=from_block,
+            to_block=to_block,
+            argument_filters=argument_filters,
+            chunk_size=self.chunk_size,
+        )
 
     def _verify_and_open_pair(
         self,

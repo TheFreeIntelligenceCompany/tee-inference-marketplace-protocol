@@ -1,8 +1,9 @@
 # TIMP v1 Spike 1 Deployment Recipe: Single-H100 + Intel TDX CVM (Phala dstack)
 #
 # Measured boundary:
-#   - `vllm` (or SGLang) runs exclusively on the internal bridge network; never exposed
-#     outside the CVM.
+#   - `vllm` (or SGLang) has no published host ports and communicates with `timp-provider`
+#     over `enclave_internal`; `enclave_egress` is attached for initial HuggingFace weight
+#     downloads and can be removed once weights are pre-staged in `hf_cache`.
 #   - `timp-provider` terminates TLS inside the enclave (`TIMP_TLS_ENABLED=1`), derives
 #     its deterministic secp256k1 meter key in CVM process memory from `/var/run/dstack.sock`,
 #     binds the TLS SPKI fingerprint into fresh TDX quotes (`timp.attest.v1`) plus optional
@@ -43,6 +44,9 @@ services:
       - hf_cache:/root/.cache/huggingface
     networks:
       - enclave_internal
+      # Egress network for initial HuggingFace weight downloads into `hf_cache`.
+      # Operators can remove `enclave_egress` once model weights are pre-staged in `hf_cache`.
+      - enclave_egress
     deploy:
       resources:
         reservations:
@@ -54,8 +58,8 @@ services:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
       interval: 15s
       timeout: 5s
-      start_period: 120s
-      retries: 10
+      start_period: 300s
+      retries: 20
 
   timp-provider:
     image: ${TIMP_PROVIDER_IMAGE:-timp-provider:v1}
@@ -76,23 +80,25 @@ services:
       # /var/run/dstack.sock via DstackTdxSigner.derive_tls_key_pem() and never written
       # to a host-accessible volume.
       TIMP_TLS_SAN_DNS: ${TIMP_TLS_SAN_DNS:-localhost}
+      TIMP_TLS_VALID_DAYS: ${TIMP_TLS_VALID_DAYS:-365}
       TIMP_SIGNER_MODE: ${TIMP_SIGNER_MODE:-dstack}
       DSTACK_SOCKET: /var/run/dstack.sock
       TIMP_DSTACK_KEY_PATH: ${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}
       TIMP_ENABLE_GPU_ATTESTATION: ${TIMP_ENABLE_GPU_ATTESTATION:-1}
       TIMP_BACKEND: openai
       TIMP_UPSTREAM_URL: http://vllm:8000
+      TIMP_UPSTREAM_TIMEOUT_SEC: ${TIMP_UPSTREAM_TIMEOUT_SEC:-120}
       TIMP_MODEL_ID: ${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}
       TIMP_UPSTREAM_MODEL: ${TIMP_UPSTREAM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
       TIMP_ALLOWED_MODEL_ALIASES: ${TIMP_ALLOWED_MODEL_ALIASES:-}
-      TIMP_STRICT_USAGE: ${TIMP_STRICT_USAGE:-1}
-      TIMP_SEND_CACHE_SALT: ${TIMP_SEND_CACHE_SALT:-1}
+      TIMP_STRICT_USAGE: ${TIMP_STRICT_USAGE:-0}
+      TIMP_SEND_CACHE_SALT: ${TIMP_SEND_CACHE_SALT:-0}
       TIMP_PROVIDER_ADDRESS: ${TIMP_PROVIDER_ADDRESS:?TIMP_PROVIDER_ADDRESS must be set}
       TIMP_CHAIN_ID: ${TIMP_CHAIN_ID:?TIMP_CHAIN_ID must be set}
       TIMP_CONTRACT_ADDRESS: ${TIMP_CONTRACT_ADDRESS:?TIMP_CONTRACT_ADDRESS must be set}
       TIMP_RPC_URL: ${TIMP_RPC_URL:?TIMP_RPC_URL must be set}
-      TIMP_CONFIRMATIONS: ${TIMP_CONFIRMATIONS:-}
-      TIMP_RATES: ${TIMP_RATES:-1000,250,3000,3000}
+      TIMP_CONFIRMATIONS: "${TIMP_CONFIRMATIONS:-15}"
+      TIMP_RATES: ${TIMP_RATES:-300000,60000,1200000,1200000}
       TIMP_MIN_MARGIN_SECONDS: ${TIMP_MIN_MARGIN_SECONDS:-90}
       TIMP_OUTBOX_TOKEN: ${TIMP_OUTBOX_TOKEN:-}
       TIMP_MAX_CONCURRENT_REQUESTS: ${TIMP_MAX_CONCURRENT_REQUESTS:-64}
@@ -103,6 +109,13 @@ services:
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
       - provider_data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     networks:
       - enclave_internal
       - default
@@ -116,6 +129,7 @@ services:
 networks:
   enclave_internal:
     internal: true
+  enclave_egress:
 
 volumes:
   hf_cache:

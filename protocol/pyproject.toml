@@ -17,6 +17,9 @@ dependencies = [
     "hypothesis==6.124.0",
 ]
 
+[project.optional-dependencies]
+dcap = ["dcap-qvl==0.7.1"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["timp*"]

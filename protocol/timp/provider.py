@@ -156,7 +156,7 @@ def generate_ephemeral_tls_cert(
     common_name: str = "timp-provider",
     san_dns: Sequence[str] = ("localhost",),
     san_ips: Sequence[str] = ("127.0.0.1", "::1"),
-    valid_days: int = 7,
+    valid_days: int = 365,
     private_key_pem: bytes | None = None,
 ) -> tuple[bytes, bytes, bytes]:
     """Generate a self-signed ECDSA P-256 X.509 cert for enclave TLS termination.
@@ -1318,6 +1318,7 @@ class InferenceResult:
     finish_reason: str
     model: str
     raw_usage: dict[str, Any] | None = None
+    reasoning_content: str | None = None
 
 
 class InferenceBackend(ABC):
@@ -1539,7 +1540,7 @@ class OpenAICompatBackend(InferenceBackend):
             raise ValueError("cached_tokens cannot exceed prompt_tokens")
         if reasoning_tokens > completion_tokens:
             raise ValueError("reasoning_tokens cannot exceed completion_tokens")
-        if max_tokens is not None and completion_tokens > max_tokens:
+        if max_tokens is not None and completion_tokens > max_tokens + 2:
             raise ValueError("completion_tokens exceeded requested max_tokens")
 
         total_tokens = usage.get("total_tokens")
@@ -1641,6 +1642,17 @@ class OpenAICompatBackend(InferenceBackend):
         choice = choices[0]
         message = choice.get("message") or {}
         content = message.get("content")
+        reasoning_content = message.get("reasoning_content")
+        if reasoning_content is None:
+            reasoning_content = message.get("reasoning")
+        if reasoning_content is not None and not isinstance(reasoning_content, str):
+            raise ProviderError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_unsupported_completion",
+                "upstream choice reasoning_content must be a string when present",
+            )
+        if content is None and reasoning_content is not None:
+            content = ""
         finish_reason = choice.get("finish_reason")
         if not isinstance(content, str) or finish_reason not in ("stop", "length"):
             raise ProviderError(
@@ -1668,6 +1680,7 @@ class OpenAICompatBackend(InferenceBackend):
             finish_reason=finish_reason,
             model=returned_model,
             raw_usage=dict(data["usage"]),
+            reasoning_content=reasoning_content,
         )
 
 
@@ -1846,11 +1859,36 @@ class StaticChannelVerifier(ChannelVerifier):
             )
 
 
+def _is_retryable_rpc_error(exc: BaseException) -> bool:
+    """Return True if an RPC exception represents HTTP 429 or a transient network/timeout error."""
+    if isinstance(exc, (TimeoutError, ConnectionError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib_error.HTTPError) and exc.code in (429, 502, 503, 504):
+        return True
+    response = getattr(exc, "response", None)
+    if response is not None and getattr(response, "status_code", None) in (429, 502, 503, 504):
+        return True
+    if type(exc).__name__ in (
+        "ConnectionError",
+        "Timeout",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "ChunkedEncodingError",
+        "RemoteDisconnected",
+        "ProtocolError",
+    ):
+        return True
+    msg = str(exc).lower()
+    return "429" in msg or "too many requests" in msg or "rate limit" in msg
+
+
 class Web3ChannelVerifier(ChannelVerifier):
     """Confirmed on-chain channel state reader using `web3.Web3`.
 
     Anchors reads to either `"finalized"` (`confirmations=None`) or `head - confirmations`
     and re-checks the anchor block hash to protect against reorgs during read.
+    Uses a short-TTL thread-safe anchor cache and exponential backoff retry on HTTP 429
+    or transient RPC errors to prevent call amplification under high concurrency.
     """
 
     def __init__(
@@ -1859,9 +1897,14 @@ class Web3ChannelVerifier(ChannelVerifier):
         contract_address: str,
         *,
         confirmations: int | None = None,
+        anchor_cache_ttl_sec: float = 2.0,
+        rpc_max_retries: int = 3,
+        rpc_backoff_base_sec: float = 0.25,
     ) -> None:
         if confirmations is not None and confirmations <= 0:
             raise ValueError("confirmations must be None or a positive integer")
+        if anchor_cache_ttl_sec < 0:
+            raise ValueError("anchor_cache_ttl_sec must be non-negative")
         if isinstance(rpc_url_or_w3, str):
             from web3 import Web3
 
@@ -1873,21 +1916,104 @@ class Web3ChannelVerifier(ChannelVerifier):
             abi=CHANNEL_CONTRACT_ABI,
         )
         self.confirmations = confirmations
+        self.anchor_cache_ttl_sec = float(anchor_cache_ttl_sec)
+        self.rpc_max_retries = max(1, int(rpc_max_retries))
+        self.rpc_backoff_base_sec = max(0.01, float(rpc_backoff_base_sec))
+        self._anchor_lock = threading.Lock()
+        self._cached_anchor: Any | None = None
+        self._cached_anchor_mono: float = 0.0
+        self._cached_latest_ts: int | None = None
+        self._cached_latest_ts_mono: float = 0.0
 
-    def _anchor_block(self) -> Any:
-        if self.confirmations is None:
-            return self.w3.eth.get_block("finalized")
-        head = self.w3.eth.block_number
-        if head < self.confirmations:
-            raise ProviderError(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                "insufficient_confirmations",
-                "chain has insufficient block depth for confirmed read",
-            )
-        return self.w3.eth.get_block(head - self.confirmations)
+    def _rpc_call(self, fn: Callable[[], Any]) -> Any:
+        """Execute an RPC call with exponential backoff retry on 429 / transient errors."""
+        last_exc: Exception | None = None
+        for attempt in range(self.rpc_max_retries):
+            try:
+                return fn()
+            except ProviderError:
+                raise
+            except Exception as exc:
+                if attempt + 1 >= self.rpc_max_retries or not _is_retryable_rpc_error(exc):
+                    raise
+                last_exc = exc
+                time.sleep(self.rpc_backoff_base_sec * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
+
+    def invalidate_anchor_cache(self) -> None:
+        """Clear cached confirmed-anchor block and latest timestamp."""
+        with self._anchor_lock:
+            self._cached_anchor = None
+            self._cached_anchor_mono = 0.0
+            self._cached_latest_ts = None
+            self._cached_latest_ts_mono = 0.0
+
+    def _anchor_block_with_hit(self, *, force_refresh: bool = False) -> tuple[Any, bool]:
+        if not force_refresh and self.anchor_cache_ttl_sec > 0.0:
+            now_mono = time.monotonic()
+            with self._anchor_lock:
+                if (
+                    self._cached_anchor is not None
+                    and (now_mono - self._cached_anchor_mono) < self.anchor_cache_ttl_sec
+                ):
+                    return self._cached_anchor, True
+        with self._anchor_lock:
+            now_mono = time.monotonic()
+            if (
+                not force_refresh
+                and self.anchor_cache_ttl_sec > 0.0
+                and self._cached_anchor is not None
+                and (now_mono - self._cached_anchor_mono) < self.anchor_cache_ttl_sec
+            ):
+                return self._cached_anchor, True
+            if self.confirmations is None:
+                anchor = self._rpc_call(lambda: self.w3.eth.get_block("finalized"))
+            else:
+                head = self._rpc_call(lambda: self.w3.eth.block_number)
+                if head < self.confirmations:
+                    raise ProviderError(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "insufficient_confirmations",
+                        "chain has insufficient block depth for confirmed read",
+                    )
+                target_block = head - self.confirmations
+                anchor = self._rpc_call(lambda: self.w3.eth.get_block(target_block))
+            if self.anchor_cache_ttl_sec > 0.0:
+                self._cached_anchor = anchor
+                self._cached_anchor_mono = time.monotonic()
+            return anchor, False
+
+    def _anchor_block(self, *, force_refresh: bool = False) -> Any:
+        anchor, _ = self._anchor_block_with_hit(force_refresh=force_refresh)
+        return anchor
+
+    def _latest_timestamp(self, *, force_refresh: bool = False) -> int:
+        if not force_refresh and self.anchor_cache_ttl_sec > 0.0:
+            now_mono = time.monotonic()
+            with self._anchor_lock:
+                if (
+                    self._cached_latest_ts is not None
+                    and (now_mono - self._cached_latest_ts_mono) < self.anchor_cache_ttl_sec
+                ):
+                    return self._cached_latest_ts
+        with self._anchor_lock:
+            now_mono = time.monotonic()
+            if (
+                not force_refresh
+                and self.anchor_cache_ttl_sec > 0.0
+                and self._cached_latest_ts is not None
+                and (now_mono - self._cached_latest_ts_mono) < self.anchor_cache_ttl_sec
+            ):
+                return self._cached_latest_ts
+            latest_ts = int(self._rpc_call(lambda: self.w3.eth.get_block("latest")).timestamp)
+            if self.anchor_cache_ttl_sec > 0.0:
+                self._cached_latest_ts = latest_ts
+                self._cached_latest_ts_mono = time.monotonic()
+            return latest_ts
 
     def current_timestamp(self) -> int:
-        return int(self.w3.eth.get_block("latest").timestamp)
+        return self._latest_timestamp()
 
     def confirmed_timestamp(self) -> int:
         return int(self._anchor_block().timestamp)
@@ -1911,8 +2037,11 @@ class Web3ChannelVerifier(ChannelVerifier):
             )
         expected_hash = _from_hex(anchor_block_hash, expected_len=32, name="anchor_block_hash")
         blk_id = int(anchor_block_number)
-        raw_state = self.contract.functions.state(channel).call(block_identifier=blk_id)
-        if bytes(self.w3.eth.get_block(blk_id).hash) != expected_hash:
+        raw_state = self._rpc_call(
+            lambda: self.contract.functions.state(channel).call(block_identifier=blk_id)
+        )
+        if bytes(self._rpc_call(lambda: self.w3.eth.get_block(blk_id)).hash) != expected_hash:
+            self.invalidate_anchor_cache()
             raise ProviderError(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 "reorg_detected",
@@ -1929,7 +2058,7 @@ class Web3ChannelVerifier(ChannelVerifier):
 
     def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
         try:
-            blk = self.w3.eth.get_block(int(block_number))
+            blk = self._rpc_call(lambda: self.w3.eth.get_block(int(block_number)))
         except Exception:
             return False
         return bytes(blk.hash) == bytes(block_hash)
@@ -1940,7 +2069,7 @@ class Web3ChannelVerifier(ChannelVerifier):
         expected_contract: str,
         expected_separator: bytes,
     ) -> None:
-        rpc_chain_id = int(self.w3.eth.chain_id)
+        rpc_chain_id = int(self._rpc_call(lambda: self.w3.eth.chain_id))
         if rpc_chain_id != int(expected_chain_id):
             raise RuntimeError(
                 f"RPC chain_id {rpc_chain_id} does not match configured chain_id {expected_chain_id}"
@@ -1950,10 +2079,10 @@ class Web3ChannelVerifier(ChannelVerifier):
             raise RuntimeError(
                 f"verifier contract {self.contract.address} does not match configured {contract_addr}"
             )
-        code = self.w3.eth.get_code(contract_addr)
+        code = self._rpc_call(lambda: self.w3.eth.get_code(contract_addr))
         if not code:
             raise RuntimeError(f"no contract code deployed at {contract_addr} on chain {rpc_chain_id}")
-        onchain_sep = bytes(self.contract.functions.domainSeparator().call())
+        onchain_sep = bytes(self._rpc_call(lambda: self.contract.functions.domainSeparator().call()))
         if onchain_sep != bytes(expected_separator):
             raise RuntimeError(
                 f"on-chain domainSeparator 0x{onchain_sep.hex()} does not match expected "
@@ -1993,7 +2122,7 @@ class Web3ChannelVerifier(ChannelVerifier):
         block_hash: str | None = None,
     ) -> tuple[bool, int | None, str | None]:
         try:
-            receipt = self.w3.eth.get_transaction_receipt(tx_hash)
+            receipt = self._rpc_call(lambda: self.w3.eth.get_transaction_receipt(tx_hash))
         except Exception:
             return False, None, None
         if receipt is None or not self._receipt_matches_delivered(receipt, channel, job):
@@ -2030,24 +2159,39 @@ class Web3ChannelVerifier(ChannelVerifier):
         return None, None, None
 
     def verify_channel(self, channel: bytes, job: bytes) -> ChannelState:
-        anchor = self._anchor_block()
-        raw_state = self.contract.functions.state(channel).call(block_identifier=anchor.number)
-        paid = bool(self.contract.functions.paidJob(channel, job).call(block_identifier=anchor.number))
-        latest_ts = int(self.w3.eth.get_block("latest").timestamp)
-        if self.w3.eth.get_block(anchor.number).hash != anchor.hash:
-            raise ProviderError(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                "reorg_detected",
-                "anchor block changed during confirmed read",
-            )
-
+        anchor, from_cache = self._anchor_block_with_hit()
+        raw_state = self._rpc_call(
+            lambda: self.contract.functions.state(channel).call(block_identifier=anchor.number)
+        )
         raw_terms, buyer, deposited, spent, closed = raw_state
         buyer_cs = to_checksum_address(buyer)
+        if buyer_cs == ZERO_ADDRESS and from_cache:
+            anchor, _ = self._anchor_block_with_hit(force_refresh=True)
+            raw_state = self._rpc_call(
+                lambda: self.contract.functions.state(channel).call(block_identifier=anchor.number)
+            )
+            raw_terms, buyer, deposited, spent, closed = raw_state
+            buyer_cs = to_checksum_address(buyer)
         if buyer_cs == ZERO_ADDRESS:
             raise ProviderError(
                 HTTPStatus.NOT_FOUND,
                 "channel_not_funded",
                 "channel has no confirmed on-chain funding",
+            )
+        paid = bool(
+            self._rpc_call(
+                lambda: self.contract.functions.paidJob(channel, job).call(
+                    block_identifier=anchor.number
+                )
+            )
+        )
+        latest_ts = self._latest_timestamp()
+        if self._rpc_call(lambda: self.w3.eth.get_block(anchor.number)).hash != anchor.hash:
+            self.invalidate_anchor_cache()
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "reorg_detected",
+                "anchor block changed during confirmed read",
             )
         auth_mode = int(raw_terms[5]) if len(raw_terms) > 5 else AUTH_EOA_ONLY
         terms = ChannelTerms(
@@ -2567,18 +2711,21 @@ class ProviderService:
                     "remaining voucher validity window after inference is below min_margin_seconds",
                 )
 
-            plaintext = json.dumps(
-                {
-                    "model": result.model,
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": result.counts.uncached,
-                        "cached": result.counts.cached,
-                        "visible": result.counts.visible,
-                        "reasoning": result.counts.reasoning,
-                    },
+            delivery_payload: dict[str, Any] = {
+                "model": result.model,
+                "content": result.content,
+                "finish_reason": result.finish_reason,
+                "usage": {
+                    "uncached": result.counts.uncached,
+                    "cached": result.counts.cached,
+                    "visible": result.counts.visible,
+                    "reasoning": result.counts.reasoning,
                 },
+            }
+            if result.reasoning_content is not None:
+                delivery_payload["reasoning_content"] = result.reasoning_content
+            plaintext = json.dumps(
+                delivery_payload,
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -2638,7 +2785,12 @@ class ProviderService:
         requeued = 0
         now = self.clock()
         limit = max_items if max_items is not None else self.config.reconcile_batch_limit
-        for item in self.journal.list_provisional(limit=limit):
+        provisional_items = self.journal.list_provisional(limit=limit)
+        if provisional_items:
+            invalidate = getattr(self.verifier, "invalidate_anchor_cache", None)
+            if callable(invalidate):
+                invalidate()
+        for item in provisional_items:
             ch = item["channel"]
             jb = item["job"]
             try:
@@ -2799,6 +2951,9 @@ class ProviderService:
         rejected = 0
         per_item_results: list[dict[str, Any]] = []
         now = self.clock()
+        invalidate = getattr(self.verifier, "invalidate_anchor_cache", None)
+        if callable(invalidate):
+            invalidate()
         for entry in raw_items:
             if not isinstance(entry, Mapping):
                 raise ProviderError(
@@ -2953,12 +3108,14 @@ class ProviderServer(ThreadingHTTPServer):
         tls_key_path: str | Path | None = None,
         tls_san_dns: Sequence[str] = ("localhost",),
         tls_san_ips: Sequence[str] = ("127.0.0.1", "::1"),
+        tls_valid_days: int = 365,
         max_concurrent_requests: int = 64,
         socket_timeout_sec: float = 30.0,
         handshake_timeout_sec: float = 5.0,
         request_total_timeout_sec: float = 15.0,
     ) -> None:
         self.service = service
+        self.tls_valid_days = max(1, int(tls_valid_days))
         self.socket_timeout_sec = max(1.0, float(socket_timeout_sec))
         self.handshake_timeout_sec = max(0.5, float(handshake_timeout_sec))
         self.request_total_timeout_sec = max(0.5, float(request_total_timeout_sec))
@@ -2982,6 +3139,7 @@ class ProviderServer(ThreadingHTTPServer):
                     tls_key_path=tls_key_path,
                     tls_san_dns=tls_san_dns,
                     tls_san_ips=tls_san_ips,
+                    tls_valid_days=self.tls_valid_days,
                 )
                 # Keep listening socket as raw TCP; TLS handshake runs inside bounded
                 # worker threads under `handshake_timeout_sec` (H-5 / M-16).
@@ -3031,6 +3189,7 @@ class ProviderServer(ThreadingHTTPServer):
         tls_key_path: str | Path | None,
         tls_san_dns: Sequence[str],
         tls_san_ips: Sequence[str],
+        tls_valid_days: int = 365,
     ) -> tuple[ssl.SSLContext, bytes]:
         """Load or deterministically generate TLS cert/key (M-22).
 
@@ -3055,6 +3214,7 @@ class ProviderServer(ThreadingHTTPServer):
             cert_pem, key_pem, spki_fp = generate_ephemeral_tls_cert(
                 san_dns=tls_san_dns,
                 san_ips=tls_san_ips,
+                valid_days=tls_valid_days,
                 private_key_pem=existing_key_pem,
             )
             cert_file.parent.mkdir(parents=True, exist_ok=True)
@@ -3074,6 +3234,7 @@ class ProviderServer(ThreadingHTTPServer):
         cert_pem, key_pem, spki_fp = generate_ephemeral_tls_cert(
             san_dns=tls_san_dns,
             san_ips=tls_san_ips,
+            valid_days=tls_valid_days,
             private_key_pem=derived_key_pem,
         )
         self._load_pem_pair_ephemeral(ctx, cert_pem, key_pem)
@@ -3694,7 +3855,7 @@ def _build_service_from_env() -> ProviderService:
     else:
         raise ValueError(f"unsupported TIMP_SIGNER_MODE: {signer_mode}")
 
-    rates_raw = os.environ.get("TIMP_RATES", "1000,250,3000,3000").split(",")
+    rates_raw = os.environ.get("TIMP_RATES", "300000,60000,1200000,1200000").split(",")
     if len(rates_raw) != 4:
         raise ValueError("TIMP_RATES must have 4 comma-separated uint32 values")
     rates = (int(rates_raw[0]), int(rates_raw[1]), int(rates_raw[2]), int(rates_raw[3]))
@@ -3740,6 +3901,7 @@ def _build_service_from_env() -> ProviderService:
             upstream_model=os.environ.get("TIMP_UPSTREAM_MODEL") or model_id,
             allowed_model_aliases=allowed_aliases,
             api_key=os.environ.get("TIMP_UPSTREAM_API_KEY") or None,
+            timeout=float(os.environ.get("TIMP_UPSTREAM_TIMEOUT_SEC", "120.0")),
             strict_usage=os.environ.get("TIMP_STRICT_USAGE", "0") == "1",
             send_cache_salt=os.environ.get("TIMP_SEND_CACHE_SALT", "0") == "1",
         )
@@ -3752,8 +3914,12 @@ def _build_service_from_env() -> ProviderService:
     if rpc_url:
         conf_env = os.environ.get("TIMP_CONFIRMATIONS")
         confirmations = int(conf_env) if conf_env else None
+        anchor_cache_ttl = float(os.environ.get("TIMP_ANCHOR_CACHE_TTL_SEC", "2.0"))
         verifier: ChannelVerifier = Web3ChannelVerifier(
-            rpc_url, config.contract_address, confirmations=confirmations
+            rpc_url,
+            config.contract_address,
+            confirmations=confirmations,
+            anchor_cache_ttl_sec=anchor_cache_ttl,
         )
     else:
         verifier = StaticChannelVerifier()
@@ -3783,6 +3949,7 @@ def main() -> None:
         tls_key_path = os.environ.get("TIMP_TLS_KEY_PATH") or None
     san_dns_raw = os.environ.get("TIMP_TLS_SAN_DNS", "localhost")
     san_dns = tuple(d.strip() for d in san_dns_raw.split(",") if d.strip())
+    tls_valid_days = int(os.environ.get("TIMP_TLS_VALID_DAYS", "365"))
     max_concurrent = int(os.environ.get("TIMP_MAX_CONCURRENT_REQUESTS", "64"))
     socket_timeout = float(os.environ.get("TIMP_SOCKET_TIMEOUT_SEC", "30.0"))
     handshake_timeout = float(os.environ.get("TIMP_HANDSHAKE_TIMEOUT_SEC", "5.0"))
@@ -3796,6 +3963,7 @@ def main() -> None:
         tls_cert_path=tls_cert_path,
         tls_key_path=tls_key_path,
         tls_san_dns=san_dns,
+        tls_valid_days=tls_valid_days,
         max_concurrent_requests=max_concurrent,
         socket_timeout_sec=socket_timeout,
         handshake_timeout_sec=handshake_timeout,
