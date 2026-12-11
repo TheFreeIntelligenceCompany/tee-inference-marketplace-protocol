@@ -230,9 +230,7 @@ uv run --project protocol python -m timp.buyer resume-intents \
   --db ./timp-data/buyer.db \
   --reader-key-file ./timp-data/reader.key \
   --rpc-url "$TIMP_RPC_URL" \
-  --expected-chain-id 84532 \
-  --contract "$TIMP_CONTRACT_ADDRESS" \
-  --confirmations 2
+  --expected-chain-id 84532
 ```
 
 2. Start the OpenAI-compatible Buyer Proxy (reads `TIMP_PROXY_TOKEN` from the environment):
