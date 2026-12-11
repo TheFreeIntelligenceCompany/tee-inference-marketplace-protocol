@@ -1875,10 +1875,36 @@ class BuyerWallet:
                 consumed_nonce = True
                 last_tx_hex = approve_tx_hex
                 if int(approve_receipt.status) == 1:
-                    self._update_open_intent(
-                        intent_id, status="approved", approval_phase="approve"
+                    # Re-read live allowance to guarantee a prior zero-reset tx did not
+                    # satisfy nonce-too-low recovery without actually granting `deposit`.
+                    post_allowance = int(
+                        token_contract.functions.allowance(self.buyer_address, spender).call()
                     )
-                    return nonce + 1, True, approve_tx_hex
+                    if post_allowance >= int(deposit):
+                        self._update_open_intent(
+                            intent_id, status="approved", approval_phase="approve"
+                        )
+                        return nonce + 1, True, approve_tx_hex
+                    # Allowance is still insufficient (e.g. reset tx mined); retry positive approve.
+                    retry_receipt, retry_tx_hex = self._send_and_wait_tx(
+                        w3,
+                        token_contract.functions.approve(spender, int(deposit)),
+                        nonce=nonce + 1,
+                        chain_id=chain_id,
+                        tx_timeout=tx_timeout,
+                        on_signed=_journal_approve_positive,
+                    )
+                    if int(retry_receipt.status) == 1:
+                        final_allowance = int(
+                            token_contract.functions.allowance(self.buyer_address, spender).call()
+                        )
+                        if final_allowance >= int(deposit):
+                            self._update_open_intent(
+                                intent_id, status="approved", approval_phase="approve"
+                            )
+                            return nonce + 2, True, retry_tx_hex
+                    self._update_open_intent(intent_id, status="failed")
+                    return nonce + 2, False, retry_tx_hex
                 if current_allowance > 0:
                     needs_zero_reset = True
                 else:
@@ -2308,6 +2334,16 @@ class BuyerWallet:
         # Release self._lock during all network RPC / tx broadcast / receipt waits so
         # concurrent /v1/chat/completions requests never freeze while a channel tx mines.
         with self._tx_lock:
+            # Re-read intent after acquiring _tx_lock in case background `resume_open_intents`
+            # already completed or advanced it before we entered the critical section.
+            with self._lock:
+                cur_intent_row = self._db.execute(
+                    "SELECT status FROM channel_open_intents WHERE intent_id = ?",
+                    (resolved_intent_id,),
+                ).fetchone()
+            if cur_intent_row is not None and str(cur_intent_row["status"]) == "active":
+                return ch_id
+
             nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
 
             # 1. Check ERC-20 allowance; skip approve if already >= deposit.
@@ -3996,8 +4032,15 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path == "/health":
-            self._send_json(200, {"status": "ok"})
+        if path in ("/health", "/healthz"):
+            last_err = getattr(self.server, "_last_reconcile_error", None)
+            self._send_json(
+                200,
+                {
+                    "status": "ok" if last_err is None else "degraded",
+                    "last_reconcile_error": last_err,
+                },
+            )
             return
         if not self._check_auth():
             self._send_error_json(401, "invalid or missing bearer token", "authentication_error")

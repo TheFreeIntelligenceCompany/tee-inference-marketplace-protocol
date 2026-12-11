@@ -2203,24 +2203,29 @@ class KeeperService:
             self._inflight_tx = None
 
     def _save_tx_state(self) -> None:
-        """Atomically persist (or remove) the current in-flight transaction intent on disk."""
+        """Atomically persist (or remove) the current in-flight transaction intent on disk.
+
+        Fails closed (raises) on write errors so the keeper never broadcasts a transaction
+        without durable write-ahead state when persistence is configured.
+        """
         path = getattr(self, "_tx_state_path", None)
         if path is None:
             return
         intent = getattr(self, "_inflight_tx", None)
-        try:
-            if intent is None:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                return
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f"{path.name}.tmp")
-            tmp.write_text(json.dumps(intent.to_dict(), sort_keys=True), encoding="utf-8")
-            tmp.replace(path)
-        except Exception as exc:
-            logger.warning("Failed to persist tx state to %s: %s", path, exc)
+        if intent is None:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.tmp")
+        payload = json.dumps(intent.to_dict(), sort_keys=True)
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
 
     def _set_inflight_tx(self, intent: PendingTxIntent | None) -> None:
         self._inflight_tx = intent
@@ -2452,8 +2457,45 @@ class KeeperService:
                 if nonce is not None:
                     tx_params["nonce"] = nonce
 
+                if "maxFeePerGas" in fee_params:
+                    cur_max_fee = int(fee_params["maxFeePerGas"])
+                    cur_priority_fee = int(fee_params.get("maxPriorityFeePerGas", 0))
+                else:
+                    cur_max_fee = int(fee_params.get("gasPrice", 0))
+                    cur_priority_fee = 0
+
+                # Write-ahead persistence BEFORE broadcasting so a crash during or
+                # right after broadcast never loses nonce, calldata_hash, or bump_count.
+                pre_signed_raw: bytes | None = None
+                if self._private_key is not None:
+                    sign_params = dict(tx_params)
+                    sign_params["chainId"] = chain_id
+                    built = fn.build_transaction(sign_params)
+                    signed = self.w3.eth.account.sign_transaction(built, self._private_key)
+                    pre_signed_raw = bytes(signed.raw_transaction)
+                    pre_hash_hex = _tx_hash_to_hex(bytes(signed.hash))
+                    if pre_hash_hex not in sent_hashes:
+                        sent_hashes.append(pre_hash_hex)
+
+                if nonce is not None:
+                    self._set_inflight_tx(
+                        PendingTxIntent(
+                            chain_id=chain_id,
+                            sender=self.sender,
+                            nonce=nonce,
+                            calldata_hash=calldata_hash,
+                            tx_hashes=list(sent_hashes),
+                            max_fee=cur_max_fee,
+                            max_priority_fee=cur_priority_fee,
+                            bump_count=cur_bump_count,
+                        )
+                    )
+
                 try:
-                    tx_hash = self._send_once(fn, tx_params)
+                    if pre_signed_raw is not None:
+                        tx_hash = bytes(self.w3.eth.send_raw_transaction(pre_signed_raw))
+                    else:
+                        tx_hash = self._send_once(fn, tx_params)
                 except Exception:
                     # If a prior attempt for this same nonce mined just before our replacement
                     # landed (e.g. "nonce too low"), return its receipt cleanly.
@@ -2471,27 +2513,19 @@ class KeeperService:
                 tx_hash_hex = _tx_hash_to_hex(tx_hash)
                 if tx_hash_hex not in sent_hashes:
                     sent_hashes.append(tx_hash_hex)
-
-                if "maxFeePerGas" in fee_params:
-                    cur_max_fee = int(fee_params["maxFeePerGas"])
-                    cur_priority_fee = int(fee_params.get("maxPriorityFeePerGas", 0))
-                else:
-                    cur_max_fee = int(fee_params.get("gasPrice", 0))
-                    cur_priority_fee = 0
-
-                if nonce is not None:
-                    self._set_inflight_tx(
-                        PendingTxIntent(
-                            chain_id=chain_id,
-                            sender=self.sender,
-                            nonce=nonce,
-                            calldata_hash=calldata_hash,
-                            tx_hashes=list(sent_hashes),
-                            max_fee=cur_max_fee,
-                            max_priority_fee=cur_priority_fee,
-                            bump_count=cur_bump_count,
+                    if nonce is not None:
+                        self._set_inflight_tx(
+                            PendingTxIntent(
+                                chain_id=chain_id,
+                                sender=self.sender,
+                                nonce=nonce,
+                                calldata_hash=calldata_hash,
+                                tx_hashes=list(sent_hashes),
+                                max_fee=cur_max_fee,
+                                max_priority_fee=cur_priority_fee,
+                                bump_count=cur_bump_count,
+                            )
                         )
-                    )
 
                 try:
                     receipt = self.w3.eth.wait_for_transaction_receipt(
