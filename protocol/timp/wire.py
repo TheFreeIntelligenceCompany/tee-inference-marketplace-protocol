@@ -304,12 +304,15 @@ def canonical_request_job_id(
     max_tokens: int,
     temperature: float | None = None,
     cache_salt: str | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    tool_choice: Any = None,
+    parallel_tool_calls: bool | None = None,
 ) -> bytes:
     """Bind all inference request parameters into a deterministic 32-byte `job_id`.
 
     Uses a private 32-byte buyer `salt` so the on-chain `job` ID leaks nothing
     about prompt contents while cryptographically committing to model, messages,
-    token limit, temperature, and cache policy.
+    token limit, temperature, cache policy, and tool-calling parameters.
     """
     policy_obj: dict[str, Any] = {
         "model": str(model),
@@ -317,6 +320,12 @@ def canonical_request_job_id(
         "temperature": float(temperature) if temperature is not None else None,
         "cache_salt": cache_salt if cache_salt is not None else None,
     }
+    if tools is not None:
+        policy_obj["tools"] = [dict(t) for t in tools]
+    if tool_choice is not None:
+        policy_obj["tool_choice"] = tool_choice
+    if parallel_tool_calls is not None:
+        policy_obj["parallel_tool_calls"] = bool(parallel_tool_calls)
     policy_bytes = json.dumps(policy_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     prompt_bytes = json.dumps(
         [dict(m) for m in messages], sort_keys=True, separators=(",", ":")
@@ -553,21 +562,40 @@ def _utf8_byte_length(value: Any) -> int:
     return total
 
 
-def estimate_prompt_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
+def _tool_schema_byte_length(tool: Mapping[str, Any]) -> int:
+    """Return an upper-bound UTF-8 byte length covering both raw fields and compact JSON framing."""
+    raw_len = _utf8_byte_length(tool)
+    try:
+        json_len = len(json.dumps(tool, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    except TypeError:
+        json_len = raw_len
+    return max(raw_len, json_len)
+
+
+def estimate_prompt_tokens(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
     """Mathematically airtight upper-bound prompt token estimate for ceiling calculation.
 
     In byte-level BPE tokenizers (tiktoken, DeepSeek, Llama, Qwen, etc.), every UTF-8 byte
-    maps to at most 1 token in the worst case. Bounding each message by the UTF-8 byte
-    length across ALL fields (`role`, `content` as str or multimodal list, `name`,
-    `tool_calls`, `reasoning_content`, etc.) plus generous per-message and conversation
-    chat-template framing overhead makes underestimation impossible for CJK, emoji,
-    dense JSON, code, or multi-turn tool conversations.
+    maps to at most 1 token in the worst case. Bounding each message (and any OpenAI `tools`
+    schema definitions) by the UTF-8 byte length across ALL fields (`role`, `content` as str
+    or multimodal list, `name`, `tool_calls`, `reasoning_content`, etc.) plus generous
+    per-message and conversation chat-template framing overhead makes underestimation
+    impossible for CJK, emoji, dense JSON, code, or multi-turn tool conversations.
     """
     total = PROMPT_CONVERSATION_OVERHEAD_TOKENS
     for msg in messages:
         if not isinstance(msg, Mapping):
             raise TypeError("each message must be a mapping")
         total += _utf8_byte_length(msg) + PROMPT_MESSAGE_OVERHEAD_TOKENS
+    if tools is not None:
+        for tool in tools:
+            if not isinstance(tool, Mapping):
+                raise TypeError("each tool must be a mapping")
+            total += _tool_schema_byte_length(tool) + PROMPT_MESSAGE_OVERHEAD_TOKENS
     return total
 
 
@@ -577,6 +605,7 @@ def compute_worst_case_ceiling(
     rates: Sequence[int],
     *,
     prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> int:
     """Compute a conservative micro-USDC ceiling covering worst-case input & output rates."""
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
@@ -587,7 +616,17 @@ def compute_worst_case_ceiling(
     for idx, rate in enumerate(rate_tuple):
         _require_uint(rate, _UINT32_MAX, f"rates[{idx}]")
 
-    raw_est = prompt_estimator(messages)
+    if prompt_estimator is estimate_prompt_tokens:
+        raw_est = estimate_prompt_tokens(messages, tools=tools)
+    else:
+        raw_est = prompt_estimator(messages)
+        if isinstance(raw_est, bool) or not isinstance(raw_est, int):
+            raise ValueError("prompt_estimator must return an integer")
+        if tools is not None:
+            for tool in tools:
+                if not isinstance(tool, Mapping):
+                    raise TypeError("each tool must be a mapping")
+                raw_est += _tool_schema_byte_length(tool) + PROMPT_MESSAGE_OVERHEAD_TOKENS
     if isinstance(raw_est, bool) or not isinstance(raw_est, int):
         raise ValueError("prompt_estimator must return an integer")
     prompt_est = max(1, raw_est) + PROMPT_CEILING_SAFETY_MARGIN

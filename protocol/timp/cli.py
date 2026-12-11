@@ -401,6 +401,23 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "cache_salt must be a string")
             return
 
+        raw_tools = body.get("tools")
+        if raw_tools is not None and (
+            not isinstance(raw_tools, list) or not all(isinstance(t, Mapping) for t in raw_tools)
+        ):
+            self._send_error_json(400, "tools must be a list of tool objects")
+            return
+
+        raw_tool_choice = body.get("tool_choice")
+        if raw_tool_choice is not None and not isinstance(raw_tool_choice, (str, Mapping)):
+            self._send_error_json(400, "tool_choice must be a string or object")
+            return
+
+        raw_parallel_tool_calls = body.get("parallel_tool_calls")
+        if raw_parallel_tool_calls is not None and not isinstance(raw_parallel_tool_calls, bool):
+            self._send_error_json(400, "parallel_tool_calls must be a boolean")
+            return
+
         raw_idem = self.headers.get("Idempotency-Key")
         idempotency_key = (
             raw_idem.strip()
@@ -418,6 +435,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                     temperature=float(raw_temp),
                     idempotency_key=idempotency_key,
                     cache_salt=raw_cache_salt,
+                    tools=raw_tools,
+                    tool_choice=raw_tool_choice,
+                    parallel_tool_calls=raw_parallel_tool_calls,
                 )
                 first_chunk = next(stream_iter, None)
             except BaseException as exc:
@@ -487,6 +507,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                 temperature=float(raw_temp),
                 idempotency_key=idempotency_key,
                 cache_salt=raw_cache_salt,
+                tools=raw_tools,
+                tool_choice=raw_tool_choice,
+                parallel_tool_calls=raw_parallel_tool_calls,
             )
         except IdempotencyConflictError as exc:
             self._send_error_json(409, str(exc), "idempotency_conflict")
@@ -894,6 +917,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_args(p_up, suppress_defaults=True)
     p_up.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
+    p_up.add_argument(
+        "--allow-remote-bind",
+        action="store_true",
+        help="Explicitly allow binding a non-loopback host (unsafe without a bearer token).",
+    )
     p_up.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
     p_up.add_argument(
         "--bearer-token-file",

@@ -70,10 +70,14 @@ class _KeeperTelemetry:
 
     def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
         now = int(time.time())
-        tx_hashes = list(getattr(report, "tx_hashes", []) or [])
-        delivered = int(getattr(report, "delivered_count", 0) or 0)
+        tx_hashes = [
+            ("0x" + h.hex()) if isinstance(h, (bytes, bytearray)) else str(h)
+            for h in (getattr(report, "tx_hashes", []) or [])
+        ]
+        delivered_jobs = list(getattr(report, "delivered", []) or [])
+        delivered = len(delivered_jobs)
         deferred = int(getattr(report, "deferred_count", 0) or 0)
-        charge = int(getattr(report, "total_charge_micro_usdc", 0) or 0)
+        charge = sum(int(getattr(j, "amount", 0) or 0) for j in delivered_jobs)
         errors = list(getattr(report, "errors", []) or [])
 
         settlement_entries: list[dict[str, Any]] = []

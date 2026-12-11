@@ -268,6 +268,7 @@ class ChatResult:
     provider_url: str
     recovered_from_chain: bool
     raw_response: dict[str, Any]
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1186,6 +1187,12 @@ class TimpClient:
         )
         reasoning_raw = message.get("reasoning_content")
         reasoning_content = reasoning_raw if isinstance(reasoning_raw, str) else None
+        raw_tc = message.get("tool_calls")
+        tool_calls = (
+            [dict(tc) for tc in raw_tc if isinstance(tc, Mapping)]
+            if isinstance(raw_tc, list) and raw_tc
+            else None
+        )
         finish_reason = str(first_choice.get("finish_reason") or "stop")
         usage_raw = completion.get("usage")
         usage = dict(usage_raw) if isinstance(usage_raw, Mapping) else {}
@@ -1203,6 +1210,7 @@ class TimpClient:
             provider_url=channel.provider_url,
             recovered_from_chain=recovered_from_chain,
             raw_response=dict(completion),
+            tool_calls=tool_calls,
         )
 
     # ------------------------------------------------------------------
@@ -1278,6 +1286,9 @@ class TimpClient:
         cache_salt: str | None,
         cand_url: str | None,
         cand_entry: ProviderEntry | None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
     ) -> ChatResult:
         if cand_entry is not None:
             self._verify_entry_allowlist(cand_entry)
@@ -1328,13 +1339,13 @@ class TimpClient:
             rates = self._rates_for_candidate(
                 model, cand_url=cand_url, cand_entry=cand_entry
             )
-            ceiling = compute_worst_case_ceiling(messages, max_tokens, rates)
+            ceiling = compute_worst_case_ceiling(messages, max_tokens, rates, tools=tools)
             channel = self.ensure_channel(
                 model, ceiling, provider_url=cand_url, entry=cand_entry
             )
 
             # Recompute against the selected channel's exact rates.
-            ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates)
+            ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates, tools=tools)
             if self._wallet.channel_capacity(channel.channel_id) < ceiling:
                 channel = self.ensure_channel(
                     model, ceiling, provider_url=cand_url, entry=cand_entry
@@ -1359,6 +1370,9 @@ class TimpClient:
                 max_tokens=max_tokens,
                 temperature=float(temperature),
                 cache_salt=cache_salt,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
             idem_rec, created = self._wallet.authorize_or_resume_job(
                 idempotency_key=idem_key,
@@ -1405,6 +1419,12 @@ class TimpClient:
         }
         if cache_salt is not None:
             infer_payload["cache_salt"] = cache_salt
+        if tools is not None:
+            infer_payload["tools"] = tools
+        if tool_choice is not None:
+            infer_payload["tool_choice"] = tool_choice
+        if parallel_tool_calls is not None:
+            infer_payload["parallel_tool_calls"] = parallel_tool_calls
 
         try:
             try:
@@ -1490,6 +1510,9 @@ class TimpClient:
         idempotency_key: str | None = None,
         cache_salt: str | None = None,
         provider_url: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
     ) -> ChatResult:
         """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
         if not isinstance(model, str) or not model.strip():
@@ -1502,6 +1525,19 @@ class TimpClient:
             raise ValueError("temperature must be a number")
         if cache_salt is not None and not isinstance(cache_salt, str):
             raise ValueError("cache_salt must be a string or None")
+        normalized_tools: list[dict[str, Any]] | None = None
+        if tools is not None:
+            if (
+                not isinstance(tools, Sequence)
+                or isinstance(tools, (str, bytes))
+                or not all(isinstance(t, Mapping) for t in tools)
+            ):
+                raise ValueError("tools must be a sequence of tool mappings")
+            normalized_tools = [dict(t) for t in tools]
+        if tool_choice is not None and not isinstance(tool_choice, (str, Mapping)):
+            raise ValueError("tool_choice must be a string or mapping")
+        if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+            raise ValueError("parallel_tool_calls must be a boolean")
 
         caller_idem = (
             idempotency_key.strip()
@@ -1514,6 +1550,9 @@ class TimpClient:
             max_tokens=max_tokens,
             temperature=float(temperature),
             cache_salt=cache_salt,
+            tools=normalized_tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
         )
 
         candidates = self._resolve_candidates(model, provider_url=provider_url)
@@ -1534,6 +1573,9 @@ class TimpClient:
                     cache_salt=cache_salt,
                     cand_url=cand_url,
                     cand_entry=cand_entry,
+                    tools=normalized_tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
                 )
             except Exception as exc:
                 if (
@@ -1568,6 +1610,9 @@ class TimpClient:
         idempotency_key: str | None = None,
         cache_salt: str | None = None,
         provider_url: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream a TEE-verified chat completion as OpenAI SSE chunk dicts with auto-funding & failover."""
         if not isinstance(model, str) or not model.strip():
@@ -1580,6 +1625,19 @@ class TimpClient:
             raise ValueError("temperature must be a number")
         if cache_salt is not None and not isinstance(cache_salt, str):
             raise ValueError("cache_salt must be a string or None")
+        normalized_tools: list[dict[str, Any]] | None = None
+        if tools is not None:
+            if (
+                not isinstance(tools, Sequence)
+                or isinstance(tools, (str, bytes))
+                or not all(isinstance(t, Mapping) for t in tools)
+            ):
+                raise ValueError("tools must be a sequence of tool mappings")
+            normalized_tools = [dict(t) for t in tools]
+        if tool_choice is not None and not isinstance(tool_choice, (str, Mapping)):
+            raise ValueError("tool_choice must be a string or mapping")
+        if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+            raise ValueError("parallel_tool_calls must be a boolean")
 
         caller_idem = (
             idempotency_key.strip()
@@ -1603,12 +1661,12 @@ class TimpClient:
                 rates = self._rates_for_candidate(
                     model, cand_url=cand_url, cand_entry=cand_entry
                 )
-                ceiling = compute_worst_case_ceiling(messages, max_tokens, rates)
+                ceiling = compute_worst_case_ceiling(messages, max_tokens, rates, tools=normalized_tools)
                 channel = self.ensure_channel(
                     model, ceiling, provider_url=cand_url, entry=cand_entry
                 )
 
-                ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates)
+                ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates, tools=normalized_tools)
                 if self._wallet.channel_capacity(channel.channel_id) < ceiling:
                     channel = self.ensure_channel(
                         model, ceiling, provider_url=cand_url, entry=cand_entry
@@ -1623,6 +1681,9 @@ class TimpClient:
                     max_tokens=max_tokens,
                     temperature=float(temperature),
                     cache_salt=cache_salt,
+                    tools=normalized_tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
                     channel_id=channel.channel_id,
                     idempotency_key=attempt_idem,
                     ceiling=ceiling,

@@ -640,16 +640,26 @@ def compute_request_fingerprint(
     max_tokens: int,
     temperature: float | None = None,
     cache_salt: str | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    tool_choice: Any = None,
+    parallel_tool_calls: bool | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint of a normalized inference request."""
+    fp_obj: dict[str, Any] = {
+        "model": str(model),
+        "messages": [dict(m) for m in messages],
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature) if temperature is not None else None,
+        "cache_salt": cache_salt if cache_salt is not None else None,
+    }
+    if tools is not None:
+        fp_obj["tools"] = [dict(t) for t in tools]
+    if tool_choice is not None:
+        fp_obj["tool_choice"] = tool_choice
+    if parallel_tool_calls is not None:
+        fp_obj["parallel_tool_calls"] = bool(parallel_tool_calls)
     canonical = json.dumps(
-        {
-            "model": str(model),
-            "messages": [dict(m) for m in messages],
-            "max_tokens": int(max_tokens),
-            "temperature": float(temperature) if temperature is not None else None,
-            "cache_salt": cache_salt if cache_salt is not None else None,
-        },
+        fp_obj,
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -3843,6 +3853,9 @@ class BuyerWallet:
         max_tokens: int = 256,
         temperature: float | None = None,
         cache_salt: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
         channel_id: bytes | str | None = None,
         idempotency_key: str | None = None,
         ceiling: int | None = None,
@@ -3860,7 +3873,7 @@ class BuyerWallet:
         Yields parsed OpenAI `chat.completion.chunk` dicts as they arrive. On the final chunk,
         cryptographically verifies the provider's EIP-712 `FinalReceipt` and encrypted delivery
         payload via `verify_and_decrypt` (updating the local voucher ledger) and cross-checks
-        the streamed text against the verified encrypted payload.
+        the streamed text/tool_calls against the verified encrypted payload.
 
         Raises `RuntimeError` if the stream terminates without a valid TIMP delivery receipt
         (pointing the caller to on-chain recovery via `RecoveryReader.recover`).
@@ -3875,6 +3888,19 @@ class BuyerWallet:
             raise ValueError("temperature must be a number")
         if cache_salt is not None and not isinstance(cache_salt, str):
             raise ValueError("cache_salt must be a string")
+        normalized_tools: list[dict[str, Any]] | None = None
+        if tools is not None:
+            if (
+                not isinstance(tools, Sequence)
+                or isinstance(tools, (str, bytes))
+                or not all(isinstance(t, Mapping) for t in tools)
+            ):
+                raise ValueError("tools must be a sequence of tool mappings")
+            normalized_tools = [dict(t) for t in tools]
+        if tool_choice is not None and not isinstance(tool_choice, (str, Mapping)):
+            raise ValueError("tool_choice must be a string or mapping")
+        if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+            raise ValueError("parallel_tool_calls must be a boolean")
 
         estimator = prompt_estimator if prompt_estimator is not None else estimate_prompt_tokens
         idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
@@ -3885,6 +3911,9 @@ class BuyerWallet:
             max_tokens=max_tokens,
             temperature=float(temperature) if temperature is not None else None,
             cache_salt=cache_salt,
+            tools=normalized_tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
         )
 
         selected: ChannelRecord | None = None
@@ -3925,7 +3954,11 @@ class BuyerWallet:
                     int(ceiling)
                     if ceiling is not None
                     else compute_worst_case_ceiling(
-                        normalized_messages, max_tokens, selected.rates, prompt_estimator=estimator
+                        normalized_messages,
+                        max_tokens,
+                        selected.rates,
+                        prompt_estimator=estimator,
+                        tools=normalized_tools,
                     )
                 )
             else:
@@ -3941,7 +3974,11 @@ class BuyerWallet:
                         int(ceiling)
                         if ceiling is not None
                         else compute_worst_case_ceiling(
-                            normalized_messages, max_tokens, ch.rates, prompt_estimator=estimator
+                            normalized_messages,
+                            max_tokens,
+                            ch.rates,
+                            prompt_estimator=estimator,
+                            tools=normalized_tools,
                         )
                     )
                     if self.channel_capacity(ch.channel_id) >= est:
@@ -3975,6 +4012,9 @@ class BuyerWallet:
                 max_tokens=max_tokens,
                 temperature=float(temperature) if temperature is not None else None,
                 cache_salt=cache_salt,
+                tools=normalized_tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
 
             if idem_key is not None:
@@ -4034,6 +4074,12 @@ class BuyerWallet:
             infer_payload["temperature"] = temperature
         if cache_salt is not None:
             infer_payload["cache_salt"] = cache_salt
+        if normalized_tools is not None:
+            infer_payload["tools"] = normalized_tools
+        if tool_choice is not None:
+            infer_payload["tool_choice"] = tool_choice
+        if parallel_tool_calls is not None:
+            infer_payload["parallel_tool_calls"] = parallel_tool_calls
         if idem_key is not None:
             infer_payload["idempotency_key"] = idem_key
 
@@ -4092,6 +4138,7 @@ class BuyerWallet:
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
         verified_receipt = False
         try:
             for chunk in stream_iter:
@@ -4112,6 +4159,9 @@ class BuyerWallet:
                         d_reasoning = delta.get("reasoning_content")
                         if isinstance(d_reasoning, str) and d_reasoning:
                             reasoning_parts.append(d_reasoning)
+                        d_tool_calls = delta.get("tool_calls")
+                        if isinstance(d_tool_calls, list) and d_tool_calls:
+                            _merge_tool_call_deltas(tool_calls_acc, d_tool_calls)
 
                 if "timp" in chunk and isinstance(chunk["timp"], Mapping):
                     completion, actual_charge = _verify_timp_stream_chunk(
@@ -4121,6 +4171,7 @@ class BuyerWallet:
                         chunk,
                         "".join(content_parts),
                         streamed_reasoning="".join(reasoning_parts),
+                        streamed_tool_calls=_finalize_merged_tool_calls(tool_calls_acc),
                         model=model,
                     )
                     verified_receipt = True
@@ -4408,6 +4459,89 @@ def default_provider_infer_stream(
     return _iter_sse()
 
 
+def _merge_tool_call_deltas(
+    acc: dict[int, dict[str, Any]],
+    deltas: Sequence[Mapping[str, Any]],
+) -> None:
+    """Accumulate incremental OpenAI `delta.tool_calls` entries keyed by `index`."""
+    for pos, raw_tc in enumerate(deltas):
+        if not isinstance(raw_tc, Mapping):
+            continue
+        raw_idx = raw_tc.get("index")
+        idx = (
+            raw_idx
+            if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0)
+            else pos
+        )
+        entry = acc.get(idx)
+        if entry is None:
+            entry = {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }
+            acc[idx] = entry
+        tc_id = raw_tc.get("id")
+        if isinstance(tc_id, str) and tc_id:
+            entry["id"] = tc_id
+        tc_type = raw_tc.get("type")
+        if isinstance(tc_type, str) and tc_type:
+            entry["type"] = tc_type
+        fn = raw_tc.get("function")
+        if isinstance(fn, Mapping):
+            fn_name = fn.get("name")
+            if isinstance(fn_name, str) and fn_name:
+                entry["function"]["name"] += fn_name
+            fn_args = fn.get("arguments")
+            if isinstance(fn_args, str) and fn_args:
+                entry["function"]["arguments"] += fn_args
+
+
+def _finalize_merged_tool_calls(
+    acc: Mapping[int, Mapping[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Convert accumulated streaming `tool_calls` map into canonical ordered OpenAI list."""
+    if not acc:
+        return None
+    result: list[dict[str, Any]] = []
+    for _, entry in sorted(acc.items(), key=lambda kv: kv[0]):
+        fn = entry.get("function") if isinstance(entry.get("function"), Mapping) else {}
+        result.append(
+            {
+                "id": str(entry.get("id") or ""),
+                "type": str(entry.get("type") or "function"),
+                "function": {
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or ""),
+                },
+            }
+        )
+    return result
+
+
+def _normalize_tool_calls_for_compare(
+    tool_calls: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not tool_calls:
+        return []
+    result: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        if not isinstance(tc, Mapping):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+        result.append(
+            {
+                "id": str(tc.get("id") or ""),
+                "type": str(tc.get("type") or "function"),
+                "function": {
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or ""),
+                },
+            }
+        )
+    return result
+
+
 def _verify_timp_stream_chunk(
     wallet: BuyerWallet,
     channel_id: bytes,
@@ -4416,6 +4550,7 @@ def _verify_timp_stream_chunk(
     streamed_content: str,
     *,
     streamed_reasoning: str = "",
+    streamed_tool_calls: Sequence[Mapping[str, Any]] | None = None,
     model: str,
 ) -> tuple[dict[str, Any], int]:
     """Cryptographically verify the EIP-712 receipt & encrypted delivery attached to a final SSE chunk."""
@@ -4450,6 +4585,7 @@ def _verify_timp_stream_chunk(
     completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
     verified_content = ""
     verified_reasoning = ""
+    verified_tool_calls: list[dict[str, Any]] | None = None
     choices = completion.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
         msg = choices[0].get("message")
@@ -4458,10 +4594,17 @@ def _verify_timp_stream_chunk(
                 verified_content = msg["content"]
             if isinstance(msg.get("reasoning_content"), str):
                 verified_reasoning = msg["reasoning_content"]
+            raw_tc = msg.get("tool_calls")
+            if isinstance(raw_tc, list):
+                verified_tool_calls = raw_tc
     if verified_content != streamed_content:
         raise ValueError("streamed content does not match cryptographically verified delivery payload")
     if verified_reasoning != streamed_reasoning:
         raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
+    if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
+        streamed_tool_calls
+    ):
+        raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
 
     return completion, actual_charge
 
@@ -4525,6 +4668,23 @@ def _completion_to_sse_chunk_dicts(
                     "choices": [{"index": c_index, "delta": {"content": content}, "finish_reason": None}],
                 }
             )
+        raw_tool_calls = message.get("tool_calls")
+        if isinstance(raw_tool_calls, list) and raw_tool_calls:
+            indexed_tc = [
+                {"index": tc_idx, **dict(tc)}
+                for tc_idx, tc in enumerate(raw_tool_calls)
+                if isinstance(tc, Mapping)
+            ]
+            if indexed_tc:
+                chunks.append(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": c_index, "delta": {"tool_calls": indexed_tc}, "finish_reason": None}],
+                    }
+                )
         final_chunk: dict[str, Any] = {
             "id": comp_id,
             "object": "chat.completion.chunk",
@@ -4584,6 +4744,7 @@ def _normalize_completion_payload(
         if (
             ("content" in decoded and isinstance(decoded.get("content"), str))
             or ("reasoning_content" in decoded and isinstance(decoded.get("reasoning_content"), str))
+            or ("tool_calls" in decoded and isinstance(decoded.get("tool_calls"), list))
         ):
             usage_raw = decoded.get("usage")
             usage_obj: dict[str, Any] | None = None
@@ -4604,10 +4765,18 @@ def _normalize_completion_payload(
                         "prompt_tokens_details": {"cached_tokens": cached},
                         "completion_tokens_details": {"reasoning_tokens": reasoning},
                     }
-            content_val = decoded.get("content") if isinstance(decoded.get("content"), str) else ""
+            raw_tool_calls = decoded.get("tool_calls")
+            has_tool_calls = isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0
+            raw_content = decoded.get("content")
+            if isinstance(raw_content, str):
+                content_val: str | None = raw_content
+            else:
+                content_val = None if has_tool_calls else ""
             message_obj: dict[str, Any] = {"role": "assistant", "content": content_val}
             if isinstance(decoded.get("reasoning_content"), str):
                 message_obj["reasoning_content"] = decoded["reasoning_content"]
+            if has_tool_calls:
+                message_obj["tool_calls"] = raw_tool_calls
             completion: dict[str, Any] = {
                 "id": f"chatcmpl-{job_id.hex()}",
                 "object": "chat.completion",
@@ -4697,6 +4866,23 @@ def _completion_to_sse_chunks(completion: Mapping[str, Any]) -> list[bytes]:
                     "choices": [{"index": c_index, "delta": {"content": content}, "finish_reason": None}],
                 }
             )
+        raw_tool_calls = message.get("tool_calls")
+        if isinstance(raw_tool_calls, list) and raw_tool_calls:
+            indexed_tc = [
+                {"index": tc_idx, **dict(tc)}
+                for tc_idx, tc in enumerate(raw_tool_calls)
+                if isinstance(tc, Mapping)
+            ]
+            if indexed_tc:
+                _emit(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": c_index, "delta": {"tool_calls": indexed_tc}, "finish_reason": None}],
+                    }
+                )
         final_chunk: dict[str, Any] = {
             "id": comp_id,
             "object": "chat.completion.chunk",
@@ -4984,6 +5170,20 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         if raw_cache_salt is not None and not isinstance(raw_cache_salt, str):
             self._send_error_json(400, "cache_salt must be a string")
             return
+        raw_tools = body.get("tools")
+        if raw_tools is not None and (
+            not isinstance(raw_tools, list) or not all(isinstance(t, Mapping) for t in raw_tools)
+        ):
+            self._send_error_json(400, "tools must be a list of tool objects")
+            return
+        raw_tool_choice = body.get("tool_choice")
+        if raw_tool_choice is not None and not isinstance(raw_tool_choice, (str, Mapping)):
+            self._send_error_json(400, "tool_choice must be a string or object")
+            return
+        raw_parallel_tool_calls = body.get("parallel_tool_calls")
+        if raw_parallel_tool_calls is not None and not isinstance(raw_parallel_tool_calls, bool):
+            self._send_error_json(400, "parallel_tool_calls must be a boolean")
+            return
 
         request_fingerprint = compute_request_fingerprint(
             model=model,
@@ -4991,6 +5191,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             max_tokens=raw_max_tokens,
             temperature=float(raw_temp) if raw_temp is not None else None,
             cache_salt=raw_cache_salt,
+            tools=raw_tools,
+            tool_choice=raw_tool_choice,
+            parallel_tool_calls=raw_parallel_tool_calls,
         )
 
         selected: ChannelRecord | None = None
@@ -5058,6 +5261,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     raw_max_tokens,
                     ch.rates,
                     prompt_estimator=self.server.prompt_estimator,
+                    tools=raw_tools,
                 )
                 if self.server.wallet.channel_capacity(ch.channel_id) >= est:
                     selected = ch
@@ -5092,6 +5296,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 max_tokens=raw_max_tokens,
                 temperature=float(raw_temp) if raw_temp is not None else None,
                 cache_salt=raw_cache_salt,
+                tools=raw_tools,
+                tool_choice=raw_tool_choice,
+                parallel_tool_calls=raw_parallel_tool_calls,
             )
 
             if idempotency_key is not None:
@@ -5166,6 +5373,12 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             infer_payload["temperature"] = raw_temp
         if raw_cache_salt is not None:
             infer_payload["cache_salt"] = raw_cache_salt
+        if raw_tools is not None:
+            infer_payload["tools"] = raw_tools
+        if raw_tool_choice is not None:
+            infer_payload["tool_choice"] = raw_tool_choice
+        if raw_parallel_tool_calls is not None:
+            infer_payload["parallel_tool_calls"] = raw_parallel_tool_calls
 
         allow_http = self.server.allow_insecure_http or self.server.wallet.allow_insecure_http
         verifier = self._effective_attestation_verifier()
@@ -5224,6 +5437,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
 
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
+            tool_calls_acc: dict[int, dict[str, Any]] = {}
             verified_receipt = False
             try:
                 for chunk in stream_iter:
@@ -5247,6 +5461,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                             d_reasoning = delta.get("reasoning_content")
                             if isinstance(d_reasoning, str) and d_reasoning:
                                 reasoning_parts.append(d_reasoning)
+                            d_tool_calls = delta.get("tool_calls")
+                            if isinstance(d_tool_calls, list) and d_tool_calls:
+                                _merge_tool_call_deltas(tool_calls_acc, d_tool_calls)
 
                     if "timp" in chunk and isinstance(chunk["timp"], Mapping):
                         completion, charge = _verify_timp_stream_chunk(
@@ -5256,6 +5473,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                             chunk,
                             "".join(content_parts),
                             streamed_reasoning="".join(reasoning_parts),
+                            streamed_tool_calls=_finalize_merged_tool_calls(tool_calls_acc),
                             model=model,
                         )
                         verified_receipt = True

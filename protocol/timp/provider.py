@@ -1383,6 +1383,9 @@ class InferenceRequest:
     cache_salt: str | None = None
     tenant: str | None = None
     job_id: bytes | None = None
+    tools: tuple[dict[str, Any], ...] | None = None
+    tool_choice: Any = None
+    parallel_tool_calls: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1395,6 +1398,7 @@ class InferenceResult:
     model: str
     raw_usage: dict[str, Any] | None = None
     reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1403,14 +1407,80 @@ class InferenceStreamChunk:
 
     delta_content: str = ""
     delta_reasoning_content: str | None = None
+    delta_tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     result: InferenceResult | None = None
+
+
+def _merge_tool_call_deltas(
+    acc: dict[int, dict[str, Any]],
+    deltas: Sequence[Mapping[str, Any]],
+) -> None:
+    """Accumulate incremental OpenAI `delta.tool_calls` entries keyed by `index`."""
+    for pos, raw_tc in enumerate(deltas):
+        if not isinstance(raw_tc, Mapping):
+            continue
+        raw_idx = raw_tc.get("index")
+        idx = (
+            raw_idx
+            if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0)
+            else pos
+        )
+        entry = acc.get(idx)
+        if entry is None:
+            entry = {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }
+            acc[idx] = entry
+        tc_id = raw_tc.get("id")
+        if isinstance(tc_id, str) and tc_id:
+            entry["id"] = tc_id
+        tc_type = raw_tc.get("type")
+        if isinstance(tc_type, str) and tc_type:
+            entry["type"] = tc_type
+        fn = raw_tc.get("function")
+        if isinstance(fn, Mapping):
+            fn_name = fn.get("name")
+            if isinstance(fn_name, str) and fn_name:
+                entry["function"]["name"] += fn_name
+            fn_args = fn.get("arguments")
+            if isinstance(fn_args, str) and fn_args:
+                entry["function"]["arguments"] += fn_args
+
+
+def _finalize_merged_tool_calls(
+    acc: Mapping[int, Mapping[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Convert accumulated streaming `tool_calls` map into canonical ordered OpenAI list."""
+    if not acc:
+        return None
+    result: list[dict[str, Any]] = []
+    for _, entry in sorted(acc.items(), key=lambda kv: kv[0]):
+        fn = entry.get("function") if isinstance(entry.get("function"), Mapping) else {}
+        result.append(
+            {
+                "id": str(entry.get("id") or ""),
+                "type": str(entry.get("type") or "function"),
+                "function": {
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or ""),
+                },
+            }
+        )
+    return result
 
 
 class InferenceBackend(ABC):
     """Abstract inference engine invoked inside the provider's metered boundary."""
 
-    def estimate_prompt_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
+    def estimate_prompt_tokens(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+    ) -> int:
         """Conservative upper-ish pre-flight prompt token estimate for ceiling checks."""
         total = 2  # chat template priming tokens
         for msg in messages:
@@ -1420,6 +1490,11 @@ class InferenceBackend(ABC):
             words = len((role + " " + text).split())
             byte_est = (len(text.encode("utf-8")) + 2) // 3
             total += max(1, words, byte_est) + 4  # per-message framing overhead
+        if tools is not None:
+            for tool in tools:
+                tool_json = json.dumps(tool, separators=(",", ":"))
+                byte_est = (len(tool_json.encode("utf-8")) + 2) // 3
+                total += max(1, byte_est) + 4
         return max(1, total)
 
     @abstractmethod
@@ -1433,6 +1508,9 @@ class InferenceBackend(ABC):
             yield InferenceStreamChunk(delta_reasoning_content=res.reasoning_content)
         if res.content:
             yield InferenceStreamChunk(delta_content=res.content)
+        if res.tool_calls:
+            indexed = [{"index": idx, **dict(tc)} for idx, tc in enumerate(res.tool_calls)]
+            yield InferenceStreamChunk(delta_tool_calls=indexed)
         yield InferenceStreamChunk(finish_reason=res.finish_reason, result=res)
 
 
@@ -1469,8 +1547,18 @@ class DeterministicDevBackend(InferenceBackend):
             total += max(1, len(words))
         return max(1, total)
 
-    def estimate_prompt_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
-        return self._estimate_tokens(messages)
+    def estimate_prompt_tokens(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+    ) -> int:
+        total = self._estimate_tokens(messages)
+        if tools is not None:
+            for tool in tools:
+                tool_json = json.dumps(tool, separators=(",", ":"))
+                total += max(1, (len(tool_json.encode("utf-8")) + 2) // 3)
+        return total
 
     def generate(self, request: InferenceRequest) -> InferenceResult:
         prompt_tokens = self._estimate_tokens(request.messages)
@@ -1590,10 +1678,20 @@ class OpenAICompatBackend(InferenceBackend):
         self.max_error_bytes = max(256, int(max_error_bytes))
         self._prompt_token_estimator = prompt_token_estimator
 
-    def estimate_prompt_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
+    def estimate_prompt_tokens(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+    ) -> int:
         if self._prompt_token_estimator is not None:
-            return max(1, int(self._prompt_token_estimator(messages)))
-        return super().estimate_prompt_tokens(messages)
+            total = max(1, int(self._prompt_token_estimator(messages)))
+            if tools is not None:
+                for tool in tools:
+                    tool_json = json.dumps(tool, separators=(",", ":"))
+                    total += max(1, (len(tool_json.encode("utf-8")) + 2) // 3) + 4
+            return total
+        return super().estimate_prompt_tokens(messages, tools=tools)
 
     @staticmethod
     def parse_usage(
@@ -1688,6 +1786,12 @@ class OpenAICompatBackend(InferenceBackend):
             payload["temperature"] = request.temperature
         if self.send_cache_salt and request.cache_salt:
             payload["cache_salt"] = request.cache_salt
+        if request.tools is not None:
+            payload["tools"] = list(request.tools)
+        if request.tool_choice is not None:
+            payload["tool_choice"] = request.tool_choice
+        if request.parallel_tool_calls is not None:
+            payload["parallel_tool_calls"] = request.parallel_tool_calls
 
         headers = {
             "Content-Type": "application/json",
@@ -1775,14 +1879,27 @@ class OpenAICompatBackend(InferenceBackend):
                 "upstream_unsupported_completion",
                 "upstream choice reasoning_content must be a string when present",
             )
-        if content is None and reasoning_content is not None:
+        raw_tool_calls = message.get("tool_calls")
+        tool_calls: list[dict[str, Any]] | None = None
+        if raw_tool_calls is not None:
+            if not isinstance(raw_tool_calls, list) or not all(
+                isinstance(tc, Mapping) for tc in raw_tool_calls
+            ):
+                raise ProviderError(
+                    HTTPStatus.BAD_GATEWAY,
+                    "upstream_unsupported_completion",
+                    "upstream choice tool_calls must be a list of objects when present",
+                )
+            if raw_tool_calls:
+                tool_calls = [dict(tc) for tc in raw_tool_calls]
+        if content is None and (reasoning_content is not None or tool_calls is not None):
             content = ""
         finish_reason = choice.get("finish_reason")
-        if not isinstance(content, str) or finish_reason not in ("stop", "length"):
+        if not isinstance(content, str) or finish_reason not in ("stop", "length", "tool_calls"):
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
                 "upstream_unsupported_completion",
-                "upstream choice must contain string content and stop/length finish_reason",
+                "upstream choice must contain string content (or tool_calls) and stop/length/tool_calls finish_reason",
             )
 
         try:
@@ -1807,6 +1924,7 @@ class OpenAICompatBackend(InferenceBackend):
             model=returned_model,
             raw_usage=dict(data["usage"]),
             reasoning_content=reasoning_content,
+            tool_calls=tool_calls,
         )
 
     def generate_stream(self, request: InferenceRequest) -> Iterator[InferenceStreamChunk]:
@@ -1822,6 +1940,12 @@ class OpenAICompatBackend(InferenceBackend):
             payload["temperature"] = request.temperature
         if self.send_cache_salt and request.cache_salt:
             payload["cache_salt"] = request.cache_salt
+        if request.tools is not None:
+            payload["tools"] = list(request.tools)
+        if request.tool_choice is not None:
+            payload["tool_choice"] = request.tool_choice
+        if request.parallel_tool_calls is not None:
+            payload["parallel_tool_calls"] = request.parallel_tool_calls
 
         headers = {
             "Content-Type": "application/json",
@@ -1842,6 +1966,7 @@ class OpenAICompatBackend(InferenceBackend):
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
         returned_model: str | None = None
         finish_reason: str | None = None
         usage_obj: dict[str, Any] | None = None
@@ -1915,14 +2040,29 @@ class OpenAICompatBackend(InferenceBackend):
                                         "upstream_unsupported_completion",
                                         "upstream stream delta content must be a string when present",
                                     )
+                                d_tool_calls = delta.get("tool_calls")
+                                if d_tool_calls is not None:
+                                    if not isinstance(d_tool_calls, list) or not all(
+                                        isinstance(tc, Mapping) for tc in d_tool_calls
+                                    ):
+                                        raise ProviderError(
+                                            HTTPStatus.BAD_GATEWAY,
+                                            "upstream_unsupported_completion",
+                                            "upstream stream delta tool_calls must be a list of objects when present",
+                                        )
+                                    if d_tool_calls:
+                                        _merge_tool_call_deltas(tool_calls_acc, d_tool_calls)
                                 if d_reasoning:
                                     reasoning_parts.append(d_reasoning)
                                 if d_content:
                                     content_parts.append(d_content)
-                                if d_content or d_reasoning:
+                                if d_content or d_reasoning or d_tool_calls:
                                     yield InferenceStreamChunk(
                                         delta_content=d_content or "",
                                         delta_reasoning_content=d_reasoning or None,
+                                        delta_tool_calls=[dict(tc) for tc in d_tool_calls]
+                                        if d_tool_calls
+                                        else None,
                                     )
                             c_finish = choice.get("finish_reason")
                             if c_finish is not None:
@@ -1951,11 +2091,11 @@ class OpenAICompatBackend(InferenceBackend):
                 "upstream_missing_model",
                 "upstream SSE stream missing required model field",
             )
-        if finish_reason not in ("stop", "length"):
+        if finish_reason not in ("stop", "length", "tool_calls"):
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
                 "upstream_unsupported_completion",
-                "upstream SSE stream must finish with stop/length finish_reason",
+                "upstream SSE stream must finish with stop/length/tool_calls finish_reason",
             )
         try:
             counts = self.parse_usage(
@@ -1979,6 +2119,7 @@ class OpenAICompatBackend(InferenceBackend):
             model=returned_model,
             raw_usage=usage_obj,
             reasoning_content="".join(reasoning_parts) if reasoning_parts else None,
+            tool_calls=_finalize_merged_tool_calls(tool_calls_acc),
         )
         yield InferenceStreamChunk(finish_reason=finish_reason, result=final_result)
 
@@ -2671,7 +2812,9 @@ class ProviderService:
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
         self._stream_replay_lock = threading.Lock()
-        self._stream_replay_cache: OrderedDict[tuple[bytes, str], tuple[str, str | None]] = OrderedDict()
+        self._stream_replay_cache: OrderedDict[
+            tuple[bytes, str], tuple[str, str | None, list[dict[str, Any]] | None]
+        ] = OrderedDict()
         if verify_domain_on_init:
             self.verify_chain_and_domain()
 
@@ -2824,6 +2967,51 @@ class ProviderService:
         reader_pk = _from_hex(payload.get("reader_pk"), expected_len=32, name="reader_pk")
         return channel, voucher, voucher_sig, reader_pk
 
+    @staticmethod
+    def _parse_tool_params(
+        payload: Mapping[str, Any],
+    ) -> tuple[list[dict[str, Any]] | None, Any, bool | None]:
+        raw_tools = payload.get("tools")
+        tools: list[dict[str, Any]] | None = None
+        if raw_tools is not None:
+            if not isinstance(raw_tools, list) or not all(isinstance(t, Mapping) for t in raw_tools):
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_tools",
+                    "tools must be a list of tool objects",
+                )
+            tools = [dict(t) for t in raw_tools]
+
+        tool_choice = payload.get("tool_choice")
+        if tool_choice is not None and not isinstance(tool_choice, (str, Mapping)):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_tool_choice",
+                "tool_choice must be a string or object",
+            )
+
+        parallel_tool_calls = payload.get("parallel_tool_calls")
+        if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_parallel_tool_calls",
+                "parallel_tool_calls must be a boolean",
+            )
+
+        return tools, tool_choice, parallel_tool_calls
+
+    def _estimate_prompt_tokens_safe(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None,
+    ) -> int:
+        if tools is not None:
+            try:
+                return self.backend.estimate_prompt_tokens(messages, tools=tools)
+            except TypeError:
+                return self.backend.estimate_prompt_tokens(messages)
+        return self.backend.estimate_prompt_tokens(messages)
+
     def handle_infer(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Admit a voucher, run metered inference, seal delivery, and durably commit outbox."""
         channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
@@ -2859,6 +3047,7 @@ class ProviderService:
             raise ProviderError(
                 HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
             )
+        tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
 
         # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
         if self.config.require_request_binding:
@@ -2870,6 +3059,9 @@ class ProviderService:
                 max_tokens=max_tokens,
                 temperature=float(temperature) if temperature is not None else None,
                 cache_salt=cache_salt,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
             if expected_job != voucher.job:
                 raise ProviderError(
@@ -2879,7 +3071,7 @@ class ProviderService:
                 )
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
-        est_prompt_tokens = self.backend.estimate_prompt_tokens(messages)
+        est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
         max_in_rate = max(self.config.rates[0], self.config.rates[1])
         max_out_rate = max(self.config.rates[2], self.config.rates[3])
         max_prompt_num = est_prompt_tokens * max_in_rate
@@ -3027,6 +3219,9 @@ class ProviderService:
                 cache_salt=effective_cache_salt,
                 tenant=state.buyer,
                 job_id=voucher.job,
+                tools=tuple(tools) if tools is not None else None,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
             result = self.backend.generate(inf_req)
 
@@ -3083,6 +3278,8 @@ class ProviderService:
             }
             if result.reasoning_content is not None:
                 delivery_payload["reasoning_content"] = result.reasoning_content
+            if result.tool_calls is not None:
+                delivery_payload["tool_calls"] = result.tool_calls
             plaintext = json.dumps(
                 delivery_payload,
                 sort_keys=True,
@@ -3227,6 +3424,7 @@ class ProviderService:
             raise ProviderError(
                 HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
             )
+        tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
 
         raw_idem = idempotency_key if idempotency_key is not None else payload.get("idempotency_key")
         idem_key = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
@@ -3241,6 +3439,9 @@ class ProviderService:
                 max_tokens=max_tokens,
                 temperature=float(temperature) if temperature is not None else None,
                 cache_salt=cache_salt,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
             if expected_job != voucher.job:
                 raise ProviderError(
@@ -3250,7 +3451,7 @@ class ProviderService:
                 )
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
-        est_prompt_tokens = self.backend.estimate_prompt_tokens(messages)
+        est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
         max_in_rate = max(self.config.rates[0], self.config.rates[1])
         max_out_rate = max(self.config.rates[2], self.config.rates[3])
         max_prompt_num = est_prompt_tokens * max_in_rate
@@ -3404,7 +3605,7 @@ class ProviderService:
         comp_id = f"chatcmpl-{voucher.job.hex()}"
 
         if replay_record is not None:
-            cached_text: tuple[str, str | None] | None = None
+            cached_text: tuple[str, str | None, list[dict[str, Any]] | None] | None = None
             if idem_key is not None:
                 with self._stream_replay_lock:
                     cached_text = self._stream_replay_cache.get((channel, idem_key))
@@ -3412,6 +3613,7 @@ class ProviderService:
                         self._stream_replay_cache.move_to_end((channel, idem_key))
             replay_content = cached_text[0] if cached_text is not None else ""
             replay_reasoning = cached_text[1] if cached_text is not None else None
+            replay_tool_calls = cached_text[2] if cached_text is not None else None
 
             def _replay_generator() -> Iterator[dict[str, Any]]:
                 created = int(replay_record["created_at"])
@@ -3452,6 +3654,24 @@ class ProviderService:
                             }
                         ],
                     }
+                if replay_tool_calls:
+                    indexed_tc = [
+                        {"index": tc_idx, **dict(tc)}
+                        for tc_idx, tc in enumerate(replay_tool_calls)
+                    ]
+                    yield {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": rep_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"tool_calls": indexed_tc},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
                 yield {
                     "id": comp_id,
                     "object": "chat.completion.chunk",
@@ -3486,6 +3706,9 @@ class ProviderService:
             cache_salt=effective_cache_salt,
             tenant=state.buyer,
             job_id=voucher.job,
+            tools=tuple(tools) if tools is not None else None,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
         )
         created_ts = int(self.clock())
 
@@ -3528,6 +3751,20 @@ class ProviderService:
                                     {
                                         "index": 0,
                                         "delta": {"content": chunk.delta_content},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        if chunk.delta_tool_calls:
+                            yield {
+                                "id": comp_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"tool_calls": chunk.delta_tool_calls},
                                         "finish_reason": None,
                                     }
                                 ],
@@ -3598,6 +3835,8 @@ class ProviderService:
                 }
                 if result.reasoning_content is not None:
                     delivery_payload["reasoning_content"] = result.reasoning_content
+                if result.tool_calls is not None:
+                    delivery_payload["tool_calls"] = result.tool_calls
                 plaintext = json.dumps(
                     delivery_payload,
                     sort_keys=True,
@@ -3655,6 +3894,7 @@ class ProviderService:
                         self._stream_replay_cache[(channel, idem_key)] = (
                             result.content,
                             result.reasoning_content,
+                            result.tool_calls,
                         )
                         self._stream_replay_cache.move_to_end((channel, idem_key))
                         while len(self._stream_replay_cache) > 512:
