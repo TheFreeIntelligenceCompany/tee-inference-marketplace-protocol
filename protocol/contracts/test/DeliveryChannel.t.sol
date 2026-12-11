@@ -1489,6 +1489,299 @@ contract DeliveryChannelTest {
         vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
         channel.withdrawTo(recipient);
     }
+
+    // -------------------------------------------------------------------------
+    // Gasless Onboarding (openChannelWithPermit) & Withdrawal (withdrawToWithSig)
+    // -------------------------------------------------------------------------
+
+    function _signPermit(
+        uint256 ownerKey,
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 nonce,
+        uint256 permitDeadline
+    ) private view returns (uint8 v, bytes32 r, bytes32 s) {
+        bytes32 structHash =
+            keccak256(abi.encode(token.PERMIT_TYPEHASH(), owner, spender, value, nonce, permitDeadline));
+        bytes32 digest = keccak256(abi.encodePacked(hex"1901", token.DOMAIN_SEPARATOR(), structHash));
+        return vm.sign(ownerKey, digest);
+    }
+
+    function testOpenChannelWithPermitRelayerHappyPath() public {
+        uint256 gaslessKey = 0xFA57;
+        address gaslessBuyer = vm.addr(gaslessKey);
+        address relayer = address(0xBEEF);
+        require(gaslessBuyer.balance == 0, "buyer has 0 ETH");
+
+        uint128 deposit = 50_000;
+        token.mint(gaslessBuyer, deposit);
+        require(token.allowance(gaslessBuyer, address(channel)) == 0, "zero initial allowance");
+
+        bytes32 salt = bytes32("gasless-open-1");
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        uint256 sigDeadline = block.timestamp + 300;
+        uint256 permitDeadline = block.timestamp + 300;
+        uint256 nonce = channel.openNonces(gaslessBuyer);
+
+        bytes memory openSig = _sign(
+            gaslessKey, channel.openChannelDigest(gaslessBuyer, salt, terms, deposit, nonce, sigDeadline)
+        );
+        (uint8 pv, bytes32 pr, bytes32 ps) =
+            _signPermit(gaslessKey, gaslessBuyer, address(channel), deposit, token.nonces(gaslessBuyer), permitDeadline);
+
+        vm.prank(relayer);
+        bytes32 ch = channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, nonce, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        require(ch == channel.channelFor(gaslessBuyer, salt, terms, deposit), "channel id");
+        BilateralChannel.Channel memory st = channel.state(ch);
+        require(st.buyer == gaslessBuyer && st.deposited == deposit && st.spent == 0 && !st.closed, "channel state");
+        require(token.balanceOf(gaslessBuyer) == 0, "buyer USDC transferred");
+        require(channel.openNonces(gaslessBuyer) == 1, "open nonce incremented");
+        require(token.nonces(gaslessBuyer) == 1, "permit nonce incremented");
+
+        // Verify a job settles normally on the gaslessly-opened channel.
+        DeliveryChannel.Entry memory e = _makeEntry(
+            ch, bytes32("gasless-job-1"), [uint32(0), 0, 1_000, 0], 1_500, deadline, gaslessKey, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+        require(channel.state(ch).spent == 1_200, "gasless channel claim settled");
+    }
+
+    function testOpenChannelWithPermitFrontRunResilience() public {
+        uint256 gaslessKey = 0xFA58;
+        address gaslessBuyer = vm.addr(gaslessKey);
+        address attacker = address(0xBAD);
+        address relayer = address(0xBEEF);
+
+        uint128 deposit = 25_000;
+        token.mint(gaslessBuyer, deposit);
+
+        bytes32 salt = bytes32("frontrun-salt");
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        uint256 sigDeadline = block.timestamp + 300;
+        uint256 permitDeadline = block.timestamp + 300;
+        uint256 nonce = channel.openNonces(gaslessBuyer);
+
+        bytes memory openSig = _sign(
+            gaslessKey, channel.openChannelDigest(gaslessBuyer, salt, terms, deposit, nonce, sigDeadline)
+        );
+        (uint8 pv, bytes32 pr, bytes32 ps) =
+            _signPermit(gaslessKey, gaslessBuyer, address(channel), deposit, token.nonces(gaslessBuyer), permitDeadline);
+
+        // Attacker front-runs the ERC-20 permit call in the mempool, consuming the permit nonce.
+        vm.prank(attacker);
+        token.permit(gaslessBuyer, address(channel), deposit, permitDeadline, pv, pr, ps);
+        require(token.nonces(gaslessBuyer) == 1, "permit nonce consumed by attacker");
+        require(token.allowance(gaslessBuyer, address(channel)) == deposit, "allowance set by front-run");
+
+        // Relayer's openChannelWithPermit MUST still succeed (try/catch absorbs spent permit).
+        vm.prank(relayer);
+        bytes32 ch = channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, nonce, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        require(channel.state(ch).buyer == gaslessBuyer && channel.state(ch).deposited == deposit, "opened after front-run");
+        require(token.balanceOf(gaslessBuyer) == 0, "deposit pulled after front-run");
+        require(channel.openNonces(gaslessBuyer) == 1, "open nonce incremented");
+    }
+
+    function testOpenChannelWithPermitRejectsTamperReplayAndExpiry() public {
+        uint256 gaslessKey = 0xFA5A;
+        address gaslessBuyer = vm.addr(gaslessKey);
+        address relayer = address(0xBEEF);
+
+        uint128 deposit = 20_000;
+        token.mint(gaslessBuyer, deposit * 2);
+
+        bytes32 salt = bytes32("tamper-salt");
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        uint256 sigDeadline = block.timestamp + 300;
+        uint256 permitDeadline = block.timestamp + 300;
+
+        bytes memory openSig = _sign(
+            gaslessKey, channel.openChannelDigest(gaslessBuyer, salt, terms, deposit, 0, sigDeadline)
+        );
+        (uint8 pv, bytes32 pr, bytes32 ps) =
+            _signPermit(gaslessKey, gaslessBuyer, address(channel), deposit, 0, permitDeadline);
+
+        vm.startPrank(relayer);
+
+        // Tampered provider
+        BilateralChannel.Terms memory badProvider = _terms(ALTERNATE, meter);
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, badProvider, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Tampered meter
+        BilateralChannel.Terms memory badMeter = _terms(PROVIDER, address(0x9999));
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, badMeter, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Tampered deposit
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit - 1, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Tampered deadline
+        BilateralChannel.Terms memory badDeadline = _terms(PROVIDER, meter);
+        badDeadline.deadline = deadline + 1;
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, badDeadline, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Tampered rates
+        BilateralChannel.Terms memory badRates = _terms(PROVIDER, meter);
+        badRates.rates[2] = defaultRates[2] + 1;
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, badRates, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Tampered reader
+        BilateralChannel.Terms memory badReader = _terms(PROVIDER, meter);
+        badReader.reader = bytes32(uint256(999));
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, badReader, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Wrong nonce
+        vm.expectRevert(BilateralChannel.InvalidNonce.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, 1, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Expired sigDeadline
+        vm.expectRevert(BilateralChannel.SignatureExpired.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, 0, block.timestamp - 1, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Valid execution succeeds
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        // Replay of exact same signed request reverts with InvalidNonce
+        vm.expectRevert(BilateralChannel.InvalidNonce.selector);
+        channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, 0, sigDeadline, openSig, permitDeadline, pv, pr, ps
+        );
+
+        vm.stopPrank();
+    }
+
+    function testWithdrawToWithSigRelayerHappyPathAndSecurity() public {
+        uint256 gaslessKey = 0xFA5B;
+        address gaslessBuyer = vm.addr(gaslessKey);
+        address relayer = address(0xBEEF);
+        address recipient = address(0xCAFE);
+        require(gaslessBuyer.balance == 0, "buyer has 0 ETH");
+
+        // 1. Open channel gaslessly for 10_000 mUSDC
+        uint128 deposit = 10_000;
+        token.mint(gaslessBuyer, deposit);
+        bytes32 salt = bytes32("gasless-withdraw-ch");
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        uint256 sigDeadline = block.timestamp + 300;
+
+        bytes memory openSig = _sign(
+            gaslessKey, channel.openChannelDigest(gaslessBuyer, salt, terms, deposit, 0, sigDeadline)
+        );
+        (uint8 pv, bytes32 pr, bytes32 ps) =
+            _signPermit(gaslessKey, gaslessBuyer, address(channel), deposit, 0, sigDeadline);
+
+        vm.prank(relayer);
+        bytes32 ch = channel.openChannelWithPermit(
+            gaslessBuyer, salt, terms, deposit, 0, sigDeadline, openSig, sigDeadline, pv, pr, ps
+        );
+
+        // 2. Settle one job for 1_200 mUSDC, then expire & close channel via relayer
+        DeliveryChannel.Entry memory e = _makeEntry(
+            ch, bytes32("gw-job"), [uint32(0), 0, 1_000, 0], 1_500, deadline, gaslessKey, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+
+        vm.warp(deadline);
+        vm.prank(relayer);
+        channel.close(ch);
+        require(channel.credit(gaslessBuyer) == 8_800, "unused credit accrued");
+
+        // 3. Buyer signs withdrawToWithSig off-chain
+        uint256 withdrawDeadline = uint256(deadline) + 300;
+        bytes memory wSig =
+            _sign(gaslessKey, channel.withdrawToDigest(gaslessBuyer, recipient, 0, withdrawDeadline));
+
+        vm.startPrank(relayer);
+
+        // Zero recipient rejected
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.withdrawToWithSig(gaslessBuyer, address(0), 0, withdrawDeadline, wSig);
+
+        // Expired sigDeadline rejected
+        vm.expectRevert(BilateralChannel.SignatureExpired.selector);
+        channel.withdrawToWithSig(gaslessBuyer, recipient, 0, uint256(deadline) - 1, wSig);
+
+        // Wrong nonce rejected
+        vm.expectRevert(BilateralChannel.InvalidNonce.selector);
+        channel.withdrawToWithSig(gaslessBuyer, recipient, 1, withdrawDeadline, wSig);
+
+        // Tampered recipient rejected
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.withdrawToWithSig(gaslessBuyer, address(0xDEAD), 0, withdrawDeadline, wSig);
+
+        // Wrong signer rejected
+        bytes memory wrongSig =
+            _sign(BUYER_KEY, channel.withdrawToDigest(gaslessBuyer, recipient, 0, withdrawDeadline));
+        vm.expectRevert(BilateralChannel.InvalidAuthorization.selector);
+        channel.withdrawToWithSig(gaslessBuyer, recipient, 0, withdrawDeadline, wrongSig);
+
+        // Valid gasless withdrawal succeeds
+        uint256 withdrawn = channel.withdrawToWithSig(gaslessBuyer, recipient, 0, withdrawDeadline, wSig);
+        require(withdrawn == 8_800, "withdrawn amount");
+        require(token.balanceOf(recipient) == 8_800, "recipient received USDC");
+        require(channel.credit(gaslessBuyer) == 0, "credit cleared");
+        require(channel.withdrawNonces(gaslessBuyer) == 1, "withdraw nonce incremented");
+
+        // Replay rejected
+        vm.expectRevert(BilateralChannel.InvalidNonce.selector);
+        channel.withdrawToWithSig(gaslessBuyer, recipient, 0, withdrawDeadline, wSig);
+
+        vm.stopPrank();
+    }
+
+    function testWithdrawToWithSigSupportsEIP1271SmartWallet() public {
+        address walletOwner = vm.addr(WALLET_OWNER_KEY);
+        MockERC1271Wallet wallet = new MockERC1271Wallet(walletOwner);
+        address relayer = address(0xBEEF);
+        address recipient = address(0xC0FFEE);
+
+        token.mint(address(wallet), 5_000);
+        bytes32 ch = wallet.approveAndOpen(
+            token, channel, bytes32("smart-withdraw"), _termsWithAuth(PROVIDER, meter, channel.AUTH_EIP1271()), 5_000
+        );
+
+        vm.warp(deadline);
+        channel.close(ch);
+        require(channel.credit(address(wallet)) == 5_000, "wallet credit");
+
+        uint256 wDeadline = uint256(deadline) + 300;
+        bytes memory wSig =
+            _sign(WALLET_OWNER_KEY, channel.withdrawToDigest(address(wallet), recipient, 0, wDeadline));
+
+        vm.prank(relayer);
+        uint256 withdrawn = channel.withdrawToWithSig(address(wallet), recipient, 0, wDeadline, wSig);
+        require(withdrawn == 5_000 && token.balanceOf(recipient) == 5_000, "1271 gasless withdraw");
+        require(channel.withdrawNonces(address(wallet)) == 1, "1271 withdraw nonce");
+    }
 }
 
 contract DeliveryChannelColdReserveTest {

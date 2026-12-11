@@ -15,12 +15,15 @@ from timp.wire import (
     DOMAIN_NAME,
     DOMAIN_TYPEHASH,
     DOMAIN_VERSION,
+    ERC20_PERMIT_TYPEHASH,
     HALF_ORDER,
     MAX_PACKAGE,
     MIN_PACKAGE,
+    OPEN_CHANNEL_TYPEHASH,
     RATE_DENOMINATOR,
     RECEIPT_TYPEHASH,
     VOUCHER_TYPEHASH,
+    WITHDRAW_TO_TYPEHASH,
     ChannelTerms,
     ClaimEnvelope,
     FinalReceipt,
@@ -35,20 +38,30 @@ from timp.wire import (
     encrypt_delivery,
     envelope_from_dict,
     envelope_to_dict,
+    erc20_domain_separator,
+    erc20_permit_digest,
+    open_channel_digest,
     receipt_digest,
     recover_signer,
     request_id,
     sign_digest,
+    sign_erc20_permit,
+    sign_open_channel_request,
     sign_receipt,
     sign_voucher,
+    sign_withdraw_to_request,
     terms_from_dict,
     terms_to_dict,
     typed_digest,
+    verify_erc20_permit,
+    verify_open_channel_request,
     verify_receipt,
     verify_voucher,
+    verify_withdraw_to_request,
     voucher_digest,
     voucher_from_dict,
     voucher_to_dict,
+    withdraw_to_digest,
 )
 
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -197,6 +210,125 @@ class TestEIP712AndSignatures(unittest.TestCase):
         r3 = request_id(salt, b"pol", b"prompt2")
         self.assertEqual(r1, r2)
         self.assertNotEqual(r1, r3)
+
+    def test_gasless_open_channel_withdraw_and_erc20_permit_roundtrip(self) -> None:
+        sig_deadline = 1_800_000_500
+        deposit = 50_000
+        open_sig = sign_open_channel_request(
+            self.buyer_sk,
+            self.sep,
+            self.buyer,
+            self.salt,
+            self.terms,
+            deposit,
+            0,
+            sig_deadline,
+        )
+        expected_open_struct = keccak(
+            abi_encode(
+                [
+                    "bytes32",
+                    "address",
+                    "bytes32",
+                    "address",
+                    "address",
+                    "bytes32",
+                    "uint64",
+                    "uint32",
+                    "uint32",
+                    "uint32",
+                    "uint32",
+                    "uint8",
+                    "uint128",
+                    "uint256",
+                    "uint256",
+                ],
+                [
+                    OPEN_CHANNEL_TYPEHASH,
+                    self.buyer,
+                    self.salt,
+                    self.terms.provider,
+                    self.terms.meter,
+                    self.terms.reader,
+                    self.terms.deadline,
+                    *self.terms.rates,
+                    self.terms.auth_mode,
+                    deposit,
+                    0,
+                    sig_deadline,
+                ],
+            )
+        )
+        self.assertEqual(
+            open_channel_digest(self.sep, self.buyer, self.salt, self.terms, deposit, 0, sig_deadline),
+            typed_digest(self.sep, expected_open_struct),
+        )
+        self.assertTrue(
+            verify_open_channel_request(
+                self.sep, self.buyer, self.salt, self.terms, deposit, 0, sig_deadline, open_sig
+            )
+        )
+        self.assertFalse(
+            verify_open_channel_request(
+                self.sep, self.buyer, self.salt, self.terms, deposit + 1, 0, sig_deadline, open_sig
+            )
+        )
+        self.assertFalse(
+            verify_open_channel_request(
+                self.sep, self.buyer, self.salt, self.terms, deposit, 1, sig_deadline, open_sig
+            )
+        )
+
+        # WithdrawToWithSig
+        recipient = "0x3333333333333333333333333333333333333333"
+        w_sig = sign_withdraw_to_request(
+            self.buyer_sk, self.sep, self.buyer, recipient, 0, sig_deadline
+        )
+        expected_w_struct = keccak(
+            abi_encode(
+                ["bytes32", "address", "address", "uint256", "uint256"],
+                [WITHDRAW_TO_TYPEHASH, self.buyer, recipient, 0, sig_deadline],
+            )
+        )
+        self.assertEqual(
+            withdraw_to_digest(self.sep, self.buyer, recipient, 0, sig_deadline),
+            typed_digest(self.sep, expected_w_struct),
+        )
+        self.assertTrue(
+            verify_withdraw_to_request(self.sep, self.buyer, recipient, 0, sig_deadline, w_sig)
+        )
+        self.assertFalse(
+            verify_withdraw_to_request(
+                self.sep, self.buyer, self.provider, 0, sig_deadline, w_sig
+            )
+        )
+
+        # EIP-2612 ERC20 Permit
+        token_addr = "0x2222222222222222222222222222222222222222"
+        token_sep = erc20_domain_separator("Mock USD Coin", "2", self.chain_id, token_addr)
+        v, r, s = sign_erc20_permit(
+            self.buyer_sk, token_sep, self.buyer, self.contract, deposit, 0, sig_deadline
+        )
+        expected_permit_struct = keccak(
+            abi_encode(
+                ["bytes32", "address", "address", "uint256", "uint256", "uint256"],
+                [ERC20_PERMIT_TYPEHASH, self.buyer, self.contract, deposit, 0, sig_deadline],
+            )
+        )
+        self.assertEqual(
+            erc20_permit_digest(token_sep, self.buyer, self.contract, deposit, 0, sig_deadline),
+            typed_digest(token_sep, expected_permit_struct),
+        )
+        self.assertTrue(
+            verify_erc20_permit(
+                token_sep, self.buyer, self.contract, deposit, 0, sig_deadline, v, r, s
+            )
+        )
+        self.assertFalse(
+            verify_erc20_permit(
+                token_sep, self.buyer, self.contract, deposit + 1, 0, sig_deadline, v, r, s
+            )
+        )
 
 
 class TestDeliveryEncryption(unittest.TestCase):

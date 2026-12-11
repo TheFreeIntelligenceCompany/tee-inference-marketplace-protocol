@@ -59,6 +59,20 @@ RECEIPT_TYPEHASH: bytes = keccak(
         "uint32 visible,uint32 reasoning,bytes32 packageHash,bytes32 releaseHash)"
     )
 )
+OPEN_CHANNEL_TYPEHASH: bytes = keccak(
+    text=(
+        "OpenChannel(address buyer,bytes32 salt,address provider,address meter,"
+        "bytes32 reader,uint64 deadline,uint32 uncachedRate,uint32 cachedRate,"
+        "uint32 visibleRate,uint32 reasoningRate,uint8 authMode,uint128 deposit,"
+        "uint256 nonce,uint256 sigDeadline)"
+    )
+)
+WITHDRAW_TO_TYPEHASH: bytes = keccak(
+    text="WithdrawTo(address account,address recipient,uint256 nonce,uint256 sigDeadline)"
+)
+ERC20_PERMIT_TYPEHASH: bytes = keccak(
+    text="Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"
+)
 
 # secp256k1 half-order for EIP-2 low-s enforcement (BilateralChannel.sol)
 HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
@@ -66,6 +80,7 @@ HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
 _UINT32_MAX = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
 _UINT128_MAX = (1 << 128) - 1
+_UINT256_MAX = (1 << 256) - 1
 _ZERO_BYTES32 = b"\x00" * 32
 
 
@@ -502,6 +517,244 @@ def verify_receipt(
     try:
         recovered = recover_signer(receipt_digest(separator, channel, receipt), signature)
         return recovered == to_checksum_address(expected_meter)
+    except ValueError:
+        return False
+
+
+def erc20_domain_separator(name: str, version: str, chain_id: int, token: str) -> bytes:
+    """Compute an EIP-2612 token EIP-712 domain separator (e.g. Circle USDC v2)."""
+    _require_uint(chain_id, _UINT256_MAX, "chain_id")
+    return keccak(
+        abi_encode(
+            ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+            [
+                DOMAIN_TYPEHASH,
+                keccak(text=name),
+                keccak(text=version),
+                chain_id,
+                to_checksum_address(token),
+            ],
+        )
+    )
+
+
+def open_channel_digest(
+    separator: bytes,
+    buyer: str,
+    salt: bytes,
+    terms: ChannelTerms,
+    deposit: int,
+    nonce: int,
+    sig_deadline: int,
+) -> bytes:
+    """Compute the EIP-712 digest matching `BilateralChannel.openChannelDigest`."""
+    salt_b = _require_bytes(salt, 32, "salt")
+    _require_uint(deposit, _UINT128_MAX, "deposit")
+    _require_uint(nonce, _UINT256_MAX, "nonce")
+    _require_uint(sig_deadline, _UINT256_MAX, "sig_deadline")
+    struct_hash = keccak(
+        abi_encode(
+            [
+                "bytes32",
+                "address",
+                "bytes32",
+                "address",
+                "address",
+                "bytes32",
+                "uint64",
+                "uint32",
+                "uint32",
+                "uint32",
+                "uint32",
+                "uint8",
+                "uint128",
+                "uint256",
+                "uint256",
+            ],
+            [
+                OPEN_CHANNEL_TYPEHASH,
+                to_checksum_address(buyer),
+                salt_b,
+                terms.provider,
+                terms.meter,
+                terms.reader,
+                terms.deadline,
+                *terms.rates,
+                terms.auth_mode,
+                deposit,
+                nonce,
+                sig_deadline,
+            ],
+        )
+    )
+    return typed_digest(separator, struct_hash)
+
+
+def sign_open_channel_request(
+    private_key: SigningKey | bytes,
+    separator: bytes,
+    buyer: str,
+    salt: bytes,
+    terms: ChannelTerms,
+    deposit: int,
+    nonce: int,
+    sig_deadline: int,
+) -> bytes:
+    """Sign an `openChannelWithPermit` authorization under `separator`."""
+    return sign_digest(
+        private_key,
+        open_channel_digest(separator, buyer, salt, terms, deposit, nonce, sig_deadline),
+    )
+
+
+def verify_open_channel_request(
+    separator: bytes,
+    buyer: str,
+    salt: bytes,
+    terms: ChannelTerms,
+    deposit: int,
+    nonce: int,
+    sig_deadline: int,
+    signature: bytes,
+) -> bool:
+    """Verify a low-s secp256k1 `openChannelWithPermit` signature against `buyer`."""
+    try:
+        recovered = recover_signer(
+            open_channel_digest(separator, buyer, salt, terms, deposit, nonce, sig_deadline),
+            signature,
+        )
+        return recovered == to_checksum_address(buyer)
+    except ValueError:
+        return False
+
+
+def withdraw_to_digest(
+    separator: bytes,
+    account: str,
+    recipient: str,
+    nonce: int,
+    sig_deadline: int,
+) -> bytes:
+    """Compute the EIP-712 digest matching `BilateralChannel.withdrawToDigest`."""
+    _require_uint(nonce, _UINT256_MAX, "nonce")
+    _require_uint(sig_deadline, _UINT256_MAX, "sig_deadline")
+    struct_hash = keccak(
+        abi_encode(
+            ["bytes32", "address", "address", "uint256", "uint256"],
+            [
+                WITHDRAW_TO_TYPEHASH,
+                to_checksum_address(account),
+                to_checksum_address(recipient),
+                nonce,
+                sig_deadline,
+            ],
+        )
+    )
+    return typed_digest(separator, struct_hash)
+
+
+def sign_withdraw_to_request(
+    private_key: SigningKey | bytes,
+    separator: bytes,
+    account: str,
+    recipient: str,
+    nonce: int,
+    sig_deadline: int,
+) -> bytes:
+    """Sign a `withdrawToWithSig` authorization under `separator`."""
+    return sign_digest(
+        private_key,
+        withdraw_to_digest(separator, account, recipient, nonce, sig_deadline),
+    )
+
+
+def verify_withdraw_to_request(
+    separator: bytes,
+    account: str,
+    recipient: str,
+    nonce: int,
+    sig_deadline: int,
+    signature: bytes,
+) -> bool:
+    """Verify a low-s secp256k1 `withdrawToWithSig` signature against `account`."""
+    try:
+        recovered = recover_signer(
+            withdraw_to_digest(separator, account, recipient, nonce, sig_deadline),
+            signature,
+        )
+        return recovered == to_checksum_address(account)
+    except ValueError:
+        return False
+
+
+def erc20_permit_digest(
+    token_separator: bytes,
+    owner: str,
+    spender: str,
+    value: int,
+    nonce: int,
+    deadline: int,
+) -> bytes:
+    """Compute the EIP-2612 permit digest under `token_separator`."""
+    _require_uint(value, _UINT256_MAX, "value")
+    _require_uint(nonce, _UINT256_MAX, "nonce")
+    _require_uint(deadline, _UINT256_MAX, "deadline")
+    struct_hash = keccak(
+        abi_encode(
+            ["bytes32", "address", "address", "uint256", "uint256", "uint256"],
+            [
+                ERC20_PERMIT_TYPEHASH,
+                to_checksum_address(owner),
+                to_checksum_address(spender),
+                value,
+                nonce,
+                deadline,
+            ],
+        )
+    )
+    return typed_digest(token_separator, struct_hash)
+
+
+def sign_erc20_permit(
+    private_key: SigningKey | bytes,
+    token_separator: bytes,
+    owner: str,
+    spender: str,
+    value: int,
+    nonce: int,
+    deadline: int,
+) -> tuple[int, bytes, bytes]:
+    """Sign an EIP-2612 permit and return `(v, r, s)` for `IERC20Permit.permit`."""
+    sig = sign_digest(
+        private_key,
+        erc20_permit_digest(token_separator, owner, spender, value, nonce, deadline),
+    )
+    return sig[64], sig[:32], sig[32:64]
+
+
+def verify_erc20_permit(
+    token_separator: bytes,
+    owner: str,
+    spender: str,
+    value: int,
+    nonce: int,
+    deadline: int,
+    v: int,
+    r: bytes,
+    s: bytes,
+) -> bool:
+    """Verify an EIP-2612 `(v, r, s)` permit signature against `owner`."""
+    try:
+        r_b = _require_bytes(r, 32, "r")
+        s_b = _require_bytes(s, 32, "s")
+        if isinstance(v, bool) or not isinstance(v, int) or v not in (27, 28):
+            return False
+        sig = r_b + s_b + bytes([v])
+        recovered = recover_signer(
+            erc20_permit_digest(token_separator, owner, spender, value, nonce, deadline),
+            sig,
+        )
+        return recovered == to_checksum_address(owner)
     except ValueError:
         return False
 

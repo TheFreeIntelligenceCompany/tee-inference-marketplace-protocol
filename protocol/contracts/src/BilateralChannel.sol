@@ -11,6 +11,18 @@ interface IERC1271 {
     function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4 magicValue);
 }
 
+interface IERC20Permit {
+    function permit(
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external;
+}
+
 /// @title BilateralChannel
 /// @notice Abstract bilateral payment channel for a known non-rebasing exact-transfer ERC-20 token.
 ///         Buyers escrow funds under immutable channel terms; claims settle with a buyer
@@ -30,6 +42,11 @@ abstract contract BilateralChannel {
     bytes32 private constant RECEIPT = keccak256(
         "FinalReceipt(bytes32 channel,bytes32 job,uint32 uncached,uint32 cached,uint32 visible,uint32 reasoning,bytes32 packageHash,bytes32 releaseHash)"
     );
+    bytes32 public constant OPEN_CHANNEL_TYPEHASH = keccak256(
+        "OpenChannel(address buyer,bytes32 salt,address provider,address meter,bytes32 reader,uint64 deadline,uint32 uncachedRate,uint32 cachedRate,uint32 visibleRate,uint32 reasoningRate,uint8 authMode,uint128 deposit,uint256 nonce,uint256 sigDeadline)"
+    );
+    bytes32 public constant WITHDRAW_TO_TYPEHASH =
+        keccak256("WithdrawTo(address account,address recipient,uint256 nonce,uint256 sigDeadline)");
     uint256 private constant HALF_ORDER =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
     bytes4 private constant EIP1271_MAGIC = 0x1626ba7e;
@@ -51,6 +68,8 @@ abstract contract BilateralChannel {
     error CapExceeded();
     error ChannelActiveOrAbsent();
     error NothingToWithdraw();
+    error SignatureExpired();
+    error InvalidNonce();
 
     struct Terms {
         address provider;
@@ -80,6 +99,8 @@ abstract contract BilateralChannel {
     mapping(bytes32 => Channel) private channels;
     mapping(bytes32 => mapping(bytes32 => bool)) public paidJob;
     mapping(address => uint256) public credit;
+    mapping(address => uint256) public openNonces;
+    mapping(address => uint256) public withdrawNonces;
 
     event Funded(bytes32 indexed channel, address indexed buyer, address indexed provider, uint128 deposited);
     event Delivered(bytes32 indexed channel, bytes32 indexed job, bytes32 packageHash, uint128 amount);
@@ -105,23 +126,71 @@ abstract contract BilateralChannel {
     }
 
     function open(bytes32 salt, Terms calldata terms, uint128 deposit) external returns (bytes32 channel) {
-        channel = channelFor(msg.sender, salt, terms, deposit);
+        return _open(msg.sender, salt, terms, deposit);
+    }
+
+    /// @notice Opens a channel on behalf of `buyer` using an EIP-712 open authorization and an
+    ///         EIP-2612 token permit, enabling gasless USDC-only onboarding via any relayer.
+    function openChannelWithPermit(
+        address buyer,
+        bytes32 salt,
+        Terms calldata terms,
+        uint128 deposit,
+        uint256 nonce,
+        uint256 sigDeadline,
+        bytes calldata openSig,
+        uint256 permitDeadline,
+        uint8 permitV,
+        bytes32 permitR,
+        bytes32 permitS
+    ) external returns (bytes32 channel) {
+        if (buyer == address(0)) revert InvalidIdentity();
+        if (block.timestamp > sigDeadline) revert SignatureExpired();
+        if (nonce != openNonces[buyer]) revert InvalidNonce();
+        if (terms.authMode > AUTH_EIP1271) revert InvalidAuthMode();
+        if (terms.authMode == AUTH_EOA_ONLY && buyer.code.length != 0) revert InvalidAuthMode();
+
+        bytes32 digest = openChannelDigest(buyer, salt, terms, deposit, nonce, sigDeadline);
+        if (!signedByBuyer(digest, openSig, buyer, terms.authMode, type(uint256).max)) {
+            revert InvalidAuthorization();
+        }
+
+        // Consume nonce before external calls (CEI).
+        openNonces[buyer] = nonce + 1;
+
+        // Best-effort EIP-2612 permit: immune to permit front-running DoS because if an attacker
+        // front-runs `token.permit(...)`, the allowance is already set and `_safeTransferFrom` succeeds.
+        try IERC20Permit(address(token)).permit(
+            buyer, address(this), deposit, permitDeadline, permitV, permitR, permitS
+        ) {} catch {}
+
+        channel = _open(buyer, salt, terms, deposit);
+    }
+
+    function _open(address buyer, bytes32 salt, Terms calldata terms, uint128 deposit)
+        private
+        returns (bytes32 channel)
+    {
+        channel = channelFor(buyer, salt, terms, deposit);
         if (channels[channel].buyer != address(0)) revert ChannelExists();
-        if (terms.provider == address(0) || terms.meter == address(0) || terms.reader == bytes32(0)) {
+        if (
+            buyer == address(0) || terms.provider == address(0) || terms.meter == address(0)
+                || terms.reader == bytes32(0)
+        ) {
             revert InvalidIdentity();
         }
         if (terms.authMode > AUTH_EIP1271) revert InvalidAuthMode();
-        if (terms.authMode == AUTH_EOA_ONLY && msg.sender.code.length != 0) revert InvalidAuthMode();
+        if (terms.authMode == AUTH_EOA_ONLY && buyer.code.length != 0) revert InvalidAuthMode();
         if (terms.deadline <= block.timestamp || deposit == 0) revert InvalidFunding();
 
         // Effects before external token interactions (CEI).
-        channels[channel] = Channel(terms, msg.sender, deposit, 0, false);
+        channels[channel] = Channel(terms, buyer, deposit, 0, false);
 
         uint256 before = token.balanceOf(address(this));
-        _safeTransferFrom(msg.sender, address(this), deposit);
+        _safeTransferFrom(buyer, address(this), deposit);
         if (token.balanceOf(address(this)) != before + deposit) revert ShortFunding();
 
-        emit Funded(channel, msg.sender, terms.provider, deposit);
+        emit Funded(channel, buyer, terms.provider, deposit);
     }
 
     function domainSeparator() public view returns (bytes32) {
@@ -156,6 +225,45 @@ abstract contract BilateralChannel {
                 )
             )
         );
+    }
+
+    function openChannelDigest(
+        address buyer,
+        bytes32 salt,
+        Terms calldata terms,
+        uint128 deposit,
+        uint256 nonce,
+        uint256 sigDeadline
+    ) public view returns (bytes32) {
+        return typedDigest(
+            keccak256(
+                abi.encode(
+                    OPEN_CHANNEL_TYPEHASH,
+                    buyer,
+                    salt,
+                    terms.provider,
+                    terms.meter,
+                    terms.reader,
+                    terms.deadline,
+                    terms.rates[0],
+                    terms.rates[1],
+                    terms.rates[2],
+                    terms.rates[3],
+                    terms.authMode,
+                    deposit,
+                    nonce,
+                    sigDeadline
+                )
+            )
+        );
+    }
+
+    function withdrawToDigest(address account, address recipient, uint256 nonce, uint256 sigDeadline)
+        public
+        view
+        returns (bytes32)
+    {
+        return typedDigest(keccak256(abi.encode(WITHDRAW_TO_TYPEHASH, account, recipient, nonce, sigDeadline)));
     }
 
     /// @dev Verifies a strict low-s secp256k1 EOA signature.
@@ -286,24 +394,51 @@ abstract contract BilateralChannel {
     }
 
     function withdraw() external {
-        uint256 amount = _withdraw(msg.sender);
+        uint256 amount = _withdrawFor(msg.sender, msg.sender);
         emit Withdrawn(msg.sender, amount);
     }
 
     /// @notice Withdraws accrued credit to `recipient`, allowing recovery if `msg.sender` is token-blacklisted.
     function withdrawTo(address recipient) public {
-        uint256 amount = _withdraw(recipient);
+        uint256 amount = _withdrawFor(msg.sender, recipient);
         emit Withdrawn(msg.sender, amount);
         emit WithdrawnTo(msg.sender, recipient, amount);
     }
 
-    function _withdraw(address recipient) private returns (uint256 amount) {
+    /// @notice Withdraws `account`'s accrued credit to `recipient` using an EIP-712 signature,
+    ///         enabling gasless USDC-only withdrawal via any relayer.
+    function withdrawToWithSig(
+        address account,
+        address recipient,
+        uint256 nonce,
+        uint256 sigDeadline,
+        bytes calldata sig
+    ) external returns (uint256 amount) {
+        if (account == address(0) || recipient == address(0)) revert InvalidIdentity();
+        if (block.timestamp > sigDeadline) revert SignatureExpired();
+        if (nonce != withdrawNonces[account]) revert InvalidNonce();
+
+        bytes32 digest = withdrawToDigest(account, recipient, nonce, sigDeadline);
+        uint8 authMode = account.code.length > 0 ? AUTH_EIP1271 : AUTH_EOA_ONLY;
+        if (!signedByBuyer(digest, sig, account, authMode, type(uint256).max)) {
+            revert InvalidAuthorization();
+        }
+
+        // Consume nonce before external token transfer (CEI).
+        withdrawNonces[account] = nonce + 1;
+
+        amount = _withdrawFor(account, recipient);
+        emit Withdrawn(account, amount);
+        emit WithdrawnTo(account, recipient, amount);
+    }
+
+    function _withdrawFor(address account, address recipient) private returns (uint256 amount) {
         if (recipient == address(0)) revert InvalidIdentity();
-        amount = credit[msg.sender];
+        amount = credit[account];
         if (amount == 0) revert NothingToWithdraw();
 
         // Effects before external token transfer (CEI).
-        credit[msg.sender] = 0;
+        credit[account] = 0;
 
         _safeTransfer(recipient, amount);
     }
