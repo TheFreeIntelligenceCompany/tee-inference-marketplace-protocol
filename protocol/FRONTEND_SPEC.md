@@ -23,7 +23,7 @@ The web frontend serves two visitors:
 | **Public RPC (read-only)** | `https://sepolia.base.org` |
 | **`DeliveryChannel` Contract** | `0xA54538446Add7a6cCbb62087eA9a433eA712806e` |
 | **Circle Testnet USDC** | `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals; `1 USDC = 1_000_000 micro-USDC`) |
-| **Signed Provider Registry URL** | `https://raw.githubusercontent.com/dennisonbertram/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json` |
+| **Signed Provider Registry URL** | `https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json` |
 | **Pinned Registry Signer (EIP-191)** | `0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7` |
 | **Live Phala Intel TDX Provider** | `https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network` |
 | **Verified `MRTD`** | `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70` |
@@ -80,7 +80,7 @@ Fetches `base-sepolia-registry.json`, **verifies its EIP-191 signature in the br
       ```python
       from timp import OpenAI
       client = OpenAI(
-          registry_url="https://raw.githubusercontent.com/dennisonbertram/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json",
+          registry_url="https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json",
           registry_signer="0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7",
       )
       for chunk in client.chat.completions.create(
@@ -186,7 +186,7 @@ Served with `Access-Control-Allow-Origin: *` by `protocol/keeper/runner.py`:
   "provider_urls": [
     "https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network"
   ],
-  "registry_url": "https://raw.githubusercontent.com/dennisonbertram/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json",
+  "registry_url": "https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json",
   "metrics": {
     "cycles_total": 240,
     "batches_settled": 12,

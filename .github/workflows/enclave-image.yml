@@ -31,6 +31,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute lowercase GHCR image name
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${OWNER_LOWER}/timp-provider" >> "$GITHUB_OUTPUT"
+
       - name: Build and push reproducible TIMP enclave image
         id: build
         uses: docker/build-push-action@v6
@@ -45,12 +51,12 @@ jobs:
           outputs: |
             type=registry,rewrite-timestamp=true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/timp-provider:latest
-            ghcr.io/${{ github.repository_owner }}/timp-provider:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
 
       - name: Print pinned image digest
         run: |
-          IMAGE="ghcr.io/${{ github.repository_owner }}/timp-provider@${{ steps.build.outputs.digest }}"
+          IMAGE="${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
           echo "### Reproducible TIMP Enclave Image" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
