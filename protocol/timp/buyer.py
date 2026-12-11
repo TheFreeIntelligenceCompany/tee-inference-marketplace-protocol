@@ -1581,6 +1581,51 @@ class BuyerWallet:
             return None
         return spki
 
+    def list_tls_pins(self) -> list[dict[str, Any]]:
+        """Return all persisted provider TLS SPKI pins as non-secret dicts."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                FROM provider_tls_pins
+                ORDER BY provider_url ASC, meter_addr ASC
+                """
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            for row in rows:
+                if row["tls_spki_sha256"] is None:
+                    continue
+                url = str(row["provider_url"]).rstrip("/")
+                meter = to_checksum_address(str(row["meter_addr"]))
+                seen.add((url, meter))
+                result.append(
+                    {
+                        "provider_url": url,
+                        "meter_addr": meter,
+                        "tls_spki_sha256": "0x" + bytes(row["tls_spki_sha256"]).hex(),
+                        "appraisal_mode": str(row["appraisal_mode"]),
+                        "updated_at": int(row["updated_at"]),
+                    }
+                )
+            for (url, meter), spki in self._pinned_spki.items():
+                key = (url.rstrip("/"), to_checksum_address(meter))
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append(
+                    {
+                        "provider_url": key[0],
+                        "meter_addr": key[1],
+                        "tls_spki_sha256": "0x" + spki.hex(),
+                        "appraisal_mode": self._pinned_appraisal_mode.get(
+                            (url, meter), "legacy_unverified"
+                        ),
+                        "updated_at": None,
+                    }
+                )
+            return result
+
     def register_channel(
         self,
         *,

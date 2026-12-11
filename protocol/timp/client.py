@@ -433,6 +433,9 @@ class TimpClient:
             tuple[str, str | None, str | None, str | None, str | None, bool]
         ] = set()
 
+        self._last_proof_lock = threading.Lock()
+        self._last_proof: dict[str, Any] | None = None
+
         if config.registry is not None:
             self._registry: ProviderRegistry | None = config.registry
         elif config.registry_path is not None:
@@ -1166,6 +1169,77 @@ class TimpClient:
             time.sleep(min(self.config.auto_recover_poll_sec, remaining))
 
     @staticmethod
+    def _extract_safe_receipt(raw_receipt: Any) -> dict[str, Any] | None:
+        if not isinstance(raw_receipt, Mapping):
+            return None
+        counters_raw = raw_receipt.get("counters")
+        counters: dict[str, int] | None = None
+        if isinstance(counters_raw, Mapping):
+            counters = {
+                "uncached": int(counters_raw.get("uncached", 0)),
+                "cached": int(counters_raw.get("cached", 0)),
+                "visible": int(counters_raw.get("visible", 0)),
+                "reasoning": int(counters_raw.get("reasoning", 0)),
+            }
+        elif (
+            isinstance(counters_raw, Sequence)
+            and not isinstance(counters_raw, (str, bytes))
+            and len(counters_raw) == 4
+        ):
+            counters = {
+                "uncached": int(counters_raw[0]),
+                "cached": int(counters_raw[1]),
+                "visible": int(counters_raw[2]),
+                "reasoning": int(counters_raw[3]),
+            }
+        out: dict[str, Any] = {}
+        if raw_receipt.get("job") is not None:
+            out["job"] = str(raw_receipt["job"])
+        if counters is not None:
+            out["counters"] = counters
+        if raw_receipt.get("package_hash") is not None:
+            out["package_hash"] = str(raw_receipt["package_hash"])
+        if raw_receipt.get("release_hash") is not None:
+            out["release_hash"] = str(raw_receipt["release_hash"])
+        return out or None
+
+    def _record_last_proof(
+        self,
+        *,
+        job_id: str,
+        channel_id: str,
+        model: str,
+        provider_url: str,
+        actual_charge_micro_usdc: int,
+        receipt: dict[str, Any] | None = None,
+        witness_sig: str | None = None,
+        timestamp: int | None = None,
+    ) -> None:
+        """Record non-secret cryptographic proof metadata for the latest verified job."""
+        proof: dict[str, Any] = {
+            "job_id": str(job_id),
+            "channel_id": str(channel_id),
+            "model": str(model),
+            "provider_url": str(provider_url),
+            "actual_charge_micro_usdc": int(actual_charge_micro_usdc),
+            "timestamp": int(timestamp if timestamp is not None else time.time()),
+        }
+        if receipt is not None:
+            proof["receipt"] = receipt
+        if witness_sig is not None:
+            proof["witness_sig"] = str(witness_sig)
+        with self._last_proof_lock:
+            prev = self._last_proof
+            if (
+                prev is not None
+                and prev.get("job_id") == proof["job_id"]
+                and "receipt" not in proof
+                and "receipt" in prev
+            ):
+                return
+            self._last_proof = proof
+
+    @staticmethod
     def _build_chat_result(
         completion: Mapping[str, Any],
         *,
@@ -1309,13 +1383,21 @@ class TimpClient:
             channel = self._wallet.get_channel(existing.channel_id)
             if existing.status == "delivered" and existing.response_json is not None:
                 cached_completion = json.loads(existing.response_json)
-                return self._build_chat_result(
+                res = self._build_chat_result(
                     cached_completion,
                     channel=channel,
                     job_id=existing.job_id,
                     charge=existing.actual_charge or 0,
                     recovered_from_chain=False,
                 )
+                self._record_last_proof(
+                    job_id=res.job_id_hex,
+                    channel_id=res.channel_id_hex,
+                    model=res.model,
+                    provider_url=res.provider_url,
+                    actual_charge_micro_usdc=res.charge_micro_usdc,
+                )
+                return res
             recovered = self._try_recover_once(channel, existing.job_id)
             if recovered is not None:
                 self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
@@ -1323,13 +1405,21 @@ class TimpClient:
                     recovered.plaintext, model=model, job_id=existing.job_id
                 )
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
-                return self._build_chat_result(
+                res = self._build_chat_result(
                     completion,
                     channel=channel,
                     job_id=existing.job_id,
                     charge=recovered.amount,
                     recovered_from_chain=True,
                 )
+                self._record_last_proof(
+                    job_id=res.job_id_hex,
+                    channel_id=res.channel_id_hex,
+                    model=res.model,
+                    provider_url=res.provider_url,
+                    actual_charge_micro_usdc=res.charge_micro_usdc,
+                )
+                return res
             request_salt = existing.request_salt
             voucher = existing.voucher
             voucher_sig = existing.voucher_sig
@@ -1387,13 +1477,21 @@ class TimpClient:
                 channel = self._wallet.get_channel(idem_rec.channel_id)
                 if idem_rec.status == "delivered" and idem_rec.response_json is not None:
                     cached_completion = json.loads(idem_rec.response_json)
-                    return self._build_chat_result(
+                    res = self._build_chat_result(
                         cached_completion,
                         channel=channel,
                         job_id=idem_rec.job_id,
                         charge=idem_rec.actual_charge or 0,
                         recovered_from_chain=False,
                     )
+                    self._record_last_proof(
+                        job_id=res.job_id_hex,
+                        channel_id=res.channel_id_hex,
+                        model=res.model,
+                        provider_url=res.provider_url,
+                        actual_charge_micro_usdc=res.charge_micro_usdc,
+                    )
+                    return res
             request_salt = idem_rec.request_salt
             voucher = idem_rec.voucher
             voucher_sig = idem_rec.voucher_sig
@@ -1469,13 +1567,21 @@ class TimpClient:
                     recovered.plaintext, model=model, job_id=voucher.job
                 )
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
-                return self._build_chat_result(
+                res = self._build_chat_result(
                     completion,
                     channel=channel,
                     job_id=voucher.job,
                     charge=recovered.amount,
                     recovered_from_chain=True,
                 )
+                self._record_last_proof(
+                    job_id=res.job_id_hex,
+                    channel_id=res.channel_id_hex,
+                    model=res.model,
+                    provider_url=res.provider_url,
+                    actual_charge_micro_usdc=res.charge_micro_usdc,
+                )
+                return res
             raise ProviderInferenceError(
                 f"provider inference failed and no on-chain settlement was found within "
                 f"{self.config.auto_recover_timeout_sec}s: {exc}"
@@ -1492,13 +1598,33 @@ class TimpClient:
         completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
         self._wallet.record_idempotent_delivery(idem_key, completion, charge)
 
-        return self._build_chat_result(
+        res = self._build_chat_result(
             completion,
             channel=channel,
             job_id=voucher.job,
             charge=charge,
             recovered_from_chain=False,
         )
+        self._record_last_proof(
+            job_id=res.job_id_hex,
+            channel_id=res.channel_id_hex,
+            model=res.model,
+            provider_url=res.provider_url,
+            actual_charge_micro_usdc=res.charge_micro_usdc,
+            receipt={
+                "job": "0x" + envelope.receipt.job.hex(),
+                "counters": {
+                    "uncached": envelope.receipt.counters.uncached,
+                    "cached": envelope.receipt.counters.cached,
+                    "visible": envelope.receipt.counters.visible,
+                    "reasoning": envelope.receipt.counters.reasoning,
+                },
+                "package_hash": "0x" + envelope.receipt.package_hash.hex(),
+                "release_hash": "0x" + envelope.receipt.release_hash.hex(),
+            },
+            witness_sig="0x" + envelope.witness_sig.hex(),
+        )
+        return res
 
     def chat(
         self,
@@ -1696,6 +1822,41 @@ class TimpClient:
                 try:
                     for chunk in stream_iter:
                         yielded_any = True
+                        if isinstance(chunk, Mapping) and isinstance(chunk.get("timp"), Mapping):
+                            timp_meta = chunk["timp"]
+                            env_meta = (
+                                timp_meta.get("envelope")
+                                if isinstance(timp_meta.get("envelope"), Mapping)
+                                else None
+                            )
+                            raw_receipt = (
+                                timp_meta.get("receipt")
+                                if timp_meta.get("receipt") is not None
+                                else (env_meta.get("receipt") if env_meta is not None else None)
+                            )
+                            raw_witness_sig = (
+                                timp_meta.get("witness_sig")
+                                if timp_meta.get("witness_sig") is not None
+                                else (env_meta.get("witness_sig") if env_meta is not None else None)
+                            )
+                            self._record_last_proof(
+                                job_id=str(timp_meta.get("job_id") or ""),
+                                channel_id=str(
+                                    timp_meta.get("channel_id")
+                                    or ("0x" + channel.channel_id.hex())
+                                ),
+                                model=str(chunk.get("model") or model),
+                                provider_url=channel.provider_url,
+                                actual_charge_micro_usdc=int(
+                                    timp_meta.get("actual_charge") or 0
+                                ),
+                                receipt=self._extract_safe_receipt(raw_receipt),
+                                witness_sig=(
+                                    str(raw_witness_sig)
+                                    if isinstance(raw_witness_sig, str) and raw_witness_sig
+                                    else None
+                                ),
+                            )
                         yield chunk
                 finally:
                     close_fn = getattr(stream_iter, "close", None)
@@ -1787,6 +1948,107 @@ class TimpClient:
             expiring_soon_count=expiring_soon,
             pending_vouchers=pending_vouchers,
         )
+
+    def proof_snapshot(self) -> dict[str, Any]:
+        """Return a secret-free JSON-serializable cryptographic proof snapshot.
+
+        Combines active payment channels, attested/pinned TEE providers (merged
+        with any matching `ProviderRegistry` measurement allowlists), and the
+        latest verified inference receipt metadata. Never includes private keys,
+        RPC URLs, bearer tokens, plaintext prompts, or plaintext responses.
+        """
+        now = int(time.time())
+        active_channels = self._wallet.list_channels(active_only=True, now=now)
+        channels_out: list[dict[str, Any]] = []
+        total_spent = 0
+
+        for ch in active_channels:
+            remaining = int(self._wallet.channel_capacity(ch.channel_id))
+            deposit = int(ch.deposit)
+            spent = max(0, deposit - remaining)
+            total_spent += spent
+            channels_out.append(
+                {
+                    "channel_id": "0x" + ch.channel_id.hex(),
+                    "provider": ch.provider_addr,
+                    "meter": ch.meter_addr,
+                    "provider_url": ch.provider_url,
+                    "model": ch.model,
+                    "deposit_micro_usdc": deposit,
+                    "spent_micro_usdc": spent,
+                    "remaining_micro_usdc": remaining,
+                    "deadline": int(ch.deadline),
+                    "opened_block": ch.opened_block,
+                }
+            )
+
+        registry_by_url: dict[str, ProviderEntry] = {}
+        if self._registry is not None:
+            for reg_entry in self._registry.entries:
+                if (
+                    reg_entry.chain_id == self.chain_id
+                    and reg_entry.contract_address == self.config.contract_address
+                ):
+                    registry_by_url[reg_entry.url.rstrip("/")] = reg_entry
+
+        pinned_out: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        list_pins_fn = getattr(self._wallet, "list_tls_pins", None)
+        wallet_pins = list_pins_fn() if callable(list_pins_fn) else []
+        for pin in wallet_pins:
+            pin_url = str(pin["provider_url"]).rstrip("/")
+            seen_urls.add(pin_url)
+            reg_entry = registry_by_url.get(pin_url)
+            pinned_out.append(
+                {
+                    "url": pin_url,
+                    "tls_pubkey_sha256": pin.get("tls_spki_sha256"),
+                    "trust_level": pin.get("appraisal_mode"),
+                    "provider_id": reg_entry.provider_id if reg_entry is not None else None,
+                    "expected_mrtd": reg_entry.expected_mrtd if reg_entry is not None else None,
+                    "expected_rtmr3": reg_entry.expected_rtmr3 if reg_entry is not None else None,
+                    "expected_meter_address": (
+                        reg_entry.expected_meter_address if reg_entry is not None else None
+                    ),
+                    "region": reg_entry.region if reg_entry is not None else None,
+                    "gpu_model": reg_entry.gpu_model if reg_entry is not None else None,
+                }
+            )
+
+        for reg_url, reg_entry in registry_by_url.items():
+            if reg_url in seen_urls:
+                continue
+            pinned_out.append(
+                {
+                    "url": reg_url,
+                    "tls_pubkey_sha256": reg_entry.expected_tls_pubkey_sha256,
+                    "trust_level": "registry_allowlist",
+                    "provider_id": reg_entry.provider_id,
+                    "expected_mrtd": reg_entry.expected_mrtd,
+                    "expected_rtmr3": reg_entry.expected_rtmr3,
+                    "expected_meter_address": reg_entry.expected_meter_address,
+                    "region": reg_entry.region,
+                    "gpu_model": reg_entry.gpu_model,
+                }
+            )
+
+        with self._last_proof_lock:
+            last_receipt = (
+                json.loads(json.dumps(self._last_proof))
+                if self._last_proof is not None
+                else None
+            )
+
+        return {
+            "buyer_address": self.buyer_address,
+            "chain_id": self.chain_id,
+            "contract_address": self.config.contract_address,
+            "budget_micro_usdc": int(self.config.budget_micro_usdc),
+            "spent_micro_usdc": total_spent,
+            "channels": channels_out,
+            "pinned_providers": pinned_out,
+            "last_receipt": last_receipt,
+        }
 
     def reclaim(self) -> ReclaimResult:
         """Close all expired channels on-chain and withdraw any accrued buyer credit."""

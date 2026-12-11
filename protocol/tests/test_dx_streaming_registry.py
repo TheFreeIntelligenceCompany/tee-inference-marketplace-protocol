@@ -28,6 +28,7 @@ import threading
 import time
 from typing import Any
 import unittest
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from coincurve import PrivateKey as SigningKey
@@ -853,6 +854,173 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 self.assertIsNone(client._attestation_verifier_for_entry(entry))
                 with self.assertRaisesRegex(ValueError, "attestation_verifier is required"):
                     client._verify_entry_allowlist(entry)
+
+    def test_autopilot_proxy_proof_endpoint(self) -> None:
+        good_mrtd = "0x" + ("11" * 48)
+        good_rtmr3 = "0x" + ("22" * 48)
+        secret_prompt_marker = "TOP-SECRET-PROMPT-NEVER-LEAK"
+        secret_rpc_key = "super-secret-rpc-api-key-999"
+
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+            buyer_priv_hex = "0x" + buyer_sk.secret.hex()
+
+            with _start_provider(
+                workdir,
+                "proof_tls_prov",
+                tls_enabled=True,
+                mrtd=good_mrtd,
+                rtmr3=good_rtmr3,
+            ) as prov:
+                assert prov["tls_spki_hex"] is not None
+                entry = ProviderEntry(
+                    provider_id="proof-enclave-1",
+                    url=prov["base_url"],
+                    models=[MODEL_ID],
+                    chain_id=CHAIN_ID,
+                    contract_address=CONTRACT_ADDR,
+                    expected_mrtd=good_mrtd,
+                    expected_rtmr3=good_rtmr3,
+                    expected_tls_pubkey_sha256=prov["tls_spki_hex"],
+                    expected_meter_address=prov["meter_addr"],
+                    region="us-east-1",
+                    gpu_model="NVIDIA H100 80GB",
+                )
+                cfg = TimpConfig(
+                    rpc_url=f"https://rpc.example.com/{secret_rpc_key}",
+                    contract_address=CONTRACT_ADDR,
+                    provider_urls=(),
+                    private_key=buyer_priv_hex,
+                    db_path=workdir / "wallet_proof.db",
+                    reader_private_key=bytes(X25519PrivateKey.generate()),
+                    allow_unverified_dev_attestation=True,
+                    auto_recover_timeout_sec=0.0,
+                    registry=ProviderRegistry.from_entries([entry]),
+                )
+                with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                    _bind_auto_open(client, {prov["base_url"]: prov["verifier"]})
+                    token = "timp-proof-secret-bearer-token"
+                    proxy = AutoPilotProxyServer(("127.0.0.1", 0), client, api_key=token)
+                    proxy.start_background()
+                    try:
+                        # 1. Missing bearer auth -> 401
+                        with self.assertRaises(HTTPError) as exc_ctx:
+                            urlopen(f"{proxy.base_url}/timp/proof", timeout=10)
+                        self.assertEqual(exc_ctx.exception.code, 401)
+
+                        # 2. Authenticated GET /timp/proof before inference
+                        def _get_proof() -> dict[str, Any]:
+                            req = Request(
+                                f"{proxy.base_url}/timp/proof",
+                                headers={"Authorization": f"Bearer {token}"},
+                                method="GET",
+                            )
+                            with urlopen(req, timeout=10) as resp:
+                                self.assertEqual(resp.status, 200)
+                                raw = resp.read().decode("utf-8")
+                            # Secret-free guarantee
+                            self.assertNotIn(buyer_priv_hex, raw)
+                            self.assertNotIn(buyer_sk.secret.hex(), raw)
+                            self.assertNotIn(secret_rpc_key, raw)
+                            self.assertNotIn(token, raw)
+                            self.assertNotIn(secret_prompt_marker, raw)
+                            self.assertNotIn("Deterministic response for:", raw)
+                            return json.loads(raw)
+
+                        initial = _get_proof()
+                        self.assertEqual(initial["buyer_address"], client.buyer_address)
+                        self.assertEqual(initial["chain_id"], CHAIN_ID)
+                        self.assertEqual(initial["contract_address"], CONTRACT_ADDR)
+                        self.assertEqual(initial["budget_micro_usdc"], cfg.budget_micro_usdc)
+                        self.assertEqual(initial["spent_micro_usdc"], 0)
+                        self.assertEqual(initial["channels"], [])
+                        self.assertIsNone(initial["last_receipt"])
+                        self.assertEqual(len(initial["pinned_providers"]), 1)
+                        self.assertEqual(initial["pinned_providers"][0]["expected_mrtd"], good_mrtd)
+                        self.assertEqual(initial["pinned_providers"][0]["expected_rtmr3"], good_rtmr3)
+
+                        # 3. Non-streaming chat() populates channel, TLS pin, and last_receipt
+                        chat_res = client.chat(
+                            MODEL_ID,
+                            [{"role": "user", "content": secret_prompt_marker}],
+                            max_tokens=24,
+                        )
+                        after_chat = _get_proof()
+                        self.assertEqual(len(after_chat["channels"]), 1)
+                        ch = after_chat["channels"][0]
+                        self.assertEqual(ch["channel_id"], chat_res.channel_id_hex)
+                        self.assertEqual(ch["provider"], prov["provider_addr"])
+                        self.assertEqual(ch["meter"], prov["meter_addr"])
+                        self.assertGreater(ch["deposit_micro_usdc"], 0)
+                        self.assertGreater(ch["spent_micro_usdc"], 0)
+                        self.assertEqual(
+                            ch["deposit_micro_usdc"],
+                            ch["spent_micro_usdc"] + ch["remaining_micro_usdc"],
+                        )
+                        self.assertIn("deadline", ch)
+                        self.assertIn("opened_block", ch)
+
+                        self.assertEqual(len(after_chat["pinned_providers"]), 1)
+                        pin = after_chat["pinned_providers"][0]
+                        self.assertEqual(pin["url"], prov["base_url"])
+                        self.assertEqual(pin["tls_pubkey_sha256"], prov["tls_spki_hex"])
+                        self.assertEqual(pin["trust_level"], "dev_unverified")
+                        self.assertEqual(pin["provider_id"], "proof-enclave-1")
+                        self.assertEqual(pin["expected_mrtd"], good_mrtd)
+                        self.assertEqual(pin["expected_rtmr3"], good_rtmr3)
+                        self.assertEqual(pin["expected_meter_address"], prov["meter_addr"])
+                        self.assertEqual(pin["region"], "us-east-1")
+                        self.assertEqual(pin["gpu_model"], "NVIDIA H100 80GB")
+
+                        last_chat = after_chat["last_receipt"]
+                        self.assertIsNotNone(last_chat)
+                        self.assertEqual(last_chat["job_id"], chat_res.job_id_hex)
+                        self.assertEqual(last_chat["channel_id"], chat_res.channel_id_hex)
+                        self.assertEqual(last_chat["model"], MODEL_ID)
+                        self.assertEqual(last_chat["provider_url"], prov["base_url"])
+                        self.assertEqual(
+                            last_chat["actual_charge_micro_usdc"], chat_res.charge_micro_usdc
+                        )
+                        self.assertIsInstance(last_chat["timestamp"], int)
+                        self.assertIn("receipt", last_chat)
+                        self.assertEqual(last_chat["receipt"]["job"], chat_res.job_id_hex)
+                        self.assertIn("witness_sig", last_chat)
+
+                        # 4. Streaming chat via proxy updates last_receipt
+                        stream_req = Request(
+                            f"{proxy.base_url}/v1/chat/completions",
+                            data=json.dumps(
+                                {
+                                    "model": MODEL_ID,
+                                    "messages": [{"role": "user", "content": secret_prompt_marker + " stream"}],
+                                    "max_tokens": 24,
+                                    "temperature": 0.0,
+                                    "stream": True,
+                                }
+                            ).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "Authorization": f"Bearer {token}",
+                            },
+                            method="POST",
+                        )
+                        with urlopen(stream_req, timeout=15) as sresp:
+                            self.assertEqual(sresp.status, 200)
+                            sbody = sresp.read().decode("utf-8")
+                        schunks, saw_done = _parse_sse_body(sbody)
+                        self.assertTrue(saw_done)
+                        stream_job_id = schunks[-1]["timp"]["job_id"]
+
+                        after_stream = _get_proof()
+                        last_stream = after_stream["last_receipt"]
+                        self.assertIsNotNone(last_stream)
+                        self.assertEqual(last_stream["job_id"], stream_job_id)
+                        self.assertNotEqual(last_stream["job_id"], chat_res.job_id_hex)
+                        self.assertIn("receipt", last_stream)
+                        self.assertIn("witness_sig", last_stream)
+                    finally:
+                        proxy.stop()
 
 
 if __name__ == "__main__":

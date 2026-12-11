@@ -323,6 +323,15 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(401, "invalid or missing bearer token", "authentication_error")
             return
 
+        if path == "/timp/proof":
+            try:
+                proof = self.server.client.proof_snapshot()
+            except Exception as exc:
+                self._send_error_json(500, f"failed to build proof snapshot: {exc}", "internal_error")
+                return
+            self._send_json(200, proof)
+            return
+
         if path != "/v1/models":
             self._send_error_json(404, f"unknown endpoint: {path}")
             return
