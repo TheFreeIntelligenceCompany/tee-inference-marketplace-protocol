@@ -19,8 +19,8 @@ Implements:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import datetime
 from email.utils import parsedate_to_datetime
@@ -376,6 +376,20 @@ class AdmissionJournal:
             CREATE INDEX IF NOT EXISTS idx_outbox_unsettled
                 ON claim_envelopes (settled, expired, valid_until)
                 WHERE settled = 0 AND expired = 0;
+
+            CREATE TABLE IF NOT EXISTS idempotent_streams (
+                channel BLOB NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                job BLOB NOT NULL,
+                buyer TEXT NOT NULL,
+                model TEXT NOT NULL,
+                finish_reason TEXT NOT NULL,
+                usage_json TEXT NOT NULL,
+                actual_charge TEXT NOT NULL,
+                envelope_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (channel, idempotency_key)
+            );
             """
         )
         self._ensure_channel_columns()
@@ -626,6 +640,34 @@ class AdmissionJournal:
                 self.db.execute("ROLLBACK")
                 raise
 
+    def get_idempotent_stream(self, channel: bytes, idempotency_key: str) -> dict[str, Any] | None:
+        """Look up a previously committed streamed completion by `(channel, idempotency_key)`."""
+        with self._lock:
+            row = self.db.execute(
+                """
+                SELECT channel, idempotency_key, job, buyer, model,
+                       finish_reason, usage_json, actual_charge,
+                       envelope_json, created_at
+                FROM idempotent_streams
+                WHERE channel = ? AND idempotency_key = ?
+                """,
+                (channel, idempotency_key),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "channel": bytes(row["channel"]),
+            "idempotency_key": str(row["idempotency_key"]),
+            "job": bytes(row["job"]),
+            "buyer": str(row["buyer"]),
+            "model": str(row["model"]),
+            "finish_reason": str(row["finish_reason"]),
+            "usage": json.loads(row["usage_json"]),
+            "actual_charge": int(row["actual_charge"]),
+            "envelope": json.loads(row["envelope_json"]),
+            "created_at": int(row["created_at"]),
+        }
+
     def commit_envelope(
         self,
         *,
@@ -633,6 +675,7 @@ class AdmissionJournal:
         buyer: str,
         actual_charge: int,
         now: int | None = None,
+        idempotent_stream: Mapping[str, Any] | None = None,
     ) -> None:
         """Durably persist a signed `ClaimEnvelope` into the outbox and mark job `committed`."""
         ts = int(time.time()) if now is None else int(now)
@@ -675,6 +718,34 @@ class AdmissionJournal:
                         ts,
                     ),
                 )
+                if idempotent_stream is not None:
+                    idem_key = str(idempotent_stream["idempotency_key"])
+                    usage_json = json.dumps(
+                        idempotent_stream["usage"],
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    self.db.execute(
+                        """
+                        INSERT OR REPLACE INTO idempotent_streams (
+                            channel, idempotency_key, job, buyer, model,
+                            finish_reason, usage_json, actual_charge,
+                            envelope_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            envelope.channel,
+                            idem_key,
+                            envelope.receipt.job,
+                            buyer_cs,
+                            str(idempotent_stream["model"]),
+                            str(idempotent_stream["finish_reason"]),
+                            usage_json,
+                            str(actual_charge),
+                            envelope_json,
+                            ts,
+                        ),
+                    )
                 self.db.execute("COMMIT")
             except BaseException:
                 self.db.execute("ROLLBACK")
@@ -1326,6 +1397,16 @@ class InferenceResult:
     reasoning_content: str | None = None
 
 
+@dataclass(frozen=True)
+class InferenceStreamChunk:
+    """Incremental delta or terminal result emitted by `InferenceBackend.generate_stream`."""
+
+    delta_content: str = ""
+    delta_reasoning_content: str | None = None
+    finish_reason: str | None = None
+    result: InferenceResult | None = None
+
+
 class InferenceBackend(ABC):
     """Abstract inference engine invoked inside the provider's metered boundary."""
 
@@ -1344,6 +1425,15 @@ class InferenceBackend(ABC):
     @abstractmethod
     def generate(self, request: InferenceRequest) -> InferenceResult:
         """Execute inference and return text plus disjoint 4-bucket `MeterCounts`."""
+
+    def generate_stream(self, request: InferenceRequest) -> Iterator[InferenceStreamChunk]:
+        """Execute streaming inference, yielding incremental deltas followed by a terminal result."""
+        res = self.generate(request)
+        if res.reasoning_content:
+            yield InferenceStreamChunk(delta_reasoning_content=res.reasoning_content)
+        if res.content:
+            yield InferenceStreamChunk(delta_content=res.content)
+        yield InferenceStreamChunk(finish_reason=res.finish_reason, result=res)
 
 
 class DeterministicDevBackend(InferenceBackend):
@@ -1441,6 +1531,18 @@ class DeterministicDevBackend(InferenceBackend):
                 "completion_tokens_details": {"reasoning_tokens": reasoning},
             },
         )
+
+    def generate_stream(self, request: InferenceRequest) -> Iterator[InferenceStreamChunk]:
+        """Deterministically stream word-by-word deltas and yield the terminal metered result."""
+        res = self.generate(request)
+        if res.reasoning_content:
+            yield InferenceStreamChunk(delta_reasoning_content=res.reasoning_content)
+        if res.content:
+            words = res.content.split(" ")
+            for idx, word in enumerate(words):
+                piece = word if idx == 0 else f" {word}"
+                yield InferenceStreamChunk(delta_content=piece)
+        yield InferenceStreamChunk(finish_reason=res.finish_reason, result=res)
 
 
 class OpenAICompatBackend(InferenceBackend):
@@ -1612,7 +1714,10 @@ class OpenAICompatBackend(InferenceBackend):
                     )
                 raw_body = raw_bytes.decode("utf-8")
         except urllib_error.HTTPError as exc:
-            detail_bytes = exc.read(self.max_error_bytes + 1)[: self.max_error_bytes]
+            try:
+                detail_bytes = exc.read(self.max_error_bytes + 1)[: self.max_error_bytes]
+            finally:
+                exc.close()
             detail = detail_bytes.decode("utf-8", "replace")
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
@@ -1703,6 +1808,179 @@ class OpenAICompatBackend(InferenceBackend):
             raw_usage=dict(data["usage"]),
             reasoning_content=reasoning_content,
         )
+
+    def generate_stream(self, request: InferenceRequest) -> Iterator[InferenceStreamChunk]:
+        """Forward `stream: true` with `stream_options.include_usage` to upstream and parse SSE."""
+        payload: dict[str, Any] = {
+            "model": self.upstream_model or request.model,
+            "messages": list(request.messages),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "max_tokens": request.max_tokens,
+        }
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
+        if self.send_cache_salt and request.cache_salt:
+            payload["cache_salt"] = request.cache_salt
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            **self.extra_headers,
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        req = urllib_request.Request(
+            self.endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        expected_model = self.upstream_model or request.model
+        allowed_models = {expected_model, *self.allowed_model_aliases}
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        returned_model: str | None = None
+        finish_reason: str | None = None
+        usage_obj: dict[str, Any] | None = None
+        total_bytes = 0
+
+        try:
+            with urllib_request.urlopen(req, timeout=self.timeout) as resp:
+                while True:
+                    raw_line = resp.readline(min(65_536, self.max_response_bytes + 1))
+                    if not raw_line:
+                        break
+                    total_bytes += len(raw_line)
+                    if total_bytes > self.max_response_bytes:
+                        raise ProviderError(
+                            HTTPStatus.BAD_GATEWAY,
+                            "upstream_response_too_large",
+                            f"upstream SSE stream exceeded {self.max_response_bytes} byte limit",
+                        )
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError as exc:
+                        raise ProviderError(
+                            HTTPStatus.BAD_GATEWAY,
+                            "upstream_invalid_json",
+                            "upstream SSE stream emitted invalid JSON",
+                        ) from exc
+                    if not isinstance(chunk, Mapping):
+                        continue
+
+                    chunk_model = chunk.get("model")
+                    if isinstance(chunk_model, str) and chunk_model.strip():
+                        if chunk_model not in allowed_models:
+                            raise ProviderError(
+                                HTTPStatus.BAD_GATEWAY,
+                                "upstream_model_mismatch",
+                                f"upstream returned model '{chunk_model}', expected '{expected_model}'",
+                            )
+                        returned_model = chunk_model
+
+                    chunk_usage = chunk.get("usage")
+                    if isinstance(chunk_usage, Mapping):
+                        usage_obj = dict(chunk_usage)
+
+                    choices = chunk.get("choices")
+                    if isinstance(choices, list) and choices:
+                        choice = choices[0]
+                        if isinstance(choice, Mapping):
+                            delta = choice.get("delta") or {}
+                            if isinstance(delta, Mapping):
+                                d_content = delta.get("content")
+                                d_reasoning = delta.get("reasoning_content")
+                                if d_reasoning is None:
+                                    d_reasoning = delta.get("reasoning")
+                                if d_reasoning is not None and not isinstance(d_reasoning, str):
+                                    raise ProviderError(
+                                        HTTPStatus.BAD_GATEWAY,
+                                        "upstream_unsupported_completion",
+                                        "upstream stream reasoning_content must be a string when present",
+                                    )
+                                if d_content is not None and not isinstance(d_content, str):
+                                    raise ProviderError(
+                                        HTTPStatus.BAD_GATEWAY,
+                                        "upstream_unsupported_completion",
+                                        "upstream stream delta content must be a string when present",
+                                    )
+                                if d_reasoning:
+                                    reasoning_parts.append(d_reasoning)
+                                if d_content:
+                                    content_parts.append(d_content)
+                                if d_content or d_reasoning:
+                                    yield InferenceStreamChunk(
+                                        delta_content=d_content or "",
+                                        delta_reasoning_content=d_reasoning or None,
+                                    )
+                            c_finish = choice.get("finish_reason")
+                            if c_finish is not None:
+                                finish_reason = str(c_finish)
+        except urllib_error.HTTPError as exc:
+            try:
+                detail_bytes = exc.read(self.max_error_bytes + 1)[: self.max_error_bytes]
+            finally:
+                exc.close()
+            detail = detail_bytes.decode("utf-8", "replace")
+            raise ProviderError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_http_error",
+                f"upstream returned HTTP {exc.code}: {detail[:256]}",
+            ) from exc
+        except (urllib_error.URLError, TimeoutError, OSError) as exc:
+            raise ProviderError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_unreachable",
+                f"failed to reach upstream inference server: {exc}",
+            ) from exc
+
+        if not returned_model:
+            raise ProviderError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_missing_model",
+                "upstream SSE stream missing required model field",
+            )
+        if finish_reason not in ("stop", "length"):
+            raise ProviderError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_unsupported_completion",
+                "upstream SSE stream must finish with stop/length finish_reason",
+            )
+        try:
+            counts = self.parse_usage(
+                usage_obj,
+                max_tokens=request.max_tokens,
+                strict=self.strict_usage,
+                require_cached_tokens=self.require_cached_tokens,
+                require_reasoning_tokens=self.require_reasoning_tokens,
+            )
+        except ValueError as exc:
+            raise ProviderError(
+                HTTPStatus.BAD_GATEWAY,
+                "upstream_invalid_usage",
+                str(exc),
+            ) from exc
+
+        final_result = InferenceResult(
+            content="".join(content_parts),
+            counts=counts,
+            finish_reason=finish_reason,
+            model=returned_model,
+            raw_usage=usage_obj,
+            reasoning_content="".join(reasoning_parts) if reasoning_parts else None,
+        )
+        yield InferenceStreamChunk(finish_reason=finish_reason, result=final_result)
 
 
 # ---------------------------------------------------------------------------
@@ -2392,6 +2670,8 @@ class ProviderService:
         self._attestation_timestamps: deque[float] = deque()
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
+        self._stream_replay_lock = threading.Lock()
+        self._stream_replay_cache: OrderedDict[tuple[bytes, str], tuple[str, str | None]] = OrderedDict()
         if verify_domain_on_init:
             self.verify_chain_and_domain()
 
@@ -2857,6 +3137,557 @@ class ProviderService:
             "charge": actual_charge,
             "usage": env_dict["receipt"]["counters"],
         }
+
+    @staticmethod
+    def _cap_counts_to_ceiling(
+        counts: MeterCounts,
+        rates: tuple[int, int, int, int],
+        ceiling: int,
+    ) -> tuple[MeterCounts, int]:
+        """Return `(counts, actual_charge)` capped so `compute_charge(counts, rates) <= ceiling`."""
+        actual = compute_charge(counts, rates)
+        if actual <= ceiling:
+            return counts, actual
+
+        max_num = (ceiling + 1) * RATE_DENOMINATOR - 1
+        vals = [counts.uncached, counts.cached, counts.visible, counts.reasoning]
+        total_num = sum(v * r for v, r in zip(vals, rates))
+        excess = total_num - max_num
+        # Trim output tokens first, then input tokens, so the buyer is never billed over ceiling.
+        for idx in (2, 3, 0, 1):
+            if excess <= 0:
+                break
+            rate = rates[idx]
+            if rate > 0 and vals[idx] > 0:
+                cut = min(vals[idx], (excess + rate - 1) // rate)
+                vals[idx] -= cut
+                excess -= cut * rate
+        capped = MeterCounts(
+            uncached=vals[0],
+            cached=vals[1],
+            visible=vals[2],
+            reasoning=vals[3],
+        )
+        return capped, compute_charge(capped, rates)
+
+    @staticmethod
+    def _counts_to_openai_usage(counts: MeterCounts) -> dict[str, Any]:
+        prompt_tokens = counts.uncached + counts.cached
+        completion_tokens = counts.visible + counts.reasoning
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": counts.cached},
+            "completion_tokens_details": {"reasoning_tokens": counts.reasoning},
+        }
+
+    def handle_infer_stream(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Admit a streaming voucher (or locate an idempotent replay) and return an SSE chunk iterator.
+
+        All pre-inference validation, EIP-712 voucher signature verification, deadline checks,
+        and SQLite WAL capacity reservation execute synchronously BEFORE this method returns,
+        so callers can emit standard JSON HTTP errors before committing to HTTP 200 SSE.
+        """
+        channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
+
+        model = str(payload.get("model") or self.config.model_id)
+        if model != self.config.model_id:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "model_mismatch",
+                f"provider serves '{self.config.model_id}', got '{model}'",
+            )
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, Mapping) for m in messages):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_messages",
+                "messages must be a non-empty list of message objects",
+            )
+        max_tokens = payload.get("max_tokens", 256)
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_max_tokens",
+                "max_tokens must be a positive integer",
+            )
+        temperature = payload.get("temperature")
+        if temperature is not None and (isinstance(temperature, bool) or not isinstance(temperature, (int, float))):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST, "invalid_temperature", "temperature must be a number"
+            )
+        cache_salt = payload.get("cache_salt")
+        if cache_salt is not None and not isinstance(cache_salt, str):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
+            )
+
+        raw_idem = idempotency_key if idempotency_key is not None else payload.get("idempotency_key")
+        idem_key = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
+
+        # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
+        if self.config.require_request_binding:
+            request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
+            expected_job = canonical_request_job_id(
+                request_salt,
+                model=model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=float(temperature) if temperature is not None else None,
+                cache_salt=cache_salt,
+            )
+            if expected_job != voucher.job:
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "request_binding_mismatch",
+                    "voucher job_id does not match canonical hash of inference request parameters",
+                )
+
+        # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
+        est_prompt_tokens = self.backend.estimate_prompt_tokens(messages)
+        max_in_rate = max(self.config.rates[0], self.config.rates[1])
+        max_out_rate = max(self.config.rates[2], self.config.rates[3])
+        max_prompt_num = est_prompt_tokens * max_in_rate
+        max_allowed_num = (voucher.ceiling + 1) * RATE_DENOMINATOR - 1
+        if max_prompt_num > max_allowed_num:
+            raise ProviderError(
+                HTTPStatus.PAYMENT_REQUIRED,
+                "ceiling_insufficient_for_prompt",
+                "voucher ceiling cannot cover worst-case estimated prompt token cost",
+            )
+        remaining_num = max_allowed_num - max_prompt_num
+        effective_max_tokens = max_tokens
+        if self.config.max_output_tokens is not None:
+            effective_max_tokens = min(effective_max_tokens, self.config.max_output_tokens)
+        if max_out_rate > 0:
+            affordable_out = remaining_num // max_out_rate
+            if affordable_out <= 0:
+                raise ProviderError(
+                    HTTPStatus.PAYMENT_REQUIRED,
+                    "ceiling_insufficient_for_output",
+                    "voucher ceiling leaves no budget for output generation tokens",
+                )
+            effective_max_tokens = min(effective_max_tokens, affordable_out)
+
+        available_content_bytes = (
+            MAX_PACKAGE
+            - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
+            - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
+            - len(model.encode("utf-8"))
+        )
+        package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
+        if package_max_tokens <= 0:
+            raise ProviderError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "package_size_out_of_bounds",
+                "model metadata leaves no payload budget within MAX_PACKAGE",
+            )
+        effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        max_possible_counts = MeterCounts(
+            uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,
+            cached=0 if self.config.rates[0] >= self.config.rates[1] else est_prompt_tokens,
+            visible=effective_max_tokens if self.config.rates[2] >= self.config.rates[3] else 0,
+            reasoning=0 if self.config.rates[2] >= self.config.rates[3] else effective_max_tokens,
+        )
+        if compute_charge(max_possible_counts, self.config.rates) <= 0:
+            raise ProviderError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "zero_charge",
+                "maximum possible charge for request floors to zero",
+            )
+
+        # 1-3. Verify confirmed on-chain channel state, auth_mode, signature, window, and
+        # check idempotent replay (only after authenticating the buyer voucher) or reserve capacity.
+        state: ChannelState | None = None
+        replay_record: dict[str, Any] | None = None
+        for attempt in range(3):
+            pre_gen = self.journal.channel_reservation_gen(channel)
+            state = self.verifier.verify_channel(channel, voucher.job)
+            if state.buyer == ZERO_ADDRESS or state.closed:
+                raise ProviderError(
+                    HTTPStatus.PAYMENT_REQUIRED,
+                    "channel_inactive",
+                    "channel is unfunded or closed",
+                )
+            if (
+                state.terms.provider != self.config.provider_address
+                or state.terms.meter != self.signer.address
+                or state.terms.rates != self.config.rates
+            ):
+                raise ProviderError(
+                    HTTPStatus.FORBIDDEN,
+                    "terms_mismatch",
+                    "channel terms do not match provider address, meter address, or rates",
+                )
+            if state.terms.reader != reader_pk:
+                raise ProviderError(
+                    HTTPStatus.FORBIDDEN,
+                    "reader_mismatch",
+                    "reader_pk does not match channel terms.reader",
+                )
+            validate_x25519_reader_key(state.terms.reader)
+            if state.terms.auth_mode != AUTH_EOA_ONLY:
+                raise ProviderError(
+                    HTTPStatus.FORBIDDEN,
+                    "unsupported_auth_mode",
+                    "provider only admits AUTH_EOA_ONLY channels",
+                )
+            if not verify_voucher(self.separator, voucher, voucher_sig, state.buyer):
+                raise ProviderError(
+                    HTTPStatus.UNAUTHORIZED,
+                    "invalid_voucher_signature",
+                    "voucher signature does not recover funded channel buyer",
+                )
+
+            # Check authenticated idempotent replay before reserving new capacity.
+            if idem_key is not None:
+                stored = self.journal.get_idempotent_stream(channel, idem_key)
+                if stored is not None:
+                    if stored["job"] != voucher.job:
+                        raise ProviderError(
+                            HTTPStatus.CONFLICT,
+                            "idempotency_conflict",
+                            "Idempotency-Key already used for a different job on this channel",
+                        )
+                    replay_record = stored
+                    break
+
+            if state.paid_job:
+                raise ProviderError(
+                    HTTPStatus.CONFLICT,
+                    "job_already_paid",
+                    "job has already been settled on-chain",
+                )
+
+            now = max(self.clock(), state.chain_timestamp)
+            if not (now + self.config.min_margin_seconds < voucher.valid_until <= state.terms.deadline):
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "voucher_expired_or_short_window",
+                    "voucher valid_until must exceed now + min_margin_seconds and not exceed channel deadline",
+                )
+
+            anchor_hash_hex = (
+                "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
+            )
+            try:
+                self.journal.reserve(
+                    channel=channel,
+                    job=voucher.job,
+                    buyer=state.buyer,
+                    terms=state.terms,
+                    confirmed_deposit=state.deposited,
+                    confirmed_spent=state.spent,
+                    ceiling=voucher.ceiling,
+                    valid_until=voucher.valid_until,
+                    now=now,
+                    confirmed_block=state.anchor_block_number,
+                    confirmed_block_hash=anchor_hash_hex,
+                    expected_reservation_gen=pre_gen,
+                )
+                break
+            except ProviderError as exc:
+                if exc.code == "stale_channel_snapshot" and attempt < 2:
+                    continue
+                raise
+
+        assert state is not None
+        channel_hex = "0x" + channel.hex()
+        job_hex = "0x" + voucher.job.hex()
+        comp_id = f"chatcmpl-{voucher.job.hex()}"
+
+        if replay_record is not None:
+            cached_text: tuple[str, str | None] | None = None
+            if idem_key is not None:
+                with self._stream_replay_lock:
+                    cached_text = self._stream_replay_cache.get((channel, idem_key))
+                    if cached_text is not None:
+                        self._stream_replay_cache.move_to_end((channel, idem_key))
+            replay_content = cached_text[0] if cached_text is not None else ""
+            replay_reasoning = cached_text[1] if cached_text is not None else None
+
+            def _replay_generator() -> Iterator[dict[str, Any]]:
+                created = int(replay_record["created_at"])
+                rep_model = str(replay_record["model"])
+                env_dict = replay_record["envelope"]
+                yield {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": rep_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                }
+                if replay_reasoning:
+                    yield {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": rep_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"reasoning_content": replay_reasoning},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                if replay_content:
+                    yield {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": rep_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": replay_content},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                yield {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": rep_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": replay_record["finish_reason"],
+                        }
+                    ],
+                    "usage": replay_record["usage"],
+                    "timp": {
+                        "channel_id": channel_hex,
+                        "job_id": job_hex,
+                        "actual_charge": int(replay_record["actual_charge"]),
+                        "receipt": env_dict["receipt"],
+                        "witness_sig": env_dict["witness_sig"],
+                        "envelope": env_dict,
+                    },
+                }
+
+            return _replay_generator()
+
+        effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, cache_salt)
+        inf_req = InferenceRequest(
+            model=model,
+            messages=tuple(dict(m) for m in messages),
+            max_tokens=effective_max_tokens,
+            temperature=float(temperature) if temperature is not None else None,
+            cache_salt=effective_cache_salt,
+            tenant=state.buyer,
+            job_id=voucher.job,
+        )
+        created_ts = int(self.clock())
+
+        def _live_generator() -> Iterator[dict[str, Any]]:
+            committed = False
+            try:
+                yield {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                }
+
+                result: InferenceResult | None = None
+                backend_stream = self.backend.generate_stream(inf_req)
+                try:
+                    for chunk in backend_stream:
+                        if chunk.delta_reasoning_content:
+                            yield {
+                                "id": comp_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"reasoning_content": chunk.delta_reasoning_content},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        if chunk.delta_content:
+                            yield {
+                                "id": comp_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": chunk.delta_content},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        if chunk.result is not None:
+                            result = chunk.result
+                finally:
+                    close_backend = getattr(backend_stream, "close", None)
+                    if callable(close_backend):
+                        close_backend()
+
+                if result is None:
+                    raise ProviderError(
+                        HTTPStatus.BAD_GATEWAY,
+                        "upstream_incomplete_stream",
+                        "inference backend stream ended without a terminal result",
+                    )
+
+                allowed_models = {self.config.model_id, *self.config.allowed_model_aliases}
+                upstream_model = getattr(self.backend, "upstream_model", None)
+                if isinstance(upstream_model, str) and upstream_model.strip():
+                    allowed_models.add(upstream_model)
+                backend_aliases = getattr(self.backend, "allowed_model_aliases", ())
+                for alias in backend_aliases:
+                    if isinstance(alias, str) and alias.strip():
+                        allowed_models.add(alias)
+                if not isinstance(result.model, str) or not result.model.strip() or result.model not in allowed_models:
+                    raise ProviderError(
+                        HTTPStatus.BAD_GATEWAY,
+                        "upstream_model_mismatch",
+                        f"backend returned unexpected model '{result.model}'",
+                    )
+
+                final_counts, actual_charge = self._cap_counts_to_ceiling(
+                    result.counts, self.config.rates, voucher.ceiling
+                )
+                if actual_charge <= 0:
+                    raise ProviderError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        "zero_charge",
+                        "computed charge must be greater than zero for on-chain settlement",
+                    )
+                if actual_charge > voucher.ceiling:
+                    raise ProviderError(
+                        HTTPStatus.PAYMENT_REQUIRED,
+                        "charge_exceeds_ceiling",
+                        f"computed charge {actual_charge} exceeds voucher ceiling {voucher.ceiling}",
+                    )
+
+                post_now = max(self.clock(), self.verifier.current_timestamp())
+                if post_now + self.config.min_margin_seconds >= voucher.valid_until:
+                    raise ProviderError(
+                        HTTPStatus.GATEWAY_TIMEOUT,
+                        "settlement_window_expired",
+                        "remaining voucher validity window after inference is below min_margin_seconds",
+                    )
+
+                delivery_payload: dict[str, Any] = {
+                    "model": result.model,
+                    "content": result.content,
+                    "finish_reason": result.finish_reason,
+                    "usage": {
+                        "uncached": final_counts.uncached,
+                        "cached": final_counts.cached,
+                        "visible": final_counts.visible,
+                        "reasoning": final_counts.reasoning,
+                    },
+                }
+                if result.reasoning_content is not None:
+                    delivery_payload["reasoning_content"] = result.reasoning_content
+                plaintext = json.dumps(
+                    delivery_payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+
+                try:
+                    encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
+                except ValueError as exc:
+                    raise ProviderError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        "package_size_out_of_bounds",
+                        str(exc),
+                    ) from exc
+
+                receipt = FinalReceipt(
+                    job=voucher.job,
+                    counters=final_counts,
+                    package_hash=keccak(encrypted),
+                    release_hash=keccak(release_key),
+                )
+                r_digest = receipt_digest(self.separator, channel, receipt)
+                witness_sig = self.signer.sign_digest(r_digest)
+
+                envelope = ClaimEnvelope(
+                    channel=channel,
+                    ceiling=voucher.ceiling,
+                    valid_until=voucher.valid_until,
+                    voucher_sig=voucher_sig,
+                    receipt=receipt,
+                    witness_sig=witness_sig,
+                    encrypted=encrypted,
+                    release_key=release_key,
+                )
+                openai_usage = self._counts_to_openai_usage(final_counts)
+                idem_stream_meta: dict[str, Any] | None = None
+                if idem_key is not None:
+                    idem_stream_meta = {
+                        "idempotency_key": idem_key,
+                        "model": result.model,
+                        "finish_reason": result.finish_reason,
+                        "usage": openai_usage,
+                    }
+
+                self.journal.commit_envelope(
+                    envelope=envelope,
+                    buyer=state.buyer,
+                    actual_charge=actual_charge,
+                    now=self.clock(),
+                    idempotent_stream=idem_stream_meta,
+                )
+                committed = True
+                if idem_key is not None:
+                    with self._stream_replay_lock:
+                        self._stream_replay_cache[(channel, idem_key)] = (
+                            result.content,
+                            result.reasoning_content,
+                        )
+                        self._stream_replay_cache.move_to_end((channel, idem_key))
+                        while len(self._stream_replay_cache) > 512:
+                            self._stream_replay_cache.popitem(last=False)
+
+                env_dict = envelope_to_dict(envelope)
+                yield {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": result.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": result.finish_reason,
+                        }
+                    ],
+                    "usage": openai_usage,
+                    "timp": {
+                        "channel_id": channel_hex,
+                        "job_id": job_hex,
+                        "actual_charge": actual_charge,
+                        "receipt": env_dict["receipt"],
+                        "witness_sig": env_dict["witness_sig"],
+                        "envelope": env_dict,
+                    },
+                }
+            finally:
+                if not committed:
+                    self.journal.release_reservation(channel, voucher.job, now=self.clock())
+
+        return _live_generator()
 
     def reconcile_provisional(self, *, max_items: int | None = None) -> dict[str, int]:
         """Promote confirmed provisional settlements to settled and requeue orphaned ones."""
@@ -3894,11 +4725,89 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "message": f"unknown path {parsed.path}"})
 
+    def _dispatch_infer(self) -> None:
+        try:
+            body = self._read_json()
+        except ProviderError as exc:
+            self._send_json(exc.status, {"error": exc.code, "message": exc.message})
+            return
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "internal_error", "message": str(exc)},
+            )
+            return
+
+        raw_stream = body.get("stream", False)
+        if raw_stream is None:
+            raw_stream = False
+        if not isinstance(raw_stream, bool):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "invalid_stream", "message": "stream must be a boolean"},
+            )
+            return
+        if not raw_stream:
+            self._dispatch(lambda: self.server.service.handle_infer(body))
+            return
+
+        raw_idem = self.headers.get("Idempotency-Key")
+        idem_key = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
+        try:
+            stream_iter = self.server.service.handle_infer_stream(body, idempotency_key=idem_key)
+        except ProviderError as exc:
+            self._send_json(exc.status, {"error": exc.code, "message": exc.message})
+            return
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "internal_error", "message": str(exc)},
+            )
+            return
+
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for chunk in stream_iter:
+                frame = f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n".encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except ProviderError as exc:
+            try:
+                err_frame = (
+                    f"data: {json.dumps({'error': {'code': exc.code, 'message': exc.message}}, separators=(',', ':'))}\n\n"
+                ).encode("utf-8")
+                self.wfile.write(err_frame)
+                self.wfile.flush()
+            except OSError:
+                pass
+        except OSError:
+            pass
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            try:
+                err_frame = (
+                    f"data: {json.dumps({'error': {'code': 'internal_error', 'message': str(exc)}}, separators=(',', ':'))}\n\n"
+                ).encode("utf-8")
+                self.wfile.write(err_frame)
+                self.wfile.flush()
+            except OSError:
+                pass
+        finally:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+
     def do_POST(self) -> None:
         parsed = urllib_parse.urlsplit(self.path)
 
-        if parsed.path == "/v1/infer":
-            self._dispatch(lambda: self.server.service.handle_infer(self._read_json()))
+        if parsed.path in ("/v1/infer", "/v1/chat/completions"):
+            self._dispatch_infer()
             return
 
         if parsed.path == "/v1/outbox/ack":
@@ -4103,6 +5012,7 @@ __all__ = [
     "InferenceBackend",
     "InferenceRequest",
     "InferenceResult",
+    "InferenceStreamChunk",
     "OpenAICompatBackend",
     "ProviderConfig",
     "ProviderError",

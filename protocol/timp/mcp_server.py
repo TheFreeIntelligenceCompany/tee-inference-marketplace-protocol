@@ -479,6 +479,9 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
     providers_raw = (
         source.get("TIMP_PROVIDERS") or source.get("TIMP_PROVIDER_URL") or ""
     ).strip()
+    registry_path = source.get("TIMP_REGISTRY_PATH", "").strip() or None
+    registry_url = source.get("TIMP_REGISTRY_URL", "").strip() or None
+    registry_signer = source.get("TIMP_REGISTRY_SIGNER", "").strip() or None
     private_key = (
         source.get("TIMP_BUYER_PRIVATE_KEY") or source.get("TIMP_PRIVATE_KEY") or ""
     ).strip()
@@ -488,7 +491,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         missing.append("TIMP_RPC_URL")
     if not contract_address:
         missing.append("TIMP_CONTRACT_ADDRESS")
-    if not providers_raw:
+    if not providers_raw and not registry_path and not registry_url:
         missing.append("TIMP_PROVIDERS")
     if not private_key:
         missing.append("TIMP_BUYER_PRIVATE_KEY")
@@ -498,7 +501,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
     provider_urls = tuple(
         u.strip().rstrip("/") for u in providers_raw.split(",") if u.strip()
     )
-    if not provider_urls:
+    if not provider_urls and not registry_path and not registry_url:
         raise ValueError("TIMP_PROVIDERS must contain at least one provider URL")
 
     kwargs: dict[str, Any] = {
@@ -520,6 +523,9 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         "provider_timeout_sec": _env_float(source, "TIMP_PROVIDER_TIMEOUT_SEC", 120.0),
         "quote_cache_ttl_sec": _env_float(source, "TIMP_QUOTE_CACHE_TTL_SEC", 30.0),
         "tx_timeout_sec": _env_int(source, "TIMP_TX_TIMEOUT_SEC", 120),
+        "registry_path": registry_path,
+        "registry_url": registry_url,
+        "registry_signer": registry_signer,
     }
 
     db_path = source.get("TIMP_DB_PATH", "").strip()

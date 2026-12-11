@@ -142,6 +142,27 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
     providers = _parse_providers(getattr(args, "providers", None))
     private_key = _resolve_private_key(getattr(args, "private_key_file", None))
 
+    registry_raw = getattr(args, "registry", None)
+    registry_path: str | None = None
+    registry_url: str | None = None
+    if isinstance(registry_raw, str) and registry_raw.strip():
+        cleaned_reg = registry_raw.strip()
+        if cleaned_reg.lower().startswith(("http://", "https://")):
+            registry_url = cleaned_reg
+        else:
+            registry_path = cleaned_reg
+    else:
+        env_reg_path = os.environ.get("TIMP_REGISTRY_PATH", "").strip()
+        env_reg_url = os.environ.get("TIMP_REGISTRY_URL", "").strip()
+        if env_reg_path:
+            registry_path = env_reg_path
+        elif env_reg_url:
+            registry_url = env_reg_url
+
+    registry_signer = getattr(args, "registry_signer", None) or os.environ.get("TIMP_REGISTRY_SIGNER")
+    if isinstance(registry_signer, str):
+        registry_signer = registry_signer.strip() or None
+
     db_raw = getattr(args, "db", None) or os.environ.get("TIMP_DB_PATH") or str(_DEFAULT_DB_PATH)
     reader_key_path, reader_private_key = _resolve_reader_key_config(
         getattr(args, "reader_key_file", None),
@@ -202,6 +223,9 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         attestation_verifier=attestation_verifier,
         allow_unverified_dev_attestation=allow_dev_attestation,
         allow_insecure_http=allow_insecure_http,
+        registry_path=registry_path,
+        registry_url=registry_url,
+        registry_signer=registry_signer,
     )
 
 
@@ -384,6 +408,77 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             else None
         )
 
+        if stream:
+            stream_iter: Any = None
+            try:
+                stream_iter = self.server.client.chat_stream(
+                    model=model.strip(),
+                    messages=messages,
+                    max_tokens=raw_max_tokens,
+                    temperature=float(raw_temp),
+                    idempotency_key=idempotency_key,
+                    cache_salt=raw_cache_salt,
+                )
+                first_chunk = next(stream_iter, None)
+            except BaseException as exc:
+                close_fn = getattr(stream_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                if isinstance(exc, IdempotencyConflictError):
+                    self._send_error_json(409, str(exc), "idempotency_conflict")
+                elif isinstance(exc, ProviderNotFoundError):
+                    self._send_error_json(404, str(exc), "model_not_found")
+                elif isinstance(exc, InsufficientBudgetError):
+                    self._send_error_json(402, str(exc), "insufficient_budget")
+                elif isinstance(exc, (InsufficientBalanceError, InsufficientChannelCapacityError)):
+                    self._send_error_json(402, str(exc), "insufficient_balance")
+                elif isinstance(exc, TLSPinMismatchError):
+                    self._send_error_json(502, str(exc), "tls_pin_mismatch")
+                elif isinstance(exc, ValueError):
+                    self._send_error_json(400, str(exc), "invalid_request_error")
+                elif isinstance(exc, (ProviderInferenceError, TimpClientError)):
+                    self._send_error_json(502, str(exc), "upstream_error")
+                elif isinstance(exc, Exception):
+                    self._send_error_json(500, f"internal proxy error: {exc}", "internal_error")
+                else:
+                    raise
+                return
+
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            try:
+                if first_chunk is not None:
+                    frame = f"data: {json.dumps(first_chunk, separators=(',', ':'))}\n\n".encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                for chunk in stream_iter:
+                    frame = f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n".encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                err_frame = (
+                    f"data: {json.dumps({'error': {'message': str(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
+                ).encode("utf-8")
+                try:
+                    self.wfile.write(err_frame)
+                    self.wfile.flush()
+                except Exception:
+                    pass
+            finally:
+                close_fn = getattr(stream_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            return
+
         try:
             result = self.server.client.chat(
                 model=model.strip(),
@@ -565,6 +660,39 @@ def _cmd_chat(client: TimpClient, args: argparse.Namespace) -> int:
         messages.append({"role": "system", "content": args.system})
     messages.append({"role": "user", "content": prompt})
 
+    if getattr(args, "stream", False):
+        emitted_text = False
+        stream_iter = client.chat_stream(
+            model=args.model,
+            messages=messages,
+            max_tokens=int(args.max_tokens),
+            temperature=float(args.temperature),
+            idempotency_key=args.idempotency_key,
+            cache_salt=args.cache_salt,
+        )
+        try:
+            for chunk in stream_iter:
+                if args.json:
+                    print(json.dumps(chunk), flush=True)
+                else:
+                    choices = chunk.get("choices")
+                    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+                        delta = choices[0].get("delta")
+                        if isinstance(delta, Mapping):
+                            content = delta.get("content")
+                            if isinstance(content, str) and content:
+                                sys.stdout.write(content)
+                                sys.stdout.flush()
+                                emitted_text = True
+        finally:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+        if not args.json and emitted_text:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return 0
+
     result = client.chat(
         model=args.model,
         messages=messages,
@@ -690,6 +818,16 @@ def _add_common_args(
         **_kw(None),
     )
     parser.add_argument(
+        "--registry",
+        help="Provider registry JSON file path or HTTPS URL (or TIMP_REGISTRY_PATH / TIMP_REGISTRY_URL).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--registry-signer",
+        help="Expected EIP-191 signer address for signed provider registry manifests (or TIMP_REGISTRY_SIGNER).",
+        **_kw(None),
+    )
+    parser.add_argument(
         "--private-key-file",
         help="Path to file containing buyer private key (fallback: TIMP_BUYER_PRIVATE_KEY env var).",
         **_kw(None),
@@ -783,6 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0).")
     p_chat.add_argument("--idempotency-key", default=None, help="Optional logical idempotency key.")
     p_chat.add_argument("--cache-salt", default=None, help="Optional cache salt.")
+    p_chat.add_argument("--stream", action="store_true", help="Stream tokens to stdout as they arrive.")
     p_chat.add_argument("--json", action="store_true", help="Output structured JSON result.")
     p_chat.set_defaults(_handler=_cmd_chat)
 

@@ -1,0 +1,11 @@
+# Pinned runtime dependencies for the TIMP v1 provider enclave image.
+# Aligned with protocol/pyproject.toml (runtime-only; excludes pytest/hypothesis
+# dev/test packages and buyer-side dcap-qvl).
+#
+# Note: DstackTdxSigner communicates with /var/run/dstack.sock over AF_UNIX using
+# Python stdlib (http.client + socket), so no additional dstack pip package is required.
+
+coincurve==21.0.0
+cryptography==46.0.5
+pynacl==1.6.2
+web3==7.14.1

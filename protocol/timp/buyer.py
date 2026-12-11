@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -63,9 +63,11 @@ from timp.wire import (
     canonical_request_job_id,
     channel_id as compute_channel_id,
     compute_charge,
+    compute_worst_case_ceiling,
     decrypt_delivery,
     domain_separator,
     envelope_from_dict,
+    estimate_prompt_tokens,
     sign_voucher,
     terms_from_dict,
     terms_to_dict,
@@ -79,6 +81,7 @@ _LOG = logging.getLogger(__name__)
 _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
+MAX_STREAM_RESPONSE_BYTES = 1_048_576  # 1 MiB cap for SSE streaming responses
 MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
 _TDX_TEE_TYPE = 0x00000081
 _ATTESTED_TDX_QUOTE_REGISTERS = frozenset({"mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3"})
@@ -672,7 +675,7 @@ class ChannelRecord:
     closed: bool = False
     auth_mode: int = AUTH_EOA_ONLY
     tls_spki_sha256: bytes | None = None
-    opened_block: int = 0
+    opened_block: int | None = None
 
     @property
     def terms(self) -> ChannelTerms:
@@ -844,7 +847,7 @@ class BuyerWallet:
                     closed          INTEGER NOT NULL DEFAULT 0,
                     auth_mode       INTEGER NOT NULL DEFAULT 0,
                     tls_spki_sha256 BLOB,
-                    opened_block    INTEGER NOT NULL DEFAULT 0
+                    opened_block    INTEGER
                 )
                 """
             )
@@ -967,7 +970,7 @@ class BuyerWallet:
             if "tls_spki_sha256" not in existing_cols:
                 self._db.execute("ALTER TABLE channels ADD COLUMN tls_spki_sha256 BLOB")
             if "opened_block" not in existing_cols:
-                self._db.execute("ALTER TABLE channels ADD COLUMN opened_block INTEGER NOT NULL DEFAULT 0")
+                self._db.execute("ALTER TABLE channels ADD COLUMN opened_block INTEGER")
 
             # Migrate pre-existing provider_tls_pins lacking appraisal_mode column.
             pin_cols = {
@@ -1274,7 +1277,11 @@ class BuyerWallet:
             closed=bool(row["closed"]),
             auth_mode=int(row["auth_mode"]),
             tls_spki_sha256=bytes(raw_spki) if raw_spki is not None else None,
-            opened_block=int(row["opened_block"]) if "opened_block" in row.keys() and row["opened_block"] is not None else 0,
+            opened_block=(
+                int(row["opened_block"])
+                if "opened_block" in row.keys() and row["opened_block"] is not None
+                else None
+            ),
         )
 
     @staticmethod
@@ -1581,7 +1588,7 @@ class BuyerWallet:
         reader_pk: bytes | None = None,
         auth_mode: int = AUTH_EOA_ONLY,
         tls_spki_sha256: bytes | str | None = None,
-        opened_block: int = 0,
+        opened_block: int | None = None,
     ) -> ChannelRecord:
         """Record an already-funded channel in the local SQLite ledger."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
@@ -1592,8 +1599,10 @@ class BuyerWallet:
             if tls_spki_sha256 is not None
             else None
         )
-        if isinstance(opened_block, bool) or not isinstance(opened_block, int) or opened_block < 0:
-            raise ValueError("opened_block must be a non-negative integer")
+        if opened_block is not None and (
+            isinstance(opened_block, bool) or not isinstance(opened_block, int) or opened_block < 0
+        ):
+            raise ValueError("opened_block must be None or a non-negative integer")
         terms = ChannelTerms(
             provider=provider_addr,
             meter=meter_addr,
@@ -1636,7 +1645,7 @@ class BuyerWallet:
                         salt_b,
                         terms.auth_mode,
                         spki_b,
-                        int(opened_block),
+                        int(opened_block) if opened_block is not None else None,
                     ),
                 )
                 if spki_b is not None:
@@ -2151,7 +2160,7 @@ class BuyerWallet:
     def _activate_open_intent(self, intent: ChannelOpenIntent) -> ChannelRecord:
         """Idempotently activate a verified channel from its durable open intent."""
         now = int(time.time())
-        opened_block = int(intent.opened_block) if intent.opened_block is not None else 0
+        opened_block = int(intent.opened_block) if intent.opened_block is not None else None
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -2185,6 +2194,15 @@ class BuyerWallet:
                         opened_block,
                     ),
                 )
+                if opened_block is not None:
+                    self._db.execute(
+                        """
+                        UPDATE channels
+                        SET opened_block = ?
+                        WHERE channel_id = ? AND opened_block IS NULL
+                        """,
+                        (opened_block, intent.expected_channel_id),
+                    )
                 self._db.execute(
                     """
                     UPDATE channel_open_intents
@@ -2450,7 +2468,11 @@ class BuyerWallet:
                 if int(open_receipt.status) != 1:
                     self._update_open_intent(resolved_intent_id, status="failed")
                     raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
-                open_block_num = int(open_receipt["blockNumber"])
+                open_block_num = (
+                    int(open_receipt["blockNumber"])
+                    if isinstance(open_receipt, Mapping)
+                    else int(open_receipt.blockNumber)
+                )
                 self._update_open_intent(resolved_intent_id, opened_block=open_block_num)
 
         if resume_in_flight:
@@ -3598,7 +3620,7 @@ class BuyerWallet:
         *,
         expected_chain_id: int | None = None,
         confirmations: int | None = None,
-        from_block: int = 0,
+        from_block: int | None = None,
         chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
     ) -> dict[str, int]:
         """Chain-scoped reconciliation of unsettled and unverified legacy vouchers against canonical on-chain state.
@@ -3663,7 +3685,7 @@ class BuyerWallet:
             ch_id = bytes(row["channel_id"])
             jb_id = bytes(row["job_id"])
             valid_until = int(row["valid_until"])
-            opened_block = int(row["opened_block"]) if row["opened_block"] is not None else 0
+            opened_block = int(row["opened_block"]) if row["opened_block"] is not None else None
             contract_addr = to_checksum_address(str(row["contract"]))
             contract = contracts.get(contract_addr)
             if contract is None:
@@ -3675,7 +3697,12 @@ class BuyerWallet:
             )
             if is_paid:
                 delivered_amount: int | None = None
-                search_start = opened_block if opened_block > 0 else max(0, int(from_block))
+                if from_block is not None:
+                    search_start = max(0, int(from_block))
+                elif opened_block is not None and opened_block >= 0:
+                    search_start = opened_block
+                else:
+                    search_start = 0
                 try:
                     logs = get_logs_chunked(
                         contract.events.Delivered,
@@ -3749,7 +3776,7 @@ class BuyerWallet:
         *,
         expected_chain_id: int | None = None,
         confirmations: int | None = None,
-        from_block: int = 0,
+        from_block: int | None = None,
         chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
     ) -> dict[str, int]:
         """Reconcile all unsettled and unverified legacy vouchers for the RPC's chain."""
@@ -3761,50 +3788,363 @@ class BuyerWallet:
             chunk_size=chunk_size,
         )
 
+    def _ensure_transport_pinned_for_channel(
+        self,
+        channel: ChannelRecord,
+        *,
+        timeout: float = 15.0,
+        allow_insecure_http: bool | None = None,
+        attestation_verifier: AttestationVerifier | None = None,
+        allow_unverified_dev_attestation: bool | None = None,
+        cafile: str | None = None,
+    ) -> bytes | None:
+        scheme = urlsplit(channel.provider_url).scheme.lower()
+        allow_http = self.allow_insecure_http if allow_insecure_http is None else bool(allow_insecure_http)
+        if scheme == "http":
+            if not allow_http:
+                raise RuntimeError(
+                    "refusing plaintext HTTP provider URL; use HTTPS with attestation pinning "
+                    "or set allow_insecure_http=True explicitly"
+                )
+            return None
+        if scheme == "https":
+            eff_verifier = attestation_verifier if attestation_verifier is not None else self.attestation_verifier
+            allow_dev = (
+                self.allow_unverified_dev_attestation
+                if allow_unverified_dev_attestation is None
+                else bool(allow_unverified_dev_attestation)
+            )
+            pin_record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
+            pin: bytes | None = None
+            appraisal_mode: str | None = None
+            if pin_record is not None:
+                pin, appraisal_mode = pin_record
+            elif channel.tls_spki_sha256 is not None:
+                pin = channel.tls_spki_sha256
+                appraisal_mode = "legacy_unverified"
 
-# ---------------------------------------------------------------------------
-# Token Estimation & Provider HTTP Client Helpers
-# ---------------------------------------------------------------------------
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v2"):
+                pin, _ = self.enroll_provider_tls_pin(
+                    channel.provider_url,
+                    expected_meter_addr=channel.meter_addr,
+                    timeout=timeout,
+                    cafile=cafile,
+                    attestation_verifier=eff_verifier,
+                    allow_unverified_dev_attestation=allow_dev,
+                )
+            return pin
+        raise RuntimeError(f"unsupported provider URL scheme: {scheme!r}")
 
+    def chat_completions_stream(
+        self,
+        model: str,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float | None = None,
+        cache_salt: str | None = None,
+        channel_id: bytes | str | None = None,
+        idempotency_key: str | None = None,
+        ceiling: int | None = None,
+        voucher_ttl: int = 300,
+        timeout: float = 120.0,
+        prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] | None = None,
+        provider_stream_caller: Callable[..., Iterator[dict[str, Any]]] | None = None,
+        allow_insecure_http: bool | None = None,
+        attestation_verifier: AttestationVerifier | None = None,
+        allow_unverified_dev_attestation: bool | None = None,
+        cafile: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream a chat completion over SSE from a TIMP provider and verify its EIP-712 receipt.
 
-def estimate_prompt_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
-    """Conservative upper-bound prompt token estimate for ceiling calculation."""
-    total = 8  # Conversation framing overhead
-    for msg in messages:
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            text = content
-        elif isinstance(content, list):
-            parts = []
-            for item in content:
-                if isinstance(item, Mapping) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-            text = " ".join(parts)
+        Yields parsed OpenAI `chat.completion.chunk` dicts as they arrive. On the final chunk,
+        cryptographically verifies the provider's EIP-712 `FinalReceipt` and encrypted delivery
+        payload via `verify_and_decrypt` (updating the local voucher ledger) and cross-checks
+        the streamed text against the verified encrypted payload.
+
+        Raises `RuntimeError` if the stream terminates without a valid TIMP delivery receipt
+        (pointing the caller to on-chain recovery via `RecoveryReader.recover`).
+        """
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        if not isinstance(messages, Sequence) or not messages or not all(isinstance(m, Mapping) for m in messages):
+            raise ValueError("messages must be a non-empty sequence of message mappings")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        if temperature is not None and (isinstance(temperature, bool) or not isinstance(temperature, (int, float))):
+            raise ValueError("temperature must be a number")
+        if cache_salt is not None and not isinstance(cache_salt, str):
+            raise ValueError("cache_salt must be a string")
+
+        estimator = prompt_estimator if prompt_estimator is not None else estimate_prompt_tokens
+        idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        normalized_messages = [dict(m) for m in messages]
+        request_fingerprint = compute_request_fingerprint(
+            model=model,
+            messages=normalized_messages,
+            max_tokens=max_tokens,
+            temperature=float(temperature) if temperature is not None else None,
+            cache_salt=cache_salt,
+        )
+
+        selected: ChannelRecord | None = None
+        request_salt: bytes | None = None
+        voucher: JobVoucher | None = None
+        voucher_sig: bytes | None = None
+        pinned_spki: bytes | None = None
+
+        if idem_key is not None:
+            existing = self.get_idempotency_record(idem_key)
+            if existing is not None:
+                if existing.request_fingerprint != request_fingerprint:
+                    raise IdempotencyConflictError(
+                        "Idempotency-Key reused with different request parameters"
+                    )
+                if existing.status == "delivered" and existing.response_json is not None:
+                    cached_completion = json.loads(existing.response_json)
+                    for chunk in _completion_to_sse_chunk_dicts(
+                        cached_completion,
+                        channel_id=existing.channel_id,
+                        job_id=existing.job_id,
+                        actual_charge=existing.actual_charge or 0,
+                    ):
+                        yield chunk
+                    return
+                selected = self.get_channel(existing.channel_id)
+                request_salt = existing.request_salt
+                voucher = existing.voucher
+                voucher_sig = existing.voucher_sig
+
+        if voucher is None:
+            now = int(time.time())
+            if channel_id is not None:
+                selected = self.get_channel(channel_id)
+                if selected.closed or selected.deadline <= now:
+                    raise ValueError("specified channel is closed or expired")
+                eff_ceiling = (
+                    int(ceiling)
+                    if ceiling is not None
+                    else compute_worst_case_ceiling(
+                        normalized_messages, max_tokens, selected.rates, prompt_estimator=estimator
+                    )
+                )
+            else:
+                candidates = self.list_channels(model=model, active_only=True, now=now)
+                if not candidates:
+                    raise InsufficientChannelCapacityError(f"no active funded channel for model {model!r}")
+                candidates.sort(
+                    key=lambda c: (0 if c.model == model else 1, -self.channel_capacity(c.channel_id))
+                )
+                eff_ceiling = 0
+                for ch in candidates:
+                    est = (
+                        int(ceiling)
+                        if ceiling is not None
+                        else compute_worst_case_ceiling(
+                            normalized_messages, max_tokens, ch.rates, prompt_estimator=estimator
+                        )
+                    )
+                    if self.channel_capacity(ch.channel_id) >= est:
+                        selected = ch
+                        eff_ceiling = est
+                        break
+                if selected is None:
+                    raise InsufficientChannelCapacityError(
+                        f"insufficient channel capacity for model {model!r}"
+                    )
+
+            valid_until = min(now + voucher_ttl, selected.deadline)
+            if valid_until <= now:
+                raise ValueError("selected channel has expired")
+
+            if provider_stream_caller is None:
+                pinned_spki = self._ensure_transport_pinned_for_channel(
+                    selected,
+                    timeout=timeout,
+                    allow_insecure_http=allow_insecure_http,
+                    attestation_verifier=attestation_verifier,
+                    allow_unverified_dev_attestation=allow_unverified_dev_attestation,
+                    cafile=cafile,
+                )
+
+            request_salt = secrets.token_bytes(32)
+            bound_job_id = canonical_request_job_id(
+                request_salt,
+                model=model,
+                messages=normalized_messages,
+                max_tokens=max_tokens,
+                temperature=float(temperature) if temperature is not None else None,
+                cache_salt=cache_salt,
+            )
+
+            if idem_key is not None:
+                idem_rec, created = self.authorize_or_resume_job(
+                    idempotency_key=idem_key,
+                    request_fingerprint=request_fingerprint,
+                    channel_id=selected.channel_id,
+                    ceiling=eff_ceiling,
+                    valid_until=valid_until,
+                    request_salt=request_salt,
+                    job_id=bound_job_id,
+                )
+                if not created:
+                    if idem_rec.status == "delivered" and idem_rec.response_json is not None:
+                        cached_completion = json.loads(idem_rec.response_json)
+                        for chunk in _completion_to_sse_chunk_dicts(
+                            cached_completion,
+                            channel_id=idem_rec.channel_id,
+                            job_id=idem_rec.job_id,
+                            actual_charge=idem_rec.actual_charge or 0,
+                        ):
+                            yield chunk
+                        return
+                    selected = self.get_channel(idem_rec.channel_id)
+                request_salt = idem_rec.request_salt
+                voucher = idem_rec.voucher
+                voucher_sig = idem_rec.voucher_sig
+            else:
+                voucher, voucher_sig = self.authorize_job(
+                    selected.channel_id, eff_ceiling, valid_until, job_id=bound_job_id
+                )
+
+        assert selected is not None and request_salt is not None and voucher is not None and voucher_sig is not None
+
+        if provider_stream_caller is None and pinned_spki is None:
+            pinned_spki = self._ensure_transport_pinned_for_channel(
+                selected,
+                timeout=timeout,
+                allow_insecure_http=allow_insecure_http,
+                attestation_verifier=attestation_verifier,
+                allow_unverified_dev_attestation=allow_unverified_dev_attestation,
+                cafile=cafile,
+            )
+
+        infer_payload: dict[str, Any] = {
+            "channel": "0x" + selected.channel_id.hex(),
+            "voucher": voucher_to_dict(voucher),
+            "voucher_sig": "0x" + voucher_sig.hex(),
+            "reader_pk": "0x" + self.reader_public_key.hex(),
+            "request_salt": "0x" + request_salt.hex(),
+            "model": model,
+            "messages": normalized_messages,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if temperature is not None:
+            infer_payload["temperature"] = temperature
+        if cache_salt is not None:
+            infer_payload["cache_salt"] = cache_salt
+        if idem_key is not None:
+            infer_payload["idempotency_key"] = idem_key
+
+        eff_allow_http = self.allow_insecure_http if allow_insecure_http is None else bool(allow_insecure_http)
+        eff_verifier = attestation_verifier if attestation_verifier is not None else self.attestation_verifier
+        eff_allow_dev = (
+            self.allow_unverified_dev_attestation
+            if allow_unverified_dev_attestation is None
+            else bool(allow_unverified_dev_attestation)
+        )
+
+        if provider_stream_caller is not None:
+            stream_iter = provider_stream_caller(
+                selected.provider_url,
+                infer_payload,
+                timeout=timeout,
+                idempotency_key=idem_key,
+            )
         else:
-            text = str(content)
-        words = len(text.split())
-        byte_est = (len(text.encode("utf-8")) + 2) // 3
-        total += max(words, byte_est, 1) + 16
-    return total
+            try:
+                stream_iter = default_provider_infer_stream(
+                    selected.provider_url,
+                    infer_payload,
+                    timeout=timeout,
+                    expected_spki_sha256=pinned_spki,
+                    expected_meter_addr=selected.meter_addr,
+                    allow_insecure_http=eff_allow_http,
+                    cafile=cafile,
+                    attestation_verifier=eff_verifier,
+                    allow_unverified_dev_attestation=eff_allow_dev,
+                    idempotency_key=idem_key,
+                )
+            except TLSPinMismatchError:
+                if eff_verifier is None:
+                    raise
+                rotated_pin, _ = self.enroll_provider_tls_pin(
+                    selected.provider_url,
+                    expected_meter_addr=selected.meter_addr,
+                    timeout=timeout,
+                    cafile=cafile,
+                    attestation_verifier=eff_verifier,
+                    allow_unverified_dev_attestation=False,
+                )
+                stream_iter = default_provider_infer_stream(
+                    selected.provider_url,
+                    infer_payload,
+                    timeout=timeout,
+                    expected_spki_sha256=rotated_pin,
+                    expected_meter_addr=selected.meter_addr,
+                    allow_insecure_http=eff_allow_http,
+                    cafile=cafile,
+                    attestation_verifier=eff_verifier,
+                    allow_unverified_dev_attestation=False,
+                    idempotency_key=idem_key,
+                )
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        verified_receipt = False
+        try:
+            for chunk in stream_iter:
+                if verified_receipt:
+                    raise ValueError("unexpected SSE chunk received after verified TIMP delivery receipt")
+                if isinstance(chunk.get("error"), Mapping):
+                    err = chunk["error"]
+                    raise RuntimeError(
+                        f"provider stream error ({err.get('code', 'unknown')}): {err.get('message', '')}"
+                    )
+                choices = chunk.get("choices")
+                if isinstance(choices, list) and choices:
+                    delta = choices[0].get("delta") if isinstance(choices[0], Mapping) else None
+                    if isinstance(delta, Mapping):
+                        d_content = delta.get("content")
+                        if isinstance(d_content, str) and d_content:
+                            content_parts.append(d_content)
+                        d_reasoning = delta.get("reasoning_content")
+                        if isinstance(d_reasoning, str) and d_reasoning:
+                            reasoning_parts.append(d_reasoning)
+
+                if "timp" in chunk and isinstance(chunk["timp"], Mapping):
+                    completion, actual_charge = _verify_timp_stream_chunk(
+                        self,
+                        selected.channel_id,
+                        voucher,
+                        chunk,
+                        "".join(content_parts),
+                        streamed_reasoning="".join(reasoning_parts),
+                        model=model,
+                    )
+                    verified_receipt = True
+                    if idem_key is not None:
+                        self.record_idempotent_delivery(idem_key, completion, actual_charge)
+
+                yield chunk
+        finally:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        if not verified_receipt:
+            raise RuntimeError(
+                f"stream ended without a valid TIMP delivery receipt for channel "
+                f"0x{selected.channel_id.hex()} job 0x{voucher.job.hex()}; if the provider "
+                f"committed the job on-chain, recover the delivery via "
+                f"RecoveryReader.recover(channel_id, job_id, wallet.reader_sk)"
+            )
 
 
-def compute_worst_case_ceiling(
-    messages: Sequence[Mapping[str, Any]],
-    max_tokens: int,
-    rates: Sequence[int],
-    *,
-    prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
-) -> int:
-    """Compute a conservative micro-USDC ceiling covering worst-case input & output rates."""
-    if max_tokens <= 0:
-        raise ValueError("max_tokens must be positive")
-    prompt_est = max(1, int(prompt_estimator(messages))) + 32
-    max_in_rate = max(int(rates[0]), int(rates[1]))
-    max_out_rate = max(int(rates[2]), int(rates[3]))
-    numerator = prompt_est * max_in_rate + (int(max_tokens) + 4) * max_out_rate
-    # Ceil division so we never under-authorize due to integer truncation.
-    ceiling = (numerator + RATE_DENOMINATOR - 1) // RATE_DENOMINATOR
-    return max(1, ceiling)
+# ---------------------------------------------------------------------------
+# Provider HTTP Client Helpers
+# ---------------------------------------------------------------------------
 
 
 def default_provider_infer(
@@ -3921,6 +4261,288 @@ def default_provider_infer(
     if not isinstance(parsed, dict):
         raise RuntimeError("provider response must be a JSON object")
     return parsed
+
+
+def default_provider_infer_stream(
+    provider_url: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout: float = 120.0,
+    expected_spki_sha256: bytes | None = None,
+    expected_meter_addr: str | None = None,
+    allow_insecure_http: bool = False,
+    cafile: str | None = None,
+    attestation_verifier: AttestationVerifier | None = None,
+    allow_unverified_dev_attestation: bool = False,
+    idempotency_key: str | None = None,
+    max_stream_bytes: int = MAX_STREAM_RESPONSE_BYTES,
+) -> Iterator[dict[str, Any]]:
+    """POST a streaming voucher-authorized request (`stream: true`) to `<provider_url>/v1/infer`.
+
+    Connects, verifies TLS SPKI pin (for `https://`), validates HTTP status synchronously
+    before returning, and returns a generator yielding parsed SSE JSON chunk dicts.
+    """
+    base = provider_url.rstrip("/")
+    parsed_url = urlsplit(base)
+    scheme = parsed_url.scheme.lower()
+    stream_payload = dict(payload)
+    stream_payload["stream"] = True
+    body = json.dumps(stream_payload, separators=(",", ":")).encode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+
+    if scheme == "http":
+        if not allow_insecure_http:
+            raise RuntimeError(
+                "refusing plaintext HTTP provider URL; use HTTPS with attestation pinning "
+                "or set allow_insecure_http=True explicitly"
+            )
+        if not parsed_url.hostname:
+            raise ValueError(f"invalid provider URL: {provider_url!r}")
+        infer_path = parsed_url.path.rstrip("/") + "/v1/infer"
+        conn: http.client.HTTPConnection = http.client.HTTPConnection(
+            parsed_url.hostname,
+            parsed_url.port or 80,
+            timeout=timeout,
+        )
+        try:
+            conn.request("POST", infer_path, body=body, headers=headers)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                detail = _read_bounded(resp, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
+                    "utf-8", errors="replace"
+                )
+                conn.close()
+                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
+            raise RuntimeError(f"provider connection error: {exc}") from exc
+    elif scheme == "https":
+        if not parsed_url.hostname:
+            raise ValueError(f"invalid provider URL: {provider_url!r}")
+        pin = expected_spki_sha256
+        if pin is None:
+            pin, _ = verify_provider_tls_attestation(
+                base,
+                expected_meter_addr=expected_meter_addr,
+                timeout=timeout,
+                cafile=cafile,
+                attestation_verifier=attestation_verifier,
+                allow_unverified_dev_attestation=allow_unverified_dev_attestation,
+            )
+        else:
+            pin = _normalize_bytes32(pin, "expected_spki_sha256")
+
+        infer_path = parsed_url.path.rstrip("/") + "/v1/infer"
+        ctx = _build_pinned_ssl_context(cafile=cafile)
+        conn = http.client.HTTPSConnection(
+            parsed_url.hostname,
+            parsed_url.port or 443,
+            timeout=timeout,
+            context=ctx,
+        )
+        try:
+            conn.connect()
+            if conn.sock is None:
+                raise RuntimeError("TLS connection failed to establish socket")
+            peer_der = conn.sock.getpeercert(binary_form=True)
+            if not peer_der:
+                raise RuntimeError("provider TLS peer did not present a certificate")
+            peer_spki = extract_cert_spki_sha256(peer_der)
+            if not secrets.compare_digest(peer_spki, pin):
+                raise TLSPinMismatchError(
+                    "provider TLS certificate SPKI SHA-256 pin mismatch; aborting before sending prompt"
+                )
+            conn.request("POST", infer_path, body=body, headers=headers)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                detail = _read_bounded(resp, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
+                    "utf-8", errors="replace"
+                )
+                conn.close()
+                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
+        except TLSPinMismatchError:
+            conn.close()
+            raise
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            conn.close()
+            raise RuntimeError(f"provider connection error: {exc}") from exc
+    else:
+        raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
+
+    def _iter_sse() -> Iterator[dict[str, Any]]:
+        total_bytes = 0
+        try:
+            while True:
+                raw_line = resp.readline(min(65_536, max_stream_bytes + 1))
+                if not raw_line:
+                    break
+                total_bytes += len(raw_line)
+                if total_bytes > max_stream_bytes:
+                    raise RuntimeError(
+                        f"provider SSE stream exceeded maximum allowed size ({max_stream_bytes} bytes)"
+                    )
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    parsed_chunk = json.loads(data_str)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"provider SSE emitted invalid JSON: {exc}") from exc
+                if not isinstance(parsed_chunk, dict):
+                    raise RuntimeError("provider SSE chunk must be a JSON object")
+                yield parsed_chunk
+        finally:
+            conn.close()
+
+    return _iter_sse()
+
+
+def _verify_timp_stream_chunk(
+    wallet: BuyerWallet,
+    channel_id: bytes,
+    voucher: JobVoucher,
+    chunk: Mapping[str, Any],
+    streamed_content: str,
+    *,
+    streamed_reasoning: str = "",
+    model: str,
+) -> tuple[dict[str, Any], int]:
+    """Cryptographically verify the EIP-712 receipt & encrypted delivery attached to a final SSE chunk."""
+    timp = chunk.get("timp")
+    if not isinstance(timp, Mapping):
+        raise ValueError("final SSE chunk missing 'timp' metadata object")
+
+    expected_ch_hex = "0x" + channel_id.hex()
+    expected_job_hex = "0x" + voucher.job.hex()
+    if str(timp.get("channel_id", "")).lower() != expected_ch_hex.lower():
+        raise ValueError("TIMP stream chunk channel_id mismatch")
+    if str(timp.get("job_id", "")).lower() != expected_job_hex.lower():
+        raise ValueError("TIMP stream chunk job_id mismatch")
+
+    env_data = timp.get("envelope")
+    if not isinstance(env_data, Mapping):
+        raise ValueError("final SSE chunk missing 'timp.envelope' for cryptographic verification")
+
+    if "receipt" in timp and timp["receipt"] != env_data.get("receipt"):
+        raise ValueError("TIMP stream chunk receipt does not match envelope receipt")
+    if "witness_sig" in timp and str(timp["witness_sig"]).lower() != str(env_data.get("witness_sig", "")).lower():
+        raise ValueError("TIMP stream chunk witness_sig does not match envelope witness_sig")
+
+    envelope = envelope_from_dict(env_data)
+    plaintext, actual_charge = wallet.verify_and_decrypt(channel_id, voucher, envelope)
+    reported_charge = timp.get("actual_charge")
+    if isinstance(reported_charge, bool) or not isinstance(reported_charge, int) or reported_charge != actual_charge:
+        raise ValueError(
+            f"TIMP stream chunk actual_charge ({reported_charge!r}) does not match verified charge ({actual_charge})"
+        )
+
+    completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
+    verified_content = ""
+    verified_reasoning = ""
+    choices = completion.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        msg = choices[0].get("message")
+        if isinstance(msg, Mapping):
+            if isinstance(msg.get("content"), str):
+                verified_content = msg["content"]
+            if isinstance(msg.get("reasoning_content"), str):
+                verified_reasoning = msg["reasoning_content"]
+    if verified_content != streamed_content:
+        raise ValueError("streamed content does not match cryptographically verified delivery payload")
+    if verified_reasoning != streamed_reasoning:
+        raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
+
+    return completion, actual_charge
+
+
+def _completion_to_sse_chunk_dicts(
+    completion: Mapping[str, Any],
+    *,
+    channel_id: bytes | None = None,
+    job_id: bytes | None = None,
+    actual_charge: int | None = None,
+) -> list[dict[str, Any]]:
+    """Convert a verified OpenAI `chat.completion` dict into parsed SSE `chat.completion.chunk` dicts."""
+    comp_id = str(completion.get("id", f"chatcmpl-{secrets.token_hex(12)}"))
+    created = int(completion.get("created", int(time.time())))
+    model = str(completion.get("model", ""))
+    choices = completion.get("choices") or []
+    usage = completion.get("usage")
+
+    chunks: list[dict[str, Any]] = []
+    for idx, choice in enumerate(choices):
+        c_index = int(choice.get("index", idx))
+        message = choice.get("message") or {}
+        role = str(message.get("role", "assistant"))
+        content = message.get("content") or ""
+        raw_reasoning = message.get("reasoning_content")
+        reasoning_content = raw_reasoning if isinstance(raw_reasoning, str) else ""
+        finish_reason = choice.get("finish_reason") or "stop"
+
+        chunks.append(
+            {
+                "id": comp_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": c_index, "delta": {"role": role, "content": ""}, "finish_reason": None}],
+            }
+        )
+        if reasoning_content:
+            chunks.append(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": c_index,
+                            "delta": {"reasoning_content": reasoning_content},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+        if content:
+            chunks.append(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": c_index, "delta": {"content": content}, "finish_reason": None}],
+                }
+            )
+        final_chunk: dict[str, Any] = {
+            "id": comp_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": c_index, "delta": {}, "finish_reason": finish_reason}],
+        }
+        if usage is not None and idx == len(choices) - 1:
+            final_chunk["usage"] = usage
+        if channel_id is not None and job_id is not None and idx == len(choices) - 1:
+            final_chunk["timp"] = {
+                "channel_id": "0x" + channel_id.hex(),
+                "job_id": "0x" + job_id.hex(),
+                "actual_charge": int(actual_charge or 0),
+                "replayed": True,
+            }
+        chunks.append(final_chunk)
+    return chunks
 
 
 def _normalize_completion_payload(
@@ -4187,7 +4809,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 return None
             from_block = (
                 channel.opened_block
-                if channel.opened_block > 0
+                if channel.opened_block is not None and channel.opened_block > 0
                 else self.server.reconcile_from_block
             )
             recovered = reader.recover(
@@ -4529,7 +5151,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 self._send_error_json(502, f"provider TLS attestation pinning failed: {exc}", "upstream_error")
                 return
 
-        # 3. Forward to provider POST /v1/infer (provider always returns sealed ClaimEnvelope).
+        # 3. Forward to provider POST /v1/infer (live SSE when stream=True, sealed JSON otherwise).
         infer_payload: dict[str, Any] = {
             "channel": "0x" + selected.channel_id.hex(),
             "voucher": voucher_to_dict(voucher),
@@ -4548,6 +5170,129 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         allow_http = self.server.allow_insecure_http or self.server.wallet.allow_insecure_http
         verifier = self._effective_attestation_verifier()
         allow_dev_attest = self._effective_allow_dev_attestation()
+
+        if stream and self.server.provider_caller is default_provider_infer:
+            infer_payload["stream"] = True
+            if idempotency_key is not None:
+                infer_payload["idempotency_key"] = idempotency_key
+            try:
+                try:
+                    stream_iter = default_provider_infer_stream(
+                        selected.provider_url,
+                        infer_payload,
+                        timeout=self.server.provider_timeout,
+                        expected_spki_sha256=pinned_spki,
+                        expected_meter_addr=selected.meter_addr,
+                        allow_insecure_http=allow_http,
+                        attestation_verifier=verifier,
+                        allow_unverified_dev_attestation=allow_dev_attest,
+                        idempotency_key=idempotency_key,
+                    )
+                except TLSPinMismatchError:
+                    if verifier is None:
+                        raise
+                    rotated_pin, _ = self.server.wallet.enroll_provider_tls_pin(
+                        selected.provider_url,
+                        expected_meter_addr=selected.meter_addr,
+                        timeout=self.server.provider_timeout,
+                        attestation_verifier=verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
+                    stream_iter = default_provider_infer_stream(
+                        selected.provider_url,
+                        infer_payload,
+                        timeout=self.server.provider_timeout,
+                        expected_spki_sha256=rotated_pin,
+                        expected_meter_addr=selected.meter_addr,
+                        allow_insecure_http=allow_http,
+                        attestation_verifier=verifier,
+                        allow_unverified_dev_attestation=False,
+                        idempotency_key=idempotency_key,
+                    )
+            except Exception as exc:
+                self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+                return
+
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("x-timp-channel", "0x" + selected.channel_id.hex())
+            self.send_header("x-timp-job", "0x" + voucher.job.hex())
+            self.end_headers()
+
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            verified_receipt = False
+            try:
+                for chunk in stream_iter:
+                    if verified_receipt:
+                        raise ValueError("unexpected SSE chunk received after verified TIMP delivery receipt")
+                    if isinstance(chunk.get("error"), Mapping):
+                        err = chunk["error"]
+                        err_frame = (
+                            f"data: {json.dumps({'error': {'message': str(err.get('message', '')), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
+                        ).encode("utf-8")
+                        self.wfile.write(err_frame)
+                        self.wfile.flush()
+                        return
+                    choices = chunk.get("choices")
+                    if isinstance(choices, list) and choices:
+                        delta = choices[0].get("delta") if isinstance(choices[0], Mapping) else None
+                        if isinstance(delta, Mapping):
+                            d_content = delta.get("content")
+                            if isinstance(d_content, str) and d_content:
+                                content_parts.append(d_content)
+                            d_reasoning = delta.get("reasoning_content")
+                            if isinstance(d_reasoning, str) and d_reasoning:
+                                reasoning_parts.append(d_reasoning)
+
+                    if "timp" in chunk and isinstance(chunk["timp"], Mapping):
+                        completion, charge = _verify_timp_stream_chunk(
+                            self.server.wallet,
+                            selected.channel_id,
+                            voucher,
+                            chunk,
+                            "".join(content_parts),
+                            streamed_reasoning="".join(reasoning_parts),
+                            model=model,
+                        )
+                        verified_receipt = True
+                        if idempotency_key is not None:
+                            self.server.wallet.record_idempotent_delivery(
+                                idempotency_key, completion, charge
+                            )
+
+                    frame = f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n".encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+
+                if not verified_receipt:
+                    err_frame = (
+                        f"data: {json.dumps({'error': {'message': 'stream ended without a valid TIMP delivery receipt; recover via RecoveryReader if settled on-chain', 'type': 'verification_error'}}, separators=(',', ':'))}\n\n"
+                    ).encode("utf-8")
+                    self.wfile.write(err_frame)
+                    self.wfile.flush()
+                    return
+
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception as exc:
+                try:
+                    err_frame = (
+                        f"data: {json.dumps({'error': {'message': f'provider delivery failed cryptographic verification: {exc}', 'type': 'verification_error'}}, separators=(',', ':'))}\n\n"
+                    ).encode("utf-8")
+                    self.wfile.write(err_frame)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            finally:
+                close_fn = getattr(stream_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            return
+
         try:
             if self.server.provider_caller is default_provider_infer:
                 try:
@@ -4789,7 +5534,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
                     w3,
                     expected_chain_id=expected_chain_id,
                     confirmations=self.reconcile_confirmations,
-                    from_block=self.reconcile_from_block,
+                    from_block=self.reconcile_from_block if self.reconcile_from_block > 0 else None,
                 )
                 totals["settled"] += int(res.get("settled", 0))
                 totals["settled_pending_amount"] += int(res.get("settled_pending_amount", 0))

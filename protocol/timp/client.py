@@ -12,17 +12,19 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 import http.client
 import json
 import logging
+import os
+import re
 import secrets
 import ssl
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -60,6 +62,11 @@ from timp.recovery import (
     RecoveredDelivery,
     RecoveryReader,
 )
+from timp.registry import (
+    ProviderEntry,
+    ProviderRegistry,
+    verify_measurement_allowlist,
+)
 from timp.wire import (
     JobVoucher,
     canonical_request_job_id,
@@ -72,6 +79,7 @@ _LOG = logging.getLogger(__name__)
 _MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
 _EXPIRING_SOON_SEC = 600
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
+_HTTP_5XX_RE = re.compile(r"\bHTTP\s+5\d{2}\b")
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +136,10 @@ class TimpConfig:
     provider_timeout_sec: float = 120.0
     quote_cache_ttl_sec: float = 30.0
     tx_timeout_sec: int = 120
+    registry_path: Optional[str] = None
+    registry_url: Optional[str] = None
+    registry_signer: Optional[str] = None
+    registry: Optional[ProviderRegistry] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
@@ -185,6 +197,46 @@ class TimpConfig:
             or self.tx_timeout_sec <= 0
         ):
             raise ValueError("tx_timeout_sec must be a positive integer")
+
+        if self.registry is not None and not isinstance(self.registry, ProviderRegistry):
+            raise TypeError("registry must be a ProviderRegistry instance or None")
+
+        reg_path: Optional[str] = (
+            str(self.registry_path).strip()
+            if isinstance(self.registry_path, (str, Path)) and str(self.registry_path).strip()
+            else None
+        )
+        reg_url: Optional[str] = (
+            self.registry_url.strip()
+            if isinstance(self.registry_url, str) and self.registry_url.strip()
+            else None
+        )
+        reg_signer: Optional[str] = (
+            self.registry_signer.strip()
+            if isinstance(self.registry_signer, str) and self.registry_signer.strip()
+            else None
+        )
+
+        if self.registry is None:
+            if reg_path is None:
+                env_path = os.environ.get("TIMP_REGISTRY_PATH", "").strip()
+                if env_path:
+                    reg_path = env_path
+            if reg_url is None:
+                env_url = os.environ.get("TIMP_REGISTRY_URL", "").strip()
+                if env_url:
+                    reg_url = env_url
+            if reg_signer is None:
+                env_signer = os.environ.get("TIMP_REGISTRY_SIGNER", "").strip()
+                if env_signer:
+                    reg_signer = env_signer
+
+        if reg_signer is not None:
+            reg_signer = to_checksum_address(reg_signer)
+
+        object.__setattr__(self, "registry_path", reg_path)
+        object.__setattr__(self, "registry_url", reg_url)
+        object.__setattr__(self, "registry_signer", reg_signer)
 
 
 @dataclass(frozen=True)
@@ -245,6 +297,45 @@ class ReclaimResult:
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
+
+
+def _is_failover_error(exc: BaseException) -> bool:
+    """Return True if `exc` represents a transport or HTTP 5xx failure eligible for failover."""
+    if isinstance(
+        exc,
+        (
+            TLSPinMismatchError,
+            ValueError,
+            IdempotencyConflictError,
+            InsufficientBudgetError,
+            InsufficientBalanceError,
+            ProviderNotFoundError,
+        ),
+    ):
+        return False
+
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, HTTPError):
+            return 500 <= int(cur.code) <= 599
+        if isinstance(cur, (URLError, OSError, TimeoutError, http.client.HTTPException)):
+            return True
+        msg = str(cur)
+        if _HTTP_5XX_RE.search(msg):
+            return True
+        lower = msg.lower()
+        if (
+            "connection error" in lower
+            or "tls connection failed" in lower
+            or "connection refused" in lower
+            or "timed out" in lower
+            or "remote end closed" in lower
+        ):
+            return True
+        cur = cur.__cause__
+    return False
 
 
 def _load_or_create_reader_key(
@@ -336,9 +427,33 @@ class TimpClient:
         self._recovery_lock = threading.Lock()
         self._recovery_reader: RecoveryReader | None = None
 
+        self._verified_entries_lock = threading.Lock()
+        self._verified_entries: set[
+            tuple[str, str | None, str | None, str | None, str | None, bool]
+        ] = set()
+
+        if config.registry is not None:
+            self._registry: ProviderRegistry | None = config.registry
+        elif config.registry_path is not None:
+            self._registry = ProviderRegistry.from_file(
+                config.registry_path,
+                expected_signer=config.registry_signer,
+            )
+        elif config.registry_url is not None:
+            self._registry = ProviderRegistry.from_url(
+                config.registry_url,
+                expected_signer=config.registry_signer,
+            )
+        else:
+            self._registry = None
+
     # ------------------------------------------------------------------
     # Properties & Lifecycle
     # ------------------------------------------------------------------
+
+    @property
+    def registry(self) -> ProviderRegistry | None:
+        return self._registry
 
     @property
     def wallet(self) -> BuyerWallet:
@@ -380,7 +495,156 @@ class TimpClient:
                 return ch.tls_spki_sha256
         return None
 
-    def _fetch_provider_quote(self, provider_url: str) -> ProviderQuote:
+    def _entry_for_url(self, provider_url: str) -> ProviderEntry | None:
+        if self._registry is None:
+            return None
+        normalized = provider_url.rstrip("/")
+        for entry in self._registry.entries:
+            if entry.url.rstrip("/") == normalized and entry.chain_id == self.chain_id:
+                return entry
+        return None
+
+    @staticmethod
+    def _entry_has_allowlist(entry: ProviderEntry) -> bool:
+        return entry.require_gpu_attestation or any(
+            v is not None
+            for v in (
+                entry.expected_mrtd,
+                entry.expected_rtmr3,
+                entry.expected_tls_pubkey_sha256,
+                entry.expected_meter_address,
+            )
+        )
+
+    @staticmethod
+    def _entry_cache_key(
+        entry: ProviderEntry,
+    ) -> tuple[str, str | None, str | None, str | None, str | None, bool]:
+        return (
+            entry.url.rstrip("/"),
+            entry.expected_mrtd,
+            entry.expected_rtmr3,
+            entry.expected_tls_pubkey_sha256,
+            entry.expected_meter_address,
+            bool(entry.require_gpu_attestation),
+        )
+
+    def _clear_verified_entry(self, provider_url: str) -> None:
+        normalized = provider_url.rstrip("/")
+        with self._verified_entries_lock:
+            self._verified_entries = {
+                k for k in self._verified_entries if k[0] != normalized
+            }
+
+    def _attestation_verifier_for_entry(
+        self,
+        entry: ProviderEntry | None,
+    ) -> AttestationVerifier | None:
+        base_verifier = self.config.attestation_verifier
+        if entry is None or not self._entry_has_allowlist(entry):
+            return base_verifier
+        # Never mask a missing cryptographic DCAP verifier when dev attestation is disallowed.
+        if base_verifier is None and not self.config.allow_unverified_dev_attestation:
+            return None
+
+        def _entry_verifier(
+            report: dict[str, Any],
+            nonce: bytes,
+            meter_address: str,
+            peer_spki_hex: str,
+        ) -> None:
+            if base_verifier is not None:
+                base_verifier(report, nonce, meter_address, peer_spki_hex)
+            verify_measurement_allowlist(entry, report)
+
+        return _entry_verifier
+
+    def _verify_entry_allowlist(self, entry: ProviderEntry) -> None:
+        """Enforce `entry`'s TEE measurement and pin allowlist against `/v1/attestation`."""
+        if not self._entry_has_allowlist(entry):
+            return
+        cache_key = self._entry_cache_key(entry)
+        with self._verified_entries_lock:
+            if cache_key in self._verified_entries:
+                return
+
+        base = entry.url.rstrip("/")
+        scheme = urlsplit(base).scheme.lower()
+        timeout = min(self.config.provider_timeout_sec, 15.0)
+        if scheme == "https":
+            self._wallet.enroll_provider_tls_pin(
+                base,
+                expected_meter_addr=entry.expected_meter_address,
+                timeout=timeout,
+                attestation_verifier=self._attestation_verifier_for_entry(entry),
+                allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
+            )
+        elif scheme == "http":
+            if not self.config.allow_insecure_http:
+                raise ValueError(
+                    f"refusing plaintext HTTP provider URL {entry.url!r}; "
+                    "use HTTPS or set allow_insecure_http=True explicitly"
+                )
+            nonce = secrets.token_bytes(32)
+            req = Request(
+                f"{base}/v1/attestation?nonce=0x{nonce.hex()}",
+                headers={"Accept": "application/json"},
+                method="GET",
+            )
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    raw_bytes = _read_bounded(
+                        resp, MAX_INFER_RESPONSE_BYTES, label="attestation response"
+                    )
+            except HTTPError as exc:
+                detail = _read_bounded(
+                    exc, MAX_ERROR_RESPONSE_BYTES, label="attestation error"
+                ).decode("utf-8", errors="replace")
+                raise RuntimeError(f"provider attestation HTTP {exc.code}: {detail}") from exc
+            except URLError as exc:
+                raise RuntimeError(
+                    f"provider attestation connection error: {exc.reason}"
+                ) from exc
+
+            try:
+                report = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    f"provider attestation returned invalid JSON: {exc}"
+                ) from exc
+            if not isinstance(report, dict):
+                raise RuntimeError("provider attestation response must be a JSON object")
+
+            raw_nonce = report.get("nonce")
+            if isinstance(raw_nonce, str) and raw_nonce.strip():
+                cleaned_nonce = raw_nonce.strip().lower()
+                nonce_hex = cleaned_nonce[2:] if cleaned_nonce.startswith("0x") else cleaned_nonce
+                if not secrets.compare_digest(nonce_hex, nonce.hex()):
+                    raise ValueError("provider attestation nonce mismatch")
+
+            verify_measurement_allowlist(entry, report)
+        else:
+            raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
+
+        with self._verified_entries_lock:
+            self._verified_entries.add(cache_key)
+
+    def _select_registry_candidates(self, model: str) -> list[ProviderEntry]:
+        if self._registry is None:
+            return []
+        candidates = self._registry.select_providers(model=model, chain_id=self.chain_id)
+        return [
+            entry
+            for entry in candidates
+            if entry.contract_address == self.config.contract_address
+        ]
+
+    def _fetch_provider_quote(
+        self,
+        provider_url: str,
+        *,
+        entry: ProviderEntry | None = None,
+    ) -> ProviderQuote:
         base = provider_url.rstrip("/")
         parsed = urlsplit(base)
         scheme = parsed.scheme.lower()
@@ -488,7 +752,7 @@ class TimpClient:
         if not model:
             raise ValueError("provider quote missing 'model_id'")
 
-        return ProviderQuote(
+        quote = ProviderQuote(
             provider_url=base,
             provider_address=to_checksum_address(str(data["provider"])),
             meter_address=to_checksum_address(str(data["meter"])),
@@ -497,6 +761,31 @@ class TimpClient:
             tls_spki_sha256=tls_spki_hex,
             raw=data,
         )
+
+        if entry is not None:
+            if entry.expected_meter_address is not None:
+                expected_meter = to_checksum_address(entry.expected_meter_address)
+                if not secrets.compare_digest(quote.meter_address, expected_meter):
+                    raise ValueError(
+                        f"meter_address mismatch for provider {entry.provider_id!r}: "
+                        f"expected {expected_meter}, got {quote.meter_address}"
+                    )
+            if entry.expected_tls_pubkey_sha256 is not None and quote.tls_spki_sha256 is not None:
+                expected_spki = _normalize_bytes32(
+                    entry.expected_tls_pubkey_sha256,
+                    "entry.expected_tls_pubkey_sha256",
+                )
+                actual_spki = _normalize_bytes32(
+                    quote.tls_spki_sha256,
+                    "quote.tls_spki_sha256",
+                )
+                if not secrets.compare_digest(actual_spki, expected_spki):
+                    raise ValueError(
+                        f"tls_pubkey_sha256 mismatch for provider {entry.provider_id!r}: "
+                        f"expected 0x{expected_spki.hex()}, got 0x{actual_spki.hex()}"
+                    )
+
+        return quote
 
     def discover_providers(self, force_refresh: bool = False) -> list[ProviderQuote]:
         """Query `GET /v1/quote` across `config.provider_urls` (cached for `quote_cache_ttl_sec`)."""
@@ -567,6 +856,38 @@ class TimpClient:
             if quote.provider_url not in entry["providers"]:
                 entry["providers"].append(quote.provider_url)
 
+        if self._registry is not None:
+            for reg_entry in self._registry.entries:
+                if reg_entry.chain_id != self.chain_id:
+                    continue
+                if reg_entry.contract_address != self.config.contract_address:
+                    continue
+                reg_rates: list[int] = []
+                if (
+                    reg_entry.price_per_1m_input_micro_usdc is not None
+                    or reg_entry.price_per_1m_output_micro_usdc is not None
+                ):
+                    reg_rates = [
+                        reg_entry.price_per_1m_input_micro_usdc or 0,
+                        0,
+                        reg_entry.price_per_1m_output_micro_usdc or 0,
+                        0,
+                    ]
+                for model_id in reg_entry.models:
+                    entry = models.setdefault(
+                        model_id,
+                        {
+                            "id": model_id,
+                            "object": "model",
+                            "owned_by": "timp-provider",
+                            "rates": reg_rates,
+                            "providers": [],
+                            "has_active_channel": model_id in active_models,
+                        },
+                    )
+                    if reg_entry.url not in entry["providers"]:
+                        entry["providers"].append(reg_entry.url)
+
         return list(models.values())
 
     # ------------------------------------------------------------------
@@ -603,13 +924,40 @@ class TimpClient:
         min_capacity: int,
         *,
         min_margin_sec: int = _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+        provider_url: str | None = None,
     ) -> ChannelRecord | None:
         now = int(time.time())
+        cutoff = now + min_margin_sec
+        if provider_url is not None:
+            normalized = provider_url.rstrip("/")
+            candidates = [
+                ch
+                for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
+                if ch.provider_url.rstrip("/") == normalized
+                and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
+            ]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda c: -self._wallet.channel_capacity(c.channel_id))
+            return candidates[0]
+
+        if self._registry is not None:
+            candidates = [
+                ch
+                for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
+                if self._registry.is_healthy(ch.provider_url)
+                and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
+            ]
+            if candidates:
+                candidates.sort(key=lambda c: -self._wallet.channel_capacity(c.channel_id))
+                return candidates[0]
+            return None
+
         try:
             return self._wallet.select_channel(
                 model,
                 min_capacity,
-                now=now + min_margin_sec,
+                now=cutoff,
             )
         except InsufficientChannelCapacityError:
             return None
@@ -628,14 +976,24 @@ class TimpClient:
             f"(checked {len(self.config.provider_urls)} provider URL(s))"
         )
 
-    def ensure_channel(self, model: str, min_capacity: int) -> ChannelRecord:
+    def ensure_channel(
+        self,
+        model: str,
+        min_capacity: int,
+        *,
+        provider_url: str | None = None,
+        entry: ProviderEntry | None = None,
+    ) -> ChannelRecord:
         """Return an active funded channel for `model` with capacity >= `min_capacity`,
         automatically opening and funding one if needed.
         """
         if isinstance(min_capacity, bool) or not isinstance(min_capacity, int) or min_capacity <= 0:
             raise ValueError("min_capacity must be a positive integer")
 
-        existing = self._find_usable_channel(model, min_capacity)
+        if entry is not None:
+            self._verify_entry_allowlist(entry)
+
+        existing = self._find_usable_channel(model, min_capacity, provider_url=provider_url)
         if existing is not None:
             return existing
 
@@ -645,11 +1003,16 @@ class TimpClient:
                 f"budget_micro_usdc ({self.config.budget_micro_usdc})"
             )
 
-        quote = self._find_provider_quote(model)
+        if provider_url is not None:
+            quote = self._fetch_provider_quote(provider_url, entry=entry)
+        else:
+            quote = self._find_provider_quote(model)
         open_lock = self._get_open_lock(model, quote.provider_url)
 
         with open_lock:
-            existing = self._find_usable_channel(model, min_capacity)
+            existing = self._find_usable_channel(
+                model, min_capacity, provider_url=quote.provider_url
+            )
             if existing is not None:
                 return existing
 
@@ -697,7 +1060,16 @@ class TimpClient:
     # Transport Pinning & On-Chain Auto-Recovery
     # ------------------------------------------------------------------
 
-    def _ensure_provider_transport_pinned(self, channel: ChannelRecord) -> bytes | None:
+    def _ensure_provider_transport_pinned(
+        self,
+        channel: ChannelRecord,
+        *,
+        entry: ProviderEntry | None = None,
+    ) -> bytes | None:
+        resolved_entry = entry if entry is not None else self._entry_for_url(channel.provider_url)
+        if resolved_entry is not None:
+            self._verify_entry_allowlist(resolved_entry)
+
         scheme = urlsplit(channel.provider_url).scheme.lower()
         if scheme == "http":
             if not self.config.allow_insecure_http:
@@ -708,6 +1080,7 @@ class TimpClient:
             return None
         if scheme == "https":
             allow_dev = self.config.allow_unverified_dev_attestation
+            eff_verifier = self._attestation_verifier_for_entry(resolved_entry)
             pin_record = self._wallet.get_pinned_spki_record(
                 channel.provider_url, channel.meter_addr
             )
@@ -724,7 +1097,7 @@ class TimpClient:
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
                     timeout=self.config.provider_timeout_sec,
-                    attestation_verifier=self.config.attestation_verifier,
+                    attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=allow_dev,
                 )
             return pin
@@ -836,40 +1209,78 @@ class TimpClient:
     # Hot-Path Inference (Zero On-Chain Writes)
     # ------------------------------------------------------------------
 
-    def chat(
+    def _resolve_candidates(
+        self,
+        model: str,
+        *,
+        provider_url: str | None = None,
+    ) -> list[tuple[str | None, ProviderEntry | None]]:
+        if provider_url is not None:
+            cleaned = provider_url.strip().rstrip("/")
+            if not cleaned:
+                raise ValueError("provider_url must be a non-empty string when provided")
+            return [(cleaned, self._entry_for_url(cleaned))]
+
+        if self._registry is not None and not self.config.provider_urls:
+            reg_candidates = self._select_registry_candidates(model)
+            if not reg_candidates:
+                raise ProviderNotFoundError(
+                    f"no registry provider offers model {model!r} on chain {self.chain_id}"
+                )
+            return [(entry.url, entry) for entry in reg_candidates]
+
+        if self._registry is not None and self.config.provider_urls:
+            reg_candidates = self._select_registry_candidates(model)
+            if reg_candidates:
+                try:
+                    self._find_provider_quote(model)
+                    return [(None, None)]
+                except ProviderNotFoundError:
+                    return [(entry.url, entry) for entry in reg_candidates]
+
+        return [(None, None)]
+
+    def _rates_for_candidate(
+        self,
+        model: str,
+        *,
+        cand_url: str | None,
+        cand_entry: ProviderEntry | None,
+    ) -> tuple[int, int, int, int]:
+        now = int(time.time())
+        active_for_model = self._wallet.list_channels(
+            model=model,
+            active_only=True,
+            now=now + _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+        )
+        if cand_url is not None:
+            normalized = cand_url.rstrip("/")
+            matching = [
+                ch for ch in active_for_model if ch.provider_url.rstrip("/") == normalized
+            ]
+            if matching:
+                return matching[0].rates
+            return self._fetch_provider_quote(cand_url, entry=cand_entry).rates
+
+        if active_for_model:
+            return active_for_model[0].rates
+        return self._find_provider_quote(model).rates
+
+    def _chat_single(
         self,
         model: str,
         messages: list[dict[str, Any]],
         *,
-        max_tokens: int = 256,
-        temperature: float = 0.0,
-        idempotency_key: str | None = None,
-        cache_salt: str | None = None,
+        max_tokens: int,
+        temperature: float,
+        idem_key: str,
+        request_fingerprint: str,
+        cache_salt: str | None,
+        cand_url: str | None,
+        cand_entry: ProviderEntry | None,
     ) -> ChatResult:
-        """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("model must be a non-empty string")
-        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
-            raise ValueError("messages must be a non-empty list of message dicts")
-        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
-            raise ValueError("max_tokens must be a positive integer")
-        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-            raise ValueError("temperature must be a number")
-        if cache_salt is not None and not isinstance(cache_salt, str):
-            raise ValueError("cache_salt must be a string or None")
-
-        idem_key = (
-            idempotency_key.strip()
-            if isinstance(idempotency_key, str) and idempotency_key.strip()
-            else f"timp-{uuid.uuid4().hex}"
-        )
-        request_fingerprint = compute_request_fingerprint(
-            model=model,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=float(temperature),
-            cache_salt=cache_salt,
-        )
+        if cand_entry is not None:
+            self._verify_entry_allowlist(cand_entry)
 
         channel: ChannelRecord | None = None
         request_salt: bytes | None = None
@@ -914,32 +1325,30 @@ class TimpClient:
 
         # 2. Estimate worst-case ceiling, ensure funded channel, and reserve voucher.
         if voucher is None:
-            now = int(time.time())
-            active_for_model = self._wallet.list_channels(
-                model=model,
-                active_only=True,
-                now=now + _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+            rates = self._rates_for_candidate(
+                model, cand_url=cand_url, cand_entry=cand_entry
             )
-            if active_for_model:
-                rates = active_for_model[0].rates
-            else:
-                rates = self._find_provider_quote(model).rates
-
             ceiling = compute_worst_case_ceiling(messages, max_tokens, rates)
-            channel = self.ensure_channel(model, ceiling)
+            channel = self.ensure_channel(
+                model, ceiling, provider_url=cand_url, entry=cand_entry
+            )
 
             # Recompute against the selected channel's exact rates.
             ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates)
             if self._wallet.channel_capacity(channel.channel_id) < ceiling:
-                channel = self.ensure_channel(model, ceiling)
+                channel = self.ensure_channel(
+                    model, ceiling, provider_url=cand_url, entry=cand_entry
+                )
 
             # Enforce HTTPS + SPKI attestation pinning BEFORE reserving a voucher or sending prompts.
-            pinned_spki = self._ensure_provider_transport_pinned(channel)
+            pinned_spki = self._ensure_provider_transport_pinned(channel, entry=cand_entry)
 
             valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
             if valid_until <= int(time.time()):
-                channel = self.ensure_channel(model, ceiling)
-                pinned_spki = self._ensure_provider_transport_pinned(channel)
+                channel = self.ensure_channel(
+                    model, ceiling, provider_url=cand_url, entry=cand_entry
+                )
+                pinned_spki = self._ensure_provider_transport_pinned(channel, entry=cand_entry)
                 valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
 
             request_salt = secrets.token_bytes(32)
@@ -978,7 +1387,9 @@ class TimpClient:
         assert channel is not None and request_salt is not None and voucher is not None and voucher_sig is not None
 
         if pinned_spki is None:
-            pinned_spki = self._ensure_provider_transport_pinned(channel)
+            pinned_spki = self._ensure_provider_transport_pinned(channel, entry=cand_entry)
+
+        eff_verifier = self._attestation_verifier_for_entry(cand_entry)
 
         # 3. POST to provider /v1/infer over SPKI-pinned HTTPS.
         infer_payload: dict[str, Any] = {
@@ -1004,17 +1415,17 @@ class TimpClient:
                     expected_spki_sha256=pinned_spki,
                     expected_meter_addr=channel.meter_addr,
                     allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=self.config.attestation_verifier,
+                    attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
                 )
             except TLSPinMismatchError:
-                if self.config.attestation_verifier is None:
+                if self.config.attestation_verifier is None or eff_verifier is None:
                     raise
                 rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
                     timeout=self.config.provider_timeout_sec,
-                    attestation_verifier=self.config.attestation_verifier,
+                    attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=False,
                 )
                 provider_resp = default_provider_infer(
@@ -1024,7 +1435,7 @@ class TimpClient:
                     expected_spki_sha256=rotated_pin,
                     expected_meter_addr=channel.meter_addr,
                     allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=self.config.attestation_verifier,
+                    attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=False,
                 )
         except TLSPinMismatchError:
@@ -1068,6 +1479,203 @@ class TimpClient:
             charge=charge,
             recovered_from_chain=False,
         )
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        idempotency_key: str | None = None,
+        cache_salt: str | None = None,
+        provider_url: str | None = None,
+    ) -> ChatResult:
+        """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("messages must be a non-empty list of message dicts")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise ValueError("temperature must be a number")
+        if cache_salt is not None and not isinstance(cache_salt, str):
+            raise ValueError("cache_salt must be a string or None")
+
+        caller_idem = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else None
+        )
+        request_fingerprint = compute_request_fingerprint(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=float(temperature),
+            cache_salt=cache_salt,
+        )
+
+        candidates = self._resolve_candidates(model, provider_url=provider_url)
+        for idx, (cand_url, cand_entry) in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            if caller_idem is not None:
+                attempt_idem = caller_idem if idx == 0 else f"{caller_idem}::failover-{idx}"
+            else:
+                attempt_idem = f"timp-{uuid.uuid4().hex}"
+            try:
+                result = self._chat_single(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=float(temperature),
+                    idem_key=attempt_idem,
+                    request_fingerprint=request_fingerprint,
+                    cache_salt=cache_salt,
+                    cand_url=cand_url,
+                    cand_entry=cand_entry,
+                )
+            except Exception as exc:
+                if (
+                    cand_entry is not None
+                    and self._registry is not None
+                    and _is_failover_error(exc)
+                ):
+                    self._registry.mark_unhealthy(cand_entry.url)
+                    self._clear_verified_entry(cand_entry.url)
+                    if not is_last:
+                        _LOG.warning(
+                            "Registry provider %s failed (%s); failing over to next candidate",
+                            cand_entry.url,
+                            exc,
+                        )
+                        continue
+                raise
+
+            if cand_entry is not None and self._registry is not None:
+                self._registry.mark_healthy(cand_entry.url)
+            return result
+
+        raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        idempotency_key: str | None = None,
+        cache_salt: str | None = None,
+        provider_url: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream a TEE-verified chat completion as OpenAI SSE chunk dicts with auto-funding & failover."""
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("messages must be a non-empty list of message dicts")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise ValueError("temperature must be a number")
+        if cache_salt is not None and not isinstance(cache_salt, str):
+            raise ValueError("cache_salt must be a string or None")
+
+        caller_idem = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else None
+        )
+        candidates = self._resolve_candidates(model, provider_url=provider_url)
+
+        for idx, (cand_url, cand_entry) in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            yielded_any = False
+            attempt_idem = (
+                (caller_idem if idx == 0 else f"{caller_idem}::failover-{idx}")
+                if caller_idem is not None
+                else None
+            )
+            try:
+                if cand_entry is not None:
+                    self._verify_entry_allowlist(cand_entry)
+
+                rates = self._rates_for_candidate(
+                    model, cand_url=cand_url, cand_entry=cand_entry
+                )
+                ceiling = compute_worst_case_ceiling(messages, max_tokens, rates)
+                channel = self.ensure_channel(
+                    model, ceiling, provider_url=cand_url, entry=cand_entry
+                )
+
+                ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates)
+                if self._wallet.channel_capacity(channel.channel_id) < ceiling:
+                    channel = self.ensure_channel(
+                        model, ceiling, provider_url=cand_url, entry=cand_entry
+                    )
+
+                self._ensure_provider_transport_pinned(channel, entry=cand_entry)
+                eff_verifier = self._attestation_verifier_for_entry(cand_entry)
+
+                stream_iter = self._wallet.chat_completions_stream(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=float(temperature),
+                    cache_salt=cache_salt,
+                    channel_id=channel.channel_id,
+                    idempotency_key=attempt_idem,
+                    ceiling=ceiling,
+                    voucher_ttl=self.config.voucher_ttl_sec,
+                    timeout=self.config.provider_timeout_sec,
+                    allow_insecure_http=self.config.allow_insecure_http,
+                    attestation_verifier=eff_verifier,
+                    allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
+                )
+                try:
+                    for chunk in stream_iter:
+                        yielded_any = True
+                        yield chunk
+                finally:
+                    close_fn = getattr(stream_iter, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+                if cand_entry is not None and self._registry is not None:
+                    self._registry.mark_healthy(cand_entry.url)
+                return
+            except Exception as exc:
+                if (
+                    cand_entry is not None
+                    and self._registry is not None
+                    and _is_failover_error(exc)
+                ):
+                    self._registry.mark_unhealthy(cand_entry.url)
+                    self._clear_verified_entry(cand_entry.url)
+                    if not yielded_any and not is_last:
+                        _LOG.warning(
+                            "Registry provider %s stream failed (%s); failing over to next candidate",
+                            cand_entry.url,
+                            exc,
+                        )
+                        continue
+                if isinstance(
+                    exc,
+                    (
+                        TLSPinMismatchError,
+                        ValueError,
+                        IdempotencyConflictError,
+                        InsufficientBudgetError,
+                        InsufficientBalanceError,
+                        InsufficientChannelCapacityError,
+                        ProviderNotFoundError,
+                        TimpClientError,
+                    ),
+                ):
+                    raise
+                raise ProviderInferenceError(
+                    f"provider streaming inference failed: {exc}"
+                ) from exc
 
     # ------------------------------------------------------------------
     # Status & Reclamation
@@ -1182,9 +1790,11 @@ __all__ = [
     "InsufficientBalanceError",
     "InsufficientBudgetError",
     "InsufficientChannelCapacityError",
+    "ProviderEntry",
     "ProviderInferenceError",
     "ProviderNotFoundError",
     "ProviderQuote",
+    "ProviderRegistry",
     "ReclaimResult",
     "TLSPinMismatchError",
     "TimpClient",

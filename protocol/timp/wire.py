@@ -6,7 +6,7 @@ and `B/exchange.py` byte-for-byte.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import secrets
@@ -34,6 +34,12 @@ AUTH_EIP1271 = 1
 
 # Pricing denominator: micro-USDC per 1,000,000 tokens (DeliveryChannel.sol)
 RATE_DENOMINATOR = 1_000_000
+
+# Prompt/ceiling upper-bound framing constants (token units)
+PROMPT_CONVERSATION_OVERHEAD_TOKENS = 32
+PROMPT_MESSAGE_OVERHEAD_TOKENS = 32
+PROMPT_CEILING_SAFETY_MARGIN = 32
+OUTPUT_CEILING_SAFETY_MARGIN = 8
 
 # Delivery AAD frame prefix (B/exchange.py)
 DELIVERY_FRAME = b"InferenceDeliveryV1/"
@@ -508,6 +514,94 @@ def compute_charge(counts: MeterCounts | Sequence[int], rates: Sequence[int]) ->
         _require_uint(r, _UINT32_MAX, f"rates[{idx}]")
         total += c * r
     return total // RATE_DENOMINATOR
+
+
+def _utf8_byte_length(value: Any) -> int:
+    """Return a deterministic, monotonic UTF-8 byte-length upper bound for any message field.
+
+    Traverses strings, bytes, numbers, booleans, mappings, and sequences iteratively so
+    deeply nested JSON, multimodal content lists, and tool-call payloads cannot trigger
+    `RecursionError`.
+    """
+    total = 0
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if current is None:
+            continue
+        if isinstance(current, str):
+            total += len(current.encode("utf-8", errors="replace"))
+        elif isinstance(current, (bytes, bytearray)):
+            total += len(current)
+        elif isinstance(current, bool):
+            total += 4 if current else 5
+        elif isinstance(current, (int, float)):
+            total += len(str(current).encode("utf-8"))
+        elif isinstance(current, Mapping):
+            for key, item in current.items():
+                # +4 bytes per entry covers JSON/template delimiters (`"":,`).
+                total += 4
+                stack.append(key)
+                stack.append(item)
+        elif isinstance(current, Sequence):
+            for item in current:
+                # +2 bytes per element covers sequence separators / framing.
+                total += 2
+                stack.append(item)
+        else:
+            total += len(str(current).encode("utf-8", errors="replace"))
+    return total
+
+
+def estimate_prompt_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
+    """Mathematically airtight upper-bound prompt token estimate for ceiling calculation.
+
+    In byte-level BPE tokenizers (tiktoken, DeepSeek, Llama, Qwen, etc.), every UTF-8 byte
+    maps to at most 1 token in the worst case. Bounding each message by the UTF-8 byte
+    length across ALL fields (`role`, `content` as str or multimodal list, `name`,
+    `tool_calls`, `reasoning_content`, etc.) plus generous per-message and conversation
+    chat-template framing overhead makes underestimation impossible for CJK, emoji,
+    dense JSON, code, or multi-turn tool conversations.
+    """
+    total = PROMPT_CONVERSATION_OVERHEAD_TOKENS
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            raise TypeError("each message must be a mapping")
+        total += _utf8_byte_length(msg) + PROMPT_MESSAGE_OVERHEAD_TOKENS
+    return total
+
+
+def compute_worst_case_ceiling(
+    messages: Sequence[Mapping[str, Any]],
+    max_tokens: int,
+    rates: Sequence[int],
+    *,
+    prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
+) -> int:
+    """Compute a conservative micro-USDC ceiling covering worst-case input & output rates."""
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
+    rate_tuple = tuple(rates)
+    if len(rate_tuple) != 4:
+        raise ValueError("rates must contain exactly 4 uint32 values")
+    for idx, rate in enumerate(rate_tuple):
+        _require_uint(rate, _UINT32_MAX, f"rates[{idx}]")
+
+    raw_est = prompt_estimator(messages)
+    if isinstance(raw_est, bool) or not isinstance(raw_est, int):
+        raise ValueError("prompt_estimator must return an integer")
+    prompt_est = max(1, raw_est) + PROMPT_CEILING_SAFETY_MARGIN
+    max_in_rate = max(rate_tuple[0], rate_tuple[1])
+    max_out_rate = max(rate_tuple[2], rate_tuple[3])
+    numerator = (
+        prompt_est * max_in_rate + (max_tokens + OUTPUT_CEILING_SAFETY_MARGIN) * max_out_rate
+    )
+    # Ceil division so we never under-authorize due to integer truncation.
+    ceiling = (numerator + RATE_DENOMINATOR - 1) // RATE_DENOMINATOR
+    ceiling = max(1, ceiling)
+    if ceiling > _UINT128_MAX:
+        raise ValueError(f"computed ceiling exceeds uint128 max ({_UINT128_MAX})")
+    return ceiling
 
 
 # ---------------------------------------------------------------------------

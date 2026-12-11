@@ -86,6 +86,11 @@ MAX_QUARANTINE_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 _ADAPTIVE_PAGE_RECOVERY_CLEAN_PAGES = 3
 _ADAPTIVE_PAGE_STEP_UP = 2
 _MAX_SETTLED_COORDS_CACHE = 4096
+_MAX_FIRST_SEEN_CACHE = 4096
+DEFAULT_MIN_BATCH_SIZE = 1
+DEFAULT_MAX_BATCH_WAIT_SECONDS = 0.0
+DEFAULT_DEADLINE_URGENCY_SECONDS = 300.0
+DEFAULT_MIN_BATCH_VALUE_MICRO_USDC = 0
 
 logger = logging.getLogger(__name__)
 
@@ -991,6 +996,73 @@ class PendingTxIntent:
         raise IndexError(index)
 
 
+@dataclass(frozen=True)
+class KeeperConfig:
+    """Batch-economics and profitability guardrails for `KeeperService`."""
+
+    min_batch_size: int = DEFAULT_MIN_BATCH_SIZE
+    max_batch_wait_seconds: float = DEFAULT_MAX_BATCH_WAIT_SECONDS
+    deadline_urgency_seconds: float = DEFAULT_DEADLINE_URGENCY_SECONDS
+    max_gas_cost_wei: int | None = None
+    min_batch_value_micro_usdc: int = DEFAULT_MIN_BATCH_VALUE_MICRO_USDC
+    eth_usd_price: float | None = None
+    max_gas_to_value_ratio: float | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.min_batch_size, bool)
+            or not isinstance(self.min_batch_size, int)
+            or self.min_batch_size < 1
+        ):
+            raise ValueError("min_batch_size must be an integer >= 1")
+        if (
+            isinstance(self.max_batch_wait_seconds, bool)
+            or not isinstance(self.max_batch_wait_seconds, (int, float))
+            or not math.isfinite(self.max_batch_wait_seconds)
+            or self.max_batch_wait_seconds < 0
+        ):
+            raise ValueError("max_batch_wait_seconds must be a finite number >= 0")
+        object.__setattr__(self, "max_batch_wait_seconds", float(self.max_batch_wait_seconds))
+        if (
+            isinstance(self.deadline_urgency_seconds, bool)
+            or not isinstance(self.deadline_urgency_seconds, (int, float))
+            or not math.isfinite(self.deadline_urgency_seconds)
+            or self.deadline_urgency_seconds < 0
+        ):
+            raise ValueError("deadline_urgency_seconds must be a finite number >= 0")
+        object.__setattr__(self, "deadline_urgency_seconds", float(self.deadline_urgency_seconds))
+        if self.max_gas_cost_wei is not None and (
+            isinstance(self.max_gas_cost_wei, bool)
+            or not isinstance(self.max_gas_cost_wei, int)
+            or self.max_gas_cost_wei <= 0
+        ):
+            raise ValueError("max_gas_cost_wei must be None or a positive integer")
+        if (
+            isinstance(self.min_batch_value_micro_usdc, bool)
+            or not isinstance(self.min_batch_value_micro_usdc, int)
+            or self.min_batch_value_micro_usdc < 0
+        ):
+            raise ValueError("min_batch_value_micro_usdc must be a non-negative integer")
+        if self.eth_usd_price is not None:
+            if (
+                isinstance(self.eth_usd_price, bool)
+                or not isinstance(self.eth_usd_price, (int, float))
+                or not math.isfinite(self.eth_usd_price)
+                or self.eth_usd_price <= 0
+            ):
+                raise ValueError("eth_usd_price must be None or a positive finite number")
+            object.__setattr__(self, "eth_usd_price", float(self.eth_usd_price))
+        if self.max_gas_to_value_ratio is not None:
+            if (
+                isinstance(self.max_gas_to_value_ratio, bool)
+                or not isinstance(self.max_gas_to_value_ratio, (int, float))
+                or not math.isfinite(self.max_gas_to_value_ratio)
+                or self.max_gas_to_value_ratio <= 0
+            ):
+                raise ValueError("max_gas_to_value_ratio must be None or a positive finite number")
+            object.__setattr__(self, "max_gas_to_value_ratio", float(self.max_gas_to_value_ratio))
+
+
 @dataclass
 class SettlementReport:
     """Structured summary of one keeper settlement cycle."""
@@ -1005,6 +1077,8 @@ class SettlementReport:
     errors: list[str] = field(default_factory=list)
     malformed_rows: int = 0
     gas_used: int = 0
+    deferred_count: int = 0
+    deferred_reasons: dict[str, int] = field(default_factory=dict)
 
     @property
     def settled_count(self) -> int:
@@ -1017,6 +1091,9 @@ class SettlementReport:
     @property
     def total_amount(self) -> int:
         return sum(item.amount for item in self.delivered)
+
+
+KeeperCycleReport = SettlementReport
 
 
 class KeeperService:
@@ -1060,6 +1137,14 @@ class KeeperService:
         max_priority_fee_per_gas_wei: int = DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
         expected_chain_id: int | None = None,
         allow_insecure_http: bool = False,
+        config: KeeperConfig | None = None,
+        min_batch_size: int | None = None,
+        max_batch_wait_seconds: float | None = None,
+        deadline_urgency_seconds: float | None = None,
+        max_gas_cost_wei: int | None = None,
+        min_batch_value_micro_usdc: int | None = None,
+        eth_usd_price: float | None = None,
+        max_gas_to_value_ratio: float | None = None,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -1107,6 +1192,48 @@ class KeeperService:
             raise ValueError("expected_chain_id must be None or a positive integer")
         if origin_auth_headers is not None and auth_headers:
             raise ValueError("pass either origin_auth_headers or single-provider auth_headers, not both")
+
+        base_cfg = config if config is not None else KeeperConfig()
+        self.config = KeeperConfig(
+            min_batch_size=(
+                base_cfg.min_batch_size if min_batch_size is None else min_batch_size
+            ),
+            max_batch_wait_seconds=(
+                base_cfg.max_batch_wait_seconds
+                if max_batch_wait_seconds is None
+                else max_batch_wait_seconds
+            ),
+            deadline_urgency_seconds=(
+                base_cfg.deadline_urgency_seconds
+                if deadline_urgency_seconds is None
+                else deadline_urgency_seconds
+            ),
+            max_gas_cost_wei=(
+                base_cfg.max_gas_cost_wei if max_gas_cost_wei is None else max_gas_cost_wei
+            ),
+            min_batch_value_micro_usdc=(
+                base_cfg.min_batch_value_micro_usdc
+                if min_batch_value_micro_usdc is None
+                else min_batch_value_micro_usdc
+            ),
+            eth_usd_price=(
+                base_cfg.eth_usd_price if eth_usd_price is None else eth_usd_price
+            ),
+            max_gas_to_value_ratio=(
+                base_cfg.max_gas_to_value_ratio
+                if max_gas_to_value_ratio is None
+                else max_gas_to_value_ratio
+            ),
+        )
+        if self.config.min_batch_size > max_batch:
+            raise ValueError("min_batch_size must not exceed max_batch")
+        self.min_batch_size = self.config.min_batch_size
+        self.max_batch_wait_seconds = self.config.max_batch_wait_seconds
+        self.deadline_urgency_seconds = self.config.deadline_urgency_seconds
+        self.max_gas_cost_wei = self.config.max_gas_cost_wei
+        self.min_batch_value_micro_usdc = self.config.min_batch_value_micro_usdc
+        self.eth_usd_price = self.config.eth_usd_price
+        self.max_gas_to_value_ratio = self.config.max_gas_to_value_ratio
 
         self.w3 = w3
         self.contract = contract
@@ -1190,6 +1317,7 @@ class KeeperService:
         self._defer_quarantine_flush: bool = False
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
         self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
+        self._claim_first_seen: dict[tuple[bytes, bytes], float] = {}
         self._poll_cursors: dict[str, str | None] = {}
         self._deferred_page_offsets: dict[str, int] = {}
         self._origin_page_limits: dict[str, int] = {}
@@ -2798,8 +2926,211 @@ class KeeperService:
         return self._broadcast_tx(fn, gas_to_use)
 
     # ------------------------------------------------------------------
-    # Settlement
+    # Settlement & Batch Economics
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _monotonic_now() -> float:
+        return time.monotonic()
+
+    def _get_economics_config(self) -> KeeperConfig:
+        cfg = getattr(self, "config", None)
+        if isinstance(cfg, KeeperConfig):
+            return cfg
+        return KeeperConfig(
+            min_batch_size=getattr(self, "min_batch_size", DEFAULT_MIN_BATCH_SIZE),
+            max_batch_wait_seconds=getattr(
+                self, "max_batch_wait_seconds", DEFAULT_MAX_BATCH_WAIT_SECONDS
+            ),
+            deadline_urgency_seconds=getattr(
+                self, "deadline_urgency_seconds", DEFAULT_DEADLINE_URGENCY_SECONDS
+            ),
+            max_gas_cost_wei=getattr(self, "max_gas_cost_wei", None),
+            min_batch_value_micro_usdc=getattr(
+                self, "min_batch_value_micro_usdc", DEFAULT_MIN_BATCH_VALUE_MICRO_USDC
+            ),
+            eth_usd_price=getattr(self, "eth_usd_price", None),
+            max_gas_to_value_ratio=getattr(self, "max_gas_to_value_ratio", None),
+        )
+
+    def _record_claim_first_seen(
+        self,
+        key: tuple[bytes, bytes],
+        now_mono: float,
+    ) -> float:
+        first_seen: dict[tuple[bytes, bytes], float] | None = getattr(
+            self, "_claim_first_seen", None
+        )
+        if first_seen is None:
+            first_seen = {}
+            self._claim_first_seen = first_seen
+        existing = first_seen.get(key)
+        if existing is not None:
+            return existing
+        while len(first_seen) >= _MAX_FIRST_SEEN_CACHE:
+            first_seen.pop(next(iter(first_seen)), None)
+        first_seen[key] = now_mono
+        return now_mono
+
+    def _clear_claim_first_seen(self, key: tuple[bytes, bytes]) -> None:
+        first_seen: dict[tuple[bytes, bytes], float] | None = getattr(
+            self, "_claim_first_seen", None
+        )
+        if first_seen is not None:
+            first_seen.pop(key, None)
+
+    def _estimate_gas_price_wei(self) -> int:
+        """Estimate current effective gas price in wei (`baseFeePerGas + priorityFee` or legacy `gasPrice`)."""
+        base_fee: int | None = None
+        try:
+            latest = self.w3.eth.get_block("latest")
+            raw_base = (
+                latest.get("baseFeePerGas")
+                if isinstance(latest, Mapping)
+                else getattr(latest, "baseFeePerGas", None)
+            )
+            if raw_base is not None:
+                base_fee = int(raw_base)
+        except Exception:
+            base_fee = None
+
+        if base_fee is not None:
+            try:
+                priority_fee = int(self.w3.eth.max_priority_fee)
+            except Exception:
+                priority_fee = DEFAULT_FALLBACK_PRIORITY_FEE_WEI
+            return max(0, base_fee) + max(0, priority_fee)
+
+        try:
+            return max(0, int(self.w3.eth.gas_price))
+        except Exception:
+            return 0
+
+    def _estimate_batch_gas_units(
+        self,
+        live_batch: Sequence[tuple[ClaimEnvelope, str | None]],
+        *,
+        use_single_claim: bool,
+    ) -> int:
+        """Estimate gas units for submitting `live_batch` via `claim` or `settleMany`."""
+        if not live_batch:
+            return 0
+        if len(live_batch) == 1 and use_single_claim:
+            env = live_batch[0][0]
+            try:
+                fn = self.contract.functions.claim(*env.as_claim_args())
+                est = int(fn.estimate_gas({"from": self.sender}))
+                if est > 0:
+                    return est
+            except Exception:
+                pass
+            return _estimate_entry_gas(env)
+
+        try:
+            entries = [env.as_claim_args() for env, _ in live_batch]
+            fn = self.contract.functions.settleMany(entries)
+            est = int(fn.estimate_gas({"from": self.sender}))
+            if est > 0:
+                return est
+        except Exception:
+            pass
+        return 50_000 + sum(_estimate_entry_gas(env) for env, _ in live_batch)
+
+    def _estimate_batch_gas_cost_wei(
+        self,
+        live_batch: Sequence[tuple[ClaimEnvelope, str | None]],
+        *,
+        use_single_claim: bool,
+    ) -> int:
+        """Estimate total transaction gas cost in wei for `live_batch`."""
+        gas_units = self._estimate_batch_gas_units(
+            live_batch, use_single_claim=use_single_claim
+        )
+        gas_price_wei = self._estimate_gas_price_wei()
+        return gas_units * gas_price_wei
+
+    def _evaluate_batch_economics(
+        self,
+        live_batch: Sequence[tuple[ClaimEnvelope, str | None]],
+        *,
+        channel_cache: Mapping[bytes, _ChannelSnapshot],
+        batch_now: int,
+        use_single_claim: bool,
+    ) -> str | None:
+        """Return a deferral reason if `live_batch` should be held, or None to submit immediately."""
+        cfg = self._get_economics_config()
+        has_size_guard = cfg.min_batch_size > 1
+        has_value_guard = cfg.min_batch_value_micro_usdc > 0
+        has_gas_cap = cfg.max_gas_cost_wei is not None
+        has_ratio_guard = (
+            cfg.eth_usd_price is not None and cfg.max_gas_to_value_ratio is not None
+        )
+        if not (has_size_guard or has_value_guard or has_gas_cap or has_ratio_guard):
+            return None
+
+        # SAFETY INVARIANT: if ANY ready claim's deadline is within `deadline_urgency_seconds`
+        # of `batch_now`, ALWAYS bypass min_batch_size and profitability holds and submit now.
+        for env, _url in live_batch:
+            ch_snap = channel_cache.get(env.channel)
+            effective_deadline = (
+                min(env.valid_until, ch_snap.deadline)
+                if ch_snap is not None
+                else env.valid_until
+            )
+            if effective_deadline - batch_now <= cfg.deadline_urgency_seconds:
+                return None
+
+        now_mono = self._monotonic_now()
+        first_seen_times = [
+            self._record_claim_first_seen((env.channel, env.receipt.job), now_mono)
+            for env, _url in live_batch
+        ]
+        oldest_wait = now_mono - min(first_seen_times) if first_seen_times else 0.0
+        wait_expired = (
+            cfg.max_batch_wait_seconds > 0.0
+            and oldest_wait >= cfg.max_batch_wait_seconds
+        )
+
+        if has_size_guard and len(live_batch) < cfg.min_batch_size and not wait_expired:
+            return "min_batch_size"
+
+        batch_value_micro_usdc = 0
+        if has_value_guard or has_ratio_guard:
+            for env, _url in live_batch:
+                ch_snap = channel_cache.get(env.channel)
+                if ch_snap is not None:
+                    batch_value_micro_usdc += compute_charge(env.receipt.counters, ch_snap.rates)
+                else:
+                    batch_value_micro_usdc += env.ceiling
+
+        if (
+            has_value_guard
+            and batch_value_micro_usdc < cfg.min_batch_value_micro_usdc
+            and not wait_expired
+        ):
+            return "min_batch_value"
+
+        if has_gas_cap or has_ratio_guard:
+            est_gas_cost_wei = self._estimate_batch_gas_cost_wei(
+                live_batch, use_single_claim=use_single_claim
+            )
+            if has_gas_cap and cfg.max_gas_cost_wei is not None:
+                if est_gas_cost_wei > cfg.max_gas_cost_wei:
+                    return "max_gas_cost_wei"
+            if (
+                has_ratio_guard
+                and cfg.eth_usd_price is not None
+                and cfg.max_gas_to_value_ratio is not None
+            ):
+                gas_cost_usd = (est_gas_cost_wei / 1e18) * cfg.eth_usd_price
+                batch_value_usd = batch_value_micro_usdc / 1_000_000.0
+                if batch_value_usd <= 0.0:
+                    if gas_cost_usd > 0.0:
+                        return "max_gas_to_value_ratio"
+                elif (gas_cost_usd / batch_value_usd) > cfg.max_gas_to_value_ratio:
+                    return "max_gas_to_value_ratio"
+
+        return None
 
     def _partition_batches(
         self,
@@ -3119,6 +3450,7 @@ class KeeperService:
             self, "max_channel_lookups_per_origin", DEFAULT_MAX_CHANNEL_LOOKUPS_PER_ORIGIN
         )
         eligible: list[tuple[ClaimEnvelope, str | None]] = []
+        idx_by_key: dict[tuple[bytes, bytes], int] = {}
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
         first_deferred_idx: int | None = None
 
@@ -3295,6 +3627,7 @@ class KeeperService:
                         )
                         continue
                 seen_paid_by_origin.add((origin_k, key[0], key[1]))
+                self._clear_claim_first_seen(key)
                 report.already_paid.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -3312,6 +3645,7 @@ class KeeperService:
 
             # R5-L1: Inside deadline margin and not confirmed paid — do not broadcast.
             if expiring_soon:
+                self._clear_claim_first_seen(key)
                 report.expired_filtered.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -3340,6 +3674,7 @@ class KeeperService:
                         )
                         continue
                 seen_paid_by_origin.add((origin_k, key[0], key[1]))
+                self._clear_claim_first_seen(key)
                 report.already_paid.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -3352,6 +3687,7 @@ class KeeperService:
                 continue
 
             if filter_expired and env.valid_until <= cur_now + self.deadline_margin_sec:
+                self._clear_claim_first_seen(key)
                 report.expired_filtered.append(key)
                 report.skipped.append(
                     SkippedJob(
@@ -3402,10 +3738,18 @@ class KeeperService:
 
             # M-17: Deduplicate `(channel, job)` ONLY after all validation checks pass.
             seen.add(key)
+            idx_by_key[key] = idx
             eligible.append((env, url))
 
-        # Schedule claims globally by earliest expiry first.
-        eligible.sort(key=lambda item: item[0].valid_until)
+        # Schedule claims globally by earliest effective expiry (`min(valid_until, channel.deadline)`) first
+        # so claims with imminent channel deadlines are never queued behind longer-lived claims.
+        eligible.sort(
+            key=lambda item: (
+                min(item[0].valid_until, channel_cache[item[0].channel].deadline)
+                if item[0].channel in channel_cache
+                else item[0].valid_until
+            )
+        )
 
         for batch in self._partition_batches(eligible):
             if self._tx_halted_in_report(report):
@@ -3415,7 +3759,14 @@ class KeeperService:
             batch_now = int(self.w3.eth.get_block("latest")["timestamp"])
             live_batch: list[tuple[ClaimEnvelope, str | None]] = []
             for env, url in batch:
-                if filter_expired and env.valid_until <= batch_now + self.deadline_margin_sec:
+                ch_snap = channel_cache.get(env.channel)
+                eff_deadline = (
+                    min(env.valid_until, ch_snap.deadline)
+                    if ch_snap is not None
+                    else env.valid_until
+                )
+                if filter_expired and eff_deadline <= batch_now + self.deadline_margin_sec:
+                    self._clear_claim_first_seen((env.channel, env.receipt.job))
                     report.expired_filtered.append((env.channel, env.receipt.job))
                     report.skipped.append(
                         SkippedJob(
@@ -3428,6 +3779,24 @@ class KeeperService:
                     continue
                 live_batch.append((env, url))
             if live_batch:
+                defer_reason = self._evaluate_batch_economics(
+                    live_batch,
+                    channel_cache=channel_cache,
+                    batch_now=batch_now,
+                    use_single_claim=use_single_claim,
+                )
+                if defer_reason is not None:
+                    report.deferred_count += len(live_batch)
+                    report.deferred_reasons[defer_reason] = (
+                        report.deferred_reasons.get(defer_reason, 0) + len(live_batch)
+                    )
+                    for env, _url in live_batch:
+                        src_idx = idx_by_key.get((env.channel, env.receipt.job))
+                        if src_idx is not None and (
+                            first_deferred_idx is None or src_idx < first_deferred_idx
+                        ):
+                            first_deferred_idx = src_idx
+                    continue
                 self._submit_batch(
                     live_batch,
                     report,
@@ -3916,6 +4285,7 @@ class KeeperService:
             url = url_by_key.get((ch, jb))
             # L-2: Record exact receipt inclusion coordinates (blockNumber, blockHash).
             self._remember_settled_coords((ch, jb), tx_hash, block_number, block_hash)
+            self._clear_claim_first_seen((ch, jb))
             report.delivered.append(
                 SettledJob(
                     channel=ch,
@@ -4261,6 +4631,8 @@ def _settlement_report_to_dict(
     summary: dict[str, Any] = {
         "settled_count": report.settled_count,
         "skipped_count": report.skipped_count,
+        "deferred_count": report.deferred_count,
+        "deferred_reasons": dict(report.deferred_reasons),
         "total_amount": report.total_amount,
         "gas_used": report.gas_used,
         "malformed_rows": report.malformed_rows,
@@ -4409,6 +4781,54 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Maximum claims per settleMany batch, 1..{MAX_ALLOWED_BATCH} (default: {DEFAULT_MAX_BATCH}).",
     )
     parser.add_argument(
+        "--min-batch-size",
+        type=int,
+        default=DEFAULT_MIN_BATCH_SIZE,
+        help=f"Minimum ready claims before submitting a non-urgent batch (default: {DEFAULT_MIN_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--max-batch-wait-seconds",
+        type=float,
+        default=DEFAULT_MAX_BATCH_WAIT_SECONDS,
+        help=f"Max seconds to hold a partial/small-value batch before flushing (default: {DEFAULT_MAX_BATCH_WAIT_SECONDS}).",
+    )
+    parser.add_argument(
+        "--deadline-urgency-seconds",
+        type=float,
+        default=DEFAULT_DEADLINE_URGENCY_SECONDS,
+        help=(
+            "Always bypass batch-size and profitability holds when any ready claim is within "
+            f"this many seconds of expiry (default: {DEFAULT_DEADLINE_URGENCY_SECONDS})."
+        ),
+    )
+    parser.add_argument(
+        "--max-gas-cost-wei",
+        type=int,
+        default=None,
+        help="Defer non-urgent batch if estimated transaction gas cost exceeds this cap in wei.",
+    )
+    parser.add_argument(
+        "--min-batch-value-micro-usdc",
+        type=int,
+        default=DEFAULT_MIN_BATCH_VALUE_MICRO_USDC,
+        help=(
+            "Defer non-urgent batch if total claim charge is below this micro-USDC threshold "
+            f"until --max-batch-wait-seconds elapses (default: {DEFAULT_MIN_BATCH_VALUE_MICRO_USDC})."
+        ),
+    )
+    parser.add_argument(
+        "--eth-usd-price",
+        type=float,
+        default=None,
+        help="Reference ETH/USD price used with --max-gas-to-value-ratio profitability checks.",
+    )
+    parser.add_argument(
+        "--max-gas-to-value-ratio",
+        type=float,
+        default=None,
+        help="Defer non-urgent batch if estimated USD gas cost / batch USD value exceeds this ratio.",
+    )
+    parser.add_argument(
         "--max-fee-gwei",
         type=float,
         default=50.0,
@@ -4499,6 +4919,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not (1 <= args.max_batch <= MAX_ALLOWED_BATCH):
         parser.error(f"--max-batch must be in [1, {MAX_ALLOWED_BATCH}]")
+
+    try:
+        keeper_config = KeeperConfig(
+            min_batch_size=args.min_batch_size,
+            max_batch_wait_seconds=args.max_batch_wait_seconds,
+            deadline_urgency_seconds=args.deadline_urgency_seconds,
+            max_gas_cost_wei=args.max_gas_cost_wei,
+            min_batch_value_micro_usdc=args.min_batch_value_micro_usdc,
+            eth_usd_price=args.eth_usd_price,
+            max_gas_to_value_ratio=args.max_gas_to_value_ratio,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if keeper_config.min_batch_size > args.max_batch:
+        parser.error("--min-batch-size must not exceed --max-batch")
 
     try:
         max_fee_wei = _gwei_to_wei(args.max_fee_gwei, "--max-fee-gwei")
@@ -4630,6 +5065,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_priority_fee_per_gas_wei=max_priority_fee_wei,
         expected_chain_id=expected_chain_id,
         allow_insecure_http=args.allow_insecure_http,
+        config=keeper_config,
     )
 
     is_main_thread = threading.current_thread() is threading.main_thread()

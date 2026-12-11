@@ -9,18 +9,19 @@ Provides a zero-duplication, drop-in OpenAI-shaped interface over `timp.client.T
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import math
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Literal, overload
 
 from timp.client import (
     AttestationVerifier,
     BalanceStatus,
     ChatResult,
+    ProviderRegistry,
     ReclaimResult,
     TimpClient,
     TimpConfig,
@@ -128,6 +129,98 @@ class ChatCompletion(_DictSerializable):
 
 
 @dataclass(frozen=True)
+class ChoiceDelta(_DictSerializable):
+    """Incremental delta emitted in a streaming chat completion chunk."""
+
+    role: str | None = None
+    content: str | None = None
+    reasoning_content: str | None = None
+
+
+@dataclass(frozen=True)
+class ChunkChoice(_DictSerializable):
+    """Single choice in a streaming chat completion chunk."""
+
+    index: int
+    delta: ChoiceDelta = field(default_factory=ChoiceDelta)
+    finish_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ChatCompletionChunk(_DictSerializable):
+    """OpenAI-compatible streaming chat completion chunk."""
+
+    id: str
+    object: str = "chat.completion.chunk"
+    created: int = 0
+    model: str = ""
+    choices: list[ChunkChoice] = field(default_factory=list)
+    usage: Usage | None = None
+    timp: dict[str, Any] | None = None
+
+    @classmethod
+    def from_chunk_dict(cls, raw: Mapping[str, Any]) -> ChatCompletionChunk:
+        raw_created = raw.get("created")
+        created = (
+            raw_created
+            if isinstance(raw_created, int) and not isinstance(raw_created, bool)
+            else int(time.time())
+        )
+        choices_list: list[ChunkChoice] = []
+        raw_choices = raw.get("choices")
+        if isinstance(raw_choices, Sequence) and not isinstance(raw_choices, (str, bytes)):
+            for idx, item in enumerate(raw_choices):
+                if not isinstance(item, Mapping):
+                    continue
+                delta_raw = item.get("delta") if isinstance(item.get("delta"), Mapping) else {}
+                delta = ChoiceDelta(
+                    role=delta_raw.get("role") if isinstance(delta_raw.get("role"), str) else None,
+                    content=(
+                        delta_raw.get("content")
+                        if isinstance(delta_raw.get("content"), str)
+                        else None
+                    ),
+                    reasoning_content=(
+                        delta_raw.get("reasoning_content")
+                        if isinstance(delta_raw.get("reasoning_content"), str)
+                        else None
+                    ),
+                )
+                finish_raw = item.get("finish_reason")
+                finish_reason = str(finish_raw) if finish_raw is not None else None
+                choices_list.append(
+                    ChunkChoice(
+                        index=int(item.get("index", idx)),
+                        delta=delta,
+                        finish_reason=finish_reason,
+                    )
+                )
+
+        usage_obj: Usage | None = None
+        raw_usage = raw.get("usage")
+        if isinstance(raw_usage, Mapping):
+            pt = int(raw_usage.get("prompt_tokens", 0) or 0)
+            ct = int(raw_usage.get("completion_tokens", 0) or 0)
+            tt = int(raw_usage.get("total_tokens", pt + ct) or 0)
+            usage_obj = Usage(prompt_tokens=pt, completion_tokens=ct, total_tokens=tt)
+
+        timp_meta: dict[str, Any] | None = None
+        raw_timp = raw.get("timp")
+        if isinstance(raw_timp, Mapping):
+            timp_meta = dict(raw_timp)
+
+        return cls(
+            id=str(raw.get("id") or ""),
+            object=str(raw.get("object") or "chat.completion.chunk"),
+            created=created,
+            model=str(raw.get("model") or ""),
+            choices=choices_list,
+            usage=usage_obj,
+            timp=timp_meta,
+        )
+
+
+@dataclass(frozen=True)
 class ModelInfo(_DictSerializable):
     """OpenAI-compatible model descriptor enriched with TIMP provider metadata."""
 
@@ -164,6 +257,33 @@ class _Completions:
     def __init__(self, client: TimpClient) -> None:
         self._client = client
 
+    def _stream_chunks(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float,
+        idempotency_key: str | None,
+        cache_salt: str | None,
+    ) -> Iterator[ChatCompletionChunk]:
+        stream_iter = self._client.chat_stream(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            idempotency_key=idempotency_key,
+            cache_salt=cache_salt,
+        )
+        try:
+            for raw_chunk in stream_iter:
+                yield ChatCompletionChunk.from_chunk_dict(raw_chunk)
+        finally:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    @overload
     def create(
         self,
         model: str,
@@ -173,8 +293,43 @@ class _Completions:
         temperature: float = 0.0,
         idempotency_key: str | None = None,
         cache_salt: str | None = None,
-    ) -> ChatCompletion:
-        """Create a TEE-verified, voucher-authorized chat completion."""
+        stream: Literal[False] = False,
+    ) -> ChatCompletion: ...
+
+    @overload
+    def create(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        idempotency_key: str | None = None,
+        cache_salt: str | None = None,
+        stream: Literal[True],
+    ) -> Iterator[ChatCompletionChunk]: ...
+
+    def create(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        idempotency_key: str | None = None,
+        cache_salt: str | None = None,
+        stream: bool = False,
+    ) -> ChatCompletion | Iterator[ChatCompletionChunk]:
+        """Create a TEE-verified, voucher-authorized chat completion (or stream of chunks)."""
+        if stream:
+            return self._stream_chunks(
+                model=model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                idempotency_key=idempotency_key,
+                cache_salt=cache_salt,
+            )
         result = self._client.chat(
             model=model,
             messages=messages,
@@ -245,6 +400,10 @@ class OpenAI:
         allow_unverified_dev_attestation: bool = False,
         allow_insecure_http: bool = False,
         confirmations: int = 2,
+        registry: ProviderRegistry | None = None,
+        registry_path: str | Path | None = None,
+        registry_url: str | None = None,
+        registry_signer: str | None = None,
     ) -> None:
         if client is not None:
             if not isinstance(client, TimpClient):
@@ -256,8 +415,17 @@ class OpenAI:
                 raise ValueError("rpc_url is required when client is not provided")
             if not contract:
                 raise ValueError("contract is required when client is not provided")
-            if not providers:
-                raise ValueError("providers is required when client is not provided")
+            has_registry = (
+                registry is not None
+                or registry_path is not None
+                or registry_url is not None
+                or bool(os.environ.get("TIMP_REGISTRY_PATH", "").strip())
+                or bool(os.environ.get("TIMP_REGISTRY_URL", "").strip())
+            )
+            if not providers and not has_registry:
+                raise ValueError(
+                    "providers or a provider registry is required when client is not provided"
+                )
 
             resolved_key = (
                 private_key
@@ -280,9 +448,12 @@ class OpenAI:
             if budget_micro_usdc <= 0:
                 raise ValueError("budget_usd must be at least 1e-6 USD (1 micro-USDC)")
 
-            provider_urls = (
-                (providers,) if isinstance(providers, str) else tuple(providers)
-            )
+            if providers is None:
+                provider_urls: tuple[str, ...] = ()
+            elif isinstance(providers, str):
+                provider_urls = (providers,)
+            else:
+                provider_urls = tuple(providers)
 
             config_kwargs: dict[str, Any] = {
                 "rpc_url": rpc_url,
@@ -296,6 +467,10 @@ class OpenAI:
                 "allow_unverified_dev_attestation": allow_unverified_dev_attestation,
                 "allow_insecure_http": allow_insecure_http,
                 "confirmations": confirmations,
+                "registry": registry,
+                "registry_path": str(registry_path) if registry_path is not None else None,
+                "registry_url": registry_url,
+                "registry_signer": registry_signer,
             }
             if db_path is not None:
                 config_kwargs["db_path"] = db_path
@@ -334,8 +509,11 @@ class OpenAI:
 __all__ = [
     "BalanceStatus",
     "ChatCompletion",
+    "ChatCompletionChunk",
     "ChatMessage",
     "Choice",
+    "ChoiceDelta",
+    "ChunkChoice",
     "ModelInfo",
     "ModelList",
     "OpenAI",

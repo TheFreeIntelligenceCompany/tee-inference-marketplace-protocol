@@ -48,3 +48,32 @@ Once `DeliveryChannel.sol` is deployed to Base Sepolia, update the CVM's `TIMP_R
 export TIMP_PROVIDERS="https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network"
 export TIMP_EXPECTED_MEASUREMENTS='{"mrtd":["2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70"],"rtmr3":["0dca8ac161dda1781a734fcde2297d9104bd454f2deccc40e3482fc2d6d8485cfb53e00087bdfa6bae2068d6f976d268"]}'
 ```
+
+---
+
+## 4. Reproducible Enclave Image Builds & Digest-Pinned Compose
+
+To stay well under Phala Cloud's **200 KB** compose limit and let trustless buyers verify `MRTD` + `RTMR3` end-to-end without inline source tarballs:
+
+1. **Minimal pinned runtime (`requirements-enclave.txt` + `Dockerfile`):**
+   - `protocol/enclave/requirements-enclave.txt` pins only the runtime dependencies from `protocol/pyproject.toml` (`coincurve`, `cryptography`, `pynacl`, `web3`), excluding `pytest`/`hypothesis` dev bloat.
+   - `protocol/enclave/Dockerfile` builds deterministically (`SOURCE_DATE_EPOCH=0`, `--no-cache-dir`, `PYTHONHASHSEED=0`, normalized mtimes, non-root `uid=10001`), copies only `pyproject.toml`, `README.md`, and `timp/`, and exposes port `8788` with a TLS-aware `/healthz` healthcheck.
+2. **Build & publish a digest-pinned image (`build_reproducible.sh`):**
+   ```bash
+   IMAGE_REPO=ghcr.io/<org>/timp-provider IMAGE_TAG=v1 PUSH=1 \
+     BASE_IMAGE=python:3.12-slim-bookworm@sha256:<base-digest> \
+     ./protocol/enclave/build_reproducible.sh
+   ```
+   The script runs BuildKit with `--no-cache`, `SOURCE_DATE_EPOCH=0`, and `--platform linux/amd64`, prints `TIMP_PROVIDER_IMAGE=<repo>@sha256:...`, and outputs the exact reproduction command for independent verifiers.
+3. **Deploy with `docker-compose.dstack.yml` (<4 KB):**
+   - Requires `TIMP_PROVIDER_IMAGE` pinned by `@sha256:...` digest, mounts `/var/run/dstack.sock`, and exposes port `8788` for Phala's **`-8788s`** L4 SNI TLS passthrough route (`https://<app-id>-8788s.<gateway>`).
+
+---
+
+## 5. Turnkey H100 GPU TDX Deployment (`docker-compose.gpu-tdx.yml`)
+
+Once the Phala Cloud workspace is upgraded to GPU CVM access, `protocol/enclave/docker-compose.gpu-tdx.yml` deploys a self-contained H100 Confidential Computing + Intel TDX CVM with **zero external inference API hop**:
+
+- **Loopback-only local `vllm`:** `vllm` binds strictly to `127.0.0.1:8000` (`--no-enable-prefix-caching` enabled by default for M-12 tenant isolation) with no published port 8000.
+- **Shared netns & enclave TLS:** `timp-provider` attaches via `network_mode: "service:vllm"`, sends prompts to `http://127.0.0.1:8000`, and exposes only port `8788` (`-8788s` L4 SNI TLS passthrough).
+- **Mandatory GPU attestation (`nvattest`):** Sets `TIMP_REQUIRE_GPU_ATTESTATION=1` and `TIMP_ENABLE_GPU_ATTESTATION=1` so startup fails fast unless NVIDIA `nvattest` is available (baked into a GPU-CC image variant or bind-mounted from `/usr/local/bin/nvattest`), binding live H100 CC evidence into `/v1/attestation` alongside the Intel TDX quote.

@@ -50,13 +50,15 @@ from timp.client import (
     TimpClient,
     TimpConfig,
 )
-from timp.sdk import ChatCompletion, OpenAI
+from timp.registry import ProviderEntry, ProviderRegistry
+from timp.sdk import ChatCompletion, ChatCompletionChunk, OpenAI
 
 __all__ = [
     "AUTH_EIP1271",
     "AUTH_EOA_ONLY",
     "BalanceStatus",
     "ChatCompletion",
+    "ChatCompletionChunk",
     "ChatResult",
     "DELIVERY_FRAME",
     "DOMAIN_NAME",
@@ -66,6 +68,8 @@ __all__ = [
     "MAX_PACKAGE",
     "MIN_PACKAGE",
     "OpenAI",
+    "ProviderEntry",
+    "ProviderRegistry",
     "RATE_DENOMINATOR",
     "RECEIPT_TYPEHASH",
     "ReclaimResult",

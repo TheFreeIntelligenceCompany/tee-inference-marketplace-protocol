@@ -12,6 +12,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+import math
 import os
 from pathlib import Path
 import random
@@ -318,6 +319,10 @@ def _normalize_bytes32(value: bytes | str, name: str) -> bytes:
 
 DEFAULT_LOG_CHUNK_SIZE = 2_000
 
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 503})
+_RANGE_HTTP_STATUSES = frozenset({413, 414})
+_FATAL_HTTP_STATUSES = frozenset({401, 403, 404, 405})
+
 _RATE_LIMIT_SUBSTRINGS = (
     "429",
     "too many requests",
@@ -325,13 +330,19 @@ _RATE_LIMIT_SUBSTRINGS = (
     "ratelimit",
     "throughput",
     "compute units per second",
+    "503",
+    "service unavailable",
+    "temporarily unavailable",
 )
 
 _LOG_RANGE_OR_SIZE_SUBSTRINGS = (
     "413",
+    "414",
     "payload too large",
     "request entity too large",
     "content too large",
+    "uri too long",
+    "request-uri too large",
     "block range",
     "max block range",
     "maximum block range",
@@ -354,40 +365,63 @@ _LOG_RANGE_OR_SIZE_SUBSTRINGS = (
 _LOG_RANGE_RPC_CODES = frozenset({-32005, -32602})
 
 
+def _iter_exception_chain(exc: BaseException, *, max_depth: int = 4) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and len(chain) < max_depth and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = getattr(cur, "__cause__", None)
+    return chain
+
+
 def _extract_error_details(exc: Exception) -> tuple[int | None, int | None, str]:
     """Extract `(http_status, rpc_code, lowered_message)` from an RPC/HTTP exception."""
     http_status: int | None = None
     rpc_code: int | None = None
-    parts: list[str] = [str(exc)]
+    parts: list[str] = []
 
-    resp = getattr(exc, "response", None)
-    if resp is not None:
-        code = getattr(resp, "status_code", None)
-        if isinstance(code, int):
-            http_status = code
+    for current in _iter_exception_chain(exc):
+        parts.append(str(current))
 
-    rpc_resp = getattr(exc, "rpc_response", None)
-    if isinstance(rpc_resp, dict):
-        err = rpc_resp.get("error")
-        if isinstance(err, dict):
-            code = err.get("code")
-            if isinstance(code, int):
-                rpc_code = code
-            msg = err.get("message")
-            if isinstance(msg, str):
-                parts.append(msg)
-            data = err.get("data")
-            if data is not None:
-                parts.append(str(data))
+        resp = getattr(current, "response", None)
+        if resp is not None:
+            code = getattr(resp, "status_code", None)
+            if isinstance(code, int) and http_status is None:
+                http_status = code
+            reason = getattr(resp, "reason", None)
+            if isinstance(reason, str) and reason:
+                parts.append(reason)
+            text = getattr(resp, "text", None)
+            if isinstance(text, str) and text:
+                parts.append(text[:512])
 
-    for arg in getattr(exc, "args", ()):
-        if isinstance(arg, dict):
-            code = arg.get("code")
-            if isinstance(code, int) and rpc_code is None:
-                rpc_code = code
-            msg = arg.get("message")
-            if isinstance(msg, str):
-                parts.append(msg)
+        rpc_resp = getattr(current, "rpc_response", None)
+        if isinstance(rpc_resp, dict):
+            err = rpc_resp.get("error")
+            if isinstance(err, dict):
+                code = err.get("code")
+                if isinstance(code, int) and rpc_code is None:
+                    rpc_code = code
+                msg = err.get("message")
+                if isinstance(msg, str):
+                    parts.append(msg)
+                data = err.get("data")
+                if data is not None:
+                    parts.append(str(data))
+
+        for arg in getattr(current, "args", ()):
+            if isinstance(arg, dict):
+                code = arg.get("code")
+                if isinstance(code, int) and rpc_code is None:
+                    rpc_code = code
+                msg = arg.get("message")
+                if isinstance(msg, str):
+                    parts.append(msg)
+                data = arg.get("data")
+                if data is not None:
+                    parts.append(str(data))
 
     return http_status, rpc_code, " ".join(parts).lower()
 
@@ -395,11 +429,14 @@ def _extract_error_details(exc: Exception) -> tuple[int | None, int | None, str]
 def _extract_retry_after_seconds(exc: Exception, *, max_delay: float = 10.0) -> float | None:
     """Parse a safely capped `Retry-After` delay (seconds or HTTP-date) from an HTTP exception."""
     headers: Any = None
-    resp = getattr(exc, "response", None)
-    if resp is not None:
-        headers = getattr(resp, "headers", None)
-    if headers is None:
-        headers = getattr(exc, "headers", None)
+    for current in _iter_exception_chain(exc):
+        resp = getattr(current, "response", None)
+        if resp is not None:
+            headers = getattr(resp, "headers", None)
+        if headers is None:
+            headers = getattr(current, "headers", None)
+        if headers is not None:
+            break
     if headers is None:
         return None
 
@@ -429,21 +466,27 @@ def _extract_retry_after_seconds(exc: Exception, *, max_delay: float = 10.0) -> 
             delay = dt.timestamp() - time.time()
         except Exception:
             return None
+    if not math.isfinite(delay):
+        return None
     return max(0.0, min(delay, float(max_delay)))
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
     http_status, rpc_code, msg = _extract_error_details(exc)
-    if http_status == 429 or rpc_code == 429:
+    if http_status in _FATAL_HTTP_STATUSES or http_status == 400:
+        return False
+    if http_status in _TRANSIENT_HTTP_STATUSES or rpc_code in _TRANSIENT_HTTP_STATUSES:
         return True
     return any(tok in msg for tok in _RATE_LIMIT_SUBSTRINGS)
 
 
 def _is_log_range_or_size_error(exc: Exception) -> bool:
     http_status, rpc_code, msg = _extract_error_details(exc)
-    if http_status == 429 or rpc_code == 429:
+    if http_status in _FATAL_HTTP_STATUSES:
         return False
-    if http_status == 413:
+    if http_status in _TRANSIENT_HTTP_STATUSES or rpc_code in _TRANSIENT_HTTP_STATUSES:
+        return False
+    if http_status in _RANGE_HTTP_STATUSES:
         return True
     if any(tok in msg for tok in _LOG_RANGE_OR_SIZE_SUBSTRINGS):
         return True
@@ -468,10 +511,11 @@ def _get_logs_chunked(
 ) -> list[Any]:
     """Fetch logs in bounded block chunks with adaptive halving down to 1 block.
 
-    - Pure HTTP 429 / rate-limit errors back off with capped `Retry-After` +
-      bounded jitter WITHOUT shrinking `current_chunk`.
-    - Confirmed block-range / result-size / HTTP 413 errors halve `current_chunk`
-      down to 1 block, and gradually restore `current_chunk` back toward
+    - HTTP 429 / 503 / rate-limit errors back off with capped `Retry-After` +
+      bounded jitter WITHOUT shrinking `current_chunk`, up to `max_429_retries`.
+    - Confirmed block-range / result-size / HTTP 413 / 414 errors halve the
+      attempted block span down to 1 block (raising immediately if a 1-block
+      span still fails), and gradually restore `current_chunk` back toward
       `chunk_size` after consecutive successful chunks.
     """
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
@@ -490,6 +534,7 @@ def _get_logs_chunked(
 
     while cursor <= target:
         end = min(cursor + current_chunk - 1, target)
+        actual_span = end - cursor + 1
         try:
             event_obj = event_factory() if callable(event_factory) else event_factory
             batch = event_obj.get_logs(
@@ -512,8 +557,8 @@ def _get_logs_chunked(
                     time.sleep(delay)
                     continue
                 raise
-            if _is_log_range_or_size_error(exc) and current_chunk > 1:
-                current_chunk = max(1, current_chunk // 2)
+            if _is_log_range_or_size_error(exc) and actual_span > 1:
+                current_chunk = max(1, actual_span // 2)
                 rate_limit_retries = 0
                 consecutive_successes = 0
                 continue
@@ -536,6 +581,11 @@ def get_logs_chunked(
     to_block: int,
     argument_filters: dict[str, Any] | None = None,
     chunk_size: int = DEFAULT_LOG_CHUNK_SIZE,
+    *,
+    max_429_retries: int = 5,
+    retry_backoff_base: float = 0.25,
+    max_429_delay: float = 10.0,
+    restore_after_successes: int = 3,
 ) -> list[Any]:
     """Public helper to query `eth_getLogs` in adaptive chunks (default 2,000 blocks)."""
     return _get_logs_chunked(
@@ -544,6 +594,10 @@ def get_logs_chunked(
         to_block,
         argument_filters=argument_filters,
         chunk_size=chunk_size,
+        max_429_retries=max_429_retries,
+        retry_backoff_base=retry_backoff_base,
+        max_429_delay=max_429_delay,
+        restore_after_successes=restore_after_successes,
     )
 
 
@@ -698,7 +752,7 @@ class RecoveryReader:
         job_id: bytes | str,
         buyer_x25519_sk: X25519PrivateKey | bytes,
         *,
-        from_block: int = 0,
+        from_block: int | None = 0,
         to_block: int | None = None,
         expected_release_hash: bytes | str | None = None,
     ) -> RecoveredDelivery:
@@ -710,20 +764,26 @@ class RecoveryReader:
             if expected_release_hash is not None
             else None
         )
+        start_block = 0 if from_block is None else int(from_block)
+        if start_block < 0:
+            raise ValueError("from_block must be a non-negative integer")
+        if to_block is not None and int(to_block) < 0:
+            raise ValueError("to_block must be a non-negative integer")
 
         anchor = self.anchor_block()
-        end_block = anchor.number if to_block is None else min(int(to_block), int(anchor.number))
+        anchor_num = int(anchor.number)
+        end_block = anchor_num if to_block is None else min(int(to_block), anchor_num)
         filters = {"channel": channel, "job": job}
 
         delivered_logs = self._get_logs_range(
             self.contract.events.Delivered,
-            from_block=from_block,
+            from_block=start_block,
             to_block=end_block,
             argument_filters=filters,
         )
         recovery_logs = self._get_logs_range(
             self.contract.events.RecoveryData,
-            from_block=from_block,
+            from_block=start_block,
             to_block=end_block,
             argument_filters=filters,
         )
@@ -750,17 +810,23 @@ class RecoveryReader:
         channel_id: bytes | str,
         job_id: bytes | str,
         *,
-        from_block: int = 0,
+        from_block: int | None = 0,
         to_block: int | None = None,
     ) -> int | None:
         """Return the canonical `Delivered.amount` for `(channel_id, job_id)`, or None if not found."""
         channel = _normalize_bytes32(channel_id, "channel_id")
         job = _normalize_bytes32(job_id, "job_id")
+        start_block = 0 if from_block is None else int(from_block)
+        if start_block < 0:
+            raise ValueError("from_block must be a non-negative integer")
+        if to_block is not None and int(to_block) < 0:
+            raise ValueError("to_block must be a non-negative integer")
         anchor = self.anchor_block()
-        end_block = int(anchor.number) if to_block is None else min(int(to_block), int(anchor.number))
+        anchor_num = int(anchor.number)
+        end_block = anchor_num if to_block is None else min(int(to_block), anchor_num)
         logs = self._get_logs_range(
             self.contract.events.Delivered,
-            from_block=from_block,
+            from_block=start_block,
             to_block=end_block,
             argument_filters={"channel": channel, "job": job},
         )
@@ -774,24 +840,30 @@ class RecoveryReader:
         channel_id: bytes | str,
         buyer_x25519_sk: X25519PrivateKey | bytes,
         *,
-        from_block: int = 0,
+        from_block: int | None = 0,
         to_block: int | None = None,
     ) -> list[RecoveredDelivery]:
         """Recover and decrypt all canonical deliveries for `channel_id`."""
         channel = _normalize_bytes32(channel_id, "channel_id")
+        start_block = 0 if from_block is None else int(from_block)
+        if start_block < 0:
+            raise ValueError("from_block must be a non-negative integer")
+        if to_block is not None and int(to_block) < 0:
+            raise ValueError("to_block must be a non-negative integer")
         anchor = self.anchor_block()
-        end_block = anchor.number if to_block is None else min(int(to_block), int(anchor.number))
+        anchor_num = int(anchor.number)
+        end_block = anchor_num if to_block is None else min(int(to_block), anchor_num)
         filters = {"channel": channel}
 
         delivered_logs = self._get_logs_range(
             self.contract.events.Delivered,
-            from_block=from_block,
+            from_block=start_block,
             to_block=end_block,
             argument_filters=filters,
         )
         recovery_logs = self._get_logs_range(
             self.contract.events.RecoveryData,
-            from_block=from_block,
+            from_block=start_block,
             to_block=end_block,
             argument_filters=filters,
         )
