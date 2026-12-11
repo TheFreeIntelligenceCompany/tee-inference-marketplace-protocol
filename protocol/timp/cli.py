@@ -1,0 +1,846 @@
+"""Unified TIMP CLI (`timp` / `python -m timp`) and Auto-Pilot OpenAI HTTP Proxy.
+
+Thin CLI & HTTP layer delegating all discovery, channel funding, voucher signing,
+TEE attestation pinning, off-chain verification, on-chain recovery, and fund
+reclamation directly to `timp.client.TimpClient`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import signal
+import sys
+import threading
+import time
+from typing import Any
+
+from timp.buyer import (
+    _completion_to_sse_chunks,
+    _normalize_bytes32,
+    _read_secret_file,
+)
+from timp.client import (
+    IdempotencyConflictError,
+    InsufficientBalanceError,
+    InsufficientBudgetError,
+    InsufficientChannelCapacityError,
+    ProviderInferenceError,
+    ProviderNotFoundError,
+    TLSPinMismatchError,
+    TimpClient,
+    TimpClientError,
+    TimpConfig,
+)
+
+_DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
+_DEFAULT_READER_KEY_PATH = Path.home() / ".timp" / "reader.key"
+_MAX_PROXY_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Host Binding, Secret & Config Resolution
+# ---------------------------------------------------------------------------
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True if `host` refers strictly to a loopback address."""
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _resolve_private_key(key_file: str | None) -> str:
+    """Load buyer private key strictly from `--private-key-file` or `TIMP_BUYER_PRIVATE_KEY`."""
+    if key_file:
+        return _read_secret_file(str(Path(key_file).expanduser()), "private_key")
+    raw = os.environ.get("TIMP_BUYER_PRIVATE_KEY")
+    if raw and raw.strip():
+        return raw.strip()
+    raise ValueError(
+        "--private-key-file or TIMP_BUYER_PRIVATE_KEY environment variable is required"
+    )
+
+
+def _resolve_reader_key_config(
+    reader_key_file: str | None,
+    *,
+    db_path: str,
+) -> tuple[Path | None, bytes | None]:
+    """Resolve reader key path or raw bytes without accepting secrets on argv."""
+    if reader_key_file:
+        return Path(reader_key_file).expanduser(), None
+    raw_env = os.environ.get("TIMP_READER_PRIVATE_KEY")
+    if raw_env and raw_env.strip():
+        return None, _normalize_bytes32(raw_env.strip(), "TIMP_READER_PRIVATE_KEY")
+    if db_path == ":memory:":
+        return None, None
+    return _DEFAULT_READER_KEY_PATH, None
+
+
+def _resolve_proxy_token(
+    token_file: str | None,
+    *,
+    allow_ephemeral: bool,
+) -> tuple[str, bool]:
+    """Load proxy bearer token strictly from `--bearer-token-file` or `TIMP_PROXY_TOKEN`.
+
+    Returns `(token, is_ephemeral)`. When `allow_ephemeral=True` (loopback only)
+    and no token is configured, generates a fresh random token for the session.
+    """
+    if token_file:
+        return _read_secret_file(str(Path(token_file).expanduser()), "bearer_token"), False
+    raw = os.environ.get("TIMP_PROXY_TOKEN")
+    if raw and raw.strip():
+        return raw.strip(), False
+    if allow_ephemeral:
+        return f"timp-{secrets.token_urlsafe(24)}", True
+    raise ValueError(
+        "--bearer-token-file or TIMP_PROXY_TOKEN environment variable is required "
+        "when binding to a non-loopback host"
+    )
+
+
+def _parse_providers(raw: str | None) -> tuple[str, ...]:
+    source = raw if raw is not None else os.environ.get("TIMP_PROVIDERS", "")
+    if not source or not source.strip():
+        return ()
+    return tuple(p.strip().rstrip("/") for p in source.split(",") if p.strip())
+
+
+def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
+    """Build a `TimpConfig` from parsed CLI arguments and environment variables."""
+    rpc_url = getattr(args, "rpc_url", None) or os.environ.get("TIMP_RPC_URL")
+    if not rpc_url or not str(rpc_url).strip():
+        raise ValueError("--rpc-url or TIMP_RPC_URL environment variable is required")
+
+    contract = getattr(args, "contract", None) or os.environ.get("TIMP_CONTRACT_ADDRESS")
+    if not contract or not str(contract).strip():
+        raise ValueError("--contract or TIMP_CONTRACT_ADDRESS environment variable is required")
+
+    providers = _parse_providers(getattr(args, "providers", None))
+    private_key = _resolve_private_key(getattr(args, "private_key_file", None))
+
+    db_raw = getattr(args, "db", None) or os.environ.get("TIMP_DB_PATH") or str(_DEFAULT_DB_PATH)
+    reader_key_path, reader_private_key = _resolve_reader_key_config(
+        getattr(args, "reader_key_file", None),
+        db_path=str(db_raw),
+    )
+
+    budget_usd_raw = getattr(args, "budget_usd", None)
+    if budget_usd_raw is None:
+        env_budget = os.environ.get("TIMP_BUDGET_USD")
+        budget_usd = float(env_budget) if env_budget and env_budget.strip() else 1.0
+    else:
+        budget_usd = float(budget_usd_raw)
+    if not math.isfinite(budget_usd) or budget_usd <= 0:
+        raise ValueError("--budget-usd must be a positive finite number")
+    budget_micro_usdc = round(budget_usd * 1_000_000)
+    if budget_micro_usdc <= 0:
+        raise ValueError("--budget-usd must be at least 0.000001 USD (1 micro-USDC)")
+
+    expected_chain_id = getattr(args, "expected_chain_id", None)
+    if expected_chain_id is None:
+        env_chain = os.environ.get("TIMP_EXPECTED_CHAIN_ID")
+        if env_chain and env_chain.strip():
+            expected_chain_id = int(env_chain.strip())
+
+    confirmations = getattr(args, "confirmations", None)
+    if confirmations is None:
+        env_conf = os.environ.get("TIMP_CONFIRMATIONS")
+        confirmations = int(env_conf.strip()) if env_conf and env_conf.strip() else 2
+
+    allow_dev_attestation = bool(getattr(args, "allow_unverified_dev_attestation", False)) or _env_flag(
+        "TIMP_ALLOW_UNVERIFIED_DEV_ATTESTATION"
+    )
+    allow_insecure_http = bool(getattr(args, "allow_insecure_http", False)) or _env_flag(
+        "TIMP_ALLOW_INSECURE_HTTP"
+    )
+
+    return TimpConfig(
+        rpc_url=str(rpc_url).strip(),
+        contract_address=str(contract).strip(),
+        provider_urls=providers,
+        private_key=private_key,
+        db_path=db_raw,
+        reader_key_path=reader_key_path,
+        reader_private_key=reader_private_key,
+        expected_chain_id=expected_chain_id,
+        budget_micro_usdc=budget_micro_usdc,
+        confirmations=int(confirmations),
+        allow_unverified_dev_attestation=allow_dev_attestation,
+        allow_insecure_http=allow_insecure_http,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Auto-Pilot OpenAI HTTP Proxy (`timp up`)
+# ---------------------------------------------------------------------------
+
+
+class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
+    server: AutoPilotProxyServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _check_auth(self) -> bool:
+        expected = f"Bearer {self.server.api_key}"
+        provided = self.headers.get("Authorization", "")
+        return secrets.compare_digest(provided, expected)
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Mapping[str, Any],
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_error_json(
+        self,
+        status: int,
+        message: str,
+        err_type: str = "invalid_request_error",
+    ) -> None:
+        self._send_json(status, {"error": {"message": message, "type": err_type}})
+
+    def _send_completion(
+        self,
+        completion: Mapping[str, Any],
+        *,
+        channel_id_hex: str,
+        job_id_hex: str,
+        charge_micro_usdc: int,
+        recovered_from_chain: bool,
+        stream: bool,
+    ) -> None:
+        timp_headers = {
+            "x-timp-channel": channel_id_hex,
+            "x-timp-job": job_id_hex,
+            "x-timp-charge": str(charge_micro_usdc),
+        }
+        if recovered_from_chain:
+            timp_headers["x-timp-recovered"] = "true"
+
+        if not stream:
+            self._send_json(200, completion, extra_headers=timp_headers)
+            return
+
+        body_bytes = b"".join(_completion_to_sse_chunks(completion))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body_bytes)))
+        for key, value in timp_headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body_bytes)
+        self.wfile.flush()
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/healthz", "/health"):
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "service": "timp-autopilot-proxy",
+            }
+            if self._check_auth():
+                try:
+                    bal = self.server.client.status()
+                    payload["wallet"] = asdict(bal)
+                except Exception as exc:
+                    payload["status"] = "degraded"
+                    payload["error"] = str(exc)
+            self._send_json(200, payload)
+            return
+
+        if not self._check_auth():
+            self._send_error_json(401, "invalid or missing bearer token", "authentication_error")
+            return
+
+        if path != "/v1/models":
+            self._send_error_json(404, f"unknown endpoint: {path}")
+            return
+
+        try:
+            raw_models = self.server.client.list_models()
+        except Exception as exc:
+            self._send_error_json(502, f"failed to list models: {exc}", "upstream_error")
+            return
+
+        now = int(time.time())
+        data: list[dict[str, Any]] = []
+        for item in raw_models:
+            entry = dict(item)
+            entry.setdefault("object", "model")
+            entry.setdefault("created", now)
+            entry.setdefault("owned_by", "timp-provider")
+            data.append(entry)
+        self._send_json(200, {"object": "list", "data": data})
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if not self._check_auth():
+            self._send_error_json(401, "invalid or missing bearer token", "authentication_error")
+            return
+
+        if path != "/v1/chat/completions":
+            self._send_error_json(404, f"unknown endpoint: {path}")
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_error_json(400, "invalid Content-Length header")
+            return
+        if not (0 < length <= _MAX_PROXY_REQUEST_BYTES):
+            self._send_error_json(400, "request body empty or exceeds size limit")
+            return
+
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_error_json(400, f"malformed JSON body: {exc}")
+            return
+
+        if not isinstance(body, dict):
+            self._send_error_json(400, "request body must be a JSON object")
+            return
+
+        model = body.get("model")
+        messages = body.get("messages")
+        if not isinstance(model, str) or not model.strip():
+            self._send_error_json(400, "missing or invalid 'model'")
+            return
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            self._send_error_json(400, "missing or invalid 'messages'")
+            return
+
+        stream = bool(body.get("stream", False))
+        raw_max_tokens = body.get("max_completion_tokens")
+        if raw_max_tokens is None:
+            raw_max_tokens = body.get("max_tokens", self.server.default_max_tokens)
+        if isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int) or raw_max_tokens <= 0:
+            self._send_error_json(400, "max_tokens / max_completion_tokens must be a positive integer")
+            return
+
+        raw_temp = body.get("temperature", 0.0)
+        if raw_temp is None:
+            raw_temp = 0.0
+        if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+            self._send_error_json(400, "temperature must be a number")
+            return
+
+        raw_cache_salt = body.get("cache_salt")
+        if raw_cache_salt is not None and not isinstance(raw_cache_salt, str):
+            self._send_error_json(400, "cache_salt must be a string")
+            return
+
+        raw_idem = self.headers.get("Idempotency-Key")
+        idempotency_key = (
+            raw_idem.strip()
+            if isinstance(raw_idem, str) and raw_idem.strip()
+            else None
+        )
+
+        try:
+            result = self.server.client.chat(
+                model=model.strip(),
+                messages=messages,
+                max_tokens=raw_max_tokens,
+                temperature=float(raw_temp),
+                idempotency_key=idempotency_key,
+                cache_salt=raw_cache_salt,
+            )
+        except IdempotencyConflictError as exc:
+            self._send_error_json(409, str(exc), "idempotency_conflict")
+            return
+        except ProviderNotFoundError as exc:
+            self._send_error_json(404, str(exc), "model_not_found")
+            return
+        except InsufficientBudgetError as exc:
+            self._send_error_json(402, str(exc), "insufficient_budget")
+            return
+        except (InsufficientBalanceError, InsufficientChannelCapacityError) as exc:
+            self._send_error_json(402, str(exc), "insufficient_balance")
+            return
+        except TLSPinMismatchError as exc:
+            self._send_error_json(502, str(exc), "tls_pin_mismatch")
+            return
+        except ValueError as exc:
+            self._send_error_json(400, str(exc), "invalid_request_error")
+            return
+        except (ProviderInferenceError, TimpClientError) as exc:
+            self._send_error_json(502, str(exc), "upstream_error")
+            return
+        except Exception as exc:
+            self._send_error_json(500, f"internal proxy error: {exc}", "internal_error")
+            return
+
+        self._send_completion(
+            result.raw_response,
+            channel_id_hex=result.channel_id_hex,
+            job_id_hex=result.job_id_hex,
+            charge_micro_usdc=result.charge_micro_usdc,
+            recovered_from_chain=result.recovered_from_chain,
+            stream=stream,
+        )
+
+
+class AutoPilotProxyServer(ThreadingHTTPServer):
+    """Lightweight OpenAI-compatible HTTP proxy backed by `TimpClient`."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        client: TimpClient,
+        *,
+        api_key: str,
+        default_max_tokens: int = 256,
+        allow_remote_bind: bool = False,
+    ) -> None:
+        host, _port = server_address
+        if not allow_remote_bind and not is_loopback_host(host):
+            raise ValueError(
+                f"refusing to bind non-loopback host {host!r} without explicit --allow-remote-bind"
+            )
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise ValueError("api_key must be a non-empty string")
+        if isinstance(default_max_tokens, bool) or not isinstance(default_max_tokens, int) or default_max_tokens <= 0:
+            raise ValueError("default_max_tokens must be a positive integer")
+
+        self.client = client
+        self.api_key = api_key
+        self.default_max_tokens = default_max_tokens
+        self._thread: threading.Thread | None = None
+        super().__init__(server_address, _AutoPilotProxyHandler)
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.server_address[:2]
+        display_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+        if ":" in display_host and not display_host.startswith("["):
+            display_host = f"[{display_host}]"
+        return f"http://{display_host}:{port}"
+
+    def start_background(self) -> threading.Thread:
+        """Start serving HTTP requests in a daemon thread."""
+        if self._thread is not None and self._thread.is_alive():
+            return self._thread
+        self._thread = threading.Thread(
+            target=self.serve_forever,
+            name="timp-autopilot-proxy",
+            daemon=True,
+        )
+        self._thread.start()
+        return self._thread
+
+    def stop(self) -> None:
+        """Shut down the HTTP server and join its background thread."""
+        self.shutdown()
+        self.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+
+def _format_usdc(micro: int) -> str:
+    return f"${micro / 1_000_000:.6f}"
+
+
+def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
+    host = str(args.host)
+    port = int(args.port)
+    allow_remote_bind = bool(args.allow_remote_bind)
+    if not allow_remote_bind and not is_loopback_host(host):
+        raise ValueError(
+            f"refusing to bind non-loopback host {host!r}; pass --allow-remote-bind explicitly"
+        )
+
+    token, is_ephemeral = _resolve_proxy_token(
+        args.bearer_token_file,
+        allow_ephemeral=is_loopback_host(host),
+    )
+
+    server = AutoPilotProxyServer(
+        (host, port),
+        client,
+        api_key=token,
+        default_max_tokens=int(args.default_max_tokens),
+        allow_remote_bind=allow_remote_bind,
+    )
+
+    stop_event = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    server.start_background()
+    api_key_hint = token if is_ephemeral else "<your TIMP_PROXY_TOKEN>"
+    print(
+        f"TIMP Auto-Pilot Proxy ready ({client.buyer_address}, chain {client.chain_id})\n"
+        f"export OPENAI_BASE_URL={server.base_url}/v1\n"
+        f"export OPENAI_API_KEY={api_key_hint}",
+        flush=True,
+    )
+
+    try:
+        while not stop_event.wait(0.25):
+            pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        server.stop()
+
+    return 0
+
+
+def _cmd_chat(client: TimpClient, args: argparse.Namespace) -> int:
+    prompt = args.prompt
+    if prompt is None or prompt == "-":
+        if sys.stdin.isatty() and prompt is None:
+            raise ValueError("prompt argument is required (or pipe text via stdin)")
+        prompt = sys.stdin.read().strip()
+    if not prompt:
+        raise ValueError("prompt must be non-empty")
+
+    messages: list[dict[str, Any]] = []
+    if args.system:
+        messages.append({"role": "system", "content": args.system})
+    messages.append({"role": "user", "content": prompt})
+
+    result = client.chat(
+        model=args.model,
+        messages=messages,
+        max_tokens=int(args.max_tokens),
+        temperature=float(args.temperature),
+        idempotency_key=args.idempotency_key,
+        cache_salt=args.cache_salt,
+    )
+
+    if args.json:
+        print(json.dumps(asdict(result), indent=2))
+    else:
+        print(result.content)
+    return 0
+
+
+def _cmd_models(client: TimpClient, args: argparse.Namespace) -> int:
+    models = client.list_models()
+    if args.json:
+        print(json.dumps(models, indent=2))
+        return 0
+
+    if not models:
+        print("No models discovered.")
+        return 0
+
+    for item in models:
+        rates = item.get("rates") or []
+        rates_str = ",".join(str(r) for r in rates)
+        active = "active-channel" if item.get("has_active_channel") else "on-demand"
+        providers = ", ".join(item.get("providers") or [])
+        print(
+            f"{item.get('id')}  rates=[{rates_str}] micro-USDC  ({active})  providers=[{providers}]"
+        )
+    return 0
+
+
+def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
+    st = client.status()
+    if args.json:
+        print(json.dumps(asdict(st), indent=2))
+        return 0
+
+    eth_str = f"{st.eth_balance_wei / 1e18:.6f} ETH"
+    print(f"Buyer:            {st.buyer_address}")
+    print(f"Chain ID:         {st.chain_id}")
+    print(f"ETH Balance:      {eth_str}")
+    print(f"USDC Balance:     {_format_usdc(st.usdc_balance_micro)} ({st.usdc_balance_micro} micro-USDC)")
+    print(
+        f"Channel Capacity: {_format_usdc(st.total_remaining_micro_usdc)} "
+        f"across {len(st.active_channels)} active channel(s)"
+    )
+    print(f"Pending Vouchers: {st.pending_vouchers}")
+    if st.expiring_soon_count:
+        print(f"Expiring Soon:    {st.expiring_soon_count} channel(s) <= 10m")
+
+    for ch in st.active_channels:
+        print(
+            f"  - {ch['channel_id'][:14]}...  model={ch['model']}  "
+            f"remaining={_format_usdc(int(ch['remaining_micro_usdc']))}/"
+            f"{_format_usdc(int(ch['deposit_micro_usdc']))}  "
+            f"ttl={int(ch['seconds_remaining'])}s  provider={ch['provider_url']}"
+        )
+    return 0
+
+
+def _cmd_reclaim(client: TimpClient, args: argparse.Namespace) -> int:
+    res = client.reclaim()
+    if args.json:
+        print(json.dumps(asdict(res), indent=2))
+        return 1 if res.errors else 0
+
+    print(f"Closed Channels: {len(res.closed_channels)}")
+    for ch_id in res.closed_channels:
+        print(f"  - {ch_id}")
+    print(
+        f"Withdrawn USDC:  {_format_usdc(res.withdrawn_micro_usdc)} "
+        f"({res.withdrawn_micro_usdc} micro-USDC)"
+    )
+    if res.withdraw_tx_hash:
+        print(f"Withdraw Tx:     {res.withdraw_tx_hash}")
+    if res.errors:
+        print("Errors:", file=sys.stderr)
+        for err in res.errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_mcp(client: TimpClient, _args: argparse.Namespace) -> int:
+    from timp.mcp_server import serve_stdio
+
+    serve_stdio(client)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Argument Parser & Main Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def _add_common_args(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_defaults: bool = False,
+) -> None:
+    def _kw(default: Any) -> dict[str, Any]:
+        return {"default": argparse.SUPPRESS} if suppress_defaults else {"default": default}
+
+    parser.add_argument(
+        "--rpc-url",
+        help="Ethereum JSON-RPC URL (or TIMP_RPC_URL env var).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--contract",
+        help="DeliveryChannel contract address (or TIMP_CONTRACT_ADDRESS env var).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--providers",
+        help="Comma-separated provider base URLs (or TIMP_PROVIDERS env var).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--private-key-file",
+        help="Path to file containing buyer private key (fallback: TIMP_BUYER_PRIVATE_KEY env var).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--db",
+        help=f"Path to buyer wallet SQLite DB (default: {_DEFAULT_DB_PATH}).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--reader-key-file",
+        help=(
+            f"Path to X25519 reader private key file (default: {_DEFAULT_READER_KEY_PATH}; "
+            "fallback: TIMP_READER_PRIVATE_KEY env var)."
+        ),
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--budget-usd",
+        type=float,
+        help="Maximum auto-funding budget in USD (default: 1.0, or TIMP_BUDGET_USD).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--expected-chain-id",
+        type=int,
+        help="Expected EVM chain ID (or TIMP_EXPECTED_CHAIN_ID env var).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--confirmations",
+        type=int,
+        help="Required block confirmations for chain reads/opens (default: 2).",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--allow-unverified-dev-attestation",
+        action="store_true",
+        help="Allow unverified dev attestation (local/devnet ONLY).",
+        **_kw(False),
+    )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="Allow plaintext http:// provider URLs (local/devnet ONLY).",
+        **_kw(False),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level `timp` argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="timp",
+        description="TIMP — TEE Inference Marketplace Protocol buyer CLI & Auto-Pilot proxy.",
+    )
+    _add_common_args(parser, suppress_defaults=False)
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # timp up
+    p_up = subparsers.add_parser(
+        "up",
+        help="Start the Auto-Pilot OpenAI-compatible HTTP proxy.",
+    )
+    _add_common_args(p_up, suppress_defaults=True)
+    p_up.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_up.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
+    p_up.add_argument(
+        "--allow-remote-bind",
+        action="store_true",
+        help="Explicitly allow binding to a non-loopback host.",
+    )
+    p_up.add_argument(
+        "--bearer-token-file",
+        default=None,
+        help="Path to file containing proxy bearer token (fallback: TIMP_PROXY_TOKEN env var).",
+    )
+    p_up.add_argument(
+        "--default-max-tokens",
+        type=int,
+        default=256,
+        help="Default max_tokens when omitted in OpenAI requests (default: 256).",
+    )
+    p_up.set_defaults(_handler=_cmd_up)
+
+    # timp chat
+    p_chat = subparsers.add_parser(
+        "chat",
+        help="Run a single TEE-verified chat completion.",
+    )
+    _add_common_args(p_chat, suppress_defaults=True)
+    p_chat.add_argument("prompt", nargs="?", default=None, help="User prompt text (or '-' for stdin).")
+    p_chat.add_argument("--model", required=True, help="Target model ID.")
+    p_chat.add_argument("--system", default=None, help="Optional system prompt.")
+    p_chat.add_argument("--max-tokens", type=int, default=256, help="Max output tokens (default: 256).")
+    p_chat.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0).")
+    p_chat.add_argument("--idempotency-key", default=None, help="Optional logical idempotency key.")
+    p_chat.add_argument("--cache-salt", default=None, help="Optional cache salt.")
+    p_chat.add_argument("--json", action="store_true", help="Output structured JSON result.")
+    p_chat.set_defaults(_handler=_cmd_chat)
+
+    # timp models
+    p_models = subparsers.add_parser(
+        "models",
+        help="List discovered models and micro-USDC pricing.",
+    )
+    _add_common_args(p_models, suppress_defaults=True)
+    p_models.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_models.set_defaults(_handler=_cmd_models)
+
+    # timp status
+    p_status = subparsers.add_parser(
+        "status",
+        help="Show ETH/USDC balances, active channels, and remaining capacity.",
+    )
+    _add_common_args(p_status, suppress_defaults=True)
+    p_status.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_status.set_defaults(_handler=_cmd_status)
+
+    # timp reclaim
+    p_reclaim = subparsers.add_parser(
+        "reclaim",
+        help="Close expired channels and withdraw accrued USDC credit.",
+    )
+    _add_common_args(p_reclaim, suppress_defaults=True)
+    p_reclaim.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_reclaim.set_defaults(_handler=_cmd_reclaim)
+
+    # timp mcp
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help="Run the TIMP Model Context Protocol (MCP) server over stdio.",
+    )
+    _add_common_args(p_mcp, suppress_defaults=True)
+    p_mcp.set_defaults(_handler=_cmd_mcp)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `timp` and `python -m timp`."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        if args.command == "up" and not args.allow_remote_bind and not is_loopback_host(str(args.host)):
+            raise ValueError(
+                f"refusing to bind non-loopback host {args.host!r}; pass --allow-remote-bind explicitly"
+            )
+        config = build_config_from_args(args)
+        with TimpClient(config) as client:
+            return int(args._handler(client, args))
+    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+__all__ = [
+    "AutoPilotProxyServer",
+    "build_config_from_args",
+    "build_parser",
+    "is_loopback_host",
+    "main",
+]

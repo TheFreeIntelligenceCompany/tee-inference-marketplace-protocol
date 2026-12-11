@@ -43,10 +43,21 @@ from timp.wire import (
     voucher_from_dict,
     voucher_to_dict,
 )
+from timp.client import (
+    BalanceStatus,
+    ChatResult,
+    ReclaimResult,
+    TimpClient,
+    TimpConfig,
+)
+from timp.sdk import ChatCompletion, OpenAI
 
 __all__ = [
     "AUTH_EIP1271",
     "AUTH_EOA_ONLY",
+    "BalanceStatus",
+    "ChatCompletion",
+    "ChatResult",
     "DELIVERY_FRAME",
     "DOMAIN_NAME",
     "DOMAIN_TYPEHASH",
@@ -54,8 +65,12 @@ __all__ = [
     "HALF_ORDER",
     "MAX_PACKAGE",
     "MIN_PACKAGE",
+    "OpenAI",
     "RATE_DENOMINATOR",
     "RECEIPT_TYPEHASH",
+    "ReclaimResult",
+    "TimpClient",
+    "TimpConfig",
     "VOUCHER_TYPEHASH",
     "ChannelTerms",
     "ClaimEnvelope",

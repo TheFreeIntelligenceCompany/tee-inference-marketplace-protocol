@@ -48,6 +48,34 @@ Import directly from `timp` or `timp.wire`:
 - **Encryption**: `delivery_aad`, `encrypt_delivery`, `decrypt_delivery`
 - **JSON Transport**: `envelope_to_dict`, `envelope_from_dict`, `terms_to_dict`, `terms_from_dict`, `voucher_to_dict`, `voucher_from_dict`
 
+## Buyer DX: CLI, Python SDK, and MCP Server
+
+All three buyer interfaces share a single DRY core (`timp.TimpClient`) that auto-discovers providers, opens and reuses USDC channels within budget, verifies enclave claims off-chain, and auto-recovers on-chain.
+
+### CLI (`timp up` / `timp chat`)
+
+```bash
+export TIMP_RPC_URL="https://sepolia.base.org" TIMP_CONTRACT_ADDRESS="0x..." TIMP_PROVIDERS="https://provider.example:8788" TIMP_BUYER_PRIVATE_KEY="0x..."
+timp chat --model timp-dev-v1 "Summarize TIMP bilateral channels in one sentence."
+timp up --port 8787  # Auto-pilot OpenAI proxy (prints OPENAI_BASE_URL & OPENAI_API_KEY)
+```
+
+### Python SDK (`from timp import OpenAI`)
+
+```python
+from timp import OpenAI
+with OpenAI(rpc_url="https://sepolia.base.org", contract="0x...", providers=["https://provider.example:8788"]) as client:
+    print(client.chat.completions.create(model="timp-dev-v1", messages=[{"role": "user", "content": "Hello!"}]).choices[0].message.content)
+```
+
+### MCP Server (`timp mcp`)
+
+```bash
+export TIMP_RPC_URL="https://sepolia.base.org" TIMP_CONTRACT_ADDRESS="0x..." TIMP_PROVIDERS="https://provider.example:8788" TIMP_BUYER_PRIVATE_KEY="0x..."
+timp mcp  # Exposes timp_chat, timp_models, timp_status, and timp_reclaim over JSON-RPC 2.0 stdio
+# Or invoke directly: python -m timp.mcp_server
+```
+
 ## Quickstart: Single-Command Devnet
 
 `timp.devnet` (wrapped by `./devnet.sh`) boots a complete, self-contained local TIMP v1 stack inside a fresh temporary directory and cleans up all processes and state on exit:

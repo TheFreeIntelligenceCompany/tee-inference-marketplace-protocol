@@ -20,6 +20,9 @@ dependencies = [
 [project.optional-dependencies]
 dcap = ["dcap-qvl==0.7.1"]
 
+[project.scripts]
+timp = "timp.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["timp*"]

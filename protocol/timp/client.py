@@ -1,0 +1,1184 @@
+"""Core TIMP buyer client powering the Python SDK, CLI/proxy, and MCP server.
+
+Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.wire`:
+- Provider quote discovery (`GET /v1/quote`) with 30s caching and SPKI pinning
+- Automatic just-in-time bilateral channel opening bounded by `budget_micro_usdc`
+- Zero-RPC off-chain fast-path inference (`POST /v1/infer`) with cryptographic
+  `ClaimEnvelope` verification and X25519/XChaCha20-Poly1305 decryption
+- Transparent on-chain delivery auto-recovery via `RecoveryReader` on ambiguous
+  post-reservation HTTP failures
+- Live wallet/channel status inspection and expired-channel fund reclamation
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import http.client
+import json
+import logging
+import secrets
+import ssl
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+import uuid
+
+from eth_utils import to_checksum_address
+from nacl.public import PrivateKey as X25519PrivateKey
+from web3 import Web3
+
+from timp.buyer import (
+    AttestationVerifier,
+    BuyerWallet,
+    ChannelRecord,
+    IdempotencyConflictError,
+    InsufficientChannelCapacityError,
+    MAX_ERROR_RESPONSE_BYTES,
+    MAX_INFER_RESPONSE_BYTES,
+    TLSPinMismatchError,
+    _build_pinned_ssl_context,
+    _normalize_bytes32,
+    _normalize_completion_payload,
+    _parse_x25519_privkey,
+    _read_bounded,
+    _resolve_reader_private_key,
+    compute_request_fingerprint,
+    compute_worst_case_ceiling,
+    default_provider_infer,
+    extract_cert_spki_sha256,
+    verify_dcap_tdx_attestation,
+)
+from timp.recovery import (
+    DEFAULT_LOG_CHUNK_SIZE,
+    DELIVERY_CHANNEL_ABI,
+    ERC20_ABI,
+    RecoveredDelivery,
+    RecoveryReader,
+)
+from timp.wire import (
+    JobVoucher,
+    canonical_request_job_id,
+    envelope_from_dict,
+    voucher_to_dict,
+)
+
+_LOG = logging.getLogger(__name__)
+
+_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
+_EXPIRING_SOON_SEC = 600
+_DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class TimpClientError(RuntimeError):
+    """Base error raised by `TimpClient`."""
+
+
+class InsufficientBudgetError(TimpClientError):
+    """Raised when a job's worst-case ceiling exceeds `TimpConfig.budget_micro_usdc`."""
+
+
+class InsufficientBalanceError(TimpClientError):
+    """Raised when the buyer's on-chain USDC balance cannot fund a required channel."""
+
+
+class ProviderNotFoundError(TimpClientError):
+    """Raised when no configured provider advertises the requested model."""
+
+
+class ProviderInferenceError(TimpClientError):
+    """Raised when provider inference fails and on-chain auto-recovery finds no delivery."""
+
+
+# ---------------------------------------------------------------------------
+# Config & Result Data Types
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TimpConfig:
+    """Configuration for `TimpClient`."""
+
+    rpc_url: str
+    contract_address: str
+    provider_urls: tuple[str, ...]
+    private_key: str = field(repr=False)
+    db_path: str | Path = _DEFAULT_DB_PATH
+    reader_key_path: str | Path | None = None
+    reader_private_key: bytes | None = field(default=None, repr=False)
+    expected_chain_id: int | None = None
+    budget_micro_usdc: int = 1_000_000
+    channel_deadline_sec: int = 3600
+    confirmations: int = 2
+    attestation_verifier: AttestationVerifier | None = None
+    allow_unverified_dev_attestation: bool = False
+    allow_insecure_http: bool = False
+    auto_recover_timeout_sec: float = 15.0
+    auto_recover_poll_sec: float = 1.0
+    voucher_ttl_sec: int = 300
+    provider_timeout_sec: float = 120.0
+    quote_cache_ttl_sec: float = 30.0
+    tx_timeout_sec: int = 120
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
+            raise ValueError("rpc_url must be a non-empty string")
+        object.__setattr__(self, "contract_address", to_checksum_address(self.contract_address))
+
+        if isinstance(self.provider_urls, str):
+            urls = (self.provider_urls.rstrip("/"),)
+        else:
+            urls = tuple(str(u).strip().rstrip("/") for u in self.provider_urls if str(u).strip())
+        object.__setattr__(self, "provider_urls", urls)
+
+        if not isinstance(self.private_key, str) or not self.private_key.strip():
+            raise ValueError("private_key must be a non-empty hex string")
+        if self.expected_chain_id is not None and (
+            isinstance(self.expected_chain_id, bool)
+            or not isinstance(self.expected_chain_id, int)
+        ):
+            raise ValueError("expected_chain_id must be an integer or None")
+        if (
+            isinstance(self.budget_micro_usdc, bool)
+            or not isinstance(self.budget_micro_usdc, int)
+            or self.budget_micro_usdc <= 0
+        ):
+            raise ValueError("budget_micro_usdc must be a positive integer")
+        if (
+            isinstance(self.channel_deadline_sec, bool)
+            or not isinstance(self.channel_deadline_sec, int)
+            or self.channel_deadline_sec <= 0
+        ):
+            raise ValueError("channel_deadline_sec must be a positive integer")
+        if (
+            isinstance(self.confirmations, bool)
+            or not isinstance(self.confirmations, int)
+            or self.confirmations < 0
+        ):
+            raise ValueError("confirmations must be a non-negative integer")
+        if self.auto_recover_timeout_sec < 0:
+            raise ValueError("auto_recover_timeout_sec must be non-negative")
+        if self.auto_recover_poll_sec <= 0:
+            raise ValueError("auto_recover_poll_sec must be positive")
+        if (
+            isinstance(self.voucher_ttl_sec, bool)
+            or not isinstance(self.voucher_ttl_sec, int)
+            or self.voucher_ttl_sec <= 0
+        ):
+            raise ValueError("voucher_ttl_sec must be a positive integer")
+        if self.provider_timeout_sec <= 0:
+            raise ValueError("provider_timeout_sec must be positive")
+        if self.quote_cache_ttl_sec < 0:
+            raise ValueError("quote_cache_ttl_sec must be non-negative")
+        if (
+            isinstance(self.tx_timeout_sec, bool)
+            or not isinstance(self.tx_timeout_sec, int)
+            or self.tx_timeout_sec <= 0
+        ):
+            raise ValueError("tx_timeout_sec must be a positive integer")
+
+
+@dataclass(frozen=True)
+class ProviderQuote:
+    """Normalized quote returned by a TIMP provider's `GET /v1/quote` endpoint."""
+
+    provider_url: str
+    provider_address: str
+    meter_address: str
+    model: str
+    rates: tuple[int, int, int, int]
+    tls_spki_sha256: str | None
+    raw: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    """Verified, decrypted inference result from `TimpClient.chat()`."""
+
+    id: str
+    model: str
+    content: str
+    reasoning_content: str | None
+    finish_reason: str
+    usage: dict[str, Any]
+    channel_id_hex: str
+    job_id_hex: str
+    charge_micro_usdc: int
+    provider_url: str
+    recovered_from_chain: bool
+    raw_response: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class BalanceStatus:
+    """Live wallet balances, active channel capacities, and pending voucher counts."""
+
+    buyer_address: str
+    chain_id: int
+    eth_balance_wei: int
+    usdc_balance_micro: int
+    active_channels: list[dict[str, Any]]
+    total_remaining_micro_usdc: int
+    expiring_soon_count: int
+    pending_vouchers: int
+
+
+@dataclass(frozen=True)
+class ReclaimResult:
+    """Summary of expired channel closes and on-chain credit withdrawal."""
+
+    closed_channels: list[str]
+    withdrawn_micro_usdc: int
+    withdraw_tx_hash: str | None
+    errors: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+
+def _load_or_create_reader_key(
+    db_path: str | Path,
+    reader_key_path: str | Path | None,
+    reader_private_key: bytes | None,
+) -> X25519PrivateKey | None:
+    """Resolve a persistent X25519 reader key for `BuyerWallet`."""
+    if reader_private_key is not None:
+        return _parse_x25519_privkey(reader_private_key)
+
+    resolved_path: Path | None = None
+    if reader_key_path is not None:
+        resolved_path = Path(reader_key_path).expanduser()
+    elif str(db_path) != ":memory:":
+        resolved_path = Path(db_path).expanduser().with_suffix(".reader.key")
+
+    if resolved_path is None:
+        return None
+
+    try:
+        return _resolve_reader_private_key(str(resolved_path))
+    except FileExistsError:
+        # Another process created the key concurrently; read the existing file.
+        return _resolve_reader_private_key(str(resolved_path))
+
+
+# ---------------------------------------------------------------------------
+# TimpClient
+# ---------------------------------------------------------------------------
+
+
+class TimpClient:
+    """Thread-safe, high-level TIMP buyer client.
+
+    Use as a context manager (`with TimpClient(cfg) as client:`) or call
+    `client.close()` explicitly when finished.
+    """
+
+    def __init__(self, config: TimpConfig, *, w3: Web3 | None = None) -> None:
+        self.config = config
+        self._w3: Web3 = (
+            w3 if w3 is not None else Web3(Web3.HTTPProvider(config.rpc_url))
+        )
+        self.chain_id: int = int(self._w3.eth.chain_id)
+        if config.expected_chain_id is not None and self.chain_id != int(config.expected_chain_id):
+            raise ValueError(
+                f"rpc_chain_id_mismatch: expected {int(config.expected_chain_id)}, got {self.chain_id}"
+            )
+
+        self._contract = self._w3.eth.contract(
+            address=config.contract_address,
+            abi=DELIVERY_CHANNEL_ABI,
+        )
+
+        db_path_str = str(config.db_path)
+        if db_path_str != ":memory:":
+            expanded_db = Path(config.db_path).expanduser()
+            expanded_db.parent.mkdir(parents=True, exist_ok=True)
+            db_arg: str | Path = expanded_db
+        else:
+            db_arg = ":memory:"
+
+        reader_sk = _load_or_create_reader_key(
+            db_arg,
+            config.reader_key_path,
+            config.reader_private_key,
+        )
+
+        self._wallet = BuyerWallet(
+            db_arg,
+            config.private_key,
+            reader_private_key=reader_sk,
+            allow_insecure_http=config.allow_insecure_http,
+            attestation_verifier=config.attestation_verifier,
+            allow_unverified_dev_attestation=config.allow_unverified_dev_attestation,
+        )
+
+        self._quote_lock = threading.Lock()
+        self._quote_cache: list[ProviderQuote] = []
+        self._quote_cache_at: float = 0.0
+
+        self._open_locks_guard = threading.Lock()
+        self._open_locks: dict[tuple[str, str], threading.Lock] = {}
+
+        self._token_lock = threading.Lock()
+        self._token_address: str | None = None
+
+        self._recovery_lock = threading.Lock()
+        self._recovery_reader: RecoveryReader | None = None
+
+    # ------------------------------------------------------------------
+    # Properties & Lifecycle
+    # ------------------------------------------------------------------
+
+    @property
+    def wallet(self) -> BuyerWallet:
+        return self._wallet
+
+    @property
+    def w3(self) -> Web3:
+        return self._w3
+
+    @property
+    def buyer_address(self) -> str:
+        return self._wallet.buyer_address
+
+    def __enter__(self) -> TimpClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying SQLite wallet database cleanly."""
+        self._wallet.close()
+
+    # ------------------------------------------------------------------
+    # Provider Discovery & Model Listing
+    # ------------------------------------------------------------------
+
+    def _find_pinned_spki_for_url(self, provider_url: str) -> bytes | None:
+        normalized = provider_url.rstrip("/")
+        for ch in self._wallet.list_channels(active_only=False):
+            if ch.provider_url.rstrip("/") != normalized:
+                continue
+            pin_rec = self._wallet.get_pinned_spki_record(ch.provider_url, ch.meter_addr)
+            if pin_rec is not None:
+                pin, appraisal_mode = pin_rec
+                if self.config.allow_unverified_dev_attestation or appraisal_mode == "verified_dcap_v2":
+                    return pin
+            elif ch.tls_spki_sha256 is not None and self.config.allow_unverified_dev_attestation:
+                return ch.tls_spki_sha256
+        return None
+
+    def _fetch_provider_quote(self, provider_url: str) -> ProviderQuote:
+        base = provider_url.rstrip("/")
+        parsed = urlsplit(base)
+        scheme = parsed.scheme.lower()
+        timeout = min(self.config.provider_timeout_sec, 15.0)
+        peer_spki: bytes | None = None
+
+        if scheme == "http":
+            if not self.config.allow_insecure_http:
+                raise ValueError(
+                    f"refusing plaintext HTTP provider URL {provider_url!r}; "
+                    "use HTTPS or set allow_insecure_http=True explicitly"
+                )
+            req = Request(
+                base + "/v1/quote",
+                headers={"Accept": "application/json"},
+                method="GET",
+            )
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    raw_bytes = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="quote response")
+            except HTTPError as exc:
+                detail = _read_bounded(exc, MAX_ERROR_RESPONSE_BYTES, label="quote error").decode(
+                    "utf-8", errors="replace"
+                )
+                raise RuntimeError(f"provider quote HTTP {exc.code}: {detail}") from exc
+            except URLError as exc:
+                raise RuntimeError(f"provider quote connection error: {exc.reason}") from exc
+        elif scheme == "https":
+            if not parsed.hostname:
+                raise ValueError(f"invalid provider URL: {provider_url!r}")
+            pinned_spki = self._find_pinned_spki_for_url(base)
+            quote_path = parsed.path.rstrip("/") + "/v1/quote"
+            ctx = _build_pinned_ssl_context()
+            conn = http.client.HTTPSConnection(
+                parsed.hostname,
+                parsed.port or 443,
+                timeout=timeout,
+                context=ctx,
+            )
+            try:
+                conn.connect()
+                if conn.sock is None:
+                    raise RuntimeError("TLS connection failed to establish socket")
+                peer_der = conn.sock.getpeercert(binary_form=True)
+                if not peer_der:
+                    raise RuntimeError("provider TLS peer did not present a certificate")
+                peer_spki = extract_cert_spki_sha256(peer_der)
+                if pinned_spki is not None and not secrets.compare_digest(peer_spki, pinned_spki):
+                    raise TLSPinMismatchError(
+                        f"provider {base!r} TLS SPKI SHA-256 mismatch during quote fetch"
+                    )
+                conn.request("GET", quote_path, headers={"Accept": "application/json"})
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    detail = _read_bounded(
+                        resp, MAX_ERROR_RESPONSE_BYTES, label="quote error"
+                    ).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"provider quote HTTP {resp.status}: {detail}")
+                raw_bytes = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="quote response")
+            except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                raise RuntimeError(f"provider quote connection error: {exc}") from exc
+            finally:
+                conn.close()
+        else:
+            raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
+
+        try:
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"provider quote returned invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("provider quote response must be a JSON object")
+
+        if "chain_id" in data and int(data["chain_id"]) != self.chain_id:
+            raise ValueError(
+                f"provider quote chain_id {data['chain_id']} does not match client chain_id {self.chain_id}"
+            )
+        if "contract" in data and to_checksum_address(str(data["contract"])) != self.config.contract_address:
+            raise ValueError(
+                f"provider quote contract {data['contract']} does not match {self.config.contract_address}"
+            )
+
+        rates_raw = data.get("rates")
+        if not isinstance(rates_raw, Sequence) or isinstance(rates_raw, (str, bytes)) or len(rates_raw) != 4:
+            raise ValueError("provider quote missing 4-element 'rates'")
+        rates = (int(rates_raw[0]), int(rates_raw[1]), int(rates_raw[2]), int(rates_raw[3]))
+
+        quoted_spki = data.get("tls_pubkey_sha256")
+        if peer_spki is not None and quoted_spki is not None:
+            quoted_spki_bytes = _normalize_bytes32(quoted_spki, "quote.tls_pubkey_sha256")
+            if not secrets.compare_digest(peer_spki, quoted_spki_bytes):
+                raise TLSPinMismatchError(
+                    f"provider {base!r} quote tls_pubkey_sha256 does not match peer TLS certificate"
+                )
+
+        tls_spki_hex: str | None
+        if peer_spki is not None:
+            tls_spki_hex = "0x" + peer_spki.hex()
+        elif isinstance(quoted_spki, str) and quoted_spki.strip():
+            tls_spki_hex = quoted_spki.strip()
+        else:
+            tls_spki_hex = None
+
+        model = str(data.get("model_id") or data.get("model") or "")
+        if not model:
+            raise ValueError("provider quote missing 'model_id'")
+
+        return ProviderQuote(
+            provider_url=base,
+            provider_address=to_checksum_address(str(data["provider"])),
+            meter_address=to_checksum_address(str(data["meter"])),
+            model=model,
+            rates=rates,
+            tls_spki_sha256=tls_spki_hex,
+            raw=data,
+        )
+
+    def discover_providers(self, force_refresh: bool = False) -> list[ProviderQuote]:
+        """Query `GET /v1/quote` across `config.provider_urls` (cached for `quote_cache_ttl_sec`)."""
+        now = time.monotonic()
+        with self._quote_lock:
+            if (
+                not force_refresh
+                and self._quote_cache_at > 0.0
+                and (now - self._quote_cache_at) < self.config.quote_cache_ttl_sec
+            ):
+                return list(self._quote_cache)
+
+        quotes: list[ProviderQuote] = []
+        for url in self.config.provider_urls:
+            scheme = urlsplit(url).scheme.lower()
+            if scheme == "http" and not self.config.allow_insecure_http:
+                raise ValueError(
+                    f"refusing plaintext HTTP provider URL {url!r}; "
+                    "use HTTPS or set allow_insecure_http=True explicitly"
+                )
+            try:
+                quotes.append(self._fetch_provider_quote(url))
+            except TLSPinMismatchError:
+                raise
+            except Exception as exc:
+                _LOG.warning("Failed to fetch quote from %s: %s", url, exc)
+
+        with self._quote_lock:
+            self._quote_cache = quotes
+            self._quote_cache_at = time.monotonic()
+            return list(self._quote_cache)
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """Aggregate unique models and pricing from discovered providers and active channels."""
+        models: dict[str, dict[str, Any]] = {}
+        active_channels = self._wallet.list_channels(active_only=True)
+        active_models: set[str] = set()
+
+        for ch in active_channels:
+            model_id = ch.model or "default"
+            active_models.add(model_id)
+            entry = models.setdefault(
+                model_id,
+                {
+                    "id": model_id,
+                    "object": "model",
+                    "owned_by": "timp-provider",
+                    "rates": list(ch.rates),
+                    "providers": [],
+                    "has_active_channel": True,
+                },
+            )
+            if ch.provider_url not in entry["providers"]:
+                entry["providers"].append(ch.provider_url)
+
+        for quote in self.discover_providers():
+            entry = models.setdefault(
+                quote.model,
+                {
+                    "id": quote.model,
+                    "object": "model",
+                    "owned_by": "timp-provider",
+                    "rates": list(quote.rates),
+                    "providers": [],
+                    "has_active_channel": quote.model in active_models,
+                },
+            )
+            if quote.provider_url not in entry["providers"]:
+                entry["providers"].append(quote.provider_url)
+
+        return list(models.values())
+
+    # ------------------------------------------------------------------
+    # Channel Management & On-Chain Helpers
+    # ------------------------------------------------------------------
+
+    def _get_open_lock(self, model: str, provider_url: str) -> threading.Lock:
+        key = (model, provider_url.rstrip("/"))
+        with self._open_locks_guard:
+            lock = self._open_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._open_locks[key] = lock
+            return lock
+
+    def _get_token_address(self) -> str:
+        with self._token_lock:
+            if self._token_address is None:
+                self._token_address = to_checksum_address(
+                    self._contract.functions.token().call()
+                )
+            return self._token_address
+
+    def _get_usdc_balance(self) -> int:
+        token_contract = self._w3.eth.contract(
+            address=self._get_token_address(),
+            abi=ERC20_ABI,
+        )
+        return int(token_contract.functions.balanceOf(self.buyer_address).call())
+
+    def _find_usable_channel(
+        self,
+        model: str,
+        min_capacity: int,
+        *,
+        min_margin_sec: int = _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+    ) -> ChannelRecord | None:
+        now = int(time.time())
+        try:
+            return self._wallet.select_channel(
+                model,
+                min_capacity,
+                now=now + min_margin_sec,
+            )
+        except InsufficientChannelCapacityError:
+            return None
+
+    def _find_provider_quote(self, model: str) -> ProviderQuote:
+        quotes = self.discover_providers(force_refresh=False)
+        for q in quotes:
+            if q.model == model:
+                return q
+        quotes = self.discover_providers(force_refresh=True)
+        for q in quotes:
+            if q.model == model:
+                return q
+        raise ProviderNotFoundError(
+            f"no configured provider offers model {model!r} "
+            f"(checked {len(self.config.provider_urls)} provider URL(s))"
+        )
+
+    def ensure_channel(self, model: str, min_capacity: int) -> ChannelRecord:
+        """Return an active funded channel for `model` with capacity >= `min_capacity`,
+        automatically opening and funding one if needed.
+        """
+        if isinstance(min_capacity, bool) or not isinstance(min_capacity, int) or min_capacity <= 0:
+            raise ValueError("min_capacity must be a positive integer")
+
+        existing = self._find_usable_channel(model, min_capacity)
+        if existing is not None:
+            return existing
+
+        if min_capacity > self.config.budget_micro_usdc:
+            raise InsufficientBudgetError(
+                f"required capacity {min_capacity} micro-USDC exceeds configured "
+                f"budget_micro_usdc ({self.config.budget_micro_usdc})"
+            )
+
+        quote = self._find_provider_quote(model)
+        open_lock = self._get_open_lock(model, quote.provider_url)
+
+        with open_lock:
+            existing = self._find_usable_channel(model, min_capacity)
+            if existing is not None:
+                return existing
+
+            target_deposit = min(
+                self.config.budget_micro_usdc,
+                max(min_capacity * 4, min_capacity),
+            )
+            usdc_balance = self._get_usdc_balance()
+            if usdc_balance < min_capacity:
+                raise InsufficientBalanceError(
+                    f"insufficient USDC balance for {self.buyer_address}: "
+                    f"have {usdc_balance} micro-USDC, need at least {min_capacity} micro-USDC"
+                )
+            deposit = min(target_deposit, usdc_balance)
+            deadline = int(time.time()) + self.config.channel_deadline_sec
+
+            ch_id = self._wallet.open_channel(
+                self._w3,
+                self.config.contract_address,
+                quote.provider_url,
+                quote.provider_address,
+                quote.meter_address,
+                quote.rates,
+                deposit,
+                deadline,
+                model=model,
+                token_address=self._get_token_address(),
+                confirmations=self.config.confirmations,
+                tx_timeout=self.config.tx_timeout_sec,
+                expected_chain_id=self.chain_id,
+            )
+            return self._wallet.get_channel(ch_id)
+
+    # ------------------------------------------------------------------
+    # Transport Pinning & On-Chain Auto-Recovery
+    # ------------------------------------------------------------------
+
+    def _ensure_provider_transport_pinned(self, channel: ChannelRecord) -> bytes | None:
+        scheme = urlsplit(channel.provider_url).scheme.lower()
+        if scheme == "http":
+            if not self.config.allow_insecure_http:
+                raise RuntimeError(
+                    "refusing plaintext HTTP provider URL; use HTTPS with attestation pinning "
+                    "or set allow_insecure_http=True explicitly"
+                )
+            return None
+        if scheme == "https":
+            allow_dev = self.config.allow_unverified_dev_attestation
+            pin_record = self._wallet.get_pinned_spki_record(
+                channel.provider_url, channel.meter_addr
+            )
+            pin: bytes | None = None
+            appraisal_mode: str | None = None
+            if pin_record is not None:
+                pin, appraisal_mode = pin_record
+            elif channel.tls_spki_sha256 is not None:
+                pin = channel.tls_spki_sha256
+                appraisal_mode = "legacy_unverified"
+
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v2"):
+                pin, _ = self._wallet.enroll_provider_tls_pin(
+                    channel.provider_url,
+                    expected_meter_addr=channel.meter_addr,
+                    timeout=self.config.provider_timeout_sec,
+                    attestation_verifier=self.config.attestation_verifier,
+                    allow_unverified_dev_attestation=allow_dev,
+                )
+            return pin
+        raise RuntimeError(f"unsupported provider URL scheme: {scheme!r}")
+
+    def _get_recovery_reader(self) -> RecoveryReader:
+        with self._recovery_lock:
+            if self._recovery_reader is None:
+                self._recovery_reader = RecoveryReader(
+                    self._w3,
+                    self.config.contract_address,
+                    expected_chain_id=self.chain_id,
+                    confirmations=self.config.confirmations,
+                    chunk_size=DEFAULT_LOG_CHUNK_SIZE,
+                )
+            return self._recovery_reader
+
+    def _try_recover_once(
+        self,
+        channel: ChannelRecord,
+        job_id: bytes,
+    ) -> RecoveredDelivery | None:
+        try:
+            reader = self._get_recovery_reader()
+            anchor = reader.anchor_block()
+            is_paid = bool(
+                reader.contract.functions.paidJob(channel.channel_id, job_id).call(
+                    block_identifier=int(anchor["number"])
+                )
+            )
+            if not is_paid:
+                return None
+            return reader.recover(
+                channel.channel_id,
+                job_id,
+                self._wallet.reader_sk,
+                from_block=max(0, channel.opened_block),
+            )
+        except Exception as exc:
+            _LOG.debug(
+                "On-chain recovery probe for channel=0x%s job=0x%s returned no delivery: %s",
+                channel.channel_id.hex()[:12],
+                job_id.hex()[:12],
+                exc,
+            )
+            return None
+
+    def _poll_onchain_recovery(
+        self,
+        channel: ChannelRecord,
+        job_id: bytes,
+    ) -> RecoveredDelivery | None:
+        timeout = self.config.auto_recover_timeout_sec
+        if timeout <= 0:
+            return self._try_recover_once(channel, job_id)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            recovered = self._try_recover_once(channel, job_id)
+            if recovered is not None:
+                return recovered
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(self.config.auto_recover_poll_sec, remaining))
+
+    @staticmethod
+    def _build_chat_result(
+        completion: Mapping[str, Any],
+        *,
+        channel: ChannelRecord,
+        job_id: bytes,
+        charge: int,
+        recovered_from_chain: bool,
+    ) -> ChatResult:
+        choices = completion.get("choices") or []
+        first_choice = choices[0] if choices and isinstance(choices[0], Mapping) else {}
+        message = (
+            first_choice.get("message")
+            if isinstance(first_choice.get("message"), Mapping)
+            else {}
+        )
+        content_raw = message.get("content")
+        content = content_raw if isinstance(content_raw, str) else (
+            "" if content_raw is None else str(content_raw)
+        )
+        reasoning_raw = message.get("reasoning_content")
+        reasoning_content = reasoning_raw if isinstance(reasoning_raw, str) else None
+        finish_reason = str(first_choice.get("finish_reason") or "stop")
+        usage_raw = completion.get("usage")
+        usage = dict(usage_raw) if isinstance(usage_raw, Mapping) else {}
+
+        return ChatResult(
+            id=str(completion.get("id") or f"chatcmpl-{job_id.hex()}"),
+            model=str(completion.get("model") or channel.model),
+            content=content,
+            reasoning_content=reasoning_content,
+            finish_reason=finish_reason,
+            usage=usage,
+            channel_id_hex="0x" + channel.channel_id.hex(),
+            job_id_hex="0x" + job_id.hex(),
+            charge_micro_usdc=int(charge),
+            provider_url=channel.provider_url,
+            recovered_from_chain=recovered_from_chain,
+            raw_response=dict(completion),
+        )
+
+    # ------------------------------------------------------------------
+    # Hot-Path Inference (Zero On-Chain Writes)
+    # ------------------------------------------------------------------
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        idempotency_key: str | None = None,
+        cache_salt: str | None = None,
+    ) -> ChatResult:
+        """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("messages must be a non-empty list of message dicts")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise ValueError("temperature must be a number")
+        if cache_salt is not None and not isinstance(cache_salt, str):
+            raise ValueError("cache_salt must be a string or None")
+
+        idem_key = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else f"timp-{uuid.uuid4().hex}"
+        )
+        request_fingerprint = compute_request_fingerprint(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=float(temperature),
+            cache_salt=cache_salt,
+        )
+
+        channel: ChannelRecord | None = None
+        request_salt: bytes | None = None
+        voucher: JobVoucher | None = None
+        voucher_sig: bytes | None = None
+        pinned_spki: bytes | None = None
+
+        # 1. Check logical-request idempotency BEFORE issuing any new voucher.
+        existing = self._wallet.get_idempotency_record(idem_key)
+        if existing is not None:
+            if existing.request_fingerprint != request_fingerprint:
+                raise IdempotencyConflictError(
+                    "Idempotency-Key reused with different request parameters"
+                )
+            channel = self._wallet.get_channel(existing.channel_id)
+            if existing.status == "delivered" and existing.response_json is not None:
+                cached_completion = json.loads(existing.response_json)
+                return self._build_chat_result(
+                    cached_completion,
+                    channel=channel,
+                    job_id=existing.job_id,
+                    charge=existing.actual_charge or 0,
+                    recovered_from_chain=False,
+                )
+            recovered = self._try_recover_once(channel, existing.job_id)
+            if recovered is not None:
+                self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
+                completion = _normalize_completion_payload(
+                    recovered.plaintext, model=model, job_id=existing.job_id
+                )
+                self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
+                return self._build_chat_result(
+                    completion,
+                    channel=channel,
+                    job_id=existing.job_id,
+                    charge=recovered.amount,
+                    recovered_from_chain=True,
+                )
+            request_salt = existing.request_salt
+            voucher = existing.voucher
+            voucher_sig = existing.voucher_sig
+
+        # 2. Estimate worst-case ceiling, ensure funded channel, and reserve voucher.
+        if voucher is None:
+            now = int(time.time())
+            active_for_model = self._wallet.list_channels(
+                model=model,
+                active_only=True,
+                now=now + _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+            )
+            if active_for_model:
+                rates = active_for_model[0].rates
+            else:
+                rates = self._find_provider_quote(model).rates
+
+            ceiling = compute_worst_case_ceiling(messages, max_tokens, rates)
+            channel = self.ensure_channel(model, ceiling)
+
+            # Recompute against the selected channel's exact rates.
+            ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates)
+            if self._wallet.channel_capacity(channel.channel_id) < ceiling:
+                channel = self.ensure_channel(model, ceiling)
+
+            # Enforce HTTPS + SPKI attestation pinning BEFORE reserving a voucher or sending prompts.
+            pinned_spki = self._ensure_provider_transport_pinned(channel)
+
+            valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
+            if valid_until <= int(time.time()):
+                channel = self.ensure_channel(model, ceiling)
+                pinned_spki = self._ensure_provider_transport_pinned(channel)
+                valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
+
+            request_salt = secrets.token_bytes(32)
+            bound_job_id = canonical_request_job_id(
+                request_salt,
+                model=model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=float(temperature),
+                cache_salt=cache_salt,
+            )
+            idem_rec, created = self._wallet.authorize_or_resume_job(
+                idempotency_key=idem_key,
+                request_fingerprint=request_fingerprint,
+                channel_id=channel.channel_id,
+                ceiling=ceiling,
+                valid_until=valid_until,
+                request_salt=request_salt,
+                job_id=bound_job_id,
+            )
+            if not created:
+                channel = self._wallet.get_channel(idem_rec.channel_id)
+                if idem_rec.status == "delivered" and idem_rec.response_json is not None:
+                    cached_completion = json.loads(idem_rec.response_json)
+                    return self._build_chat_result(
+                        cached_completion,
+                        channel=channel,
+                        job_id=idem_rec.job_id,
+                        charge=idem_rec.actual_charge or 0,
+                        recovered_from_chain=False,
+                    )
+            request_salt = idem_rec.request_salt
+            voucher = idem_rec.voucher
+            voucher_sig = idem_rec.voucher_sig
+
+        assert channel is not None and request_salt is not None and voucher is not None and voucher_sig is not None
+
+        if pinned_spki is None:
+            pinned_spki = self._ensure_provider_transport_pinned(channel)
+
+        # 3. POST to provider /v1/infer over SPKI-pinned HTTPS.
+        infer_payload: dict[str, Any] = {
+            "channel": "0x" + channel.channel_id.hex(),
+            "voucher": voucher_to_dict(voucher),
+            "voucher_sig": "0x" + voucher_sig.hex(),
+            "reader_pk": "0x" + self._wallet.reader_public_key.hex(),
+            "request_salt": "0x" + request_salt.hex(),
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": float(temperature),
+        }
+        if cache_salt is not None:
+            infer_payload["cache_salt"] = cache_salt
+
+        try:
+            try:
+                provider_resp = default_provider_infer(
+                    channel.provider_url,
+                    infer_payload,
+                    timeout=self.config.provider_timeout_sec,
+                    expected_spki_sha256=pinned_spki,
+                    expected_meter_addr=channel.meter_addr,
+                    allow_insecure_http=self.config.allow_insecure_http,
+                    attestation_verifier=self.config.attestation_verifier,
+                    allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
+                )
+            except TLSPinMismatchError:
+                if self.config.attestation_verifier is None:
+                    raise
+                rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
+                    channel.provider_url,
+                    expected_meter_addr=channel.meter_addr,
+                    timeout=self.config.provider_timeout_sec,
+                    attestation_verifier=self.config.attestation_verifier,
+                    allow_unverified_dev_attestation=False,
+                )
+                provider_resp = default_provider_infer(
+                    channel.provider_url,
+                    infer_payload,
+                    timeout=self.config.provider_timeout_sec,
+                    expected_spki_sha256=rotated_pin,
+                    expected_meter_addr=channel.meter_addr,
+                    allow_insecure_http=self.config.allow_insecure_http,
+                    attestation_verifier=self.config.attestation_verifier,
+                    allow_unverified_dev_attestation=False,
+                )
+        except TLSPinMismatchError:
+            raise
+        except Exception as exc:
+            # Ambiguous failure after voucher reservation: poll RecoveryReader.
+            recovered = self._poll_onchain_recovery(channel, voucher.job)
+            if recovered is not None:
+                self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
+                completion = _normalize_completion_payload(
+                    recovered.plaintext, model=model, job_id=voucher.job
+                )
+                self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
+                return self._build_chat_result(
+                    completion,
+                    channel=channel,
+                    job_id=voucher.job,
+                    charge=recovered.amount,
+                    recovered_from_chain=True,
+                )
+            raise ProviderInferenceError(
+                f"provider inference failed and no on-chain settlement was found within "
+                f"{self.config.auto_recover_timeout_sec}s: {exc}"
+            ) from exc
+
+        # 4. Verify ClaimEnvelope off-chain (ZERO chain writes!) and decrypt.
+        env_data = (
+            provider_resp["envelope"]
+            if isinstance(provider_resp.get("envelope"), dict)
+            else provider_resp
+        )
+        envelope = envelope_from_dict(env_data)
+        plaintext, charge = self._wallet.verify_and_decrypt(channel.channel_id, voucher, envelope)
+        completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
+        self._wallet.record_idempotent_delivery(idem_key, completion, charge)
+
+        return self._build_chat_result(
+            completion,
+            channel=channel,
+            job_id=voucher.job,
+            charge=charge,
+            recovered_from_chain=False,
+        )
+
+    # ------------------------------------------------------------------
+    # Status & Reclamation
+    # ------------------------------------------------------------------
+
+    def status(self) -> BalanceStatus:
+        """Return live ETH + USDC balances, active channels, remaining capacities, and voucher counts."""
+        now = int(time.time())
+        eth_balance_wei = int(self._w3.eth.get_balance(self.buyer_address))
+        usdc_balance_micro = self._get_usdc_balance()
+
+        channels = self._wallet.list_channels(active_only=True, now=now)
+        active_summaries: list[dict[str, Any]] = []
+        total_remaining = 0
+        expiring_soon = 0
+
+        for ch in channels:
+            remaining = self._wallet.channel_capacity(ch.channel_id)
+            seconds_remaining = max(0, ch.deadline - now)
+            total_remaining += remaining
+            if seconds_remaining <= _EXPIRING_SOON_SEC:
+                expiring_soon += 1
+            active_summaries.append(
+                {
+                    "channel_id": "0x" + ch.channel_id.hex(),
+                    "model": ch.model,
+                    "provider_url": ch.provider_url,
+                    "provider_address": ch.provider_addr,
+                    "meter_address": ch.meter_addr,
+                    "deposit_micro_usdc": ch.deposit,
+                    "remaining_micro_usdc": remaining,
+                    "deadline": ch.deadline,
+                    "seconds_remaining": seconds_remaining,
+                    "rates": list(ch.rates),
+                }
+            )
+
+        voucher_counts = self._wallet.voucher_counts_by_status()
+        pending_vouchers = voucher_counts.get("pending", 0)
+
+        return BalanceStatus(
+            buyer_address=self.buyer_address,
+            chain_id=self.chain_id,
+            eth_balance_wei=eth_balance_wei,
+            usdc_balance_micro=usdc_balance_micro,
+            active_channels=active_summaries,
+            total_remaining_micro_usdc=total_remaining,
+            expiring_soon_count=expiring_soon,
+            pending_vouchers=pending_vouchers,
+        )
+
+    def reclaim(self) -> ReclaimResult:
+        """Close all expired channels on-chain and withdraw any accrued buyer credit."""
+        try:
+            now = int(self._w3.eth.get_block("latest")["timestamp"])
+        except Exception:
+            now = int(time.time())
+        closed_channels: list[str] = []
+        errors: list[str] = []
+        withdrawn_micro_usdc = 0
+        withdraw_tx_hash: str | None = None
+
+        all_channels = self._wallet.list_channels(active_only=False)
+        for ch in all_channels:
+            if ch.closed or ch.deadline > now:
+                continue
+            if ch.chain_id != self.chain_id:
+                continue
+            if to_checksum_address(ch.contract) != self.config.contract_address:
+                continue
+            ch_hex = "0x" + ch.channel_id.hex()
+            try:
+                self._wallet.close_channel(
+                    self._w3,
+                    self.config.contract_address,
+                    ch.channel_id,
+                    tx_timeout=self.config.tx_timeout_sec,
+                    expected_chain_id=self.chain_id,
+                )
+                closed_channels.append(ch_hex)
+            except Exception as exc:
+                errors.append(f"close {ch_hex}: {exc}")
+
+        try:
+            credit = int(self._contract.functions.credit(self.buyer_address).call())
+            if credit > 0:
+                tx_hash, amount = self._wallet.withdraw(
+                    self._w3,
+                    self.config.contract_address,
+                    tx_timeout=self.config.tx_timeout_sec,
+                    expected_chain_id=self.chain_id,
+                )
+                withdraw_tx_hash = tx_hash
+                withdrawn_micro_usdc = amount
+        except Exception as exc:
+            errors.append(f"withdraw: {exc}")
+
+        return ReclaimResult(
+            closed_channels=closed_channels,
+            withdrawn_micro_usdc=withdrawn_micro_usdc,
+            withdraw_tx_hash=withdraw_tx_hash,
+            errors=errors,
+        )
+
+
+__all__ = [
+    "AttestationVerifier",
+    "BalanceStatus",
+    "ChannelRecord",
+    "ChatResult",
+    "IdempotencyConflictError",
+    "InsufficientBalanceError",
+    "InsufficientBudgetError",
+    "InsufficientChannelCapacityError",
+    "ProviderInferenceError",
+    "ProviderNotFoundError",
+    "ProviderQuote",
+    "ReclaimResult",
+    "TLSPinMismatchError",
+    "TimpClient",
+    "TimpClientError",
+    "TimpConfig",
+    "verify_dcap_tdx_attestation",
+]
