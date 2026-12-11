@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockups: Freepi Private Inference (TIMP)</title>
+<script src="bots.js"></script>
+<style>
+:root{
+  --ink:#050505;--hair:#e6e6e3;--t2:#666;--t3:#737373;--wash:#f5f5f3;--wash-h:#fafaf9;--pill:#eee;--pill-ink:#6a6a6a;
+  --live:rgba(62,197,168,.14);--live-ink:#1c7a68;--danger:#b91c1c;--focus:#2563eb;--r-quiet:14px;--r-card:24px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--ink);font-family:Arial,Helvetica,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+
+/* ---------- mockup chrome (not part of the design) ---------- */
+.mk{position:relative;z-index:50;background:#111;color:#eee;font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:9px 16px}
+.mk b{font-weight:600;color:#fff;margin-right:6px}
+.mk button{background:none;border:1px solid #444;border-radius:999px;color:#ccc;padding:5px 11px;cursor:pointer}
+.mk button[aria-pressed=true]{background:#fff;color:#111;border-color:#fff}
+.mk .note{margin-left:auto;color:#999}
+.screen{display:none}.screen.on{display:block}
+.sample{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;border:1px dashed #c9a227;color:#8a6d00;background:#fffbea;border-radius:4px;padding:1px 5px;vertical-align:middle;margin-left:6px;font-weight:600}
+
+/* ---------- Freepi quiet look ---------- */
+.wrap{max-width:1440px;margin:0 auto;padding:0 64px}
+@media(max-width:767px){.wrap{padding:0 16px}}
+header.site{padding:0 32px}
+@media(max-width:767px){header.site{padding:0 16px}}
+.bar{display:flex;align-items:center;gap:24px;border-bottom:1px solid var(--hair);padding:8px 0}
+.brand{display:inline-flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em;text-decoration:none;min-height:44px}
+.nav{display:flex;gap:4px;flex:1}
+.nav a{font-size:13px;color:#666;text-decoration:none;padding:0 12px;min-height:44px;display:inline-flex;align-items:center}
+.nav a[aria-current]{color:var(--ink)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:0 16px;border-radius:999px;background:var(--ink);color:#fff;font-size:13px;font-weight:500;text-decoration:none;border:1px solid var(--ink);cursor:pointer}
+.btn.ghost{background:#fff;color:var(--ink);border-color:var(--hair)}
+.btn.ghost:hover{border-color:var(--ink)}
+.btn.lg{min-height:44px;padding:0 20px;font-size:14px}
+@media(max-width:1180px){.nav{display:none}.bar{justify-content:space-between}}
+
+.crumb{font-size:12px;color:var(--t3);padding-top:28px}.crumb b{color:var(--ink);font-weight:400}
+.eyebrow{display:flex;align-items:center;gap:10px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t2);margin:0}
+.eyebrow::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--dot,#3EC5A8)}
+h1.page{font-size:clamp(2.5rem,5.6vw,5rem);font-weight:300;line-height:1.02;letter-spacing:-.045em;margin:20px 0 0}
+h2.display{font-size:clamp(2rem,4.4vw,3.5rem);font-weight:400;line-height:1.1;letter-spacing:-.04em;margin:20px 0 0}
+h2.section{font-size:clamp(1.75rem,3.2vw,2.5rem);font-weight:400;line-height:1.12;letter-spacing:-.04em;margin:20px 0 0}
+h3.item{font-size:17px;font-weight:400;letter-spacing:-.01em;margin:0}
+h3.title{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:0}
+.lede{font-size:18px;color:var(--t2);max-width:560px;margin:28px 0 0;line-height:1.45}
+.quiet{color:var(--t2);font-size:15px;line-height:1.5;margin:0}
+.fine{font-size:13px;color:var(--t3);margin:0;line-height:1.5}
+.linelink{border-bottom:1px solid var(--ink);font-size:14px;font-weight:500;text-decoration:none}
+section.s{border-top:1px solid var(--hair);padding:80px 0}
+@media(max-width:767px){section.s{padding:56px 0}}
+
+.hero{display:grid;grid-template-columns:1.25fr 1fr;gap:64px;align-items:center;padding-top:32px;padding-bottom:96px}
+@media(max-width:900px){.hero{grid-template-columns:1fr;gap:32px;padding-bottom:56px}}
+.tint{border-radius:var(--r-quiet);position:relative;overflow:hidden}
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;white-space:nowrap;padding:3px 11px;font-size:12px;font-weight:500}
+.pill.live{background:var(--live);color:var(--live-ink)}
+.pill.muted{background:var(--pill);color:var(--pill-ink)}
+.pill.outline{border:1px solid var(--hair);color:var(--ink)}
+.pill.bad{background:#fdecec;color:var(--danger)}
+.pill .d{width:6px;height:6px;border-radius:50%;background:currentColor}
+
+.subnav{display:flex;gap:28px;border-bottom:1px solid var(--hair);overflow-x:auto}
+.subnav a{font-size:14px;color:var(--t2);text-decoration:none;padding:14px 0;border-bottom:2px solid transparent;white-space:nowrap;cursor:pointer}
+.subnav a[aria-current]{color:var(--ink);border-color:var(--ink)}
+
+.code{position:relative;background:var(--wash);border-radius:var(--r-quiet);padding:18px 84px 18px 18px;font-family:var(--mono);font-size:13.5px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.copy{position:absolute;top:12px;right:12px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--t2);background:none;border:0;cursor:pointer;display:inline-flex;gap:6px;align-items:center;padding:6px}
+.copy:hover{color:var(--ink)}
+.mono{font-family:var(--mono);font-size:13px}
+.hash{font-family:var(--mono);font-size:13px;display:inline-flex;align-items:center;gap:8px}
+.cbtn{border:0;background:none;color:var(--t3);cursor:pointer;padding:2px;display:inline-flex}
+.cbtn:hover{color:var(--ink)}
+
+/* stats strip */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+.stat{padding:28px 28px 28px 0}
+.stat+.stat{padding-left:28px;border-left:1px solid var(--hair)}
+.stat .k{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3)}
+.stat .v{font-size:clamp(2rem,3.4vw,3.25rem);font-weight:300;letter-spacing:-.04em;margin-top:14px;line-height:1}
+.stat .v small{font-size:.38em;letter-spacing:0;color:var(--t2);margin-left:6px}
+.stat .n{margin-top:12px;font-size:13px;color:var(--t2);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+@media(max-width:900px){.stats{grid-template-columns:1fr 1fr}.stat:nth-child(3){padding-left:0;border-left:0}.stat:nth-child(n+3){border-top:1px solid var(--hair)}}
+
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:48px;margin-top:32px}
+.steps .num{font-size:13px;color:var(--t3);font-variant-numeric:tabular-nums}
+.steps h3{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:10px 0 8px}
+@media(max-width:900px){.steps{grid-template-columns:1fr;gap:28px}}
+
+table.t{width:100%;border-collapse:collapse;margin-top:28px;font-size:14px}
+.t th{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--t3);font-weight:400;text-align:left;padding:0 16px 12px 0;border-bottom:1px solid var(--hair)}
+.t td{padding:18px 16px 18px 0;border-bottom:1px solid var(--hair);font-variant-numeric:tabular-nums}
+.t td.r,.t th.r{text-align:right}
+.t tr.pending td{color:var(--t3)}
+@media(max-width:639px){.t thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.t tr{display:block;padding:12px 0;border-bottom:1px solid var(--hair)}.t td{display:block;padding:3px 0;border:0;text-align:left!important}.t td[data-label]::before{content:attr(data-label);display:block;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3)}}
+
+.split{display:grid;grid-template-columns:1fr 1fr;gap:64px}
+@media(max-width:900px){.split{grid-template-columns:1fr;gap:24px}}
+
+/* product index rows (homepage) */
+.idx{list-style:none;margin:24px 0 0;padding:0;border-bottom:1px solid var(--hair)}
+.idx li a{display:grid;grid-template-columns:48px 72px minmax(160px,1.1fr) 2.4fr 120px 32px;gap:0 20px;align-items:center;padding:20px 0;border-top:1px solid var(--hair);text-decoration:none}
+.idx li a:hover{background:var(--wash-h)}
+.idx .no{font-size:13px;color:var(--t3);font-variant-numeric:tabular-nums}
+.idx .nm{font-size:22px;letter-spacing:-.02em}
+.idx .ln{font-size:15px;color:var(--t2)}
+.idx .ar{text-align:right;color:var(--t3);font-size:18px}
+.idx li.new a{background:linear-gradient(90deg,rgba(217,80,138,.06),transparent 60%)}
+@media(max-width:900px){.idx li a{grid-template-columns:56px 1fr 24px}.idx .no,.idx .pillcell{display:none}.idx .ln{grid-column:2}}
+
+/* providers */
+.banner{display:flex;gap:16px;align-items:flex-start;border-radius:var(--r-quiet);padding:20px 22px;background:#eef6f3}
+.banner.bad{background:#fdf0f0}
+.banner .ic{width:28px;height:28px;border-radius:50%;background:var(--live-ink);color:#fff;display:flex;align-items:center;justify-content:center;flex:none;font-size:15px}
+.banner.bad .ic{background:var(--danger)}
+.banner p{margin:0}
+details.how{margin-top:12px}
+details.how summary{cursor:pointer;font-size:13px;color:var(--t2);list-style:none}
+details.how summary::-webkit-details-marker{display:none}
+details.how summary::before{content:"+ ";}
+details.how[open] summary::before{content:"– ";}
+.filters{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:40px}
+.search{flex:1;min-width:240px;max-width:420px;border:1px solid var(--hair);border-radius:999px;padding:10px 16px;font-size:14px;background:#fff}
+.seg{display:inline-flex;border:1px solid var(--hair);border-radius:999px;padding:3px}
+.seg button{border:0;background:none;border-radius:999px;padding:6px 14px;font-size:13px;color:var(--t2);cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--ink);color:#fff}
+.card{border:1px solid var(--hair);border-radius:var(--r-card);padding:32px;margin-top:24px}
+.card-head{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap}
+.card-head .grow{flex:1;min-width:260px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.price{text-align:right}
+.price .v{font-size:26px;font-weight:300;letter-spacing:-.03em}
+dl.ids{margin:28px 0 0;display:grid;grid-template-columns:200px 1fr;border-bottom:1px solid var(--hair)}
+dl.ids dt,dl.ids dd{margin:0;padding:13px 0;border-top:1px solid var(--hair);font-size:14px}
+dl.ids dt{color:var(--t2)}
+dl.ids dd{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+@media(max-width:700px){dl.ids{grid-template-columns:1fr}dl.ids dd{border-top:0;padding-top:0}}
+.tabs{display:flex;gap:4px;margin:28px 0 12px}
+.tabs button{border:1px solid var(--hair);background:#fff;border-radius:999px;padding:6px 14px;font-size:13px;cursor:pointer;color:var(--t2)}
+.tabs button[aria-selected=true]{border-color:var(--ink);color:var(--ink)}
+.empty{border:1px dashed var(--hair);border-radius:var(--r-card);padding:32px;margin-top:16px;display:flex;gap:20px;align-items:center}
+
+/* playground */
+.pg{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(320px,1fr);gap:32px;margin-top:32px}
+@media(max-width:1000px){.pg{grid-template-columns:1fr}}
+.panel{border:1px solid var(--hair);border-radius:var(--r-card);overflow:hidden;display:flex;flex-direction:column}
+.panel-h{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--hair);flex-wrap:wrap}
+.select{border:1px solid var(--hair);border-radius:999px;padding:6px 12px;font-size:13px;background:#fff;font-family:var(--mono)}
+.msgs{padding:24px 24px 8px;display:flex;flex-direction:column;gap:20px;min-height:420px}
+.me{align-self:flex-end;background:var(--wash);border-radius:18px 18px 4px 18px;padding:12px 16px;max-width:80%;font-size:15px}
+.ai{font-size:15.5px;line-height:1.6;max-width:92%}
+.think{border-left:2px solid var(--hair);padding:2px 0 2px 14px;margin-bottom:12px;color:var(--t3);font-size:13.5px}
+.think summary{cursor:pointer;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--t3)}
+.caret{display:inline-block;width:8px;height:17px;background:var(--ink);vertical-align:-3px;margin-left:2px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.composer{margin:8px 16px 16px;border:1px solid var(--hair);border-radius:18px;padding:14px 14px 10px 18px}
+.composer textarea{width:100%;border:0;resize:none;font:inherit;font-size:15px;outline:none;min-height:44px}
+.composer .row{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.rcpt{padding:6px 20px 20px}
+.rcpt dl{margin:0;display:grid;grid-template-columns:110px 1fr}
+.rcpt dt,.rcpt dd{margin:0;padding:11px 0;border-top:1px solid var(--hair);font-size:13px}
+.rcpt dt{color:var(--t2)}
+.rcpt dd{font-family:var(--mono);word-break:break-all}
+.rcpt pre{background:var(--wash);border-radius:12px;padding:14px;font-family:var(--mono);font-size:12px;line-height:1.6;overflow:auto;margin:14px 0 0;max-height:220px}
+.setup{border:1px solid var(--hair);border-radius:var(--r-card);padding:40px;display:grid;grid-template-columns:200px 1fr;gap:40px;align-items:start}
+@media(max-width:800px){.setup{grid-template-columns:1fr;padding:24px}}
+.setup ol{list-style:none;padding:0;margin:24px 0 0;counter-reset:s}
+.setup li{counter-increment:s;margin-top:18px}
+.setup li::before{content:counter(s) ". ";color:var(--t3);font-size:14px}
+.setup li span{font-size:14px}
+.setup .code{margin-top:8px}
+
+.stepper{list-style:none;margin:0;padding:0}
+.stepper li{display:grid;grid-template-columns:28px 1fr;gap:14px;padding:14px 0;border-top:1px solid var(--hair);cursor:pointer}
+.stepper .dot{width:22px;height:22px;border-radius:50%;border:1px solid var(--hair);display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--t3);margin-top:1px}
+.stepper li.done .dot{background:var(--live);border-color:transparent;color:var(--live-ink)}
+.stepper li.cur .dot{background:var(--ink);border-color:var(--ink);color:#fff}
+.stepper li.cur .lbl{color:var(--ink)}
+.stepper .lbl{font-size:15px;color:var(--t2)}
+.stepper .sub{font-size:13px;color:var(--t3);margin-top:3px}
+
+.ops{list-style:none;margin:32px 0 0;padding:0;border-bottom:1px solid var(--hair)}
+.ops li{display:grid;grid-template-columns:72px minmax(0,1fr) minmax(0,1.4fr);gap:28px;padding:32px 0;border-top:1px solid var(--hair);align-items:start}
+@media(max-width:900px){.ops li{grid-template-columns:56px 1fr}.ops li>.cmd{grid-column:1/-1}}
+.links{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:14px;font-size:13px}
+.links a{color:var(--t2)}
+.envs{margin-top:12px;display:flex;flex-wrap:wrap;gap:6px}
+.envs code{font-family:var(--mono);font-size:12px;background:var(--wash);border-radius:6px;padding:3px 7px}
+footer.f{border-top:1px solid var(--hair);margin-top:0;padding:40px 0 56px;font-size:12px;color:var(--t3)}
+</style>
+</head>
+<body>
+
+<!-- Mockup chrome: not part of the design. -->
+<nav class="mk" aria-label="Mockup screens">
+  <b>Mockups</b>
+  <button data-go="home">1 · Homepage row</button>
+  <button data-go="overview">2 · Overview</button>
+  <button data-go="providers">3 · Providers</button>
+  <button data-go="pg-off">4a · Playground, no proxy</button>
+  <button data-go="pg-on">4b · Playground, connected</button>
+  <button data-go="pg-proof">4c · Recorded proof</button>
+  <button data-go="ops">5 · Run a provider</button>
+  <span class="note">Values tagged <span class="sample" style="margin:0">sample</span> are placeholders, not live data.</span>
+</nav>
+
+<template id="hdr">
+  <header class="site"><div class="bar">
+    <a class="brand" href="#"><svg width="28" height="28" viewBox="0 0 512 512" aria-hidden="true"><rect width="512" height="512" rx="112" fill="#fff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#fff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg>Freepi</a>
+    <nav class="nav" aria-label="Primary"><a href="#">Bots ⌄</a><a href="#">Models</a><a href="#">Video</a><a href="#">Pricing</a><a href="#">Docs</a><a href="#">Blog</a><a href="#">Compare</a><a href="#">Download</a><a href="#">GitHub</a></nav>
+    <a class="btn" href="#">Sign in</a>
+  </div></header>
+</template>
+
+<template id="phead">
+  <div class="wrap">
+    <p class="crumb">Products / <b>Private Inference</b></p>
+  </div>
+</template>
+
+<template id="sub">
+  <div class="wrap"><nav class="subnav" aria-label="Private Inference">
+    <a data-go="overview">Overview</a><a data-go="providers">Providers</a><a data-go="pg-off" data-also="pg-on pg-proof">Playground</a><a data-go="ops">Run a provider</a>
+  </nav></div>
+</template>
+
+<template id="ftr"><footer class="f"><div class="wrap">© 2026 Freepi · Private Inference runs on the open TIMP protocol (MIT). Testnet only: Base Sepolia, test USDC.</div></footer></template>
+
+<!-- ======================= 1 · HOMEPAGE ROW ======================= -->
+<div class="screen" id="home">
+  <div data-include="hdr"></div>
+  <main>
+    <div class="wrap" style="padding:96px 64px 56px;text-align:center">
+      <p class="eyebrow" style="justify-content:center">The free intelligence company</p>
+      <h1 class="page" style="font-size:clamp(2.5rem,5.6vw,5.5rem)">Get work done.</h1>
+      <p class="lede" style="margin-left:auto;margin-right:auto">Tell Freepi what you need. Sign up with GitHub, Google or Apple and your agent gets to work. Free, no card.</p>
+      <p class="fine" style="margin-top:20px">(Homepage hero unchanged. The new product appears in the product list below.)</p>
+    </div>
+    <section class="s" style="padding-top:40px"><div class="wrap">
+      <h2 class="eyebrow">Products</h2>
+      <ul class="idx">
+        <li><a href="#"><span class="no">01</span><span data-bot="cat" data-size="56"></span><span class="nm">Freepi CLI</span><span class="ln">A free AI coding agent in your terminal. Sign in with GitHub, no card.</span><span class="pillcell"><span class="pill live">Live</span></span><span class="ar">→</span></a></li>
+        <li><a href="#"><span class="no">02</span><span data-bot="blob" data-size="56"></span><span class="nm">Freepi Bots</span><span class="ln">Friendly agents in the cloud that get stuff done for you.</span><span class="pillcell"><span class="pill live">Live</span></span><span class="ar">→</span></a></li>
+        <li><a href="#"><span class="no">03</span><span data-bot="star" data-size="56"></span><span class="nm">Freepi API</span><span class="ln">A free, ad-supported API for the coding agent you already use. One key, for your own use.</span><span class="pillcell"><span class="pill live">Live</span></span><span class="ar">→</span></a></li>
+        <li><a href="#"><span class="no">04</span><span data-bot="mushroom" data-size="56"></span><span class="nm">Storage</span><span class="ln">Agent Drive: free encrypted storage for the files your agents make. 5 GB, included with Freepi.</span><span class="pillcell"><span class="pill live">Live</span></span><span class="ar">→</span></a></li>
+        <li><a href="#"><span class="no">05</span><span data-bot="cloud" data-size="56"></span><span class="nm">Free Web Search</span><span class="ln">Free web search for your agents. No sign-in, no API key.</span><span class="pillcell"><span class="pill live">Live</span></span><span class="ar">→</span></a></li>
+        <li class="new"><a href="#" data-go="overview"><span class="no">06</span><span data-bot="ghost" data-size="56"></span><span class="nm">Private Inference</span><span class="ln">AI that runs inside sealed hardware your computer can check. Pay per token in USDC.</span><span class="pillcell"><span class="pill muted">Testnet</span></span><span class="ar">→</span></a></li>
+        <li><a href="#"><span class="no">07</span><span data-bot="squircle" data-size="56"></span><span class="nm">Freepi Desktop</span><span class="ln">The same free agent as a Mac app. Pick a folder and start building.</span><span class="pillcell"><span class="pill live">Live</span></span><span class="ar">→</span></a></li>
+        <li><a href="#"><span class="no">08</span><span data-bot="egg" data-size="56" data-dim></span><span class="nm" style="color:var(--t3)">Sandboxes</span><span class="ln" style="color:var(--t3)">Isolated cloud environments where your agents can run code.</span><span class="pillcell"><span class="pill muted">Coming soon</span></span><span class="ar">→</span></a></li>
+      </ul>
+      <p class="fine" style="margin-top:16px">The new row uses the unused ghost bot in pink and a grey "Testnet" pill instead of "Live" until mainnet.</p>
+    </div></section>
+  </main>
+</div>
+
+<!-- ======================= 2 · OVERVIEW ======================= -->
+<div class="screen" id="overview">
+  <div data-include="hdr"></div><div data-include="phead"></div>
+  <main>
+    <div class="wrap hero">
+      <div>
+        <p class="eyebrow" style="--dot:#D9508A">Testnet · Base Sepolia</p>
+        <h1 class="page">Private AI you can check.</h1>
+        <p class="lede">Your prompts run inside sealed Intel TDX hardware. Before a word leaves your machine, it checks the hardware's proof. You pay per token in USDC, at normal chat speed.</p>
+        <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:40px">
+          <a class="btn lg" data-go="pg-off">Try the playground</a>
+          <a class="btn lg ghost" href="#quick">Run <span class="mono" style="font-size:13px">timp up</span></a>
+        </div>
+        <p class="fine" style="margin-top:14px">Testnet only. It uses test USDC on Base Sepolia, so nothing here costs real money.</p>
+      </div>
+      <div class="tint" style="background:#fbeff5;height:360px">
+        <span data-bot="ghost" data-size="190" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-52%)"></span>
+        <span data-bot="cat" data-size="64" style="position:absolute;left:12%;bottom:12%"></span>
+        <span data-bot="mushroom" data-size="54" style="position:absolute;right:10%;top:12%"></span>
+        <div style="position:absolute;left:50%;bottom:22px;transform:translateX(-50%);background:#fff;border-radius:999px;padding:8px 14px;font-size:12px;display:flex;gap:8px;align-items:center;box-shadow:0 1px 0 var(--hair);white-space:nowrap"><span class="pill live" style="padding:2px 8px"><span class="d"></span>Proof checked</span><span class="mono" style="font-size:12px;color:var(--t2)">MRTD 2a6743…ec2b70</span></div>
+      </div>
+    </div>
+    <div data-include="sub"></div>
+
+    <section style="padding:56px 0 0"><div class="wrap">
+      <div class="stats">
+        <div class="stat"><div class="k">Attested providers</div><div class="v">1</div><div class="n"><span class="pill live"><span class="d"></span>Signature valid</span><span>Registry checked in your browser</span></div></div>
+        <div class="stat"><div class="k">Intel TDX status</div><div class="v" style="font-size:clamp(1.6rem,2.6vw,2.5rem)">Up to date</div><div class="n"><span>0 advisories ·</span><a href="#" onclick="document.getElementById('meas').open=true;return false" style="color:var(--t2)">See measurements</a></div></div>
+        <div class="stat"><div class="k">Cost to settle a job</div><div class="v">~$0.0012</div><div class="n"><span class="mono" style="font-size:12px">78,776 gas per job</span><span>· measured on Base Sepolia</span></div></div>
+        <div class="stat"><div class="k">Jobs settled</div><div class="v">96<span class="sample">sample</span></div><div class="n"><span>$0.0065 test USDC in 12 batches</span><span class="sample" style="margin:0">sample</span></div></div>
+      </div>
+      <details id="meas" class="how" style="margin-top:14px"><summary>Hardware measurements the client pins</summary>
+        <dl class="ids" style="margin-top:12px">
+          <dt>MRTD</dt><dd><span class="hash" data-h="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70"></span></dd>
+          <dt>RTMR3</dt><dd><span class="hash" data-h="b3eb0137857d7ec16af6776219e15cf7c8708caaace92154d2a39d87512b17b14423607d6196cfd7f933869b4a941c4e"></span></dd>
+          <dt>TLS key (SPKI SHA-256)</dt><dd><span class="hash" data-h="0xaffe9f788dde935df691d0d10640b0d2e458206a362309e1472ea5a04694f00f"></span></dd>
+        </dl>
+      </details>
+    </div></section>
+
+    <section class="s" style="margin-top:72px"><div class="wrap">
+      <p class="eyebrow" style="--dot:#F5A03C">How it works</p>
+      <div class="steps">
+        <div><span class="num">01</span><h3>Check the hardware</h3><p class="quiet">The <span class="mono">timp</span> client reads the enclave's Intel TDX quote, compares MRTD and RTMR3 to the pinned values, and pins its TLS key. If anything differs, it refuses to connect.</p></div>
+        <div><span class="num">02</span><h3>Chat at normal speed</h3><p class="quiet">Each prompt is paid with a small signed voucher (EIP-712) that stays off-chain. Nothing is written to the chain while you chat.</p></div>
+        <div><span class="num">03</span><h3>Settle in batches</h3><p class="quiet">A keeper settles up to 16 jobs in one transaction, about 78.8k gas each. If your connection drops, the encrypted answer can be recovered from Base logs.</p></div>
+      </div>
+    </div></section>
+
+    <section class="s"><div class="wrap">
+      <div style="display:flex;justify-content:space-between;align-items:end;gap:16px;flex-wrap:wrap">
+        <div><p class="eyebrow" style="--dot:#3B82F6">Recent settlements</p><h2 class="section">Every batch is on Base.</h2></div>
+        <span class="fine">From the keeper status API. Updates every 15 seconds.</span>
+      </div>
+      <div style="overflow-x:auto"><table class="t">
+        <thead><tr><th>Transaction</th><th>Block</th><th class="r">Jobs</th><th class="r">Gas used</th><th class="r">Gas per job</th><th class="r">Time</th></tr></thead>
+        <tbody>
+          <tr><td data-label="Transaction"><span class="hash" data-h="0x23f6a7df5f462474a2d4c4c59949c8959be24e549127b383dfac6caf16e63135" data-tx></span></td><td data-label="Block" class="mono">70,431,126</td><td data-label="Jobs" class="r">8</td><td data-label="Gas used" class="r mono">630,214</td><td data-label="Gas per job" class="r mono">78,776</td><td data-label="Time" class="r" style="color:var(--t2)">TBD</td></tr>
+          <tr class="pending"><td colspan="6">More rows appear here from the keeper's <span class="mono">recent_settlements</span>. Without a keeper URL, the page shows the verified anchor transactions only.</td></tr>
+        </tbody>
+      </table></div>
+    </div></section>
+
+    <section class="s" id="quick"><div class="wrap split">
+      <div><p class="eyebrow">Quickstart</p><h2 class="section">One command, then use any OpenAI client.</h2><p class="quiet" style="margin-top:16px;max-width:460px">The proxy checks the registry signature and the hardware, then serves an OpenAI-compatible API on <span class="mono">127.0.0.1:8787</span>. Your keys stay on your machine.</p></div>
+      <div><pre class="code" data-copy>timp up --registry https://raw.githubusercontent.com/…/base-sepolia-registry.json \
+  --registry-signer 0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7</pre>
+      <p style="margin-top:20px;display:flex;gap:28px;flex-wrap:wrap"><a class="linelink" data-go="providers">See providers →</a><a class="linelink" href="#">Read the protocol docs →</a></p></div>
+    </div></section>
+  </main>
+  <div data-include="ftr"></div>
+</div>
+
+<!-- ======================= 3 · PROVIDERS ======================= -->
+<div class="screen" id="providers">
+  <div data-include="hdr"></div><div data-include="phead"></div>
+  <main>
+    <div class="wrap" style="padding:32px 64px 40px">
+      <p class="eyebrow" style="--dot:#D9508A">Providers</p>
+      <h1 class="page" style="font-size:clamp(2.25rem,4.4vw,3.75rem)">Every provider, checked.</h1>
+      <p class="lede">The provider list is signed. Your browser checks the signature before showing anything below.</p>
+    </div>
+    <div data-include="sub"></div>
+    <div class="wrap" style="padding-top:40px;padding-bottom:96px">
+      <div class="banner">
+        <span class="ic" aria-hidden="true">✓</span>
+        <div style="flex:1">
+          <p style="font-size:16px">Signature valid. <span style="color:var(--t2)">Manifest v1, signed by <span class="hash" data-h="0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7"></span>, updated Dec 11, 2026.</span></p>
+          <details class="how"><summary>How this is checked</summary>
+            <p class="quiet" style="margin-top:10px;font-size:14px;max-width:720px">We sort the manifest's keys, remove <span class="mono">signature</span> and <span class="mono">signer</span>, and recover the address that signed that text (EIP-191). It must equal the pinned signer.</p>
+            <pre class="code" style="margin-top:12px;font-size:12px;white-space:pre-wrap;word-break:break-all;padding-right:18px">{"providers":[{"chain_id":84532,"contract_address":"0xA545…806e","expected_meter_address":"0x205c…79fF","expected_mrtd":"2a67…2b70", …}],"updated_at":"2026-12-11T18:55:00Z","version":1}
+
+Recovered: 0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7   Pinned: 0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7   ✓ match</pre>
+          </details>
+        </div>
+      </div>
+
+      <div class="filters">
+        <input class="search" placeholder="Search models, e.g. deepseek" aria-label="Search models">
+        <div class="seg" role="group" aria-label="Hardware"><button aria-pressed="true">All</button><button aria-pressed="false">GPU (H100)</button><button aria-pressed="false">CPU TDX</button></div>
+        <span class="fine" style="margin-left:auto">1 provider</span>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <span data-bot="ghost" data-size="56"></span>
+          <div class="grow">
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><h3 class="title mono" style="font-family:var(--mono);font-size:19px">phala-tdx-base-sepolia-1</h3><span class="pill live"><span class="d"></span>Attested</span></div>
+            <p class="fine" style="margin-top:6px">Phala Cloud · phala-pha1-prod5 · Base Sepolia</p>
+            <div class="chips"><span class="pill outline mono" style="font-size:12px">deepseek/deepseek-v4.1-flash-1017</span><span class="pill muted">Intel TDX</span></div>
+          </div>
+          <div class="price"><div class="v">$0.50 <span style="font-size:14px;color:var(--t2)">/ 1M in</span></div><div class="v">$1.50 <span style="font-size:14px;color:var(--t2)">/ 1M out</span></div></div>
+        </div>
+        <dl class="ids">
+          <dt>MRTD</dt><dd><span class="hash" data-h="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70"></span></dd>
+          <dt>RTMR3</dt><dd><span class="hash" data-h="b3eb0137857d7ec16af6776219e15cf7c8708caaace92154d2a39d87512b17b14423607d6196cfd7f933869b4a941c4e"></span></dd>
+          <dt>Enclave meter</dt><dd><span class="hash" data-h="0x205cD21c5DC3D79a78296E4Ac1461183358679fF" data-addr></span></dd>
+          <dt>TLS key (SPKI SHA-256)</dt><dd><span class="hash" data-h="0xaffe9f788dde935df691d0d10640b0d2e458206a362309e1472ea5a04694f00f"></span></dd>
+          <dt>DeliveryChannel</dt><dd><span class="hash" data-h="0xA54538446Add7a6cCbb62087eA9a433eA712806e" data-addr></span></dd>
+          <dt>Reachable</dt><dd><span class="pill live"><span class="d"></span>Online</span><span class="fine">Browser ping is a liveness check only. The <span class="mono">timp</span> client checks the hardware and TLS pin.</span></dd>
+        </dl>
+        <div class="tabs" role="tablist"><button role="tab" aria-selected="true" data-tab="cli">CLI proxy</button><button role="tab" aria-selected="false" data-tab="py">Python</button><button role="tab" aria-selected="false" data-tab="mcp">MCP (Claude, Cursor)</button></div>
+        <pre class="code" data-copy data-pane="cli">timp up --registry https://raw.githubusercontent.com/dennisonbertram/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json \
+  --registry-signer 0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7</pre>
+        <pre class="code" data-copy data-pane="py" hidden>from timp import OpenAI
+client = OpenAI(
+    registry_url="https://raw.githubusercontent.com/…/base-sepolia-registry.json",
+    registry_signer="0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7",
+)
+for chunk in client.chat.completions.create(
+    model="deepseek/deepseek-v4.1-flash-1017",
+    messages=[{"role": "user", "content": "Hello from a verified TEE!"}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="", flush=True)</pre>
+        <pre class="code" data-copy data-pane="mcp" hidden>{
+  "mcpServers": {
+    "timp": { "command": "timp", "args": ["mcp"] }
+  }
+}</pre>
+        <p class="fine" data-pane="mcp" hidden style="margin-top:8px">MCP config shape is a placeholder (TBD: exact <span class="mono">timp mcp</span> arguments).</p>
+      </article>
+
+      <div class="empty"><span data-bot="egg" data-size="40" data-dim></span><div><p style="margin:0;font-size:15px">No GPU (H100) providers yet.</p><p class="fine" style="margin-top:4px">This is what the GPU filter shows today. <a data-go="ops" href="#" style="color:var(--t2)">Run one →</a></p></div></div>
+
+      <p class="eyebrow" style="margin-top:56px;--dot:var(--danger)">If the signature fails</p>
+      <div class="banner bad" style="margin-top:16px">
+        <span class="ic" aria-hidden="true">!</span>
+        <div><p style="font-size:16px;color:var(--danger)">This provider list failed its signature check. Don't use it.</p><p class="quiet" style="margin-top:6px;font-size:14px">The signer we recovered (<span class="mono">0x9c1e…41b0</span><span class="sample">sample</span>) is not the pinned signer <span class="mono">0x5811…86a7</span>. The list may have been changed. Providers are hidden until a valid list loads.</p></div>
+      </div>
+    </div>
+  </main>
+  <div data-include="ftr"></div>
+</div>
+
+<!-- ======================= 4a · PLAYGROUND, NO PROXY ======================= -->
+<div class="screen" id="pg-off">
+  <div data-include="hdr"></div><div data-include="phead"></div>
+  <main>
+    <div class="wrap" style="padding:32px 64px 40px">
+      <p class="eyebrow" style="--dot:#D9508A">Playground</p>
+      <h1 class="page" style="font-size:clamp(2.25rem,4.4vw,3.75rem)">Chat with a checked enclave.</h1>
+      <p class="lede">The playground talks to <span class="mono" style="font-size:15px">timp up</span> on your own computer, so your wallet key never touches this page.</p>
+    </div>
+    <div data-include="sub"></div>
+    <div class="wrap" style="padding-top:40px;padding-bottom:96px">
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:20px">
+        <span class="pill muted"><span class="d"></span>No local proxy found</span>
+        <span class="fine">Looked for <span class="mono">http://127.0.0.1:8787/healthz</span></span>
+        <a href="#" class="fine" style="margin-left:auto">Change address</a>
+      </div>
+      <div class="setup">
+        <div class="tint" style="background:var(--wash);height:180px"><span data-bot="ghost" data-size="110" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)"></span></div>
+        <div>
+          <h2 class="section" style="margin:0">Start the proxy, then come back.</h2>
+          <p class="quiet" style="margin-top:10px">Two commands. The page connects on its own once the proxy is running.</p>
+          <ol>
+            <li><span>Install the client</span><pre class="code" data-copy>pip install -e ./protocol</pre></li>
+            <li><span>Start the proxy</span><pre class="code" data-copy>timp up --registry https://raw.githubusercontent.com/…/base-sepolia-registry.json \
+  --registry-signer 0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7</pre></li>
+          </ol>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:28px"><a class="btn lg" data-go="pg-on">Retry connection</a><a class="btn lg ghost" data-go="pg-proof">See a recorded run instead</a></div>
+          <p class="fine" style="margin-top:12px">The recorded run replays a real Base Sepolia job step by step. No install needed.</p>
+        </div>
+      </div>
+    </div>
+  </main>
+  <div data-include="ftr"></div>
+</div>
+
+<!-- ======================= 4b · PLAYGROUND, CONNECTED ======================= -->
+<div class="screen" id="pg-on">
+  <div data-include="hdr"></div><div data-include="phead"></div>
+  <main>
+    <div class="wrap" style="padding:32px 64px 40px">
+      <p class="eyebrow" style="--dot:#D9508A">Playground</p>
+      <h1 class="page" style="font-size:clamp(2.25rem,4.4vw,3.75rem)">Chat with a checked enclave.</h1>
+    </div>
+    <div data-include="sub"></div>
+    <div class="wrap" style="padding-bottom:96px">
+      <div class="pg">
+        <div class="panel">
+          <div class="panel-h">
+            <span class="pill live"><span class="d"></span>Local proxy connected</span>
+            <select class="select" aria-label="Model"><option>deepseek/deepseek-v4.1-flash-1017</option></select>
+          </div>
+          <div class="msgs">
+            <div class="me">Explain Intel TDX in 2 sentences.</div>
+            <div class="ai">
+              <details class="think"><summary>Reasoning · 41 tokens</summary><p style="margin:8px 0 0">The user wants a short definition. Mention the hardware isolation and remote attestation.</p></details>
+              Intel TDX (Trust Domain Extensions) runs a whole virtual machine in memory that is encrypted and isolated from the host, the hypervisor and the cloud operator. It can also produce a signed quote of exactly what code it booted, so a client can check the machine before sending it data.<span class="caret"></span>
+              <span class="sample">sample text</span>
+            </div>
+          </div>
+          <div class="composer">
+            <textarea aria-label="Message" placeholder="Ask anything. It runs inside the enclave."></textarea>
+            <div class="row"><span class="fine">Streaming · max 256 tokens</span><button class="btn">Send</button></div>
+          </div>
+        </div>
+        <aside class="panel" aria-label="Receipt">
+          <div class="panel-h"><h3 class="item">Receipt</h3><span class="pill live">Signed by enclave</span></div>
+          <div class="rcpt">
+            <dl>
+              <dt>Charge</dt><dd style="font-family:Arial,sans-serif;font-size:15px">0.000214 USDC <span class="fine">(214 micro-USDC)</span><span class="sample">sample</span></dd>
+              <dt>Job</dt><dd>0x7c1e…a93f<span class="sample">sample</span></dd>
+              <dt>Channel</dt><dd>0x4d02…11ce<span class="sample">sample</span></dd>
+              <dt>Witness sig</dt><dd>0x9b3a…e71c<span class="sample">sample</span></dd>
+              <dt>Settles</dt><dd style="font-family:Arial,sans-serif;color:var(--t2)">In the next keeper batch</dd>
+            </dl>
+            <details class="how" open><summary>Receipt JSON</summary>
+<pre>{
+  "job_id": "0x7c1e…a93f",
+  "channel_id": "0x4d02…11ce",
+  "actual_charge": 214,
+  "receipt": { … EIP-712 FinalReceipt … },
+  "witness_sig": "0x9b3a…e71c"
+}</pre></details>
+            <p class="fine" style="margin-top:12px">Shown from the final <span class="mono">timp</span> chunk of the stream. All values on this panel are placeholders in the mockup.</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </main>
+  <div data-include="ftr"></div>
+</div>
+
+<!-- ======================= 4c · RECORDED PROOF ======================= -->
+<div class="screen" id="pg-proof">
+  <div data-include="hdr"></div><div data-include="phead"></div>
+  <main>
+    <div class="wrap" style="padding:32px 64px 40px">
+      <p class="eyebrow" style="--dot:#D9508A">Playground · recorded run</p>
+      <h1 class="page" style="font-size:clamp(2.25rem,4.4vw,3.75rem)">Follow one real job.</h1>
+      <p class="lede">A replay of a job on Base Sepolia, from prompt to settlement. Step through it.</p>
+    </div>
+    <div data-include="sub"></div>
+    <div class="wrap" style="padding-top:40px;padding-bottom:96px">
+      <div class="pg" style="margin-top:0;grid-template-columns:minmax(260px,.8fr) minmax(0,1.6fr)">
+        <ol class="stepper" style="border-bottom:1px solid var(--hair)">
+          <li class="done"><span class="dot">✓</span><div><div class="lbl">Prompt</div><div class="sub">You type a question</div></div></li>
+          <li class="done"><span class="dot">✓</span><div><div class="lbl">Signed voucher</div><div class="sub">EIP-712, off-chain</div></div></li>
+          <li class="done"><span class="dot">✓</span><div><div class="lbl">Streamed answer</div><div class="sub">DeepSeek, inside the enclave</div></div></li>
+          <li class="cur"><span class="dot">4</span><div><div class="lbl">Final receipt</div><div class="sub">Enclave signs what you owe</div></div></li>
+          <li><span class="dot">5</span><div><div class="lbl">Settled on Base</div><div class="sub">settleMany, 8 jobs</div></div></li>
+          <li><span class="dot">6</span><div><div class="lbl">Recover from logs</div><div class="sub">X25519 decryption</div></div></li>
+        </ol>
+        <div class="panel">
+          <div class="panel-h"><h3 class="title" style="font-size:20px">4. Final receipt</h3><span class="fine">Step 4 of 6</span></div>
+          <div style="padding:24px">
+            <p class="quiet">When the answer finishes, the enclave signs a <span class="mono">FinalReceipt</span>: the exact charge for this job. Your client checks the signature against the enclave meter address it pinned earlier. Nothing has touched the chain yet.</p>
+            <dl class="ids">
+              <dt>Signed by (meter)</dt><dd><span class="hash" data-h="0x205cD21c5DC3D79a78296E4Ac1461183358679fF" data-addr></span></dd>
+              <dt>Charge</dt><dd>TBD from recorded run</dd>
+              <dt>Signature</dt><dd>TBD from recorded run</dd>
+            </dl>
+            <div style="display:flex;justify-content:space-between;margin-top:28px"><button class="btn ghost">← Streamed answer</button><button class="btn">Settled on Base →</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+  <div data-include="ftr"></div>
+</div>
+
+<!-- ======================= 5 · OPERATORS ======================= -->
+<div class="screen" id="ops">
+  <div data-include="hdr"></div><div data-include="phead"></div>
+  <main>
+    <div class="wrap" style="padding:32px 64px 40px">
+      <p class="eyebrow" style="--dot:#D9508A">Run a provider</p>
+      <h1 class="page" style="font-size:clamp(2.25rem,4.4vw,3.75rem)">Earn USDC for compute.</h1>
+      <p class="lede">Run a sealed model server or a keeper. Everything is open source and builds reproducibly, so clients can pin your measurements.</p>
+    </div>
+    <div data-include="sub"></div>
+    <div class="wrap" style="padding-bottom:96px">
+      <ul class="ops">
+        <li>
+          <span data-bot="ghost" data-size="56"></span>
+          <div><h3 class="title">CPU provider on Phala Cloud</h3><p class="quiet" style="margin-top:8px">Intel TDX on Phala's dstack. Phala's <span class="mono">-8788s</span> port passes TLS straight through, so clients can pin your enclave's own key.</p>
+            <div class="links"><a href="#">docker-compose.dstack.yml</a><a href="#">build_reproducible.sh</a></div></div>
+          <div class="cmd"><pre class="code" data-copy>./protocol/enclave/build_reproducible.sh
+# deploy protocol/enclave/docker-compose.dstack.yml on Phala</pre><p class="fine" style="margin-top:8px">Commands are illustrative; TBD from the operator guide.</p></div>
+        </li>
+        <li>
+          <span data-bot="star" data-size="56"></span>
+          <div><h3 class="title">GPU provider (H100)</h3><p class="quiet" style="margin-top:8px">Local vLLM inside TDX with NVIDIA confidential computing. Clients also check the GPU attestation.</p>
+            <div class="links"><a href="#">docker-compose.gpu-tdx.yml</a></div>
+            <div class="envs"><code>TIMP_REQUIRE_GPU_ATTESTATION=1</code></div></div>
+          <div class="cmd"><pre class="code" data-copy>docker compose -f protocol/enclave/docker-compose.gpu-tdx.yml up -d</pre></div>
+        </li>
+        <li>
+          <span data-bot="bell" data-size="56"></span>
+          <div><h3 class="title">Keeper</h3><p class="quiet" style="margin-top:8px">Settles jobs in batches and publishes the status feed this site reads. Runs on Railway or any Docker host.</p>
+            <div class="links"><a href="#">keeper/Dockerfile</a><a href="#">keeper/railway.json</a></div>
+            <div class="envs"><code>TBD: required env vars</code></div></div>
+          <div class="cmd"><pre class="code" data-copy>docker build -t timp-keeper protocol/keeper
+docker run -p 8080:8080 --env-file keeper.env timp-keeper</pre></div>
+        </li>
+      </ul>
+    </div>
+  </main>
+  <div data-include="ftr"></div>
+</div>
+
+<script>
+// Bots
+function botSvg(shape,size,dim){const b=BOTS.bots[shape];const id='c'+Math.random().toString(36).slice(2);
+  return `<svg viewBox="${BOTS.viewBox}" width="${size}" height="${size}" aria-hidden="true" style="display:block;${dim?'opacity:.3;filter:grayscale(1)':''}"><clipPath id="${id}"><path d="${b.path}"/></clipPath><path d="${b.path}" fill="${b.color}"/><g clip-path="url(#${id})">${b.eyes}</g></svg>`;}
+// Includes
+document.querySelectorAll('[data-include]').forEach(el=>{el.outerHTML=document.getElementById(el.dataset.include).innerHTML;});
+document.querySelectorAll('[data-bot]').forEach(el=>{el.innerHTML=botSvg(el.dataset.bot,+el.dataset.size,el.hasAttribute('data-dim'));if(!el.style.position)el.style.display='inline-block';});
+// Hashes: truncate + copy + BaseScan
+const copyIcon='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+document.querySelectorAll('.hash[data-h]').forEach(el=>{const h=el.dataset.h;const s=h.length>16?h.slice(0,h.startsWith('0x')?8:6)+'…'+h.slice(-6):h;
+  const link=el.hasAttribute('data-tx')?`https://sepolia.basescan.org/tx/${h}`:el.hasAttribute('data-addr')?`https://sepolia.basescan.org/address/${h}`:null;
+  el.title=h;el.innerHTML=(link?`<a href="${link}" target="_blank" rel="noreferrer">${s}</a>`:`<span>${s}</span>`)+`<button class="cbtn" aria-label="Copy">${copyIcon}</button>`+(link?`<a href="${link}" target="_blank" rel="noreferrer" class="fine" style="font-family:Arial">BaseScan ↗</a>`:'');
+  el.querySelector('button').onclick=()=>navigator.clipboard?.writeText(h);});
+document.querySelectorAll('pre[data-copy]').forEach(p=>{const b=document.createElement('button');b.className='copy';b.innerHTML='Copy '+copyIcon;b.onclick=()=>{navigator.clipboard?.writeText(p.firstChild.textContent);b.firstChild.textContent='Copied ';setTimeout(()=>b.firstChild.textContent='Copy ',1200)};p.appendChild(b);});
+// Tabs and segments
+document.querySelectorAll('.tabs').forEach(t=>t.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const card=t.parentElement;
+  t.querySelectorAll('button').forEach(x=>x.setAttribute('aria-selected',x===b));card.querySelectorAll('[data-pane]').forEach(p=>p.hidden=p.dataset.pane!==b.dataset.tab);}));
+document.querySelectorAll('.seg').forEach(s=>s.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;s.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));}));
+// Screen switching
+function go(id){document.querySelectorAll('.screen').forEach(s=>s.classList.toggle('on',s.id===id));
+  document.querySelectorAll('.mk button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.go===id));
+  document.querySelectorAll('.subnav a').forEach(a=>{const m=a.dataset.go===id||(a.dataset.also||'').split(' ').includes(id);m?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current');});
+  history.replaceState(null,'','#'+id);window.scrollTo(0,0);}
+document.addEventListener('click',e=>{const a=e.target.closest('[data-go]');if(a){e.preventDefault();go(a.dataset.go);}});
+addEventListener('hashchange',()=>go(location.hash.slice(1)||'overview'));
+go((location.hash||'#overview').slice(1).split('?')[0]||'overview');
+</script>
+</body>
+</html>
