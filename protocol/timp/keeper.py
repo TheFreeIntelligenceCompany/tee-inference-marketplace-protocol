@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import argparse
 from dataclasses import dataclass, field, is_dataclass
 from email.utils import parsedate_to_datetime
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -131,6 +136,59 @@ def _canonical_origin(url: str) -> str:
     if port is None:
         port = 443 if scheme == "https" else 80
     return f"{scheme}://{host}:{port}"
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True if `host` is a loopback address (`localhost`, `127.0.0.1`, `::1`, etc.)."""
+    if not host:
+        return False
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _has_auth_header(headers: Mapping[str, str]) -> bool:
+    """Return True if `headers` contains a non-empty bearer/auth credential header."""
+    for key, val in headers.items():
+        if key.strip().lower() in ("authorization", "proxy-authorization", "x-api-key"):
+            if str(val).strip():
+                return True
+    return False
+
+
+def _validate_authenticated_origin_transport(
+    origin_url: str,
+    headers: Mapping[str, str],
+    *,
+    allow_insecure_http: bool,
+) -> None:
+    """Reject plaintext HTTP with auth credentials for non-loopback hosts unless explicitly allowed."""
+    if allow_insecure_http or not _has_auth_header(headers):
+        return
+    parsed = urlsplit(origin_url)
+    if parsed.scheme.lower() == "http" and not _is_loopback_host(parsed.hostname):
+        raise ValueError(
+            f"refusing to send bearer/auth credentials over plaintext HTTP to non-loopback host "
+            f"{origin_url!r}; use https:// or pass --allow-insecure-http"
+        )
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Fsync `directory` so renames and unlinks within it are durable across power loss."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    dir_fd = os.open(str(directory), flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 class _NoCrossOriginRedirectHandler(HTTPRedirectHandler):
@@ -409,6 +467,80 @@ class PendingTxConflictError(RuntimeError):
 
 class KeeperTxPausedError(RuntimeError):
     """Raised when a pending nonce hits the lifetime fee-bump limit or absolute gas fee ceiling."""
+
+
+class KeeperWalError(OSError):
+    """Raised when durable transaction WAL persistence or cross-process locking fails."""
+
+
+class _ReentrantTxLock:
+    """Reentrant thread lock paired with an optional cross-process `fcntl.flock` WAL lock."""
+
+    def __init__(self, get_state_path: Callable[[], Path | None]) -> None:
+        self._rlock = threading.RLock()
+        self._get_state_path = get_state_path
+        self._depth = 0
+        self._lock_fd: int | None = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = self._rlock.acquire(blocking, timeout)
+        if not acquired:
+            return False
+        if self._depth == 0:
+            state_path = self._get_state_path()
+            if state_path is not None and fcntl is not None:
+                lock_path = state_path.with_suffix(state_path.suffix + ".lock")
+                fd: int | None = None
+                try:
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+                    fcntl.flock(fd, flags)
+                    self._lock_fd = fd
+                except OSError as exc:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    self._rlock.release()
+                    raise KeeperWalError(
+                        f"failed to acquire tx WAL lock {lock_path}: {exc}"
+                    ) from exc
+                except BaseException:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    self._rlock.release()
+                    raise
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        if self._depth <= 0:
+            raise RuntimeError("cannot release un-acquired lock")
+        self._depth -= 1
+        if self._depth == 0 and self._lock_fd is not None:
+            fd = self._lock_fd
+            self._lock_fd = None
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._rlock.release()
+
+    def __enter__(self) -> _ReentrantTxLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
 
 
 def _tx_hash_to_hex(tx_hash: bytes | bytearray | str) -> str:
@@ -926,6 +1058,8 @@ class KeeperService:
         tx_receipt_timeout_sec: float = DEFAULT_TX_RECEIPT_TIMEOUT_SEC,
         max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
         max_priority_fee_per_gas_wei: int = DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
+        expected_chain_id: int | None = None,
+        allow_insecure_http: bool = False,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -967,6 +1101,10 @@ class KeeperService:
             raise ValueError("max_poll_time_per_origin must be positive")
         if max_channel_lookups_per_origin < 1:
             raise ValueError("max_channel_lookups_per_origin must be >= 1")
+        if expected_chain_id is not None and (
+            isinstance(expected_chain_id, bool) or expected_chain_id <= 0
+        ):
+            raise ValueError("expected_chain_id must be None or a positive integer")
         if origin_auth_headers is not None and auth_headers:
             raise ValueError("pass either origin_auth_headers or single-provider auth_headers, not both")
 
@@ -986,6 +1124,7 @@ class KeeperService:
         self.max_poll_time_per_origin = max_poll_time_per_origin
         self.max_channel_lookups_per_origin = max_channel_lookups_per_origin
 
+        self.allow_insecure_http: bool = bool(allow_insecure_http)
         self.origin_auth_headers: dict[str, dict[str, str]] = {}
         if origin_auth_headers is not None:
             for origin_url, hdrs in origin_auth_headers.items():
@@ -999,6 +1138,13 @@ class KeeperService:
                 )
             only_origin = next(iter(distinct_origins))
             self.origin_auth_headers[only_origin] = dict(auth_headers)
+
+        for auth_origin, hdrs in self.origin_auth_headers.items():
+            _validate_authenticated_origin_transport(
+                auth_origin,
+                hdrs,
+                allow_insecure_http=self.allow_insecure_http,
+            )
 
         self.allow_any_origin_identity: bool = bool(allow_any_origin_identity)
         self.allowed_identities_by_origin: dict[str, set[tuple[str, str]]] = {}
@@ -1050,7 +1196,14 @@ class KeeperService:
         self._origin_clean_pages: dict[str, int] = {}
         self._cached_domain_separator: bytes | None = None
         self._chain_id: int | None = None
-        self._tx_lock = threading.RLock()
+        if expected_chain_id is not None:
+            actual_chain_id = int(self.w3.eth.chain_id)
+            if actual_chain_id != int(expected_chain_id):
+                raise ValueError(
+                    f"RPC chain_id mismatch: got {actual_chain_id}, expected {int(expected_chain_id)}"
+                )
+            self._chain_id = actual_chain_id
+        self._tx_lock = _ReentrantTxLock(lambda: getattr(self, "_tx_state_path", None))
         self._inflight_tx: PendingTxIntent | None = None
         self._last_close_errors: dict[str, str] = {}
         self._load_quarantine()
@@ -1073,7 +1226,8 @@ class KeeperService:
         else:
             raise ValueError("either sender, private_key, or an unlocked w3 account is required")
 
-        self._load_tx_state()
+        with self._get_tx_lock():
+            self._load_tx_state()
         self._stop_event = threading.Event()
 
     # ------------------------------------------------------------------
@@ -1538,6 +1692,13 @@ class KeeperService:
         allowed_origin: str,
         deadline: float | None = None,
     ) -> Any:
+        if authenticated and not getattr(self, "allow_insecure_http", False):
+            parsed = urlsplit(req.full_url)
+            if parsed.scheme.lower() == "http" and not _is_loopback_host(parsed.hostname):
+                raise ValueError(
+                    f"refusing to send bearer/auth credentials over plaintext HTTP to non-loopback host "
+                    f"{req.full_url!r}; use https:// or pass --allow-insecure-http"
+                )
         open_timeout = _remaining_timeout(deadline, timeout)
         pin_bytes = getattr(self, "_origin_tls_pin_bytes", None)
         if pin_bytes is None:
@@ -2174,67 +2335,99 @@ class KeeperService:
             return bytes(self.w3.eth.send_raw_transaction(signed.raw_transaction))
         return bytes(fn.transact(tx_params))
 
-    def _get_tx_lock(self) -> threading.RLock:
-        """Return the reentrant lock serializing all keeper transaction submissions."""
+    def _get_tx_lock(self) -> _ReentrantTxLock:
+        """Return the reentrant lock (plus cross-process WAL flock when configured) serializing tx submissions."""
         lock = getattr(self, "_tx_lock", None)
         if lock is None:
-            lock = threading.RLock()
+            lock = _ReentrantTxLock(lambda: getattr(self, "_tx_state_path", None))
             self._tx_lock = lock
         return lock
 
     def _load_tx_state(self) -> None:
-        """Load persisted in-flight transaction intent from disk when configured."""
+        """Load persisted in-flight transaction intent from disk when configured.
+
+        Fails closed (raises RuntimeError) if the WAL file exists but is unreadable,
+        malformed, or belongs to a different sender.
+        """
         path = getattr(self, "_tx_state_path", None)
         if path is None or not path.exists():
             return
         try:
             raw = path.read_text(encoding="utf-8")
             data = json.loads(raw)
-            if not isinstance(data, Mapping):
-                logger.warning("Ignoring malformed tx state file %s (expected JSON object)", path)
-                return
-            intent = PendingTxIntent.from_dict(data)
-            sender = getattr(self, "sender", None)
-            if sender and intent.sender.lower() != str(sender).lower():
-                logger.warning(
-                    "Ignoring persisted tx state for different sender %s (current sender %s)",
-                    intent.sender,
-                    sender,
-                )
-                return
-            self._inflight_tx = intent
         except Exception as exc:
-            logger.warning("Failed to load persisted tx state from %s: %s", path, exc)
-            self._inflight_tx = None
+            raise RuntimeError(f"failed to load persisted tx state from {path}: {exc}") from exc
+        if not isinstance(data, Mapping):
+            raise RuntimeError(f"malformed tx state file {path}: expected JSON object")
+        try:
+            intent = PendingTxIntent.from_dict(data)
+        except Exception as exc:
+            raise RuntimeError(f"malformed tx state file {path}: {exc}") from exc
+        sender = getattr(self, "sender", None)
+        if sender and intent.sender.lower() != str(sender).lower():
+            raise RuntimeError(
+                f"persisted tx state sender mismatch in {path}: "
+                f"found {intent.sender}, expected {sender}"
+            )
+        self._inflight_tx = intent
 
     def _save_tx_state(self) -> None:
         """Atomically persist (or remove) the current in-flight transaction intent on disk.
 
-        Fails closed (raises) on write errors so the keeper never broadcasts a transaction
-        without durable write-ahead state when persistence is configured.
+        Writes to a unique temp file, fsyncs the file, atomically replaces the target path,
+        and fsyncs the containing directory after both replace and unlink. Fails closed
+        (raises `KeeperWalError`, a subclass of `OSError`) on any I/O error.
         """
         path = getattr(self, "_tx_state_path", None)
         if path is None:
             return
         intent = getattr(self, "_inflight_tx", None)
-        if intent is None:
+        try:
+            if intent is None:
+                removed = False
+                try:
+                    path.unlink()
+                    removed = True
+                except FileNotFoundError:
+                    pass
+                if removed:
+                    _fsync_dir(path.parent)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            payload = json.dumps(intent.to_dict(), sort_keys=True)
             try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp")
-        payload = json.dumps(intent.to_dict(), sort_keys=True)
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        tmp.replace(path)
+                with tmp.open("w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                tmp.replace(path)
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            _fsync_dir(path.parent)
+        except KeeperWalError:
+            raise
+        except OSError as exc:
+            raise KeeperWalError(f"tx WAL persistence failed for {path}: {exc}") from exc
 
     def _set_inflight_tx(self, intent: PendingTxIntent | None) -> None:
+        prev = getattr(self, "_inflight_tx", None)
         self._inflight_tx = intent
-        self._save_tx_state()
+        try:
+            self._save_tx_state()
+        except KeeperWalError:
+            self._inflight_tx = prev
+            raise
+        except OSError as exc:
+            self._inflight_tx = prev
+            raise KeeperWalError(f"tx WAL persistence failed: {exc}") from exc
+        except BaseException:
+            self._inflight_tx = prev
+            raise
 
     def _compute_calldata_hash(self, fn: Any) -> str:
         """Compute a deterministic SHA-256 hash of target contract + encoded calldata."""
@@ -2355,6 +2548,9 @@ class KeeperService:
           raising `KeeperTxPausedError` without broadcasting if either ceiling is reached.
         """
         with self._get_tx_lock():
+            wal_path = getattr(self, "_tx_state_path", None)
+            if wal_path is not None and wal_path.exists():
+                self._load_tx_state()
             max_fee_bumps = int(getattr(self, "max_fee_bumps", DEFAULT_MAX_FEE_BUMPS))
             receipt_timeout = float(
                 getattr(self, "tx_receipt_timeout_sec", DEFAULT_TX_RECEIPT_TIMEOUT_SEC)
@@ -2436,6 +2632,9 @@ class KeeperService:
                 nonce = int(self.w3.eth.get_transaction_count(self.sender, "pending"))
             else:
                 nonce = self._try_get_nonce("pending")
+
+            if nonce is None and getattr(self, "_tx_state_path", None) is not None:
+                raise RuntimeError("cannot_broadcast_without_nonce_when_wal_enabled")
 
             fee_params = self._build_fee_params(
                 min_max_fee=min_max_fee,
@@ -3384,6 +3583,19 @@ class KeeperService:
                 )
             )
             return False
+        except KeeperWalError as exc:
+            report.errors.append(str(exc))
+            self._mark_tx_halted(report, "tx_wal_error")
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_wal_error",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
         except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
             # M-13: Never permanently quarantine on transient RPC/broadcast errors.
             report.skipped.append(
@@ -3582,6 +3794,11 @@ class KeeperService:
             except KeeperTxPausedError as exc:
                 report.errors.append(str(exc))
                 self._mark_tx_halted(report, "tx_paused")
+                self._skip_halted_batch(batch, report)
+                return
+            except KeeperWalError as exc:
+                report.errors.append(str(exc))
+                self._mark_tx_halted(report, "tx_wal_error")
                 self._skip_halted_batch(batch, report)
                 return
             except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
@@ -3856,7 +4073,7 @@ class KeeperService:
                             gas_used=int(receipt["gasUsed"]),
                         )
                     )
-                except (TimeExhausted, PendingTxConflictError, KeeperTxPausedError) as exc:
+                except (TimeExhausted, PendingTxConflictError, KeeperTxPausedError, KeeperWalError) as exc:
                     close_errors[ch_label] = str(exc)
                     logger.warning(
                         "close_expired_channels: halting remaining closes after tx error on %s: %s",
@@ -3885,9 +4102,15 @@ class KeeperService:
         self._stop_event.clear()
         while not self._stop_event.is_set():
             try:
-                self.settle_once()
+                report = self.settle_once()
+                if self._tx_halted_in_report(report) or report.errors:
+                    logger.error(
+                        "Keeper settle_once halted/errored (reason=%s, errors=%s)",
+                        getattr(report, "_tx_halted_reason", None),
+                        report.errors,
+                    )
             except Exception:
-                pass
+                logger.exception("Unhandled error in keeper settle_once cycle")
             self._stop_event.wait(poll_interval_sec)
 
     def stop(self) -> None:
@@ -4107,9 +4330,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="DeliveryChannel contract address (or set TIMP_CONTRACT_ADDRESS).",
     )
     parser.add_argument(
-        "--private-key",
+        "--private-key-file",
         default=None,
-        help="Keeper signing private key hex (prefer TIMP_KEEPER_PRIVATE_KEY env var).",
+        help=(
+            "Path to a file containing the keeper signing private key hex "
+            "(or set TIMP_KEEPER_PRIVATE_KEY env var)."
+        ),
+    )
+    parser.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=None,
+        help="Expected EVM chain ID; startup fails if RPC eth_chainId does not match (or set TIMP_EXPECTED_CHAIN_ID).",
     )
     parser.add_argument(
         "--providers-config",
@@ -4122,12 +4354,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider-url",
         default=None,
-        help="Single provider outbox base URL (mutually exclusive with --providers-config).",
+        help="Single provider outbox base URL (mutually exclusive with --providers-config; set TIMP_OUTBOX_TOKEN for bearer auth).",
     )
     parser.add_argument(
-        "--outbox-token",
-        default=None,
-        help="Bearer token for --provider-url (or set TIMP_OUTBOX_TOKEN).",
+        "--allow-insecure-http",
+        action="store_true",
+        help="Explicitly allow plaintext http:// provider URLs with bearer auth on non-loopback hosts (dev only).",
     )
     parser.add_argument(
         "--tls-pin",
@@ -4191,7 +4423,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Run a single settle_once() cycle (and optional --close-expired), print JSON summary, and exit 0.",
+        help="Run a single settle_once() cycle (and optional --close-expired), print JSON summary, and exit non-zero on halt/errors.",
     )
     parser.add_argument(
         "--close-expired",
@@ -4225,13 +4457,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         parser.error(f"invalid --contract address: {exc}")
 
-    private_key_raw = (args.private_key or os.environ.get("TIMP_KEEPER_PRIVATE_KEY") or "").strip()
+    private_key_raw = ""
+    if args.private_key_file:
+        try:
+            private_key_raw = Path(args.private_key_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            parser.error(f"failed to read --private-key-file {args.private_key_file}: {exc}")
+    else:
+        private_key_raw = (os.environ.get("TIMP_KEEPER_PRIVATE_KEY") or "").strip()
     if not private_key_raw:
-        parser.error("--private-key (or TIMP_KEEPER_PRIVATE_KEY) is required")
+        parser.error("--private-key-file or TIMP_KEEPER_PRIVATE_KEY env var is required")
     try:
         private_key_bytes = _parse_private_key(private_key_raw)
     except ValueError as exc:
         parser.error(str(exc))
+
+    expected_chain_id: int | None = args.expected_chain_id
+    if expected_chain_id is None:
+        env_chain_id = (os.environ.get("TIMP_EXPECTED_CHAIN_ID") or "").strip()
+        if env_chain_id:
+            try:
+                expected_chain_id = int(env_chain_id, 10)
+            except ValueError:
+                parser.error(f"invalid TIMP_EXPECTED_CHAIN_ID: {env_chain_id!r}")
+    if expected_chain_id is not None and expected_chain_id <= 0:
+        parser.error("--expected-chain-id must be a positive integer")
 
     if not args.tx_state_path and not args.allow_ephemeral_tx_state:
         parser.error(
@@ -4267,14 +4517,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     single_provider_flags = (
         args.provider_url,
-        args.outbox_token,
         args.tls_pin,
         args.allowed_provider,
         args.allowed_meter,
     )
     if args.providers_config and any(flag is not None for flag in single_provider_flags):
         parser.error(
-            "--providers-config cannot be combined with --provider-url, --outbox-token, "
+            "--providers-config cannot be combined with --provider-url, "
             "--tls-pin, --allowed-provider, or --allowed-meter"
         )
 
@@ -4309,7 +4558,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"invalid --provider-url: {exc}")
         provider_urls = [clean_url]
 
-        token_raw = args.outbox_token if args.outbox_token is not None else os.environ.get("TIMP_OUTBOX_TOKEN")
+        token_raw = os.environ.get("TIMP_OUTBOX_TOKEN")
         if token_raw is not None and token_raw.strip():
             origin_auth_headers = {clean_url: {"Authorization": f"Bearer {token_raw.strip()}"}}
 
@@ -4337,7 +4586,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif not close_channel_ids:
         parser.error("either --providers-config, --provider-url, or --close-expired is required")
 
+    if origin_auth_headers:
+        for auth_url, hdrs in origin_auth_headers.items():
+            try:
+                _validate_authenticated_origin_transport(
+                    auth_url,
+                    hdrs,
+                    allow_insecure_http=args.allow_insecure_http,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+
     w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 30}))
+    if expected_chain_id is not None:
+        try:
+            actual_chain_id = int(w3.eth.chain_id)
+        except Exception as exc:
+            logger.error("Failed to fetch RPC chain_id for --expected-chain-id check: %s", exc)
+            return 1
+        if actual_chain_id != expected_chain_id:
+            logger.error(
+                "RPC chain_id mismatch: got %d, expected %d",
+                actual_chain_id,
+                expected_chain_id,
+            )
+            return 1
+
     contract = w3.eth.contract(address=contract_address, abi=DELIVERY_CHANNEL_ABI)
 
     keeper = KeeperService(
@@ -4354,6 +4628,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tx_state_path=args.tx_state_path,
         max_fee_per_gas_wei=max_fee_wei,
         max_priority_fee_per_gas_wei=max_priority_fee_wei,
+        expected_chain_id=expected_chain_id,
+        allow_insecure_http=args.allow_insecure_http,
     )
 
     is_main_thread = threading.current_thread() is threading.main_thread()
@@ -4389,24 +4665,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 close_errors=close_errors,
             )
             print(json.dumps(summary, indent=2), flush=True)
+            if (
+                keeper._tx_halted_in_report(report)
+                or report.errors
+                or report.provider_errors
+                or close_errors
+            ):
+                return 1
             return 0
 
         if not close_channel_ids:
             keeper.run_forever(poll_interval_sec=args.poll_interval)
         elif not provider_urls:
             closed = keeper.close_expired_channels(close_channel_ids)
+            close_errors = dict(keeper._last_close_errors)
             summary = _settlement_report_to_dict(
                 SettlementReport(),
                 closed_channels=closed,
-                close_errors=dict(keeper._last_close_errors),
+                close_errors=close_errors,
             )
             print(json.dumps(summary, indent=2), flush=True)
+            if close_errors:
+                return 1
         else:
             remaining_close = list(close_channel_ids)
             keeper._stop_event.clear()
             while not keeper._stop_event.is_set():
                 try:
-                    keeper.settle_once()
+                    report = keeper.settle_once()
+                    if keeper._tx_halted_in_report(report) or report.errors:
+                        logger.error(
+                            "Keeper settle_once halted/errored (reason=%s, errors=%s)",
+                            getattr(report, "_tx_halted_reason", None),
+                            report.errors,
+                        )
                 except Exception:
                     logger.exception("Unhandled error in keeper settle_once cycle")
                 if remaining_close and not keeper._stop_event.is_set():

@@ -2237,6 +2237,7 @@ class BuyerWallet:
         confirmations: int = 0,
         tx_timeout: int = 120,
         intent_id: str | None = None,
+        expected_chain_id: int | None = None,
     ) -> bytes:
         """Durably journal intent, pin provider TLS attestation, approve ERC-20 `deposit`,
         call `DeliveryChannel.open(...)`, verify confirmation depth + on-chain `state(channel)`,
@@ -2250,6 +2251,10 @@ class BuyerWallet:
             raise ValueError("deposit must be a positive uint128")
         if isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0:
             raise ValueError("confirmations must be a non-negative integer")
+        if expected_chain_id is not None and (
+            isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
+        ):
+            raise ValueError("expected_chain_id must be an integer")
 
         parsed_url = urlsplit(provider_url.rstrip("/"))
         scheme = parsed_url.scheme.lower()
@@ -2282,6 +2287,10 @@ class BuyerWallet:
             auth_mode=auth_mode,
         )
         chain_id = int(w3.eth.chain_id)
+        if expected_chain_id is not None and chain_id != int(expected_chain_id):
+            raise ValueError(
+                f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {chain_id}"
+            )
         ch_id = compute_channel_id(
             chain_id, contract_addr, self.buyer_address, salt_b, terms, int(deposit)
         )
@@ -2337,56 +2346,117 @@ class BuyerWallet:
 
         # Release self._lock during all network RPC / tx broadcast / receipt waits so
         # concurrent /v1/chat/completions requests never freeze while a channel tx mines.
+        resume_in_flight = False
+        open_block_num: int | None = None
         with self._tx_lock:
             # Re-read intent after acquiring _tx_lock in case background `resume_open_intents`
             # already completed or advanced it before we entered the critical section.
             with self._lock:
                 cur_intent_row = self._db.execute(
-                    "SELECT status FROM channel_open_intents WHERE intent_id = ?",
+                    "SELECT status, open_tx_hash, open_tx_hashes, opened_block "
+                    "FROM channel_open_intents WHERE intent_id = ?",
                     (resolved_intent_id,),
                 ).fetchone()
-            if cur_intent_row is not None and str(cur_intent_row["status"]) in ("confirmed", "active"):
-                return ch_id
-
-            nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
-
-            # 1. Check ERC-20 allowance; skip approve if already >= deposit.
-            open_nonce, approve_ok, approve_tx_hex = self._ensure_erc20_allowance(
-                w3,
-                token_contract,
-                spender=contract_addr,
-                deposit=int(deposit),
-                nonce=nonce,
-                chain_id=chain_id,
-                tx_timeout=tx_timeout,
-                intent_id=resolved_intent_id,
-            )
-            if not approve_ok:
-                raise RuntimeError(f"on-chain approve transaction reverted: {approve_tx_hex}")
-
-            # 2. Sign, journal BEFORE broadcast, send & wait for open tx (EIP-1559 + replacement).
-            def _journal_open(used_nonce: int, tx_hex: str) -> None:
-                self._update_open_intent(
-                    resolved_intent_id,
-                    status="open_sent",
-                    open_nonce=used_nonce,
-                    open_tx_hash=tx_hex,
+            if cur_intent_row is not None:
+                cur_status = str(cur_intent_row["status"])
+                cur_open_tx_hash = cur_intent_row["open_tx_hash"]
+                cur_open_tx_hashes_raw = cur_intent_row["open_tx_hashes"]
+                cur_open_tx_hashes = (
+                    json.loads(cur_open_tx_hashes_raw)
+                    if isinstance(cur_open_tx_hashes_raw, str) and cur_open_tx_hashes_raw
+                    else []
                 )
+                if cur_status in ("confirmed", "active"):
+                    return ch_id
+                if cur_status in ("failed", "abandoned"):
+                    raise RuntimeError(
+                        f"channel open intent {resolved_intent_id} already {cur_status}"
+                    )
+                if (
+                    cur_status == "open_sent"
+                    or bool(cur_open_tx_hash)
+                    or bool(cur_open_tx_hashes)
+                ):
+                    if cur_intent_row["opened_block"] is not None:
+                        open_block_num = int(cur_intent_row["opened_block"])
+                    else:
+                        resume_in_flight = True
 
-            open_receipt, open_tx_hex = self._send_and_wait_tx(
+            if not resume_in_flight and open_block_num is None:
+                nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
+
+                # 1. Check ERC-20 allowance; skip approve if already >= deposit.
+                open_nonce, approve_ok, approve_tx_hex = self._ensure_erc20_allowance(
+                    w3,
+                    token_contract,
+                    spender=contract_addr,
+                    deposit=int(deposit),
+                    nonce=nonce,
+                    chain_id=chain_id,
+                    tx_timeout=tx_timeout,
+                    intent_id=resolved_intent_id,
+                )
+                if not approve_ok:
+                    raise RuntimeError(f"on-chain approve transaction reverted: {approve_tx_hex}")
+
+                # 2. Sign, journal BEFORE broadcast, send & wait for open tx (EIP-1559 + replacement).
+                def _journal_open(used_nonce: int, tx_hex: str) -> None:
+                    self._update_open_intent(
+                        resolved_intent_id,
+                        status="open_sent",
+                        open_nonce=used_nonce,
+                        open_tx_hash=tx_hex,
+                    )
+
+                open_receipt, open_tx_hex = self._send_and_wait_tx(
+                    w3,
+                    channel_contract.functions.open(salt_b, terms.as_tuple(), int(deposit)),
+                    nonce=open_nonce,
+                    chain_id=chain_id,
+                    tx_timeout=tx_timeout,
+                    on_signed=_journal_open,
+                )
+                if int(open_receipt.status) != 1:
+                    self._update_open_intent(resolved_intent_id, status="failed")
+                    raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
+                open_block_num = int(open_receipt["blockNumber"])
+                self._update_open_intent(resolved_intent_id, opened_block=open_block_num)
+
+        if resume_in_flight:
+            self.resume_open_intents(
                 w3,
-                channel_contract.functions.open(salt_b, terms.as_tuple(), int(deposit)),
-                nonce=open_nonce,
-                chain_id=chain_id,
+                expected_chain_id=chain_id,
+                confirmations=confirmations,
                 tx_timeout=tx_timeout,
-                on_signed=_journal_open,
+                wait_for_confirmations=True,
             )
-            if int(open_receipt.status) != 1:
-                self._update_open_intent(resolved_intent_id, status="failed")
-                raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
-            open_block_num = int(open_receipt["blockNumber"])
-            self._update_open_intent(resolved_intent_id, opened_block=open_block_num)
+            intent = self._get_open_intent(resolved_intent_id)
+            if intent.status in ("confirmed", "active"):
+                return ch_id
+            if intent.status == "open_sent" and intent.opened_block is None and intent.open_tx_hash:
+                w3.eth.wait_for_transaction_receipt(intent.open_tx_hash, timeout=tx_timeout)
+                self.resume_open_intents(
+                    w3,
+                    expected_chain_id=chain_id,
+                    confirmations=confirmations,
+                    tx_timeout=tx_timeout,
+                    wait_for_confirmations=True,
+                )
+                intent = self._get_open_intent(resolved_intent_id)
+                if intent.status in ("confirmed", "active"):
+                    return ch_id
+            if intent.status == "failed":
+                raise RuntimeError(
+                    f"on-chain open transaction failed for channel 0x{ch_id.hex()}"
+                )
+            if intent.status == "abandoned":
+                raise RuntimeError(f"channel open intent {resolved_intent_id} was abandoned")
+            raise RuntimeError(
+                f"in-flight open intent {resolved_intent_id} for channel 0x{ch_id.hex()} "
+                f"did not confirm (status={intent.status!r}); intent remains journaled for resume_open_intents()"
+            )
 
+        assert open_block_num is not None
         # 3. Activate channel ONLY after confirmation depth + on-chain state(channel) verification.
         if not self._wait_for_confirmations(
             w3,
@@ -2400,6 +2470,8 @@ class BuyerWallet:
             )
 
         intent = self._get_open_intent(resolved_intent_id)
+        if intent.status in ("confirmed", "active"):
+            return ch_id
         if not self._verify_onchain_channel_state(w3, intent, confirmations=confirmations):
             raise RuntimeError(
                 f"on-chain state verification failed for channel 0x{ch_id.hex()} at depth {confirmations}"
@@ -2939,8 +3011,13 @@ class BuyerWallet:
         channel_id: bytes | str,
         *,
         tx_timeout: int = 120,
+        expected_chain_id: int | None = None,
     ) -> str:
         """Submit `DeliveryChannel.close(channel)` on-chain and mark the channel closed locally."""
+        if expected_chain_id is not None and (
+            isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
+        ):
+            raise ValueError("expected_chain_id must be an integer")
         w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         contract_addr = to_checksum_address(contract_address)
         ch_id = _normalize_bytes32(channel_id, "channel_id")
@@ -2948,6 +3025,10 @@ class BuyerWallet:
 
         with self._tx_lock:
             chain_id = int(w3.eth.chain_id)
+            if expected_chain_id is not None and chain_id != int(expected_chain_id):
+                raise ValueError(
+                    f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {chain_id}"
+                )
             nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
             receipt, tx_hash_hex = self._send_and_wait_tx(
                 w3,
@@ -2979,12 +3060,22 @@ class BuyerWallet:
         *,
         to: str | None = None,
         tx_timeout: int = 120,
+        expected_chain_id: int | None = None,
     ) -> tuple[str, int]:
         """Withdraw accrued on-chain credit via `withdraw()` or `withdrawTo(to)`.
 
         Returns `(tx_hash_hex, amount)`.
         """
+        if expected_chain_id is not None and (
+            isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
+        ):
+            raise ValueError("expected_chain_id must be an integer")
         w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        chain_id = int(w3.eth.chain_id)
+        if expected_chain_id is not None and chain_id != int(expected_chain_id):
+            raise ValueError(
+                f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {chain_id}"
+            )
         contract_addr = to_checksum_address(contract_address)
         channel_contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
 
@@ -2998,7 +3089,6 @@ class BuyerWallet:
             else channel_contract.functions.withdraw()
         )
         with self._tx_lock:
-            chain_id = int(w3.eth.chain_id)
             nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
             receipt, tx_hash_hex = self._send_and_wait_tx(
                 w3,
@@ -4140,13 +4230,13 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path in ("/health", "/healthz"):
             last_err = getattr(self.server, "_last_reconcile_error", None)
-            self._send_json(
-                200,
-                {
-                    "status": "ok" if last_err is None else "degraded",
-                    "last_reconcile_error": last_err,
-                },
-            )
+            payload: dict[str, Any] = {
+                "status": "ok" if last_err is None else "degraded",
+                "reconcile_ok": last_err is None,
+            }
+            if self._check_auth():
+                payload["last_reconcile_error"] = last_err
+            self._send_json(200, payload)
             return
         if not self._check_auth():
             self._send_error_json(401, "invalid or missing bearer token", "authentication_error")
@@ -4749,22 +4839,40 @@ class BuyerProxyServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_buyer_private_key(cli_value: str | None) -> str:
-    raw = cli_value or os.environ.get("TIMP_BUYER_PRIVATE_KEY")
+def _read_secret_file(path_str: str, label: str) -> str:
+    content = Path(path_str).read_text(encoding="utf-8").strip()
+    if not content:
+        raise ValueError(f"{label} file is empty: {path_str}")
+    return content
+
+
+def _resolve_buyer_private_key(key_file: str | None) -> str:
+    if key_file:
+        return _read_secret_file(key_file, "private_key")
+    raw = os.environ.get("TIMP_BUYER_PRIVATE_KEY")
     if not raw or not raw.strip():
-        raise ValueError("--private-key or TIMP_BUYER_PRIVATE_KEY environment variable is required")
+        raise ValueError(
+            "--private-key-file or TIMP_BUYER_PRIVATE_KEY environment variable is required"
+        )
+    return raw.strip()
+
+
+def _resolve_bearer_token(token_file: str | None) -> str:
+    if token_file:
+        return _read_secret_file(token_file, "bearer_token")
+    raw = os.environ.get("TIMP_PROXY_TOKEN")
+    if not raw or not raw.strip():
+        raise ValueError(
+            "--bearer-token-file or TIMP_PROXY_TOKEN environment variable is required"
+        )
     return raw.strip()
 
 
 def _resolve_reader_private_key(
-    cli_value: str | None,
     key_file: str | None,
     *,
     allow_none: bool = False,
 ) -> X25519PrivateKey | None:
-    raw = cli_value or os.environ.get("TIMP_READER_PRIVATE_KEY")
-    if raw and raw.strip():
-        return X25519PrivateKey(_normalize_bytes32(raw.strip(), "reader_key"))
     if key_file:
         path = Path(key_file)
         if path.exists():
@@ -4784,10 +4892,13 @@ def _resolve_reader_private_key(
                 pass
             raise
         return sk
+    raw = os.environ.get("TIMP_READER_PRIVATE_KEY")
+    if raw and raw.strip():
+        return X25519PrivateKey(_normalize_bytes32(raw.strip(), "reader_key"))
     if allow_none:
         return None
     raise ValueError(
-        "--reader-key, TIMP_READER_PRIVATE_KEY, or --reader-key-file is required"
+        "--reader-key-file or TIMP_READER_PRIVATE_KEY environment variable is required"
     )
 
 
@@ -4815,19 +4926,14 @@ def _add_common_buyer_args(parser: argparse.ArgumentParser, *, suppress_defaults
         help="Path to the buyer SQLite wallet database.",
     )
     parser.add_argument(
-        "--private-key",
+        "--private-key-file",
         default=default_val,
-        help="Buyer EVM private key hex (falls back to TIMP_BUYER_PRIVATE_KEY env var).",
-    )
-    parser.add_argument(
-        "--reader-key",
-        default=default_val,
-        help="32-byte hex X25519 reader private key (falls back to TIMP_READER_PRIVATE_KEY env var).",
+        help="Path to file containing buyer EVM private key hex (falls back to TIMP_BUYER_PRIVATE_KEY env var).",
     )
     parser.add_argument(
         "--reader-key-file",
         default=default_val,
-        help="Path to load or auto-generate (mode 0600) the 32-byte hex X25519 reader private key.",
+        help="Path to load or auto-generate (mode 0600) the 32-byte hex X25519 reader private key (falls back to TIMP_READER_PRIVATE_KEY env var).",
     )
 
 
@@ -4850,6 +4956,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Fund and activate a new DeliveryChannel on-chain.",
     )
     p_open.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_open.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=None,
+        help="Expected EVM chain ID; refuses to broadcast if RPC chain_id mismatches.",
+    )
     p_open.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
     p_open.add_argument("--provider-url", required=True, help="Provider base URL.")
     p_open.add_argument("--provider-addr", required=True, help="Provider payout address.")
@@ -4884,6 +4996,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Allow plaintext http:// provider URLs (dev/testing only).",
     )
 
+    # resume-intents
+    p_resume = subparsers.add_parser(
+        "resume-intents",
+        parents=[common_parent],
+        help="Inspect and safely resume unfinished channel_open_intents.",
+    )
+    p_resume.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_resume.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=None,
+        help="Expected EVM chain ID; refuses to run if RPC chain_id mismatches.",
+    )
+    p_resume.add_argument(
+        "--confirmations",
+        type=int,
+        default=None,
+        help="Optional minimum confirmation depth override.",
+    )
+    p_resume.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait for confirmations before returning.",
+    )
+    p_resume.add_argument(
+        "--rebroadcast-unseen",
+        action="store_true",
+        help="Re-broadcast unseen pre-broadcast crash intents using the exact same salt/terms/deposit.",
+    )
+
     # proxy
     p_proxy = subparsers.add_parser(
         "proxy",
@@ -4893,9 +5035,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
     p_proxy.add_argument(
-        "--bearer-token",
+        "--bearer-token-file",
         default=None,
-        help="Proxy bearer token (falls back to TIMP_PROXY_TOKEN env var; required).",
+        help="Path to file containing proxy bearer token (falls back to TIMP_PROXY_TOKEN env var).",
     )
     p_proxy.add_argument(
         "--reconcile-rpc",
@@ -4933,6 +5075,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Call DeliveryChannel.close(channel) after deadline.",
     )
     p_close.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_close.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=None,
+        help="Expected EVM chain ID; refuses to broadcast if RPC chain_id mismatches.",
+    )
     p_close.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
     p_close.add_argument("--channel", required=True, help="32-byte hex channel ID to close.")
 
@@ -4943,6 +5091,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Withdraw accrued buyer USDC credit from DeliveryChannel.",
     )
     p_withdraw.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_withdraw.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=None,
+        help="Expected EVM chain ID; refuses to broadcast if RPC chain_id mismatches.",
+    )
     p_withdraw.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
     p_withdraw.add_argument(
         "--to",
@@ -4963,9 +5117,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("--db is required for open-channel")
             if args.deadline_seconds <= 0:
                 raise ValueError("--deadline-seconds must be positive")
-            privkey = _resolve_buyer_private_key(args.private_key)
+            privkey = _resolve_buyer_private_key(args.private_key_file)
             reader_sk = _resolve_reader_private_key(
-                args.reader_key,
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
             )
@@ -4990,6 +5143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     deadline=deadline,
                     model=args.model,
                     confirmations=int(args.confirmations),
+                    expected_chain_id=args.expected_chain_id,
                 )
             print(
                 json.dumps(
@@ -5004,15 +5158,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.command == "resume-intents":
+            if not args.db:
+                raise ValueError("--db is required for resume-intents")
+            privkey = _resolve_buyer_private_key(args.private_key_file)
+            reader_sk = _resolve_reader_private_key(
+                args.reader_key_file,
+                allow_none=(args.db == ":memory:"),
+            )
+            with BuyerWallet(args.db, privkey, reader_sk) as wallet:
+                summary = wallet.resume_open_intents(
+                    args.rpc_url,
+                    expected_chain_id=args.expected_chain_id,
+                    confirmations=args.confirmations,
+                    wait_for_confirmations=bool(args.wait),
+                    rebroadcast_unseen=bool(args.rebroadcast_unseen),
+                )
+                intents = [
+                    {
+                        "intent_id": intent.intent_id,
+                        "channel_id": "0x" + intent.expected_channel_id.hex(),
+                        "chain_id": intent.chain_id,
+                        "contract": intent.contract,
+                        "deposit": intent.deposit,
+                        "status": intent.status,
+                        "approve_tx_hash": intent.approve_tx_hash,
+                        "open_tx_hash": intent.open_tx_hash,
+                        "opened_block": intent.opened_block,
+                        "confirmations": intent.confirmations,
+                    }
+                    for intent in wallet.list_open_intents()
+                ]
+            print(
+                json.dumps(
+                    {
+                        "summary": summary,
+                        "intents": intents,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+            return 0
+
         if args.command == "proxy":
             if not args.db:
                 raise ValueError("--db is required for proxy")
-            bearer_token = args.bearer_token or os.environ.get("TIMP_PROXY_TOKEN")
-            if not bearer_token or not bearer_token.strip():
-                raise ValueError("--bearer-token or TIMP_PROXY_TOKEN environment variable is required")
-            privkey = _resolve_buyer_private_key(args.private_key)
+            bearer_token = _resolve_bearer_token(args.bearer_token_file)
+            privkey = _resolve_buyer_private_key(args.private_key_file)
             reader_sk = _resolve_reader_private_key(
-                args.reader_key,
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
             )
@@ -5027,7 +5221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 server = BuyerProxyServer(
                     (args.host, int(args.port)),
                     wallet,
-                    api_key=bearer_token.strip(),
+                    api_key=bearer_token,
                     allow_insecure_http=bool(args.allow_insecure_http),
                     allow_unverified_dev_attestation=bool(args.allow_unverified_dev_attestation),
                     reconcile_rpc=args.reconcile_rpc,
@@ -5059,9 +5253,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "status":
             if not args.db:
                 raise ValueError("--db is required for status")
-            privkey = _resolve_buyer_private_key(args.private_key)
+            privkey = _resolve_buyer_private_key(args.private_key_file)
             reader_sk = _resolve_reader_private_key(
-                args.reader_key,
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
             )
@@ -5096,16 +5289,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "close":
-            privkey = _resolve_buyer_private_key(args.private_key)
+            privkey = _resolve_buyer_private_key(args.private_key_file)
             ch_id = _normalize_bytes32(args.channel, "channel")
             reader_sk = _resolve_reader_private_key(
-                args.reader_key,
                 args.reader_key_file,
                 allow_none=True,
             )
             use_db = args.db if (args.db and (args.db == ":memory:" or reader_sk is not None)) else ":memory:"
             with BuyerWallet(use_db, privkey, reader_sk) as wallet:
-                tx_hash = wallet.close_channel(args.rpc_url, args.contract, ch_id)
+                tx_hash = wallet.close_channel(
+                    args.rpc_url,
+                    args.contract,
+                    ch_id,
+                    expected_chain_id=args.expected_chain_id,
+                )
             if args.db and args.db != ":memory:" and use_db == ":memory:" and Path(args.db).exists():
                 conn = sqlite3.connect(args.db, timeout=30.0)
                 try:
@@ -5126,9 +5323,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "withdraw":
-            privkey = _resolve_buyer_private_key(args.private_key)
+            privkey = _resolve_buyer_private_key(args.private_key_file)
             with BuyerWallet(":memory:", privkey) as wallet:
-                tx_hash, amount = wallet.withdraw(args.rpc_url, args.contract, to=args.to)
+                tx_hash, amount = wallet.withdraw(
+                    args.rpc_url,
+                    args.contract,
+                    to=args.to,
+                    expected_chain_id=args.expected_chain_id,
+                )
                 recipient = to_checksum_address(args.to) if args.to else wallet.buyer_address
             print(
                 json.dumps(

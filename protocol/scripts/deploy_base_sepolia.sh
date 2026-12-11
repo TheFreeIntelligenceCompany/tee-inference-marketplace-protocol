@@ -10,7 +10,7 @@ set -euo pipefail
 # Optional environment variables:
 #   TOKEN_ADDRESS      ERC-20 settlement token (default: Circle USDC on Base Sepolia
 #                      0x036CbD53842c5426634e7929541eC2318f3dCF7e)
-#   BASESCAN_API_KEY   If set, passes --verify --etherscan-api-key to forge script
+#   BASESCAN_API_KEY   If set, exports ETHERSCAN_API_KEY and passes --verify to forge script
 #
 # Flags:
 #   --allow-any-chain  Bypass the chain ID == 84532 safety check (e.g. local Anvil)
@@ -147,8 +147,9 @@ FORGE_ARGS=(
 )
 
 if [[ -n "${BASESCAN_API_KEY:-}" ]]; then
-  echo "[deploy] BASESCAN_API_KEY detected; enabling contract verification."
-  FORGE_ARGS+=(--verify --etherscan-api-key "${BASESCAN_API_KEY}")
+  echo "[deploy] BASESCAN_API_KEY detected; enabling contract verification via ETHERSCAN_API_KEY env."
+  export ETHERSCAN_API_KEY="${BASESCAN_API_KEY}"
+  FORGE_ARGS+=(--verify)
 fi
 
 echo "[deploy] Broadcasting Deploy.s.sol from ${CONTRACTS_DIR}..."

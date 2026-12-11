@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -19,7 +20,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 import unittest
 from unittest.mock import MagicMock, patch
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from coincurve import PrivateKey as SigningKey
 from eth_account import Account
@@ -129,6 +130,18 @@ class TestCLIHelp(unittest.TestCase):
 
     def test_buyer_help_exits_zero(self) -> None:
         proc = self._run_help("timp.buyer")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("usage:", proc.stdout.lower())
+
+    def test_buyer_resume_intents_help_exits_zero(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "timp.buyer", "resume-intents", "--help"],
+            cwd=str(PROTOCOL_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("usage:", proc.stdout.lower())
 
@@ -248,6 +261,71 @@ class TestKeeperWALWriteAhead(unittest.TestCase):
                     keeper._broadcast_tx(fn, gas=250_000)
 
             # Fail-closed: send_raw_transaction MUST NOT be called if WAL write failed.
+            self.assertEqual(eth.send_raw_transaction.call_count, 0)
+
+    def test_corrupt_wal_fails_closed_on_init(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tx_state_path = Path(td) / "keeper-tx-state.json"
+            tx_state_path.write_text("{corrupt-json", encoding="utf-8")
+
+            privkey_bytes = secrets.token_bytes(32)
+            sender = address_from_privkey(SigningKey(privkey_bytes))
+            contract_addr = "0x" + "11" * 20
+
+            eth = MagicMock()
+            eth.chain_id = 31337
+            eth.account = Account
+            w3 = SimpleNamespace(eth=eth)
+            contract = SimpleNamespace(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
+
+            with self.assertRaisesRegex(RuntimeError, "failed to load persisted tx state"):
+                KeeperService(
+                    w3,
+                    contract,
+                    sender=sender,
+                    private_key=privkey_bytes,
+                    provider_urls=[],
+                    tx_state_path=tx_state_path,
+                )
+
+    def test_unlocked_account_nonce_none_fails_closed_when_wal_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tx_state_path = Path(td) / "keeper-tx-state.json"
+            sender = "0x" + "22" * 20
+            contract_addr = "0x" + "11" * 20
+
+            eth = MagicMock()
+            eth.chain_id = 31337
+            eth.gas_price = 1_000_000_000
+            eth.max_priority_fee = 100_000_000
+            eth.get_block.return_value = {"baseFeePerGas": 1_000_000_000, "timestamp": 1_700_000_000}
+            # Simulate an unlocked-account RPC where get_transaction_count fails/unavailable -> _try_get_nonce returns None.
+            eth.get_transaction_count.side_effect = RuntimeError("nonce unavailable")
+            eth.get_transaction_receipt.side_effect = Exception("not mined")
+            w3 = SimpleNamespace(eth=eth)
+            contract = SimpleNamespace(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
+
+            keeper = KeeperService(
+                w3,
+                contract,
+                sender=sender,
+                private_key=None,
+                provider_urls=[],
+                tx_state_path=tx_state_path,
+            )
+
+            fn = MagicMock()
+            fn.fn_name = "settleMany"
+            fn.args = ()
+            fn._encode_transaction_data.return_value = "0xdeadbeef"
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "cannot_broadcast_without_nonce_when_wal_enabled",
+            ):
+                keeper._broadcast_tx(fn, gas=250_000)
+
+            self.assertEqual(fn.transact.call_count, 0)
             self.assertEqual(eth.send_raw_transaction.call_count, 0)
 
 
@@ -391,14 +469,30 @@ class TestBuyerOpenChannelAndHealthz(unittest.TestCase):
             )
             proxy.start_background()
             try:
-                # Initially healthy with last_reconcile_error == None.
+                auth_req = Request(
+                    f"{proxy.base_url}/healthz",
+                    headers={"Authorization": "Bearer test-healthz-key"},
+                )
+
+                # Initially healthy: unauthenticated /healthz omits last_reconcile_error;
+                # authenticated /healthz exposes last_reconcile_error == None.
                 with urlopen(f"{proxy.base_url}/healthz", timeout=5.0) as resp:
                     self.assertEqual(resp.status, 200)
-                    data = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(data["status"], "ok")
-                self.assertIsNone(data["last_reconcile_error"])
+                    unauth_ok = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(unauth_ok["status"], "ok")
+                self.assertTrue(unauth_ok["reconcile_ok"])
+                self.assertNotIn("last_reconcile_error", unauth_ok)
 
-                # Trigger a reconcile error and confirm /healthz reports degraded + error message.
+                with urlopen(auth_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    auth_ok = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(auth_ok["status"], "ok")
+                self.assertTrue(auth_ok["reconcile_ok"])
+                self.assertIsNone(auth_ok["last_reconcile_error"])
+
+                # Trigger a reconcile error and confirm:
+                # - unauthenticated /healthz reports degraded WITHOUT leaking raw error text
+                # - authenticated /healthz reports degraded WITH last_reconcile_error
                 with (
                     patch.object(
                         wallet,
@@ -415,10 +509,20 @@ class TestBuyerOpenChannelAndHealthz(unittest.TestCase):
 
                 with urlopen(f"{proxy.base_url}/healthz", timeout=5.0) as resp:
                     self.assertEqual(resp.status, 200)
-                    degraded = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(degraded["status"], "degraded")
-                self.assertIsInstance(degraded["last_reconcile_error"], str)
-                self.assertIn("simulated rpc timeout", degraded["last_reconcile_error"])
+                    unauth_raw = resp.read().decode("utf-8")
+                    unauth_degraded = json.loads(unauth_raw)
+                self.assertEqual(unauth_degraded["status"], "degraded")
+                self.assertFalse(unauth_degraded["reconcile_ok"])
+                self.assertNotIn("last_reconcile_error", unauth_degraded)
+                self.assertNotIn("simulated rpc timeout", unauth_raw)
+
+                with urlopen(auth_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    auth_degraded = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(auth_degraded["status"], "degraded")
+                self.assertFalse(auth_degraded["reconcile_ok"])
+                self.assertIsInstance(auth_degraded["last_reconcile_error"], str)
+                self.assertIn("simulated rpc timeout", auth_degraded["last_reconcile_error"])
             finally:
                 proxy.stop()
                 wallet.close()
@@ -450,24 +554,24 @@ class TestBaseSepoliaSmokeOnAnvil(unittest.TestCase):
             mint_hash = usdc.functions.mint(buyer_addr, 100_000).transact({"from": deployer})
             w3.eth.wait_for_transaction_receipt(mint_hash)
 
-            # 3. Execute base_sepolia_smoke.py as a real subprocess.
+            # 3. Execute base_sepolia_smoke.py as a real subprocess with env-only secrets.
             report_path = tmp / "smoke-report.json"
+            env = dict(os.environ)
+            env["BUYER_PRIVATE_KEY"] = "0x" + buyer_sk.secret.hex()
+            env["PROVIDER_PRIVATE_KEY"] = "0x" + provider_sk.secret.hex()
+            env["KEEPER_PRIVATE_KEY"] = "0x" + keeper_sk.secret.hex()
             proc = subprocess.run(
                 [
                     sys.executable,
                     str(SMOKE_SCRIPT),
                     "--rpc-url",
                     rpc_url,
+                    "--expected-chain-id",
+                    "31337",
                     "--contract",
                     channel_contract.address,
                     "--token",
                     usdc.address,
-                    "--buyer-key",
-                    "0x" + buyer_sk.secret.hex(),
-                    "--provider-key",
-                    "0x" + provider_sk.secret.hex(),
-                    "--keeper-key",
-                    "0x" + keeper_sk.secret.hex(),
                     "--num-requests",
                     "2",
                     "--deposit",
@@ -478,6 +582,7 @@ class TestBaseSepoliaSmokeOnAnvil(unittest.TestCase):
                     str(report_path),
                 ],
                 cwd=str(PROTOCOL_ROOT),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -489,11 +594,24 @@ class TestBaseSepoliaSmokeOnAnvil(unittest.TestCase):
                 msg=f"base_sepolia_smoke.py failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
-            # 4. Validate JSON calibration report on stdout and in --out file.
+            # 4. Validate JSON calibration report on stdout and in --out file,
+            #    and verify state_dir is preserved on exit by default.
             self.assertTrue(report_path.exists(), "smoke runner did not write --out report file")
             report = json.loads(proc.stdout)
             file_report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report, file_report)
+
+            state_dir = Path(report["state_dir"])
+            try:
+                self.assertTrue(
+                    state_dir.is_dir(),
+                    f"expected base_sepolia_smoke.py to preserve state_dir on exit: {state_dir}",
+                )
+                self.assertTrue((state_dir / "buyer.db").exists())
+                self.assertTrue((state_dir / "reader.key").exists())
+                self.assertTrue((state_dir / "provider.db").exists())
+            finally:
+                shutil.rmtree(state_dir, ignore_errors=True)
 
             self.assertEqual(report["status"], "ok")
             self.assertEqual(report["chain_id"], 31337)

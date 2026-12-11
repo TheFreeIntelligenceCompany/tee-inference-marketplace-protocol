@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import os
+from pathlib import Path
 import random
 import sys
 import time
@@ -829,13 +830,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Recover and decrypt a paid TIMP delivery from canonical on-chain RecoveryData logs.",
     )
     parser.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    parser.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=None,
+        help="Expected EVM chain ID; refuses to run if RPC chain_id mismatches.",
+    )
     parser.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
     parser.add_argument("--channel", required=True, help="32-byte hex channel ID.")
     parser.add_argument("--job", required=True, help="32-byte hex job ID.")
     parser.add_argument(
-        "--reader-key",
+        "--reader-key-file",
         default=None,
-        help="32-byte hex X25519 reader private key (falls back to TIMP_READER_PRIVATE_KEY env var).",
+        help="Path to file containing 32-byte hex X25519 reader private key (falls back to TIMP_READER_PRIVATE_KEY env var).",
     )
     parser.add_argument(
         "--from-block",
@@ -862,16 +869,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    raw_reader_key = args.reader_key or os.environ.get("TIMP_READER_PRIVATE_KEY")
+    raw_reader_key: str | None = None
+    if args.reader_key_file:
+        try:
+            raw_reader_key = Path(args.reader_key_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            print(f"error: failed to read --reader-key-file: {exc}", file=sys.stderr)
+            return 1
+        if not raw_reader_key:
+            print(f"error: reader key file is empty: {args.reader_key_file}", file=sys.stderr)
+            return 1
+    else:
+        raw_reader_key = os.environ.get("TIMP_READER_PRIVATE_KEY")
+        if raw_reader_key is not None:
+            raw_reader_key = raw_reader_key.strip()
     if not raw_reader_key:
-        parser.error("--reader-key or TIMP_READER_PRIVATE_KEY environment variable is required")
+        parser.error("--reader-key-file or TIMP_READER_PRIVATE_KEY environment variable is required")
 
     try:
-        reader_key_bytes = _normalize_bytes32(raw_reader_key.strip(), "reader_key")
+        reader_key_bytes = _normalize_bytes32(raw_reader_key, "reader_key")
         reader_sk = X25519PrivateKey(reader_key_bytes)
         reader = RecoveryReader(
             args.rpc_url,
             args.contract,
+            expected_chain_id=args.expected_chain_id,
             confirmations=args.confirmations,
             chunk_size=args.chunk_size,
         )

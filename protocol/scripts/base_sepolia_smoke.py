@@ -4,12 +4,14 @@
 Works against both Base Sepolia (chain ID 84532) and local Anvil (chain ID 31337).
 
 Flow:
-  1. Preflight check: verifies buyer USDC >= deposit and buyer/keeper ETH > 0
-     (fails fast with faucet instructions if unfunded).
-  2. Launches a local TLS-enabled ProviderServer (ephemeral temp cert/key,
-     allow_unverified_dev_attestation=True for pre-CVM testnet smoke), opens &
-     funds a DeliveryChannel on-chain via BuyerWallet.open_channel(...), and
-     starts BuyerProxyServer + KeeperService (with durable temp tx_state_path).
+  1. Chain ID & preflight check: enforces `--expected-chain-id` (default 84532)
+     before any transaction, then verifies buyer USDC >= deposit and
+     buyer/keeper ETH > 0 (fails fast with faucet instructions if unfunded).
+  2. Persists recovery state (`buyer.db`, `reader.key`, `provider.db`,
+     `keeper-tx-state.json`) in `--state-dir` (or a retained `mkdtemp` dir),
+     launches a local TLS-enabled ProviderServer (allow_unverified_dev_attestation=True
+     for pre-CVM testnet smoke), opens & funds a DeliveryChannel on-chain via
+     BuyerWallet.open_channel(...), and starts BuyerProxyServer + KeeperService.
   3. Sends `--num-requests` (1..8) OpenAI `/v1/chat/completions` requests with
      `Idempotency-Key`, verifies zero buyer/keeper on-chain writes on the hot
      path, and verifies an idempotent retry returns the cached response without
@@ -31,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import sys
 import tempfile
 import threading
@@ -95,6 +98,55 @@ def _parse_privkey_bytes(raw: str, label: str) -> bytes:
     if len(key_bytes) != 32:
         raise ValueError(f"{label} must be exactly 32 bytes (64 hex chars)")
     return key_bytes
+
+
+def _load_secret(
+    file_path: str | None,
+    env_names: Sequence[str],
+    label: str,
+    *,
+    file_flag: str,
+    required: bool = False,
+) -> str | None:
+    if file_path:
+        path = Path(file_path).expanduser()
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise SystemExit(f"Failed to read {label} from {file_flag} ({path}): {exc}") from exc
+        if not content:
+            raise SystemExit(f"{label} file is empty: {path}")
+        return content
+    for env_name in env_names:
+        val = os.environ.get(env_name)
+        if val and val.strip():
+            return val.strip()
+    if required:
+        envs = " or ".join(env_names)
+        raise SystemExit(f"{label} is required: set {envs} or pass {file_flag}")
+    return None
+
+
+def _load_or_create_reader_key(path: Path) -> X25519PrivateKey:
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        return X25519PrivateKey(_parse_privkey_bytes(raw, str(path)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sk = X25519PrivateKey.generate()
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(bytes(sk).hex() + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(str(path))
+        except OSError:
+            pass
+        raise
+    return sk
 
 
 def _parse_optional_int(value: Any) -> int | None:
@@ -336,16 +388,48 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit("--deposit must be a positive integer (micro-USDC)")
     if args.confirmations < 0:
         raise SystemExit("--confirmations must be >= 0")
+    if args.expected_chain_id <= 0:
+        raise SystemExit("--expected-chain-id must be a positive integer")
 
-    buyer_key_bytes = _parse_privkey_bytes(args.buyer_key, "--buyer-key")
+    buyer_key_raw = _load_secret(
+        args.buyer_key_file,
+        ("BUYER_PRIVATE_KEY", "PRIVATE_KEY"),
+        "Buyer private key",
+        file_flag="--buyer-key-file",
+        required=True,
+    )
+    assert buyer_key_raw is not None
+    provider_key_raw = _load_secret(
+        args.provider_key_file,
+        ("PROVIDER_PRIVATE_KEY",),
+        "Provider private key",
+        file_flag="--provider-key-file",
+        required=False,
+    )
+    keeper_key_raw = _load_secret(
+        args.keeper_key_file,
+        ("KEEPER_PRIVATE_KEY",),
+        "Keeper private key",
+        file_flag="--keeper-key-file",
+        required=False,
+    )
+    upstream_api_key = _load_secret(
+        args.upstream_api_key_file,
+        ("TIMP_UPSTREAM_API_KEY",),
+        "Upstream API key",
+        file_flag="--upstream-api-key-file",
+        required=False,
+    )
+
+    buyer_key_bytes = _parse_privkey_bytes(buyer_key_raw, "BUYER_PRIVATE_KEY")
     provider_key_bytes = (
-        _parse_privkey_bytes(args.provider_key, "--provider-key")
-        if args.provider_key
+        _parse_privkey_bytes(provider_key_raw, "PROVIDER_PRIVATE_KEY")
+        if provider_key_raw
         else buyer_key_bytes
     )
     keeper_key_bytes = (
-        _parse_privkey_bytes(args.keeper_key, "--keeper-key")
-        if args.keeper_key
+        _parse_privkey_bytes(keeper_key_raw, "KEEPER_PRIVATE_KEY")
+        if keeper_key_raw
         else provider_key_bytes
     )
 
@@ -359,6 +443,13 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(f"Failed to connect to RPC: {args.rpc_url}")
 
     chain_id = int(w3.eth.chain_id)
+    if chain_id != args.expected_chain_id:
+        raise SystemExit(
+            f"Chain ID mismatch: RPC returned {chain_id}, expected {args.expected_chain_id}. "
+            f"Pass --expected-chain-id {chain_id} if this target network is intentional "
+            f"(e.g. --expected-chain-id 31337 for local Anvil)."
+        )
+
     contract_addr = to_checksum_address(args.contract)
     channel_contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
     token_addr = (
@@ -386,13 +477,22 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         deposit=args.deposit,
     )
 
-    temp_dir = tempfile.TemporaryDirectory(prefix="timp_base_sepolia_smoke_")
-    workdir = Path(temp_dir.name)
+    if args.state_dir:
+        workdir = Path(args.state_dir).expanduser().resolve()
+        workdir.mkdir(parents=True, exist_ok=True)
+        auto_created_state_dir = False
+    else:
+        workdir = Path(tempfile.mkdtemp(prefix="timp_base_sepolia_smoke_")).resolve()
+        auto_created_state_dir = True
+
+    print(f"[smoke] State directory: {workdir}", file=sys.stderr)
+
     provider_journal: AdmissionJournal | None = None
     provider_server: ProviderServer | None = None
     provider_thread: threading.Thread | None = None
     buyer_wallet: BuyerWallet | None = None
     buyer_proxy: BuyerProxyServer | None = None
+    run_succeeded = False
 
     try:
         # Step 2: Start local TLS ProviderServer, open & fund channel, start BuyerProxyServer + KeeperService.
@@ -402,7 +502,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             backend = OpenAICompatBackend(
                 args.upstream_url,
                 upstream_model=args.upstream_model or model_id,
-                api_key=args.upstream_api_key,
+                api_key=upstream_api_key,
             )
         else:
             backend = DeterministicDevBackend(model_id=model_id, reasoning_ratio=0.2)
@@ -448,7 +548,8 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         )
         provider_thread.start()
 
-        buyer_reader_sk = X25519PrivateKey.generate()
+        reader_key_path = workdir / "reader.key"
+        buyer_reader_sk = _load_or_create_reader_key(reader_key_path)
         buyer_wallet = BuyerWallet(
             workdir / "buyer.db",
             buyer_sk,
@@ -740,6 +841,8 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             "status": "ok",
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "chain_id": chain_id,
+            "state_dir": str(workdir),
+            "reader_key_path": str(reader_key_path),
             "model_id": model_id,
             "backend": (
                 f"OpenAICompatBackend({args.upstream_url})"
@@ -797,6 +900,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 "deliveries": recovered_entries,
             },
         }
+        run_succeeded = True
         return report
     finally:
         if buyer_proxy is not None:
@@ -822,18 +926,56 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 provider_journal.close()
             except Exception:
                 pass
-        temp_dir.cleanup()
+
+        is_local_chain = chain_id in (31337, 1337)
+        should_cleanup = (
+            bool(args.cleanup_state)
+            and auto_created_state_dir
+            and run_succeeded
+            and is_local_chain
+        )
+        if should_cleanup:
+            shutil.rmtree(workdir, ignore_errors=True)
+            print(
+                f"[smoke] Cleaned up temporary local state directory: {workdir}",
+                file=sys.stderr,
+            )
+        else:
+            if args.cleanup_state and not is_local_chain:
+                print(
+                    f"[smoke] Ignoring --cleanup-state on non-local chain {chain_id}; "
+                    f"preserving state_dir={workdir}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[smoke] Preserved state directory (buyer DB, reader.key, keeper WAL): {workdir}",
+                    file=sys.stderr,
+                )
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Live EVM E2E smoke test and Spike 2 L1+L2 gas calibration for TIMP v1.",
+        description=(
+            "Live EVM E2E smoke test and Spike 2 L1+L2 gas calibration for TIMP v1. "
+            "Secrets are read only from environment variables (BUYER_PRIVATE_KEY / PRIVATE_KEY, "
+            "PROVIDER_PRIVATE_KEY, KEEPER_PRIVATE_KEY, TIMP_UPSTREAM_API_KEY) or --*-key-file paths."
+        ),
     )
     parser.add_argument(
         "--rpc-url",
         default=os.environ.get("BASE_SEPOLIA_RPC"),
         required=not bool(os.environ.get("BASE_SEPOLIA_RPC")),
         help="EVM JSON-RPC URL (or set BASE_SEPOLIA_RPC).",
+    )
+    parser.add_argument(
+        "--expected-chain-id",
+        type=int,
+        default=BASE_SEPOLIA_CHAIN_ID,
+        help=(
+            f"Expected EVM chain ID (default: {BASE_SEPOLIA_CHAIN_ID} for Base Sepolia; "
+            "pass 31337 for local Anvil). Fails fast on mismatch before funding or sending any tx."
+        ),
     )
     parser.add_argument(
         "--contract",
@@ -846,20 +988,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="ERC-20 settlement token address (defaults to contract.token()).",
     )
     parser.add_argument(
-        "--buyer-key",
-        default=os.environ.get("BUYER_PRIVATE_KEY") or os.environ.get("PRIVATE_KEY"),
-        required=not bool(os.environ.get("BUYER_PRIVATE_KEY") or os.environ.get("PRIVATE_KEY")),
-        help="Buyer EOA private key hex (or set BUYER_PRIVATE_KEY / PRIVATE_KEY).",
+        "--buyer-key-file",
+        default=None,
+        help="Path to file containing buyer EOA private key hex (overrides BUYER_PRIVATE_KEY / PRIVATE_KEY env).",
     )
     parser.add_argument(
-        "--provider-key",
-        default=os.environ.get("PROVIDER_PRIVATE_KEY"),
-        help="Provider EOA private key hex (defaults to --buyer-key for solo testing).",
+        "--provider-key-file",
+        default=None,
+        help="Path to file containing provider EOA private key hex (overrides PROVIDER_PRIVATE_KEY; defaults to buyer key).",
     )
     parser.add_argument(
-        "--keeper-key",
-        default=os.environ.get("KEEPER_PRIVATE_KEY"),
-        help="Keeper EOA private key hex (defaults to --provider-key).",
+        "--keeper-key-file",
+        default=None,
+        help="Path to file containing keeper EOA private key hex (overrides KEEPER_PRIVATE_KEY; defaults to provider key).",
     )
     parser.add_argument(
         "--num-requests",
@@ -880,6 +1021,23 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Confirmation depth for channel open, keeper ack, and recovery (default: 2; use 0 for Anvil).",
     )
     parser.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "Optional directory for persistent state (buyer.db, reader.key, provider.db, keeper WAL). "
+            "If omitted, creates a persistent temporary directory that is retained on exit."
+        ),
+    )
+    parser.add_argument(
+        "--cleanup-state",
+        action="store_true",
+        default=False,
+        help=(
+            "Delete the auto-created temp state dir after a successful run on local chains (31337/1337) only. "
+            "Never deletes state on non-local chains, explicit --state-dir, or failed runs."
+        ),
+    )
+    parser.add_argument(
         "--upstream-url",
         default=None,
         help="Optional OpenAI-compatible upstream URL (defaults to DeterministicDevBackend).",
@@ -890,9 +1048,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional upstream model ID (e.g. deepseek/deepseek-v4.1-flash-1017:tee).",
     )
     parser.add_argument(
-        "--upstream-api-key",
-        default=os.environ.get("TIMP_UPSTREAM_API_KEY"),
-        help="Optional upstream bearer API key (or set TIMP_UPSTREAM_API_KEY).",
+        "--upstream-api-key-file",
+        default=None,
+        help="Optional path to file containing upstream bearer API key (overrides TIMP_UPSTREAM_API_KEY env).",
     )
     parser.add_argument(
         "--out",

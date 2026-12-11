@@ -114,12 +114,14 @@ Runs a full end-to-end live verification on ephemeral ports (2 OpenAI `/v1/chat/
 
 For deploying `DeliveryChannel.sol` to **Base Sepolia** (chain ID `84532`), running the live E2E + OP-Stack L1/L2 gas calibration smoke test (`protocol/scripts/base_sepolia_smoke.py`), and operating a multi-process deployment, see **[BASE_SEPOLIA.md](./BASE_SEPOLIA.md)**.
 
+All scripts and standalone CLIs read private keys and bearer tokens **only** from environment variables or protected key files (never via secret CLI value flags), pin `--expected-chain-id` (default `84532` in `base_sepolia_smoke.py`), and preserve recovery state (`--state-dir` with `buyer.db`, `reader.key`, and keeper WAL) on exit.
+
 Each runtime component also ships as a standalone Python module CLI (run from repo root with `uv run --project protocol ...` or from `protocol/` with `uv run ...`):
 
 - **Provider Gateway** — `python -m timp.provider` (env-configured TLS HTTP/HTTPS server, SQLite WAL admission journal, outbox, and `dev` or `openai` upstream backend such as vLLM or OpenRouter).
-- **Buyer Wallet & Proxy** — `python -m timp.buyer <open-channel|proxy|status|close|withdraw>` (funds channels, runs the SPKI-pinned OpenAI-compatible proxy with background reconciliation, and manages channel lifecycle).
-- **Settlement Keeper** — `python -m timp.keeper` (polls pinned provider outboxes, batches 1–8 claims into `settleMany` with a durable `--tx-state-path` WAL, and supports `--once` and `--close-expired`).
-- **On-Chain Recovery** — `python -m timp.recovery` (scans canonical `Delivered` + `RecoveryData` logs and decrypts paid outputs with the buyer's X25519 reader key).
+- **Buyer Wallet & Proxy** — `python -m timp.buyer <open-channel|resume-intents|proxy|status|close|withdraw>` (funds channels with `--expected-chain-id 84532`, resumes interrupted open intents via `resume-intents`, runs the SPKI-pinned OpenAI-compatible proxy using `TIMP_PROXY_TOKEN` from env, and manages channel lifecycle).
+- **Settlement Keeper** — `python -m timp.keeper` (polls pinned provider outboxes using `TIMP_KEEPER_PRIVATE_KEY` and `TIMP_OUTBOX_TOKEN` from env, enforces `--expected-chain-id`, batches 1–8 claims into `settleMany` with a durable `--tx-state-path` WAL, and supports `--once` and `--close-expired`).
+- **On-Chain Recovery** — `python -m timp.recovery` (scans canonical `Delivered` + `RecoveryData` logs with `--expected-chain-id` and decrypts paid outputs using `--reader-key-file` or `TIMP_READER_PRIVATE_KEY`).
 
 ## Testing & Fuzzing
 

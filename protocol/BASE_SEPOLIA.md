@@ -43,7 +43,7 @@ export PRIVATE_KEY="0x..."
 What the script does:
 - Defaults `TOKEN_ADDRESS` to official Circle Base Sepolia USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`).
 - Verifies the RPC returns chain ID `84532` before broadcasting (pass `--allow-any-chain` only for local Anvil testing).
-- Runs `forge script script/Deploy.s.sol:Deploy --rpc-url "$BASE_SEPOLIA_RPC" --broadcast` (with `--verify` if `BASESCAN_API_KEY` is set).
+- Runs `forge script script/Deploy.s.sol:Deploy --rpc-url "$BASE_SEPOLIA_RPC" --broadcast` (when `BASESCAN_API_KEY` is set, exports `ETHERSCAN_API_KEY` in the environment and passes only `--verify`, never exposing the API key in process arguments).
 - Writes the deployed contract metadata to `protocol/deployments/base-sepolia.json`:
 
 ```json
@@ -70,14 +70,22 @@ export TIMP_CONTRACT_ADDRESS="$(jq -r .delivery_channel protocol/deployments/bas
 
 ### Default 2-Request Testnet Smoke (`$0.01` deposit)
 
+Secrets are read **only** from environment variables (`BUYER_PRIVATE_KEY` / `PRIVATE_KEY`, optional `PROVIDER_PRIVATE_KEY`, `KEEPER_PRIVATE_KEY`, `TIMP_UPSTREAM_API_KEY`) or protected `--*-key-file` paths — never via CLI value flags. By default the runner pins `--expected-chain-id 84532` and preserves its recovery state directory (`buyer.db`, `reader.key`, `provider.db`, `keeper-tx-state.json`) on exit so funded channels and decryption keys are never lost.
+
 ```bash
+export BUYER_PRIVATE_KEY="$PRIVATE_KEY"
+# Optional separate role keys (defaults to BUYER_PRIVATE_KEY for solo testing):
+# export PROVIDER_PRIVATE_KEY="0x..."
+# export KEEPER_PRIVATE_KEY="0x..."
+
 uv run --project protocol python protocol/scripts/base_sepolia_smoke.py \
   --rpc-url "$BASE_SEPOLIA_RPC" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
-  --buyer-key "$PRIVATE_KEY" \
   --num-requests 2 \
   --deposit 10000 \
   --confirmations 2 \
+  --state-dir ./timp-data/smoke-2 \
   --out protocol/deployments/base-sepolia-smoke-2.json
 ```
 
@@ -86,35 +94,39 @@ uv run --project protocol python protocol/scripts/base_sepolia_smoke.py \
 ```bash
 uv run --project protocol python protocol/scripts/base_sepolia_smoke.py \
   --rpc-url "$BASE_SEPOLIA_RPC" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
-  --buyer-key "$PRIVATE_KEY" \
   --num-requests 8 \
   --deposit 10000 \
   --confirmations 2 \
+  --state-dir ./timp-data/smoke-8 \
   --out protocol/deployments/base-sepolia-smoke-8.json
 ```
 
 ### Local Anvil Run
 
-Use `--confirmations 0` when running against an auto-mining local Anvil node:
+Pass `--expected-chain-id 31337` and `--confirmations 0` when running against an auto-mining local Anvil node. Optionally add `--cleanup-state` to delete the auto-created temp state directory after a **successful** local Anvil run (`--cleanup-state` is always ignored on non-local chains, explicit `--state-dir`, or failed runs):
 
 ```bash
+export BUYER_PRIVATE_KEY="$PRIVATE_KEY"
+
 uv run --project protocol python protocol/scripts/base_sepolia_smoke.py \
   --rpc-url "http://127.0.0.1:8545" \
+  --expected-chain-id 31337 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
-  --buyer-key "$PRIVATE_KEY" \
   --num-requests 8 \
-  --confirmations 0
+  --confirmations 0 \
+  --cleanup-state
 ```
 
 ### What the Smoke Runner Verifies
 
-1. **Preflight balances**: buyer USDC `>= --deposit`, buyer ETH `> 0`, keeper ETH `> 0`.
-2. **Channel open & TLS pinning**: starts a local TLS `ProviderServer` (`allow_unverified_dev_attestation=True` for pre-CVM smoke), enrolls its SPKI pin, and opens a funded channel on-chain.
+1. **Chain ID & preflight balances**: fails fast if `eth_chainId != --expected-chain-id` before any transaction, then checks buyer USDC `>= --deposit`, buyer ETH `> 0`, and keeper ETH `> 0`.
+2. **Durable state & channel open**: persists `reader.key` (`0600`), `buyer.db`, `provider.db`, and `keeper-tx-state.json` in `--state-dir` (or a retained temp dir reported as `state_dir` in stderr and the JSON report), starts a local TLS `ProviderServer` (`allow_unverified_dev_attestation=True` for pre-CVM smoke), enrolls its SPKI pin, and opens a funded channel on-chain.
 3. **Zero hot-path writes & idempotency**: sends `--num-requests` OpenAI `/v1/chat/completions` requests with `Idempotency-Key`, verifies `buyer_nonce_delta == 0` and `keeper_nonce_delta == 0`, and verifies an idempotent retry returns the cached response with no double-charge.
 4. **Batch settlement**: calls `KeeperService.settle_once()` to settle all jobs in one `settleMany` transaction and drains the provider outbox after `--confirmations` blocks.
 5. **Trustless recovery**: runs `RecoveryReader` against on-chain `RecoveryData` logs and asserts byte-for-byte plaintext equality with every HTTP response.
-6. **L1 + L2 gas calibration**: reports `gas_used`, `gas_per_job`, `effective_gas_price_wei`, OP-Stack `l1_fee_wei`, `total_l2_fee_wei`, `total_fee_eth`, and `total_fee_eth_per_job`.
+6. **L1 + L2 gas calibration**: reports `state_dir`, `gas_used`, `gas_per_job`, `effective_gas_price_wei`, OP-Stack `l1_fee_wei`, `total_l2_fee_wei`, `total_fee_eth`, and `total_fee_eth_per_job`.
 
 ---
 
@@ -188,6 +200,8 @@ export TIMP_TLS_PIN="$(curl -sk https://127.0.0.1:8788/v1/attestation | jq -r .t
 
 ### Terminal 2: Buyer Wallet & OpenAI Proxy (`python -m timp.buyer`)
 
+All signing keys and bearer tokens are supplied via environment variables (`TIMP_BUYER_PRIVATE_KEY`, `TIMP_PROXY_TOKEN`) or protected key files (`--reader-key-file`), never as CLI argument values.
+
 1. Open and fund a channel on Base Sepolia (auto-generates `./timp-data/reader.key` with mode `0600` on first run):
 
 ```bash
@@ -197,6 +211,7 @@ uv run --project protocol python -m timp.buyer open-channel \
   --db ./timp-data/buyer.db \
   --reader-key-file ./timp-data/reader.key \
   --rpc-url "$TIMP_RPC_URL" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
   --provider-url "https://127.0.0.1:8788" \
   --provider-addr "$TIMP_PROVIDER_ADDRESS" \
@@ -208,15 +223,28 @@ uv run --project protocol python -m timp.buyer open-channel \
   --allow-unverified-dev-attestation
 ```
 
-2. Start the OpenAI-compatible Buyer Proxy:
+If `open-channel` is interrupted or fails after broadcasting an approval/open transaction, **do not re-run `open-channel`** (which would create a second channel). Resume pending open intents instead:
 
 ```bash
+uv run --project protocol python -m timp.buyer resume-intents \
+  --db ./timp-data/buyer.db \
+  --reader-key-file ./timp-data/reader.key \
+  --rpc-url "$TIMP_RPC_URL" \
+  --expected-chain-id 84532 \
+  --contract "$TIMP_CONTRACT_ADDRESS" \
+  --confirmations 2
+```
+
+2. Start the OpenAI-compatible Buyer Proxy (reads `TIMP_PROXY_TOKEN` from the environment):
+
+```bash
+export TIMP_PROXY_TOKEN="$TIMP_PROXY_TOKEN"
+
 uv run --project protocol python -m timp.buyer proxy \
   --db ./timp-data/buyer.db \
   --reader-key-file ./timp-data/reader.key \
   --host 127.0.0.1 \
   --port 8787 \
-  --bearer-token "$TIMP_PROXY_TOKEN" \
   --reconcile-rpc "$TIMP_RPC_URL" \
   --reconcile-chain-id 84532 \
   --allow-unverified-dev-attestation
@@ -247,16 +275,17 @@ uv run --project protocol python -m timp.buyer status \
 
 ### Terminal 3: Settlement Keeper (`python -m timp.keeper`)
 
-Run the keeper with a durable `--tx-state-path` WAL and pinned provider TLS + `(provider, meter)` identity:
+Run the keeper with a durable `--tx-state-path` WAL, pinned `--expected-chain-id 84532`, and pinned provider TLS + `(provider, meter)` identity. Supply `TIMP_KEEPER_PRIVATE_KEY` and `TIMP_OUTBOX_TOKEN` via environment variables (never on the command line):
 
 ```bash
 export TIMP_KEEPER_PRIVATE_KEY="0x..."
+export TIMP_OUTBOX_TOKEN="$TIMP_OUTBOX_TOKEN"
 
 uv run --project protocol python -m timp.keeper \
   --rpc-url "$TIMP_RPC_URL" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
   --provider-url "https://127.0.0.1:8788" \
-  --outbox-token "$TIMP_OUTBOX_TOKEN" \
   --tls-pin "$TIMP_TLS_PIN" \
   --allowed-provider "$TIMP_PROVIDER_ADDRESS" \
   --allowed-meter "$TIMP_METER_ADDRESS" \
@@ -271,15 +300,16 @@ Add `--once` to execute a single settlement cycle, print the JSON summary, and e
 
 ### Recovering a Settled Delivery On-Chain (`python -m timp.recovery`)
 
-If the buyer missed an HTTP response after settlement, decrypt it directly from canonical `DeliveryChannel` `RecoveryData` logs using the `x-timp-channel` and `x-timp-job` IDs and the buyer's X25519 reader key:
+If the buyer missed an HTTP response after settlement, decrypt it directly from canonical `DeliveryChannel` `RecoveryData` logs using the `x-timp-channel` and `x-timp-job` IDs and the buyer's X25519 reader key file (`--reader-key-file` or `TIMP_READER_PRIVATE_KEY` env var):
 
 ```bash
 uv run --project protocol python -m timp.recovery \
   --rpc-url "$TIMP_RPC_URL" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
   --channel "0x<channel_id>" \
   --job "0x<job_id>" \
-  --reader-key "$(cat ./timp-data/reader.key)" \
+  --reader-key-file ./timp-data/reader.key \
   --from-block "<channel_open_block>" \
   --confirmations 2
 ```
@@ -293,6 +323,7 @@ uv run --project protocol python -m timp.buyer close \
   --db ./timp-data/buyer.db \
   --reader-key-file ./timp-data/reader.key \
   --rpc-url "$TIMP_RPC_URL" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS" \
   --channel "0x<channel_id>"
 
@@ -300,5 +331,6 @@ uv run --project protocol python -m timp.buyer withdraw \
   --db ./timp-data/buyer.db \
   --reader-key-file ./timp-data/reader.key \
   --rpc-url "$TIMP_RPC_URL" \
+  --expected-chain-id 84532 \
   --contract "$TIMP_CONTRACT_ADDRESS"
 ```
