@@ -3798,10 +3798,10 @@ def compute_worst_case_ceiling(
     """Compute a conservative micro-USDC ceiling covering worst-case input & output rates."""
     if max_tokens <= 0:
         raise ValueError("max_tokens must be positive")
-    prompt_est = max(1, int(prompt_estimator(messages)))
+    prompt_est = max(1, int(prompt_estimator(messages))) + 32
     max_in_rate = max(int(rates[0]), int(rates[1]))
     max_out_rate = max(int(rates[2]), int(rates[3]))
-    numerator = prompt_est * max_in_rate + int(max_tokens) * max_out_rate
+    numerator = prompt_est * max_in_rate + (int(max_tokens) + 4) * max_out_rate
     # Ceil division so we never under-authorize due to integer truncation.
     ceiling = (numerator + RATE_DENOMINATOR - 1) // RATE_DENOMINATOR
     return max(1, ceiling)
