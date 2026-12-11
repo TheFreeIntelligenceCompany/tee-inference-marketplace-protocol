@@ -110,6 +110,17 @@ Runs a full end-to-end live verification on ephemeral ports (2 OpenAI `/v1/chat/
 ./devnet.sh --smoke
 ```
 
+## Base Sepolia Testnet & Standalone CLIs
+
+For deploying `DeliveryChannel.sol` to **Base Sepolia** (chain ID `84532`), running the live E2E + OP-Stack L1/L2 gas calibration smoke test (`protocol/scripts/base_sepolia_smoke.py`), and operating a multi-process deployment, see **[BASE_SEPOLIA.md](./BASE_SEPOLIA.md)**.
+
+Each runtime component also ships as a standalone Python module CLI (run from repo root with `uv run --project protocol ...` or from `protocol/` with `uv run ...`):
+
+- **Provider Gateway** — `python -m timp.provider` (env-configured TLS HTTP/HTTPS server, SQLite WAL admission journal, outbox, and `dev` or `openai` upstream backend such as vLLM or OpenRouter).
+- **Buyer Wallet & Proxy** — `python -m timp.buyer <open-channel|proxy|status|close|withdraw>` (funds channels, runs the SPKI-pinned OpenAI-compatible proxy with background reconciliation, and manages channel lifecycle).
+- **Settlement Keeper** — `python -m timp.keeper` (polls pinned provider outboxes, batches 1–8 claims into `settleMany` with a durable `--tx-state-path` WAL, and supports `--once` and `--close-expired`).
+- **On-Chain Recovery** — `python -m timp.recovery` (scans canonical `Delivered` + `RecoveryData` logs and decrypts paid outputs with the buyer's X25519 reader key).
+
 ## Testing & Fuzzing
 
 Run Foundry contract tests/fuzzing and Python unit/integration suites on your Mac Studio, Linux host, or CI runner:

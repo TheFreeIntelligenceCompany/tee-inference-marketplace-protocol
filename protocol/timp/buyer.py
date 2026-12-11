@@ -12,6 +12,7 @@ Implements:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 from collections.abc import Callable, Mapping, Sequence
@@ -21,11 +22,14 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
 from pathlib import Path
 import secrets
+import signal
 import sqlite3
 import ssl
 import struct
+import sys
 import threading
 import time
 from typing import Any
@@ -2341,7 +2345,7 @@ class BuyerWallet:
                     "SELECT status FROM channel_open_intents WHERE intent_id = ?",
                     (resolved_intent_id,),
                 ).fetchone()
-            if cur_intent_row is not None and str(cur_intent_row["status"]) == "active":
+            if cur_intent_row is not None and str(cur_intent_row["status"]) in ("confirmed", "active"):
                 return ch_id
 
             nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
@@ -2912,6 +2916,108 @@ class BuyerWallet:
                 continue
             result.append(ch)
         return result
+
+    def voucher_counts_by_status(self, channel_id: bytes | str | None = None) -> dict[str, int]:
+        """Return voucher counts grouped by status (optionally scoped to `channel_id`)."""
+        with self._lock:
+            if channel_id is not None:
+                ch_id = _normalize_bytes32(channel_id, "channel_id")
+                rows = self._db.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM vouchers WHERE channel_id = ? GROUP BY status",
+                    (ch_id,),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM vouchers GROUP BY status"
+                ).fetchall()
+        return {str(row["status"]): int(row["cnt"]) for row in rows}
+
+    def close_channel(
+        self,
+        rpc_or_w3: Web3 | str,
+        contract_address: str,
+        channel_id: bytes | str,
+        *,
+        tx_timeout: int = 120,
+    ) -> str:
+        """Submit `DeliveryChannel.close(channel)` on-chain and mark the channel closed locally."""
+        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        contract_addr = to_checksum_address(contract_address)
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        channel_contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
+
+        with self._tx_lock:
+            chain_id = int(w3.eth.chain_id)
+            nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
+            receipt, tx_hash_hex = self._send_and_wait_tx(
+                w3,
+                channel_contract.functions.close(ch_id),
+                nonce=nonce,
+                chain_id=chain_id,
+                tx_timeout=tx_timeout,
+            )
+        if int(receipt.status) != 1:
+            raise RuntimeError(f"on-chain close transaction reverted: {tx_hash_hex}")
+
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "UPDATE channels SET closed = 1 WHERE channel_id = ?",
+                    (ch_id,),
+                )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return tx_hash_hex
+
+    def withdraw(
+        self,
+        rpc_or_w3: Web3 | str,
+        contract_address: str,
+        *,
+        to: str | None = None,
+        tx_timeout: int = 120,
+    ) -> tuple[str, int]:
+        """Withdraw accrued on-chain credit via `withdraw()` or `withdrawTo(to)`.
+
+        Returns `(tx_hash_hex, amount)`.
+        """
+        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        contract_addr = to_checksum_address(contract_address)
+        channel_contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
+
+        credit_before = int(channel_contract.functions.credit(self.buyer_address).call())
+        if credit_before <= 0:
+            raise RuntimeError("nothing to withdraw (on-chain credit is 0)")
+
+        fn_call = (
+            channel_contract.functions.withdrawTo(to_checksum_address(to))
+            if to is not None
+            else channel_contract.functions.withdraw()
+        )
+        with self._tx_lock:
+            chain_id = int(w3.eth.chain_id)
+            nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
+            receipt, tx_hash_hex = self._send_and_wait_tx(
+                w3,
+                fn_call,
+                nonce=nonce,
+                chain_id=chain_id,
+                tx_timeout=tx_timeout,
+            )
+        if int(receipt.status) != 1:
+            raise RuntimeError(f"on-chain withdraw transaction reverted: {tx_hash_hex}")
+
+        amount = credit_before
+        try:
+            events = channel_contract.events.Withdrawn().process_receipt(receipt)
+            if events:
+                amount = int(events[0]["args"]["amount"])
+        except Exception:
+            pass
+        return tx_hash_hex, amount
 
     def select_channel(
         self,
@@ -4636,3 +4742,412 @@ class BuyerProxyServer(ThreadingHTTPServer):
         if self._reconcile_thread is not None:
             self._reconcile_thread.join(timeout=5.0)
             self._reconcile_thread = None
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint (`python -m timp.buyer <subcommand>`)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_buyer_private_key(cli_value: str | None) -> str:
+    raw = cli_value or os.environ.get("TIMP_BUYER_PRIVATE_KEY")
+    if not raw or not raw.strip():
+        raise ValueError("--private-key or TIMP_BUYER_PRIVATE_KEY environment variable is required")
+    return raw.strip()
+
+
+def _resolve_reader_private_key(
+    cli_value: str | None,
+    key_file: str | None,
+    *,
+    allow_none: bool = False,
+) -> X25519PrivateKey | None:
+    raw = cli_value or os.environ.get("TIMP_READER_PRIVATE_KEY")
+    if raw and raw.strip():
+        return X25519PrivateKey(_normalize_bytes32(raw.strip(), "reader_key"))
+    if key_file:
+        path = Path(key_file)
+        if path.exists():
+            content = path.read_text(encoding="utf-8").strip()
+            return X25519PrivateKey(_normalize_bytes32(content, "reader_key_file"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sk = X25519PrivateKey.generate()
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(bytes(sk).hex() + "\n")
+        except BaseException:
+            try:
+                os.unlink(str(path))
+            except OSError:
+                pass
+            raise
+        return sk
+    if allow_none:
+        return None
+    raise ValueError(
+        "--reader-key, TIMP_READER_PRIVATE_KEY, or --reader-key-file is required"
+    )
+
+
+def _parse_rates_arg(raw: str) -> tuple[int, int, int, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--rates must be 4 comma-separated integers")
+    vals: list[int] = []
+    for part in parts:
+        try:
+            v = int(part)
+        except ValueError as exc:
+            raise ValueError("--rates must contain valid integers") from exc
+        if v < 0 or v >= (1 << 32):
+            raise ValueError("--rates values must be uint32 (0 <= v < 2^32)")
+        vals.append(v)
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _add_common_buyer_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    default_val: Any = argparse.SUPPRESS if suppress_defaults else None
+    parser.add_argument(
+        "--db",
+        default=default_val,
+        help="Path to the buyer SQLite wallet database.",
+    )
+    parser.add_argument(
+        "--private-key",
+        default=default_val,
+        help="Buyer EVM private key hex (falls back to TIMP_BUYER_PRIVATE_KEY env var).",
+    )
+    parser.add_argument(
+        "--reader-key",
+        default=default_val,
+        help="32-byte hex X25519 reader private key (falls back to TIMP_READER_PRIVATE_KEY env var).",
+    )
+    parser.add_argument(
+        "--reader-key-file",
+        default=default_val,
+        help="Path to load or auto-generate (mode 0600) the 32-byte hex X25519 reader private key.",
+    )
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m timp.buyer",
+        description="TIMP buyer wallet, channel lifecycle, and OpenAI-compatible proxy CLI.",
+    )
+    _add_common_buyer_args(parser, suppress_defaults=False)
+
+    common_parent = argparse.ArgumentParser(add_help=False)
+    _add_common_buyer_args(common_parent, suppress_defaults=True)
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # open-channel
+    p_open = subparsers.add_parser(
+        "open-channel",
+        parents=[common_parent],
+        help="Fund and activate a new DeliveryChannel on-chain.",
+    )
+    p_open.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_open.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
+    p_open.add_argument("--provider-url", required=True, help="Provider base URL.")
+    p_open.add_argument("--provider-addr", required=True, help="Provider payout address.")
+    p_open.add_argument("--meter-addr", required=True, help="Enclave meter signer address.")
+    p_open.add_argument("--model", default="", help="Model identifier served by the channel.")
+    p_open.add_argument("--deposit", type=int, required=True, help="Channel deposit in micro-USDC.")
+    p_open.add_argument(
+        "--deadline-seconds",
+        type=int,
+        default=3600,
+        help="Channel lifetime in seconds from now (default: 3600).",
+    )
+    p_open.add_argument(
+        "--rates",
+        default="300000,60000,1200000,1200000",
+        help="4 comma-separated uint32 rates (default: 300000,60000,1200000,1200000).",
+    )
+    p_open.add_argument(
+        "--confirmations",
+        type=int,
+        default=15,
+        help="Confirmation depth required before channel activation (default: 15).",
+    )
+    p_open.add_argument(
+        "--allow-unverified-dev-attestation",
+        action="store_true",
+        help="Allow unverified dev-software attestation reports (dev/testing only).",
+    )
+    p_open.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="Allow plaintext http:// provider URLs (dev/testing only).",
+    )
+
+    # proxy
+    p_proxy = subparsers.add_parser(
+        "proxy",
+        parents=[common_parent],
+        help="Run the OpenAI-compatible BuyerProxyServer.",
+    )
+    p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
+    p_proxy.add_argument(
+        "--bearer-token",
+        default=None,
+        help="Proxy bearer token (falls back to TIMP_PROXY_TOKEN env var; required).",
+    )
+    p_proxy.add_argument(
+        "--reconcile-rpc",
+        default=None,
+        help="Optional JSON-RPC URL for background voucher reconciliation.",
+    )
+    p_proxy.add_argument(
+        "--reconcile-chain-id",
+        type=int,
+        default=None,
+        help="Expected chain ID for --reconcile-rpc.",
+    )
+    p_proxy.add_argument(
+        "--allow-unverified-dev-attestation",
+        action="store_true",
+        help="Allow unverified dev-software attestation reports (dev/testing only).",
+    )
+    p_proxy.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="Allow plaintext http:// provider URLs (dev/testing only).",
+    )
+
+    # status
+    subparsers.add_parser(
+        "status",
+        parents=[common_parent],
+        help="Print JSON summary of active channels, capacities, and voucher counts.",
+    )
+
+    # close
+    p_close = subparsers.add_parser(
+        "close",
+        parents=[common_parent],
+        help="Call DeliveryChannel.close(channel) after deadline.",
+    )
+    p_close.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_close.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
+    p_close.add_argument("--channel", required=True, help="32-byte hex channel ID to close.")
+
+    # withdraw
+    p_withdraw = subparsers.add_parser(
+        "withdraw",
+        parents=[common_parent],
+        help="Withdraw accrued buyer USDC credit from DeliveryChannel.",
+    )
+    p_withdraw.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    p_withdraw.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
+    p_withdraw.add_argument(
+        "--to",
+        default=None,
+        help="Optional recipient address (uses withdrawTo if set, else withdraw).",
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "open-channel":
+            if not args.db:
+                raise ValueError("--db is required for open-channel")
+            if args.deadline_seconds <= 0:
+                raise ValueError("--deadline-seconds must be positive")
+            privkey = _resolve_buyer_private_key(args.private_key)
+            reader_sk = _resolve_reader_private_key(
+                args.reader_key,
+                args.reader_key_file,
+                allow_none=(args.db == ":memory:"),
+            )
+            rates = _parse_rates_arg(args.rates)
+            deadline = int(time.time()) + int(args.deadline_seconds)
+
+            with BuyerWallet(
+                args.db,
+                privkey,
+                reader_sk,
+                allow_insecure_http=bool(args.allow_insecure_http),
+                allow_unverified_dev_attestation=bool(args.allow_unverified_dev_attestation),
+            ) as wallet:
+                ch_id = wallet.open_channel(
+                    rpc_or_w3=args.rpc_url,
+                    contract_address=args.contract,
+                    provider_url=args.provider_url,
+                    provider_addr=args.provider_addr,
+                    meter_addr=args.meter_addr,
+                    rates=rates,
+                    deposit=int(args.deposit),
+                    deadline=deadline,
+                    model=args.model,
+                    confirmations=int(args.confirmations),
+                )
+            print(
+                json.dumps(
+                    {
+                        "channel_id": "0x" + ch_id.hex(),
+                        "deposit": int(args.deposit),
+                        "deadline": deadline,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+            return 0
+
+        if args.command == "proxy":
+            if not args.db:
+                raise ValueError("--db is required for proxy")
+            bearer_token = args.bearer_token or os.environ.get("TIMP_PROXY_TOKEN")
+            if not bearer_token or not bearer_token.strip():
+                raise ValueError("--bearer-token or TIMP_PROXY_TOKEN environment variable is required")
+            privkey = _resolve_buyer_private_key(args.private_key)
+            reader_sk = _resolve_reader_private_key(
+                args.reader_key,
+                args.reader_key_file,
+                allow_none=(args.db == ":memory:"),
+            )
+
+            with BuyerWallet(
+                args.db,
+                privkey,
+                reader_sk,
+                allow_insecure_http=bool(args.allow_insecure_http),
+                allow_unverified_dev_attestation=bool(args.allow_unverified_dev_attestation),
+            ) as wallet:
+                server = BuyerProxyServer(
+                    (args.host, int(args.port)),
+                    wallet,
+                    api_key=bearer_token.strip(),
+                    allow_insecure_http=bool(args.allow_insecure_http),
+                    allow_unverified_dev_attestation=bool(args.allow_unverified_dev_attestation),
+                    reconcile_rpc=args.reconcile_rpc,
+                    reconcile_chain_id=args.reconcile_chain_id,
+                )
+                stop_event = threading.Event()
+
+                def _handle_signal(_signum: int, _frame: Any) -> None:
+                    stop_event.set()
+
+                prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+                try:
+                    server.start_background()
+                    print(
+                        f"[buyer-proxy] Listening on {server.base_url} (buyer={wallet.buyer_address})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    while not stop_event.is_set():
+                        stop_event.wait(0.5)
+                    print("[buyer-proxy] Shutting down...", file=sys.stderr, flush=True)
+                finally:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                    server.stop()
+            return 0
+
+        if args.command == "status":
+            if not args.db:
+                raise ValueError("--db is required for status")
+            privkey = _resolve_buyer_private_key(args.private_key)
+            reader_sk = _resolve_reader_private_key(
+                args.reader_key,
+                args.reader_key_file,
+                allow_none=(args.db == ":memory:"),
+            )
+            with BuyerWallet(args.db, privkey, reader_sk) as wallet:
+                channels = wallet.list_channels(active_only=True)
+                channel_entries: list[dict[str, Any]] = []
+                for ch in channels:
+                    channel_entries.append(
+                        {
+                            "channel_id": "0x" + ch.channel_id.hex(),
+                            "chain_id": ch.chain_id,
+                            "contract": ch.contract,
+                            "provider_url": ch.provider_url,
+                            "provider_addr": ch.provider_addr,
+                            "meter_addr": ch.meter_addr,
+                            "model": ch.model,
+                            "deposit": ch.deposit,
+                            "remaining_capacity": wallet.channel_capacity(ch.channel_id),
+                            "outstanding_ceiling": wallet.outstanding_ceiling(ch.channel_id),
+                            "deadline": ch.deadline,
+                            "rates": list(ch.rates),
+                            "vouchers_by_status": wallet.voucher_counts_by_status(ch.channel_id),
+                        }
+                    )
+                report = {
+                    "buyer": wallet.buyer_address,
+                    "reader_public_key": "0x" + wallet.reader_public_key.hex(),
+                    "channels": channel_entries,
+                    "voucher_counts": wallet.voucher_counts_by_status(),
+                }
+            print(json.dumps(report, indent=2), flush=True)
+            return 0
+
+        if args.command == "close":
+            privkey = _resolve_buyer_private_key(args.private_key)
+            ch_id = _normalize_bytes32(args.channel, "channel")
+            reader_sk = _resolve_reader_private_key(
+                args.reader_key,
+                args.reader_key_file,
+                allow_none=True,
+            )
+            use_db = args.db if (args.db and (args.db == ":memory:" or reader_sk is not None)) else ":memory:"
+            with BuyerWallet(use_db, privkey, reader_sk) as wallet:
+                tx_hash = wallet.close_channel(args.rpc_url, args.contract, ch_id)
+            if args.db and args.db != ":memory:" and use_db == ":memory:" and Path(args.db).exists():
+                conn = sqlite3.connect(args.db, timeout=30.0)
+                try:
+                    conn.execute("UPDATE channels SET closed = 1 WHERE channel_id = ?", (ch_id,))
+                    conn.commit()
+                finally:
+                    conn.close()
+            print(
+                json.dumps(
+                    {
+                        "channel_id": "0x" + ch_id.hex(),
+                        "tx_hash": tx_hash,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+            return 0
+
+        if args.command == "withdraw":
+            privkey = _resolve_buyer_private_key(args.private_key)
+            with BuyerWallet(":memory:", privkey) as wallet:
+                tx_hash, amount = wallet.withdraw(args.rpc_url, args.contract, to=args.to)
+                recipient = to_checksum_address(args.to) if args.to else wallet.buyer_address
+            print(
+                json.dumps(
+                    {
+                        "tx_hash": tx_hash,
+                        "amount": amount,
+                        "to": recipient,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+            return 0
+
+        raise ValueError(f"unknown command: {args.command!r}")
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

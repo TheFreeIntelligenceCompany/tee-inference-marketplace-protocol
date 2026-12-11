@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import argparse
 from dataclasses import dataclass, field, is_dataclass
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -10,11 +11,14 @@ import http.client
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
 import secrets
+import signal
 import ssl
+import sys
 import threading
 import time
 from typing import Any
@@ -30,6 +34,7 @@ from web3.contract import Contract
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound, Web3Exception
 from web3.logs import DISCARD
 
+from .recovery import DELIVERY_CHANNEL_ABI
 from .wire import (
     AUTH_EIP1271,
     AUTH_EOA_ONLY,
@@ -2473,9 +2478,11 @@ class KeeperService:
                     built = fn.build_transaction(sign_params)
                     signed = self.w3.eth.account.sign_transaction(built, self._private_key)
                     pre_signed_raw = bytes(signed.raw_transaction)
-                    pre_hash_hex = _tx_hash_to_hex(bytes(signed.hash))
-                    if pre_hash_hex not in sent_hashes:
-                        sent_hashes.append(pre_hash_hex)
+                    signed_hash = getattr(signed, "hash", None)
+                    if signed_hash is not None:
+                        pre_hash_hex = _tx_hash_to_hex(bytes(signed_hash))
+                        if pre_hash_hex not in sent_hashes:
+                            sent_hashes.append(pre_hash_hex)
 
                 if nonce is not None:
                     self._set_inflight_tx(
@@ -3886,3 +3893,538 @@ class KeeperService:
     def stop(self) -> None:
         """Signal `run_forever()` to exit."""
         self._stop_event.set()
+
+
+# ---------------------------------------------------------------------------
+# Production CLI (`python -m timp.keeper`)
+# ---------------------------------------------------------------------------
+
+
+def _parse_confirmations(raw: str) -> int | None:
+    """Parse `--confirmations` as either `'finalized'` (`None`) or a non-negative integer."""
+    text = raw.strip()
+    if text.lower() == "finalized":
+        return None
+    try:
+        value = int(text, 10)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid --confirmations value {raw!r}: expected non-negative integer or 'finalized'"
+        ) from exc
+    if value < 0:
+        raise ValueError(f"invalid --confirmations value {raw!r}: must be >= 0 or 'finalized'")
+    return value
+
+
+def _parse_private_key(raw: str) -> bytes:
+    """Strictly parse a 32-byte hex private key without echoing the secret on error."""
+    text = raw.strip()
+    if text.startswith(("0x", "0X")):
+        text = text[2:]
+    if len(text) != 64:
+        raise ValueError("invalid private key: expected 32-byte (64 hex chars) value")
+    try:
+        return bytes.fromhex(text)
+    except ValueError as exc:
+        raise ValueError("invalid private key: expected valid hexadecimal characters") from exc
+
+
+def _parse_channel_ids(raw: str) -> list[bytes]:
+    """Parse a comma-separated list of 32-byte hex channel IDs."""
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        raise ValueError("--close-expired must contain at least one 32-byte hex channel ID")
+    return [_normalize_bytes32(tok) for tok in tokens]
+
+
+def _gwei_to_wei(value: float, flag_name: str) -> int:
+    """Convert a positive finite gwei float into a positive integer wei value."""
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{flag_name} must be a positive finite number")
+    wei = int(round(value * 1_000_000_000))
+    if wei <= 0:
+        raise ValueError(f"{flag_name} converts to 0 wei; increase the value")
+    return wei
+
+
+def _load_providers_config(
+    path: str | Path,
+) -> tuple[
+    list[str],
+    dict[str, dict[str, str]],
+    dict[str, str],
+    dict[str, list[tuple[str, str]]],
+]:
+    """Load and validate `--providers-config` JSON mapping origin/outbox URL to provider settings."""
+    cfg_path = Path(path)
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"failed to read --providers-config {cfg_path}: {exc}") from exc
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in --providers-config {cfg_path}: {exc}") from exc
+
+    if not isinstance(parsed, Mapping) or not parsed:
+        raise ValueError("--providers-config must be a non-empty JSON object mapping URL -> config")
+
+    provider_urls: list[str] = []
+    origin_auth_headers: dict[str, dict[str, str]] = {}
+    origin_tls_pins: dict[str, str] = {}
+    allowed_identities_by_origin: dict[str, list[tuple[str, str]]] = {}
+
+    for url, entry in parsed.items():
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("--providers-config keys must be non-empty provider URLs")
+        clean_url = url.strip()
+        _canonical_origin(clean_url)
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"--providers-config entry for {clean_url!r} must be a JSON object")
+
+        provider_urls.append(clean_url)
+
+        token = entry.get("outbox_token")
+        if token is not None:
+            if not isinstance(token, str):
+                raise ValueError(f"outbox_token for {clean_url!r} must be a string")
+            token_clean = token.strip()
+            if token_clean:
+                origin_auth_headers[clean_url] = {"Authorization": f"Bearer {token_clean}"}
+
+        pin = entry.get("tls_spki_sha256")
+        if pin is not None:
+            if not isinstance(pin, str):
+                raise ValueError(f"tls_spki_sha256 for {clean_url!r} must be a hex string")
+            pin_clean = pin.strip()
+            if pin_clean:
+                _normalize_bytes32(pin_clean)
+                origin_tls_pins[clean_url] = pin_clean
+
+        identities = entry.get("allowed_identities")
+        if identities is not None:
+            if not isinstance(identities, list):
+                raise ValueError(
+                    f"allowed_identities for {clean_url!r} must be a list of [provider, meter] pairs"
+                )
+            pairs: list[tuple[str, str]] = []
+            for idx, pair in enumerate(identities):
+                if (
+                    not isinstance(pair, (list, tuple))
+                    or len(pair) != 2
+                    or not isinstance(pair[0], str)
+                    or not isinstance(pair[1], str)
+                ):
+                    raise ValueError(
+                        f"allowed_identities[{idx}] for {clean_url!r} must be a [provider, meter] address pair"
+                    )
+                pairs.append((to_checksum_address(pair[0]), to_checksum_address(pair[1])))
+            allowed_identities_by_origin[clean_url] = pairs
+
+    return provider_urls, origin_auth_headers, origin_tls_pins, allowed_identities_by_origin
+
+
+def _settlement_report_to_dict(
+    report: SettlementReport,
+    *,
+    closed_channels: Sequence[ClosedChannel] | None = None,
+    close_errors: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Convert a `SettlementReport` (and optional channel closures) into a JSON-safe summary dict."""
+
+    def _hex(val: bytes) -> str:
+        return "0x" + val.hex()
+
+    summary: dict[str, Any] = {
+        "settled_count": report.settled_count,
+        "skipped_count": report.skipped_count,
+        "total_amount": report.total_amount,
+        "gas_used": report.gas_used,
+        "malformed_rows": report.malformed_rows,
+        "tx_hashes": [_hex(h) for h in report.tx_hashes],
+        "delivered": [
+            {
+                "channel": _hex(item.channel),
+                "job": _hex(item.job),
+                "amount": item.amount,
+                "package_hash": _hex(item.package_hash),
+                "tx_hash": _hex(item.tx_hash),
+                "provider_url": item.provider_url,
+            }
+            for item in report.delivered
+        ],
+        "skipped": [
+            {
+                "channel": _hex(item.channel),
+                "job": _hex(item.job),
+                "reason": item.reason,
+                "index": item.index,
+                "tx_hash": _hex(item.tx_hash) if item.tx_hash is not None else None,
+                "provider_url": item.provider_url,
+            }
+            for item in report.skipped
+        ],
+        "already_paid": [
+            {"channel": _hex(ch), "job": _hex(job)} for ch, job in report.already_paid
+        ],
+        "expired_filtered": [
+            {"channel": _hex(ch), "job": _hex(job)} for ch, job in report.expired_filtered
+        ],
+        "acknowledged": [
+            {"channel": _hex(ch), "job": _hex(job)} for ch, job in report.acknowledged
+        ],
+        "provider_errors": dict(report.provider_errors),
+        "errors": list(report.errors),
+    }
+    if closed_channels is not None:
+        summary["closed_channels"] = [
+            {
+                "channel": _hex(item.channel),
+                "returned": item.returned,
+                "tx_hash": _hex(item.tx_hash),
+                "gas_used": item.gas_used,
+            }
+            for item in closed_channels
+        ]
+    if close_errors:
+        summary["close_errors"] = dict(close_errors)
+    return summary
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m timp.keeper",
+        description="TIMP v1 settlement keeper: polls provider outboxes, batches claims, and closes expired channels.",
+    )
+    parser.add_argument(
+        "--rpc-url",
+        default=None,
+        help="Ethereum JSON-RPC HTTP URL (or set TIMP_RPC_URL).",
+    )
+    parser.add_argument(
+        "--contract",
+        default=None,
+        help="DeliveryChannel contract address (or set TIMP_CONTRACT_ADDRESS).",
+    )
+    parser.add_argument(
+        "--private-key",
+        default=None,
+        help="Keeper signing private key hex (prefer TIMP_KEEPER_PRIVATE_KEY env var).",
+    )
+    parser.add_argument(
+        "--providers-config",
+        default=None,
+        help=(
+            "Path to JSON file mapping provider/outbox URL -> "
+            '{"outbox_token": ..., "tls_spki_sha256": ..., "allowed_identities": [["0xProvider", "0xMeter"]]}.'
+        ),
+    )
+    parser.add_argument(
+        "--provider-url",
+        default=None,
+        help="Single provider outbox base URL (mutually exclusive with --providers-config).",
+    )
+    parser.add_argument(
+        "--outbox-token",
+        default=None,
+        help="Bearer token for --provider-url (or set TIMP_OUTBOX_TOKEN).",
+    )
+    parser.add_argument(
+        "--tls-pin",
+        default=None,
+        help="Expected TLS SPKI SHA-256 hex pin (32 bytes) for --provider-url.",
+    )
+    parser.add_argument(
+        "--allowed-provider",
+        default=None,
+        help="Authorized on-chain provider address for --provider-url (requires --allowed-meter).",
+    )
+    parser.add_argument(
+        "--allowed-meter",
+        default=None,
+        help="Authorized on-chain meter address for --provider-url (requires --allowed-provider).",
+    )
+    parser.add_argument(
+        "--tx-state-path",
+        default=None,
+        help="Durable JSON WAL path for in-flight nonce/tx state (required unless --allow-ephemeral-tx-state).",
+    )
+    parser.add_argument(
+        "--allow-ephemeral-tx-state",
+        action="store_true",
+        help="Explicitly allow running without a durable --tx-state-path WAL (dev/testing only).",
+    )
+    parser.add_argument(
+        "--quarantine-path",
+        default=None,
+        help="Optional JSON file path for persisting deterministic claim quarantine state.",
+    )
+    parser.add_argument(
+        "--confirmations",
+        default="15",
+        help='Confirmation depth integer or "finalized" before acknowledging settled jobs (default: 15).',
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=5.0,
+        help="Polling interval in seconds for continuous mode (default: 5.0).",
+    )
+    parser.add_argument(
+        "--max-batch",
+        type=int,
+        default=DEFAULT_MAX_BATCH,
+        help=f"Maximum claims per settleMany batch, 1..{MAX_ALLOWED_BATCH} (default: {DEFAULT_MAX_BATCH}).",
+    )
+    parser.add_argument(
+        "--max-fee-gwei",
+        type=float,
+        default=50.0,
+        help="Absolute EIP-1559 maxFeePerGas ceiling in gwei (default: 50.0).",
+    )
+    parser.add_argument(
+        "--max-priority-fee-gwei",
+        type=float,
+        default=5.0,
+        help="Absolute EIP-1559 maxPriorityFeePerGas ceiling in gwei (default: 5.0).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single settle_once() cycle (and optional --close-expired), print JSON summary, and exit 0.",
+    )
+    parser.add_argument(
+        "--close-expired",
+        default=None,
+        help="Optional comma-separated 32-byte hex channel IDs to close if expired.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for `python -m timp.keeper`."""
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            stream=sys.stderr,
+        )
+
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    rpc_url = (args.rpc_url or os.environ.get("TIMP_RPC_URL") or "").strip()
+    if not rpc_url:
+        parser.error("--rpc-url (or TIMP_RPC_URL) is required")
+
+    contract_raw = (args.contract or os.environ.get("TIMP_CONTRACT_ADDRESS") or "").strip()
+    if not contract_raw:
+        parser.error("--contract (or TIMP_CONTRACT_ADDRESS) is required")
+    try:
+        contract_address = to_checksum_address(contract_raw)
+    except Exception as exc:
+        parser.error(f"invalid --contract address: {exc}")
+
+    private_key_raw = (args.private_key or os.environ.get("TIMP_KEEPER_PRIVATE_KEY") or "").strip()
+    if not private_key_raw:
+        parser.error("--private-key (or TIMP_KEEPER_PRIVATE_KEY) is required")
+    try:
+        private_key_bytes = _parse_private_key(private_key_raw)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if not args.tx_state_path and not args.allow_ephemeral_tx_state:
+        parser.error(
+            "--tx-state-path is required for durable nonce/tx WAL persistence "
+            "(or pass --allow-ephemeral-tx-state for ephemeral runs)"
+        )
+
+    try:
+        confirmations = _parse_confirmations(args.confirmations)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        parser.error("--poll-interval must be a positive finite number")
+
+    if not (1 <= args.max_batch <= MAX_ALLOWED_BATCH):
+        parser.error(f"--max-batch must be in [1, {MAX_ALLOWED_BATCH}]")
+
+    try:
+        max_fee_wei = _gwei_to_wei(args.max_fee_gwei, "--max-fee-gwei")
+        max_priority_fee_wei = _gwei_to_wei(args.max_priority_fee_gwei, "--max-priority-fee-gwei")
+    except ValueError as exc:
+        parser.error(str(exc))
+    if max_priority_fee_wei > max_fee_wei:
+        parser.error("--max-priority-fee-gwei must not exceed --max-fee-gwei")
+
+    close_channel_ids: list[bytes] = []
+    if args.close_expired is not None:
+        try:
+            close_channel_ids = _parse_channel_ids(args.close_expired)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    single_provider_flags = (
+        args.provider_url,
+        args.outbox_token,
+        args.tls_pin,
+        args.allowed_provider,
+        args.allowed_meter,
+    )
+    if args.providers_config and any(flag is not None for flag in single_provider_flags):
+        parser.error(
+            "--providers-config cannot be combined with --provider-url, --outbox-token, "
+            "--tls-pin, --allowed-provider, or --allowed-meter"
+        )
+
+    provider_urls: list[str] = []
+    origin_auth_headers: dict[str, dict[str, str]] | None = None
+    origin_tls_pins: dict[str, str] | None = None
+    allowed_identities_by_origin: dict[str, list[tuple[str, str]]] | None = None
+
+    if args.providers_config:
+        try:
+            (
+                provider_urls,
+                parsed_auth,
+                parsed_pins,
+                parsed_identities,
+            ) = _load_providers_config(args.providers_config)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if parsed_auth:
+            origin_auth_headers = parsed_auth
+        if parsed_pins:
+            origin_tls_pins = parsed_pins
+        if parsed_identities:
+            allowed_identities_by_origin = parsed_identities
+    elif args.provider_url is not None:
+        clean_url = args.provider_url.strip()
+        if not clean_url:
+            parser.error("--provider-url must not be empty")
+        try:
+            _canonical_origin(clean_url)
+        except ValueError as exc:
+            parser.error(f"invalid --provider-url: {exc}")
+        provider_urls = [clean_url]
+
+        token_raw = args.outbox_token if args.outbox_token is not None else os.environ.get("TIMP_OUTBOX_TOKEN")
+        if token_raw is not None and token_raw.strip():
+            origin_auth_headers = {clean_url: {"Authorization": f"Bearer {token_raw.strip()}"}}
+
+        if args.tls_pin is not None:
+            pin_clean = args.tls_pin.strip()
+            if not pin_clean:
+                parser.error("--tls-pin must not be empty")
+            try:
+                _normalize_bytes32(pin_clean)
+            except ValueError as exc:
+                parser.error(f"invalid --tls-pin: {exc}")
+            origin_tls_pins = {clean_url: pin_clean}
+
+        if bool(args.allowed_provider) != bool(args.allowed_meter):
+            parser.error("--allowed-provider and --allowed-meter must be specified together")
+        if args.allowed_provider and args.allowed_meter:
+            try:
+                allowed_prov = to_checksum_address(args.allowed_provider)
+                allowed_mtr = to_checksum_address(args.allowed_meter)
+            except Exception as exc:
+                parser.error(f"invalid --allowed-provider/--allowed-meter address: {exc}")
+            allowed_identities_by_origin = {clean_url: [(allowed_prov, allowed_mtr)]}
+    elif any(flag is not None for flag in single_provider_flags):
+        parser.error("--provider-url is required when using single-provider flags")
+    elif not close_channel_ids:
+        parser.error("either --providers-config, --provider-url, or --close-expired is required")
+
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 30}))
+    contract = w3.eth.contract(address=contract_address, abi=DELIVERY_CHANNEL_ABI)
+
+    keeper = KeeperService(
+        w3,
+        contract,
+        private_key=private_key_bytes,
+        provider_urls=provider_urls,
+        max_batch=args.max_batch,
+        origin_auth_headers=origin_auth_headers,
+        allowed_identities_by_origin=allowed_identities_by_origin,
+        origin_tls_pins=origin_tls_pins,
+        confirmations=confirmations,
+        quarantine_path=args.quarantine_path,
+        tx_state_path=args.tx_state_path,
+        max_fee_per_gas_wei=max_fee_wei,
+        max_priority_fee_per_gas_wei=max_priority_fee_wei,
+    )
+
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint: Any = None
+    prev_sigterm: Any = None
+    if is_main_thread:
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            keeper.stop()
+
+        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        logger.info(
+            "Starting TIMP keeper sender=%s contract=%s providers=%d confirmations=%s max_batch=%d",
+            keeper.sender,
+            contract_address,
+            len(provider_urls),
+            "finalized" if confirmations is None else confirmations,
+            args.max_batch,
+        )
+
+        if args.once:
+            report = keeper.settle_once() if provider_urls else SettlementReport()
+            closed: list[ClosedChannel] | None = None
+            close_errors: dict[str, str] | None = None
+            if close_channel_ids:
+                closed = keeper.close_expired_channels(close_channel_ids)
+                close_errors = dict(keeper._last_close_errors)
+            summary = _settlement_report_to_dict(
+                report,
+                closed_channels=closed,
+                close_errors=close_errors,
+            )
+            print(json.dumps(summary, indent=2), flush=True)
+            return 0
+
+        if not close_channel_ids:
+            keeper.run_forever(poll_interval_sec=args.poll_interval)
+        elif not provider_urls:
+            closed = keeper.close_expired_channels(close_channel_ids)
+            summary = _settlement_report_to_dict(
+                SettlementReport(),
+                closed_channels=closed,
+                close_errors=dict(keeper._last_close_errors),
+            )
+            print(json.dumps(summary, indent=2), flush=True)
+        else:
+            remaining_close = list(close_channel_ids)
+            keeper._stop_event.clear()
+            while not keeper._stop_event.is_set():
+                try:
+                    keeper.settle_once()
+                except Exception:
+                    logger.exception("Unhandled error in keeper settle_once cycle")
+                if remaining_close and not keeper._stop_event.is_set():
+                    try:
+                        closed = keeper.close_expired_channels(remaining_close)
+                        closed_set = {item.channel for item in closed}
+                        if closed_set:
+                            remaining_close = [ch for ch in remaining_close if ch not in closed_set]
+                    except Exception:
+                        logger.exception("Unhandled error in keeper close_expired_channels")
+                keeper._stop_event.wait(args.poll_interval)
+        logger.info("TIMP keeper stopped cleanly.")
+        return 0
+    finally:
+        if is_main_thread:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

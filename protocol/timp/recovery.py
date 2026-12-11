@@ -8,10 +8,13 @@ for direct `claim`, batched `settleMany`, and forwarded/relayed calls.
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+import os
 import random
+import sys
 import time
 from typing import Any
 
@@ -142,6 +145,13 @@ DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "withdrawTo",
+        "stateMutability": "nonpayable",
+        "inputs": [{"name": "recipient", "type": "address"}],
+        "outputs": [],
+    },
+    {
+        "type": "function",
         "name": "claim",
         "stateMutability": "nonpayable",
         "inputs": [
@@ -224,6 +234,16 @@ DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
         "anonymous": False,
         "inputs": [
             {"name": "account", "type": "address", "indexed": True},
+            {"name": "amount", "type": "uint256", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "WithdrawnTo",
+        "anonymous": False,
+        "inputs": [
+            {"name": "account", "type": "address", "indexed": True},
+            {"name": "recipient", "type": "address", "indexed": True},
             {"name": "amount", "type": "uint256", "indexed": False},
         ],
     },
@@ -801,3 +821,82 @@ class RecoveryReader:
 
         self.verify_canonical(anchor)
         return results
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m timp.recovery",
+        description="Recover and decrypt a paid TIMP delivery from canonical on-chain RecoveryData logs.",
+    )
+    parser.add_argument("--rpc-url", required=True, help="JSON-RPC endpoint URL.")
+    parser.add_argument("--contract", required=True, help="DeliveryChannel contract address.")
+    parser.add_argument("--channel", required=True, help="32-byte hex channel ID.")
+    parser.add_argument("--job", required=True, help="32-byte hex job ID.")
+    parser.add_argument(
+        "--reader-key",
+        default=None,
+        help="32-byte hex X25519 reader private key (falls back to TIMP_READER_PRIVATE_KEY env var).",
+    )
+    parser.add_argument(
+        "--from-block",
+        type=int,
+        default=0,
+        help="Starting block number for log scan (default: 0).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_LOG_CHUNK_SIZE,
+        help=f"Max block span per eth_getLogs chunk (default: {DEFAULT_LOG_CHUNK_SIZE}).",
+    )
+    parser.add_argument(
+        "--confirmations",
+        type=int,
+        default=15,
+        help="Required confirmation depth below chain head (default: 15).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    raw_reader_key = args.reader_key or os.environ.get("TIMP_READER_PRIVATE_KEY")
+    if not raw_reader_key:
+        parser.error("--reader-key or TIMP_READER_PRIVATE_KEY environment variable is required")
+
+    try:
+        reader_key_bytes = _normalize_bytes32(raw_reader_key.strip(), "reader_key")
+        reader_sk = X25519PrivateKey(reader_key_bytes)
+        reader = RecoveryReader(
+            args.rpc_url,
+            args.contract,
+            confirmations=args.confirmations,
+            chunk_size=args.chunk_size,
+        )
+        recovered = reader.recover(
+            args.channel,
+            args.job,
+            reader_sk,
+            from_block=args.from_block,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        text = recovered.plaintext.decode("utf-8")
+    except UnicodeDecodeError:
+        sys.stdout.buffer.write(recovered.plaintext)
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
