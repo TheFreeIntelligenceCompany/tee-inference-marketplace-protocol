@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
+from email.utils import parsedate_to_datetime
 import hashlib
 import http.client
 import io
@@ -11,6 +12,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import secrets
 import ssl
 import threading
@@ -56,6 +58,9 @@ DEFAULT_MAX_FEE_BUMPS = 3
 DEFAULT_FEE_BUMP_FACTOR = 1.25
 DEFAULT_TX_RECEIPT_TIMEOUT_SEC = 120.0
 DEFAULT_FALLBACK_PRIORITY_FEE_WEI = 1_000_000_000  # 1 gwei
+DEFAULT_MAX_FEE_PER_GAS_WEI = 50_000_000_000  # 50 gwei
+DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI = 5_000_000_000  # 5 gwei
+MAX_RPC_RETRY_AFTER_SEC = 30.0
 MAX_OUTBOX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_OUTBOX_PAGES = 50
 DEFAULT_OUTBOX_PAGE_LIMIT = 32
@@ -393,6 +398,113 @@ class _ResponseTooLargeError(ValueError):
         self.bytes_read = bytes_read
 
 
+class PendingTxConflictError(RuntimeError):
+    """Raised when a new tx with different calldata is attempted while a prior nonce is still pending."""
+
+
+class KeeperTxPausedError(RuntimeError):
+    """Raised when a pending nonce hits the lifetime fee-bump limit or absolute gas fee ceiling."""
+
+
+def _tx_hash_to_hex(tx_hash: bytes | bytearray | str) -> str:
+    if isinstance(tx_hash, (bytes, bytearray)):
+        return "0x" + bytes(tx_hash).hex()
+    raw = str(tx_hash).strip()
+    if raw.startswith(("0x", "0X")):
+        return "0x" + raw[2:].lower()
+    return "0x" + raw.lower()
+
+
+def _tx_hash_to_bytes(tx_hash: bytes | bytearray | str) -> bytes:
+    if isinstance(tx_hash, (bytes, bytearray)):
+        return bytes(tx_hash)
+    raw = str(tx_hash).strip()
+    if raw.startswith(("0x", "0X")):
+        raw = raw[2:]
+    return bytes.fromhex(raw)
+
+
+def _canonicalize_for_hash(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively convert arbitrary Python objects into JSON-serializable canonical structures."""
+    if _depth > 8:
+        return repr(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex()
+    if isinstance(value, Mapping):
+        return {
+            str(k): _canonicalize_for_hash(v, _depth=_depth + 1)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_for_hash(v, _depth=_depth + 1) for v in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_canonicalize_for_hash(v, _depth=_depth + 1) for v in value]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            k: _canonicalize_for_hash(getattr(value, k), _depth=_depth + 1)
+            for k in sorted(value.__dataclass_fields__.keys())
+        }
+    return repr(value)
+
+
+def _extract_retry_after_seconds(exc: Exception, *, cap: float = MAX_RPC_RETRY_AFTER_SEC) -> float | None:
+    """Extract and safely cap an HTTP `Retry-After` delay (seconds or HTTP-date) from `exc`."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        headers_candidates: list[Any] = []
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            headers_candidates.append(getattr(resp, "headers", None))
+        headers_candidates.append(getattr(cur, "headers", None))
+
+        for hdrs in headers_candidates:
+            if hdrs is None:
+                continue
+            raw_val: Any = None
+            if hasattr(hdrs, "get"):
+                raw_val = hdrs.get("Retry-After")
+                if raw_val is None:
+                    raw_val = hdrs.get("retry-after")
+            if raw_val is None:
+                continue
+            text = str(raw_val).strip()
+            if not text:
+                continue
+            try:
+                sec = float(text)
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(text)
+                    sec = dt.timestamp() - time.time()
+                except Exception:
+                    continue
+            if sec < 0:
+                return 0.0
+            return min(float(cap), sec)
+
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return None
+
+
+def _rpc_retry_sleep_seconds(
+    exc: Exception,
+    base_delay: float,
+    *,
+    cap: float = MAX_RPC_RETRY_AFTER_SEC,
+) -> float:
+    """Return bounded retry sleep honoring capped `Retry-After` or jittered exponential backoff."""
+    retry_after = _extract_retry_after_seconds(exc, cap=cap)
+    if retry_after is not None:
+        return min(float(cap), max(0.0, retry_after))
+    jittered = float(base_delay) * random.uniform(0.8, 1.2)
+    return min(float(cap), max(0.0, jittered))
+
+
 def _is_invalid_or_paid_error(exc: Exception) -> bool:
     """Return True if `exc` carries the state-dependent `InvalidOrPaidJob()` revert."""
     data = getattr(exc, "data", None)
@@ -689,6 +801,60 @@ class _CycleGasBudget:
 
 
 @dataclass
+class PendingTxIntent:
+    """Durable in-flight transaction intent for same-nonce, same-calldata replacement."""
+
+    chain_id: int
+    sender: str
+    nonce: int
+    calldata_hash: str
+    tx_hashes: list[str] = field(default_factory=list)
+    max_fee: int = 0
+    max_priority_fee: int = 0
+    bump_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chain_id": int(self.chain_id),
+            "sender": str(self.sender),
+            "nonce": int(self.nonce),
+            "calldata_hash": str(self.calldata_hash),
+            "tx_hashes": [_tx_hash_to_hex(h) for h in self.tx_hashes],
+            "max_fee": int(self.max_fee),
+            "max_priority_fee": int(self.max_priority_fee),
+            "bump_count": int(self.bump_count),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PendingTxIntent:
+        raw_hashes = data.get("tx_hashes", [])
+        if not isinstance(raw_hashes, list):
+            raise ValueError("tx_hashes must be a list")
+        return cls(
+            chain_id=int(data["chain_id"]),
+            sender=str(data["sender"]),
+            nonce=int(data["nonce"]),
+            calldata_hash=str(data["calldata_hash"]),
+            tx_hashes=[_tx_hash_to_hex(h) for h in raw_hashes if isinstance(h, str) and h],
+            max_fee=int(data.get("max_fee", 0)),
+            max_priority_fee=int(data.get("max_priority_fee", 0)),
+            bump_count=int(data.get("bump_count", 0)),
+        )
+
+    def __getitem__(self, index: int) -> Any:
+        """Backward-compatible positional access `(nonce, last_tx_hash_bytes, max_fee, max_priority_fee)`."""
+        if index == 0:
+            return self.nonce
+        if index == 1:
+            return _tx_hash_to_bytes(self.tx_hashes[-1]) if self.tx_hashes else b""
+        if index == 2:
+            return self.max_fee
+        if index == 3:
+            return self.max_priority_fee
+        raise IndexError(index)
+
+
+@dataclass
 class SettlementReport:
     """Structured summary of one keeper settlement cycle."""
 
@@ -699,6 +865,7 @@ class SettlementReport:
     expired_filtered: list[tuple[bytes, bytes]] = field(default_factory=list)
     acknowledged: list[tuple[bytes, bytes]] = field(default_factory=list)
     provider_errors: dict[str, str] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
     malformed_rows: int = 0
     gas_used: int = 0
 
@@ -746,11 +913,14 @@ class KeeperService:
         max_channel_lookups_per_origin: int = DEFAULT_MAX_CHANNEL_LOOKUPS_PER_ORIGIN,
         confirmations: int | None = None,
         quarantine_path: str | Path | None = None,
+        tx_state_path: str | Path | None = None,
         max_transient_retries: int = 3,
         max_quarantine_per_origin: int = DEFAULT_MAX_QUARANTINE_PER_ORIGIN,
         quarantine_ttl_sec: float = DEFAULT_QUARANTINE_TTL_SEC,
         max_fee_bumps: int = DEFAULT_MAX_FEE_BUMPS,
         tx_receipt_timeout_sec: float = DEFAULT_TX_RECEIPT_TIMEOUT_SEC,
+        max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
+        max_priority_fee_per_gas_wei: int = DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -768,6 +938,12 @@ class KeeperService:
             raise ValueError("max_fee_bumps must be non-negative")
         if tx_receipt_timeout_sec <= 0:
             raise ValueError("tx_receipt_timeout_sec must be positive")
+        if isinstance(max_fee_per_gas_wei, bool) or max_fee_per_gas_wei <= 0:
+            raise ValueError("max_fee_per_gas_wei must be a positive integer")
+        if isinstance(max_priority_fee_per_gas_wei, bool) or max_priority_fee_per_gas_wei <= 0:
+            raise ValueError("max_priority_fee_per_gas_wei must be a positive integer")
+        if max_priority_fee_per_gas_wei > max_fee_per_gas_wei:
+            raise ValueError("max_priority_fee_per_gas_wei must not exceed max_fee_per_gas_wei")
         if max_gas_per_cycle is not None and (isinstance(max_gas_per_cycle, bool) or max_gas_per_cycle <= 0):
             raise ValueError("max_gas_per_cycle must be None or a positive integer")
         if max_gas_per_provider_per_cycle is not None and (
@@ -844,8 +1020,18 @@ class KeeperService:
         self.quarantine_ttl_sec = float(quarantine_ttl_sec)
         self.max_fee_bumps = int(max_fee_bumps)
         self.tx_receipt_timeout_sec = float(tx_receipt_timeout_sec)
+        self.max_fee_per_gas_wei = int(max_fee_per_gas_wei)
+        self.max_priority_fee_per_gas_wei = int(max_priority_fee_per_gas_wei)
         self.transient_cooldown_sec = DEFAULT_TRANSIENT_COOLDOWN_SEC
         self._quarantine_path = Path(quarantine_path) if quarantine_path is not None else None
+        if tx_state_path is not None:
+            self._tx_state_path: Path | None = Path(tx_state_path)
+        elif self._quarantine_path is not None:
+            self._tx_state_path = self._quarantine_path.with_name(
+                f"{self._quarantine_path.name}.tx_state.json"
+            )
+        else:
+            self._tx_state_path = None
         self._quarantine: dict[str, Any] = {}
         self._memory_quarantine: dict[str, dict[str, float]] = {}
         self._transient_cooldown: dict[str, dict[str, float]] = {}
@@ -859,7 +1045,8 @@ class KeeperService:
         self._origin_clean_pages: dict[str, int] = {}
         self._cached_domain_separator: bytes | None = None
         self._chain_id: int | None = None
-        self._inflight_tx: tuple[int, bytes, int, int] | None = None
+        self._tx_lock = threading.RLock()
+        self._inflight_tx: PendingTxIntent | None = None
         self._last_close_errors: dict[str, str] = {}
         self._load_quarantine()
 
@@ -881,6 +1068,7 @@ class KeeperService:
         else:
             raise ValueError("either sender, private_key, or an unlocked w3 account is required")
 
+        self._load_tx_state()
         self._stop_event = threading.Event()
 
     # ------------------------------------------------------------------
@@ -1223,8 +1411,10 @@ class KeeperService:
     def _anchor_block(self) -> Any:
         """Fetch the configured finality anchor block (`"finalized"` or `head - confirmations`).
 
-        Retries up to 3 times with exponential backoff on transient RPC / HTTP 429 errors.
-        Never silently downgrades `"finalized"` to 0-confirmation `"latest"`.
+        Retries up to 3 times with capped `Retry-After` / jittered exponential backoff on
+        transient RPC / HTTP 429 errors. Never silently downgrades `"finalized"` to
+        0-confirmation `"latest"`, and refuses to treat genesis as an anchor when
+        `head < confirmations`.
         """
         max_attempts = 3
         backoff = 0.25
@@ -1234,8 +1424,23 @@ class KeeperService:
                 if self.confirmations is None:
                     return self.w3.eth.get_block("finalized")
                 head = int(self.w3.eth.block_number)
-                target = max(0, head - self.confirmations)
+                if head < self.confirmations:
+                    raise RuntimeError("chain_depth_below_confirmations")
+                target = head - self.confirmations
                 return self.w3.eth.get_block(target)
+            except RuntimeError as exc:
+                if str(exc) == "chain_depth_below_confirmations":
+                    raise
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    logger.warning(
+                        "Anchor block fetch failed (attempt %d/%d, confirmations=%r): %s",
+                        attempt + 1,
+                        max_attempts,
+                        self.confirmations,
+                        exc,
+                    )
+                    time.sleep(_rpc_retry_sleep_seconds(exc, backoff * (2**attempt)))
             except Exception as exc:
                 last_exc = exc
                 if attempt + 1 < max_attempts:
@@ -1246,7 +1451,7 @@ class KeeperService:
                         self.confirmations,
                         exc,
                     )
-                    time.sleep(backoff * (2**attempt))
+                    time.sleep(_rpc_retry_sleep_seconds(exc, backoff * (2**attempt)))
         assert last_exc is not None
         raise last_exc
 
@@ -1964,146 +2169,388 @@ class KeeperService:
             return bytes(self.w3.eth.send_raw_transaction(signed.raw_transaction))
         return bytes(fn.transact(tx_params))
 
-    def _broadcast_tx(self, fn: Any, gas: int) -> Any:
-        """Broadcast `fn` with EIP-1559 fees, durable in-flight nonce tracking, and same-nonce fee bumps.
+    def _get_tx_lock(self) -> threading.RLock:
+        """Return the reentrant lock serializing all keeper transaction submissions."""
+        lock = getattr(self, "_tx_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._tx_lock = lock
+        return lock
 
-        If a previous cycle left `self._inflight_tx` pending in the mempool, checks whether it has
-        mined first; if still unmined, reuses that exact nonce with a +25% fee bump instead of
-        allocating a higher nonce. On `TimeExhausted`, rebroadcasts same-nonce replacements bumped
-        by +25% up to `max_fee_bumps` times, keeping `self._inflight_tx` populated if still pending.
-        """
-        max_fee_bumps = int(getattr(self, "max_fee_bumps", DEFAULT_MAX_FEE_BUMPS))
-        receipt_timeout = float(getattr(self, "tx_receipt_timeout_sec", DEFAULT_TX_RECEIPT_TIMEOUT_SEC))
-
-        reuse_nonce: int | None = None
-        min_max_fee = 0
-        min_priority_fee = 0
-        inflight = getattr(self, "_inflight_tx", None)
-        if inflight is not None:
-            prev_nonce, prev_tx_hash, prev_max_fee, prev_priority_fee = inflight
-            existing_receipt = self._try_get_receipt(prev_tx_hash)
-            if existing_receipt is not None:
-                self._inflight_tx = None
-            else:
-                confirmed_nonce = self._try_get_nonce("latest")
-                if confirmed_nonce is not None and confirmed_nonce > prev_nonce:
-                    self._inflight_tx = None
-                else:
-                    reuse_nonce = prev_nonce
-                    min_max_fee = self._bump_fee(prev_max_fee)
-                    min_priority_fee = self._bump_fee(prev_priority_fee)
-
-        if reuse_nonce is not None:
-            nonce: int | None = reuse_nonce
-        elif self._private_key is not None:
-            nonce = int(self.w3.eth.get_transaction_count(self.sender, "pending"))
-        else:
-            nonce = self._try_get_nonce("pending")
-
-        fee_params = self._build_fee_params(
-            min_max_fee=min_max_fee,
-            min_priority_fee=min_priority_fee,
-        )
-        sent_hashes: list[bytes] = []
-
-        for attempt in range(max_fee_bumps + 1):
-            tx_params: dict[str, Any] = {"from": self.sender, "gas": gas, **fee_params}
-            if nonce is not None:
-                tx_params["nonce"] = nonce
-
-            try:
-                tx_hash = self._send_once(fn, tx_params)
-            except Exception:
-                # If a prior attempt for this same nonce mined just before our replacement
-                # landed (e.g. "nonce too low"), return its receipt cleanly.
-                for prev_hash in reversed(sent_hashes):
-                    mined = self._try_get_receipt(prev_hash)
-                    if mined is not None:
-                        self._inflight_tx = None
-                        return mined
-                # If we were replacing a stale in-flight nonce from a previous cycle and it
-                # mined right before our replacement, clear it and retry once with a fresh nonce.
-                if attempt == 0 and reuse_nonce is not None:
-                    confirmed_nonce = self._try_get_nonce("latest")
-                    if confirmed_nonce is not None and confirmed_nonce > reuse_nonce:
-                        self._inflight_tx = None
-                        reuse_nonce = None
-                        nonce = (
-                            int(self.w3.eth.get_transaction_count(self.sender, "pending"))
-                            if self._private_key is not None
-                            else self._try_get_nonce("pending")
-                        )
-                        fee_params = self._build_fee_params()
-                        tx_params = {"from": self.sender, "gas": gas, **fee_params}
-                        if nonce is not None:
-                            tx_params["nonce"] = nonce
-                        tx_hash = self._send_once(fn, tx_params)
-                    else:
-                        raise
-                else:
-                    raise
-
-            sent_hashes.append(tx_hash)
-            if "maxFeePerGas" in fee_params:
-                cur_max_fee = int(fee_params["maxFeePerGas"])
-                cur_priority_fee = int(fee_params.get("maxPriorityFeePerGas", 0))
-            else:
-                cur_max_fee = int(fee_params.get("gasPrice", 0))
-                cur_priority_fee = 0
-
-            if nonce is not None:
-                self._inflight_tx = (nonce, tx_hash, cur_max_fee, cur_priority_fee)
-
-            try:
-                receipt = self.w3.eth.wait_for_transaction_receipt(
-                    tx_hash, timeout=receipt_timeout
-                )
-                self._inflight_tx = None
-                return receipt
-            except TimeExhausted:
-                # Check whether this or any earlier same-nonce tx mined right at timeout.
-                for candidate_hash in reversed(sent_hashes):
-                    late_receipt = self._try_get_receipt(candidate_hash)
-                    if late_receipt is not None:
-                        self._inflight_tx = None
-                        return late_receipt
-
-                if attempt >= max_fee_bumps:
-                    # Leave `self._inflight_tx` populated so the next cycle checks/replaces
-                    # this exact nonce before allocating a higher nonce.
-                    logger.warning(
-                        "Transaction %s (nonce=%s) timed out after %d fee bump(s); keeping in-flight",
-                        "0x" + tx_hash.hex(),
-                        nonce,
-                        attempt,
-                    )
-                    raise
-
-                next_min_max = self._bump_fee(cur_max_fee)
-                next_min_prio = self._bump_fee(cur_priority_fee)
-                fee_params = self._build_fee_params(
-                    min_max_fee=next_min_max,
-                    min_priority_fee=next_min_prio,
-                )
-                if not fee_params and next_min_max > 0:
-                    if cur_priority_fee > 0:
-                        fee_params = {
-                            "maxFeePerGas": max(next_min_max, next_min_prio),
-                            "maxPriorityFeePerGas": next_min_prio,
-                        }
-                    else:
-                        fee_params = {"gasPrice": next_min_max}
+    def _load_tx_state(self) -> None:
+        """Load persisted in-flight transaction intent from disk when configured."""
+        path = getattr(self, "_tx_state_path", None)
+        if path is None or not path.exists():
+            return
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            if not isinstance(data, Mapping):
+                logger.warning("Ignoring malformed tx state file %s (expected JSON object)", path)
+                return
+            intent = PendingTxIntent.from_dict(data)
+            sender = getattr(self, "sender", None)
+            if sender and intent.sender.lower() != str(sender).lower():
                 logger.warning(
-                    "Transaction %s (nonce=%s) timed out; rebroadcasting same-nonce replacement "
-                    "(bump %d/%d, fees=%s)",
-                    "0x" + tx_hash.hex(),
-                    nonce,
-                    attempt + 1,
-                    max_fee_bumps,
-                    fee_params,
+                    "Ignoring persisted tx state for different sender %s (current sender %s)",
+                    intent.sender,
+                    sender,
+                )
+                return
+            self._inflight_tx = intent
+        except Exception as exc:
+            logger.warning("Failed to load persisted tx state from %s: %s", path, exc)
+            self._inflight_tx = None
+
+    def _save_tx_state(self) -> None:
+        """Atomically persist (or remove) the current in-flight transaction intent on disk."""
+        path = getattr(self, "_tx_state_path", None)
+        if path is None:
+            return
+        intent = getattr(self, "_inflight_tx", None)
+        try:
+            if intent is None:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.tmp")
+            tmp.write_text(json.dumps(intent.to_dict(), sort_keys=True), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.warning("Failed to persist tx state to %s: %s", path, exc)
+
+    def _set_inflight_tx(self, intent: PendingTxIntent | None) -> None:
+        self._inflight_tx = intent
+        self._save_tx_state()
+
+    def _compute_calldata_hash(self, fn: Any) -> str:
+        """Compute a deterministic SHA-256 hash of target contract + encoded calldata."""
+        target_addr = str(
+            getattr(fn, "address", None) or getattr(self.contract, "address", "") or ""
+        ).lower()
+        raw_data: bytes | None = None
+        for method_name in ("_encode_transaction_data", "encode_abi"):
+            encoder = getattr(fn, method_name, None)
+            if callable(encoder):
+                try:
+                    encoded = encoder()
+                except Exception:
+                    continue
+                if isinstance(encoded, (bytes, bytearray)):
+                    raw_data = bytes(encoded)
+                    break
+                if isinstance(encoded, str):
+                    raw_hex = encoded[2:] if encoded.startswith(("0x", "0X")) else encoded
+                    try:
+                        raw_data = bytes.fromhex(raw_hex)
+                    except ValueError:
+                        raw_data = encoded.encode("utf-8")
+                    break
+        if raw_data is None:
+            direct_data = getattr(fn, "data", None)
+            if isinstance(direct_data, (bytes, bytearray)):
+                raw_data = bytes(direct_data)
+            elif isinstance(direct_data, str):
+                raw_hex = direct_data[2:] if direct_data.startswith(("0x", "0X")) else direct_data
+                try:
+                    raw_data = bytes.fromhex(raw_hex)
+                except ValueError:
+                    raw_data = direct_data.encode("utf-8")
+        if raw_data is not None:
+            return "0x" + hashlib.sha256(target_addr.encode("utf-8") + b":" + raw_data).hexdigest()
+
+        # Fallback for minimal test stubs lacking web3 ABI encoding.
+        payload = {
+            "to": target_addr,
+            "type": type(fn).__qualname__,
+            "fn_name": getattr(fn, "fn_name", None),
+            "args": _canonicalize_for_hash(getattr(fn, "args", None)),
+            "kwargs": _canonicalize_for_hash(getattr(fn, "kwargs", None)),
+            "attrs": _canonicalize_for_hash(getattr(fn, "__dict__", {})),
+        }
+        serialized = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return "0x" + hashlib.sha256(serialized).hexdigest()
+
+    @staticmethod
+    def _check_fee_caps(
+        fee_params: Mapping[str, int],
+        *,
+        nonce: int | None,
+        max_fee_cap: int,
+        max_prio_cap: int,
+    ) -> None:
+        """Raise `KeeperTxPausedError` if `fee_params` exceed operator-configured gas ceilings."""
+        if "maxFeePerGas" in fee_params and int(fee_params["maxFeePerGas"]) > max_fee_cap:
+            raise KeeperTxPausedError(
+                f"nonce={nonce} maxFeePerGas {int(fee_params['maxFeePerGas'])} wei exceeds "
+                f"cap {max_fee_cap} wei; keeper paused pending operator intervention"
+            )
+        if (
+            "maxPriorityFeePerGas" in fee_params
+            and int(fee_params["maxPriorityFeePerGas"]) > max_prio_cap
+        ):
+            raise KeeperTxPausedError(
+                f"nonce={nonce} maxPriorityFeePerGas {int(fee_params['maxPriorityFeePerGas'])} wei "
+                f"exceeds cap {max_prio_cap} wei; keeper paused pending operator intervention"
+            )
+        if "gasPrice" in fee_params and int(fee_params["gasPrice"]) > max_fee_cap:
+            raise KeeperTxPausedError(
+                f"nonce={nonce} gasPrice {int(fee_params['gasPrice'])} wei exceeds "
+                f"cap {max_fee_cap} wei; keeper paused pending operator intervention"
+            )
+
+    @staticmethod
+    def _mark_tx_halted(report: SettlementReport, reason: str) -> None:
+        setattr(report, "_tx_halted_reason", reason)
+
+    @staticmethod
+    def _tx_halted_in_report(report: SettlementReport) -> bool:
+        return bool(getattr(report, "_tx_halted_reason", None))
+
+    @staticmethod
+    def _halt_skip_reason(report: SettlementReport) -> str:
+        return str(getattr(report, "_tx_halted_reason", None) or "tx_timeout_pending")
+
+    @classmethod
+    def _skip_halted_batch(
+        cls,
+        batch: Sequence[tuple[ClaimEnvelope, str | None]],
+        report: SettlementReport,
+    ) -> None:
+        reason = cls._halt_skip_reason(report)
+        for idx, (env, url) in enumerate(batch):
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason=reason,
+                    index=idx,
+                    provider_url=url,
+                )
+            )
+
+    def _broadcast_tx(self, fn: Any, gas: int) -> Any:
+        """Broadcast `fn` with EIP-1559 fees, durable same-calldata intent tracking, and bounded bumps.
+
+        Serializes all submissions under `self._tx_lock`. If a prior transaction intent is still
+        pending in the mempool:
+        - Checks receipts for ALL candidate tx hashes and `get_transaction_count(sender, "latest")`.
+        - If still pending with DIFFERENT calldata, refuses to replace it and raises
+          `PendingTxConflictError`.
+        - If still pending with the SAME calldata, enforces the lifetime per-nonce `max_fee_bumps`
+          limit and absolute fee caps (`max_fee_per_gas_wei`, `max_priority_fee_per_gas_wei`),
+          raising `KeeperTxPausedError` without broadcasting if either ceiling is reached.
+        """
+        with self._get_tx_lock():
+            max_fee_bumps = int(getattr(self, "max_fee_bumps", DEFAULT_MAX_FEE_BUMPS))
+            receipt_timeout = float(
+                getattr(self, "tx_receipt_timeout_sec", DEFAULT_TX_RECEIPT_TIMEOUT_SEC)
+            )
+            max_fee_cap = int(getattr(self, "max_fee_per_gas_wei", DEFAULT_MAX_FEE_PER_GAS_WEI))
+            max_prio_cap = int(
+                getattr(self, "max_priority_fee_per_gas_wei", DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI)
+            )
+            chain_id = self._get_chain_id()
+            calldata_hash = self._compute_calldata_hash(fn)
+
+            inflight = getattr(self, "_inflight_tx", None)
+            if isinstance(inflight, tuple) and len(inflight) == 4:
+                # Normalize any legacy tuple injected by tests.
+                inflight = PendingTxIntent(
+                    chain_id=chain_id,
+                    sender=self.sender,
+                    nonce=int(inflight[0]),
+                    calldata_hash=calldata_hash,
+                    tx_hashes=[_tx_hash_to_hex(inflight[1])],
+                    max_fee=int(inflight[2]),
+                    max_priority_fee=int(inflight[3]),
+                    bump_count=0,
                 )
 
-        raise TimeExhausted("transaction receipt timeout exhausted")
+            reuse_nonce: int | None = None
+            sent_hashes: list[str] = []
+            cur_bump_count = 0
+            min_max_fee = 0
+            min_priority_fee = 0
+
+            if inflight is not None:
+                # Check receipts for ALL candidate hashes first.
+                for candidate_hex in reversed(inflight.tx_hashes):
+                    existing_receipt = self._try_get_receipt(_tx_hash_to_bytes(candidate_hex))
+                    if existing_receipt is not None:
+                        same_calldata = (
+                            inflight.chain_id == chain_id
+                            and inflight.sender.lower() == self.sender.lower()
+                            and inflight.calldata_hash == calldata_hash
+                        )
+                        self._set_inflight_tx(None)
+                        if same_calldata:
+                            return existing_receipt
+                        inflight = None
+                        break
+
+                if inflight is not None:
+                    confirmed_nonce = self._try_get_nonce("latest")
+                    if confirmed_nonce is not None and confirmed_nonce > inflight.nonce:
+                        self._set_inflight_tx(None)
+                        inflight = None
+
+                if inflight is not None:
+                    if (
+                        inflight.chain_id != chain_id
+                        or inflight.sender.lower() != self.sender.lower()
+                        or inflight.calldata_hash != calldata_hash
+                    ):
+                        raise PendingTxConflictError(
+                            f"pending tx at nonce={inflight.nonce} (chain={inflight.chain_id}, "
+                            f"calldata={inflight.calldata_hash[:18]}) blocks unrelated tx "
+                            f"(chain={chain_id}, calldata={calldata_hash[:18]})"
+                        )
+                    if inflight.bump_count >= max_fee_bumps:
+                        raise KeeperTxPausedError(
+                            f"nonce={inflight.nonce} reached lifetime max_fee_bumps "
+                            f"({inflight.bump_count}/{max_fee_bumps}); manual intervention required"
+                        )
+                    reuse_nonce = inflight.nonce
+                    sent_hashes = list(inflight.tx_hashes)
+                    cur_bump_count = inflight.bump_count + 1
+                    min_max_fee = self._bump_fee(inflight.max_fee)
+                    min_priority_fee = self._bump_fee(inflight.max_priority_fee)
+
+            if reuse_nonce is not None:
+                nonce: int | None = reuse_nonce
+            elif self._private_key is not None:
+                nonce = int(self.w3.eth.get_transaction_count(self.sender, "pending"))
+            else:
+                nonce = self._try_get_nonce("pending")
+
+            fee_params = self._build_fee_params(
+                min_max_fee=min_max_fee,
+                min_priority_fee=min_priority_fee,
+            )
+            if not fee_params and min_max_fee > 0:
+                if min_priority_fee > 0:
+                    fee_params = {
+                        "maxFeePerGas": max(min_max_fee, min_priority_fee),
+                        "maxPriorityFeePerGas": min_priority_fee,
+                    }
+                else:
+                    fee_params = {"gasPrice": min_max_fee}
+
+            self._check_fee_caps(
+                fee_params,
+                nonce=nonce,
+                max_fee_cap=max_fee_cap,
+                max_prio_cap=max_prio_cap,
+            )
+
+            while True:
+                tx_params: dict[str, Any] = {"from": self.sender, "gas": gas, **fee_params}
+                if nonce is not None:
+                    tx_params["nonce"] = nonce
+
+                try:
+                    tx_hash = self._send_once(fn, tx_params)
+                except Exception:
+                    # If a prior attempt for this same nonce mined just before our replacement
+                    # landed (e.g. "nonce too low"), return its receipt cleanly.
+                    for prev_hex in reversed(sent_hashes):
+                        mined = self._try_get_receipt(_tx_hash_to_bytes(prev_hex))
+                        if mined is not None:
+                            self._set_inflight_tx(None)
+                            return mined
+                    if nonce is not None:
+                        confirmed_nonce = self._try_get_nonce("latest")
+                        if confirmed_nonce is not None and confirmed_nonce > nonce:
+                            self._set_inflight_tx(None)
+                    raise
+
+                tx_hash_hex = _tx_hash_to_hex(tx_hash)
+                if tx_hash_hex not in sent_hashes:
+                    sent_hashes.append(tx_hash_hex)
+
+                if "maxFeePerGas" in fee_params:
+                    cur_max_fee = int(fee_params["maxFeePerGas"])
+                    cur_priority_fee = int(fee_params.get("maxPriorityFeePerGas", 0))
+                else:
+                    cur_max_fee = int(fee_params.get("gasPrice", 0))
+                    cur_priority_fee = 0
+
+                if nonce is not None:
+                    self._set_inflight_tx(
+                        PendingTxIntent(
+                            chain_id=chain_id,
+                            sender=self.sender,
+                            nonce=nonce,
+                            calldata_hash=calldata_hash,
+                            tx_hashes=list(sent_hashes),
+                            max_fee=cur_max_fee,
+                            max_priority_fee=cur_priority_fee,
+                            bump_count=cur_bump_count,
+                        )
+                    )
+
+                try:
+                    receipt = self.w3.eth.wait_for_transaction_receipt(
+                        tx_hash, timeout=receipt_timeout
+                    )
+                    self._set_inflight_tx(None)
+                    return receipt
+                except TimeExhausted:
+                    # Check whether this or any earlier same-nonce tx mined right at timeout.
+                    for candidate_hex in reversed(sent_hashes):
+                        late_receipt = self._try_get_receipt(_tx_hash_to_bytes(candidate_hex))
+                        if late_receipt is not None:
+                            self._set_inflight_tx(None)
+                            return late_receipt
+
+                    if cur_bump_count >= max_fee_bumps:
+                        # Leave `self._inflight_tx` populated so the next cycle checks receipts
+                        # or pauses without replacing with unrelated calldata.
+                        logger.warning(
+                            "Transaction %s (nonce=%s) timed out after %d/%d fee bump(s); keeping in-flight",
+                            tx_hash_hex,
+                            nonce,
+                            cur_bump_count,
+                            max_fee_bumps,
+                        )
+                        raise
+
+                    next_min_max = self._bump_fee(cur_max_fee)
+                    next_min_prio = self._bump_fee(cur_priority_fee)
+                    fee_params = self._build_fee_params(
+                        min_max_fee=next_min_max,
+                        min_priority_fee=next_min_prio,
+                    )
+                    if not fee_params and next_min_max > 0:
+                        if cur_priority_fee > 0:
+                            fee_params = {
+                                "maxFeePerGas": max(next_min_max, next_min_prio),
+                                "maxPriorityFeePerGas": next_min_prio,
+                            }
+                        else:
+                            fee_params = {"gasPrice": next_min_max}
+
+                    self._check_fee_caps(
+                        fee_params,
+                        nonce=nonce,
+                        max_fee_cap=max_fee_cap,
+                        max_prio_cap=max_prio_cap,
+                    )
+
+                    cur_bump_count += 1
+                    logger.warning(
+                        "Transaction %s (nonce=%s) timed out; rebroadcasting same-nonce replacement "
+                        "(bump %d/%d, fees=%s)",
+                        tx_hash_hex,
+                        nonce,
+                        cur_bump_count,
+                        max_fee_bumps,
+                        fee_params,
+                    )
 
     def _send_tx(self, fn: Any, *, strict_gas_estimate: bool = True) -> Any:
         """Simulate via `eth_call` at exact broadcast gas limit and broadcast only on success."""
@@ -2221,6 +2668,8 @@ class KeeperService:
                 for state in origin_states:
                     if state["done"]:
                         continue
+                    if self._tx_halted_in_report(report):
+                        break
                     if not gas_budget.can_afford_cycle(1):
                         break
                     remaining_time = max_poll_time - state["elapsed"]
@@ -2310,9 +2759,13 @@ class KeeperService:
                                     cursors.pop(base, None)
                                 deferred_offsets[base] = base_offset + first_deferred_idx
                             state["done"] = True
+                        if self._tx_halted_in_report(report):
+                            break
                         if not gas_budget.can_afford_cycle(1):
                             break
 
+                if self._tx_halted_in_report(report):
+                    break
                 if not any_polled or all(s["done"] for s in origin_states):
                     break
                 if not gas_budget.can_afford_cycle(1):
@@ -2714,18 +3167,9 @@ class KeeperService:
         # Schedule claims globally by earliest expiry first.
         eligible.sort(key=lambda item: item[0].valid_until)
 
-        batch_timed_out = False
         for batch in self._partition_batches(eligible):
-            if batch_timed_out:
-                for env, url in batch:
-                    report.skipped.append(
-                        SkippedJob(
-                            channel=env.channel,
-                            job=env.receipt.job,
-                            reason="tx_timeout_pending",
-                            provider_url=url,
-                        )
-                    )
+            if self._tx_halted_in_report(report):
+                self._skip_halted_batch(batch, report)
                 continue
             # Re-check chain timestamp immediately before every batch submission.
             batch_now = int(self.w3.eth.get_block("latest")["timestamp"])
@@ -2751,8 +3195,6 @@ class KeeperService:
                     use_single_claim=use_single_claim,
                     gas_budget=gas_budget,
                 )
-                if getattr(self, "_inflight_tx", None) is not None:
-                    batch_timed_out = True
 
         for url, ack_items in to_ack.items():
             try:
@@ -2864,11 +3306,38 @@ class KeeperService:
             receipt = self._broadcast_tx(fn, gas_to_use)
         except TimeExhausted:
             # P0 #5: Tx is still pending in the mempool and tracked in `self._inflight_tx`.
+            self._mark_tx_halted(report, "tx_timeout_pending")
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
                     job=env.receipt.job,
                     reason="tx_timeout_pending",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
+        except PendingTxConflictError as exc:
+            report.errors.append(str(exc))
+            self._mark_tx_halted(report, "tx_conflict_pending")
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_conflict_pending",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
+        except KeeperTxPausedError as exc:
+            report.errors.append(str(exc))
+            self._mark_tx_halted(report, "tx_paused")
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_paused",
                     index=index,
                     provider_url=url,
                 )
@@ -2928,206 +3397,236 @@ class KeeperService:
         use_single_claim: bool,
         gas_budget: _CycleGasBudget | None = None,
     ) -> None:
-        if gas_budget is None:
-            gas_budget = _CycleGasBudget(
-                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
-                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
-            )
-
-        if len(batch) == 1 and use_single_claim:
-            env, url = batch[0]
-            self._try_direct_claim(env, url, report, to_ack, gas_budget, index=0)
-            return
-
-        entries = [env.as_claim_args() for env, _ in batch]
-        fn = self.contract.functions.settleMany(entries)
-        batch_min_gas = 100_000 + sum(_estimate_entry_gas(env) for env, _ in batch)
-        try:
-            accepted, gas_to_use = self._simulate_and_estimate(
-                fn,
-                check_return_nonzero=True,
-                min_gas=batch_min_gas,
-            )
-        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
-            if len(batch) > 1:
-                mid = len(batch) // 2
-                self._submit_batch(
-                    batch[:mid],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-                self._submit_batch(
-                    batch[mid:],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
+        with self._get_tx_lock():
+            if self._tx_halted_in_report(report):
+                self._skip_halted_batch(batch, report)
                 return
-            env, url = batch[0]
-            self._try_direct_claim(env, url, report, to_ack, gas_budget, index=0)
-            return
 
-        # H-3: Refuse to broadcast an all-Skipped batch; inspect rows via direct claim simulation
-        # (which also preserves M-13 uncapped EIP-1271 direct claims without burning gas on invalid rows).
-        if int(accepted) == 0:
-            for idx, (env, url) in enumerate(batch):
-                self._try_direct_claim(env, url, report, to_ack, gas_budget, index=idx)
-            return
+            if gas_budget is None:
+                gas_budget = _CycleGasBudget(
+                    getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+                    getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+                )
 
-        # Enforce per-provider and per-cycle gas budgets before broadcasting.
-        kept, deferred = gas_budget.filter_affordable_providers(batch, gas_to_use)
-        if deferred:
-            for idx, (env, url) in enumerate(deferred):
+            if len(batch) == 1 and use_single_claim:
+                env, url = batch[0]
+                self._try_direct_claim(env, url, report, to_ack, gas_budget, index=0)
+                return
+
+            entries = [env.as_claim_args() for env, _ in batch]
+            fn = self.contract.functions.settleMany(entries)
+            batch_min_gas = 100_000 + sum(_estimate_entry_gas(env) for env, _ in batch)
+            try:
+                accepted, gas_to_use = self._simulate_and_estimate(
+                    fn,
+                    check_return_nonzero=True,
+                    min_gas=batch_min_gas,
+                )
+            except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    self._submit_batch(
+                        batch[:mid],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    if self._tx_halted_in_report(report):
+                        self._skip_halted_batch(batch[mid:], report)
+                        return
+                    self._submit_batch(
+                        batch[mid:],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    return
+                env, url = batch[0]
+                self._try_direct_claim(env, url, report, to_ack, gas_budget, index=0)
+                return
+
+            # H-3: Refuse to broadcast an all-Skipped batch; inspect rows via direct claim simulation
+            # (which also preserves M-13 uncapped EIP-1271 direct claims without burning gas on invalid rows).
+            if int(accepted) == 0:
+                for idx, (env, url) in enumerate(batch):
+                    if self._tx_halted_in_report(report):
+                        report.skipped.append(
+                            SkippedJob(
+                                channel=env.channel,
+                                job=env.receipt.job,
+                                reason=self._halt_skip_reason(report),
+                                index=idx,
+                                provider_url=url,
+                            )
+                        )
+                        continue
+                    self._try_direct_claim(env, url, report, to_ack, gas_budget, index=idx)
+                return
+
+            # Enforce per-provider and per-cycle gas budgets before broadcasting.
+            kept, deferred = gas_budget.filter_affordable_providers(batch, gas_to_use)
+            if deferred:
+                for idx, (env, url) in enumerate(deferred):
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=env.channel,
+                            job=env.receipt.job,
+                            reason="provider_gas_budget_exceeded",
+                            index=idx,
+                            provider_url=url,
+                        )
+                    )
+                if kept:
+                    self._submit_batch(
+                        kept,
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                return
+
+            if not gas_budget.can_afford_cycle(gas_to_use):
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    self._submit_batch(
+                        batch[:mid],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    if self._tx_halted_in_report(report):
+                        self._skip_halted_batch(batch[mid:], report)
+                        return
+                    self._submit_batch(
+                        batch[mid:],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    return
+                env, url = batch[0]
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
                         job=env.receipt.job,
-                        reason="provider_gas_budget_exceeded",
-                        index=idx,
+                        reason="cycle_gas_budget_exceeded",
+                        index=0,
                         provider_url=url,
                     )
                 )
-            if kept:
-                self._submit_batch(
-                    kept,
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-            return
-
-        if not gas_budget.can_afford_cycle(gas_to_use):
-            if len(batch) > 1:
-                mid = len(batch) // 2
-                self._submit_batch(
-                    batch[:mid],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-                self._submit_batch(
-                    batch[mid:],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
                 return
-            env, url = batch[0]
-            report.skipped.append(
-                SkippedJob(
-                    channel=env.channel,
-                    job=env.receipt.job,
-                    reason="cycle_gas_budget_exceeded",
-                    index=0,
-                    provider_url=url,
-                )
-            )
-            return
 
-        url_by_key = {(env.channel, env.receipt.job): url for env, url in batch}
-        env_by_key = {(env.channel, env.receipt.job): env for env, _ in batch}
+            url_by_key = {(env.channel, env.receipt.job): url for env, url in batch}
+            env_by_key = {(env.channel, env.receipt.job): env for env, _ in batch}
 
-        try:
-            receipt = self._broadcast_tx(fn, gas_to_use)
-        except TimeExhausted:
-            # P0 #5: NEVER bisect on TimeExhausted or broadcast new nonces N+1, N+2!
-            # The pending tx is tracked in `self._inflight_tx` and will be checked/replaced
-            # on the same nonce in the next cycle.
-            for idx, (env, url) in enumerate(batch):
-                report.skipped.append(
-                    SkippedJob(
-                        channel=env.channel,
-                        job=env.receipt.job,
-                        reason="tx_timeout_pending",
-                        index=idx,
-                        provider_url=url,
+            try:
+                receipt = self._broadcast_tx(fn, gas_to_use)
+            except TimeExhausted:
+                # P0 #5: NEVER bisect on TimeExhausted or broadcast new nonces N+1, N+2!
+                # The pending tx is tracked in `self._inflight_tx` and will be checked/replaced
+                # on the same nonce in the next cycle.
+                self._mark_tx_halted(report, "tx_timeout_pending")
+                self._skip_halted_batch(batch, report)
+                return
+            except PendingTxConflictError as exc:
+                report.errors.append(str(exc))
+                self._mark_tx_halted(report, "tx_conflict_pending")
+                self._skip_halted_batch(batch, report)
+                return
+            except KeeperTxPausedError as exc:
+                report.errors.append(str(exc))
+                self._mark_tx_halted(report, "tx_paused")
+                self._skip_halted_batch(batch, report)
+                return
+            except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    self._submit_batch(
+                        batch[:mid],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
                     )
-                )
-            return
-        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
-            if len(batch) > 1:
-                mid = len(batch) // 2
-                self._submit_batch(
-                    batch[:mid],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-                self._submit_batch(
-                    batch[mid:],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-                return
-            env, url = batch[0]
-            # M-13: Never permanently quarantine on transient broadcast errors.
-            report.skipped.append(
-                SkippedJob(
-                    channel=env.channel,
-                    job=env.receipt.job,
-                    reason="tx_reverted",
-                    index=0,
-                    provider_url=url,
-                )
-            )
-            return
-
-        tx_hash = bytes(receipt["transactionHash"])
-        gas_used = int(receipt["gasUsed"])
-        report.tx_hashes.append(tx_hash)
-        report.gas_used += gas_used
-        gas_budget.record(batch, gas_used)
-
-        if receipt["status"] != 1:
-            if len(batch) > 1:
-                mid = len(batch) // 2
-                self._submit_batch(
-                    batch[:mid],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-                self._submit_batch(
-                    batch[mid:],
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
-                return
-            for idx, (env, url) in enumerate(batch):
-                # M-13: Never permanently quarantine on unknown receipt reverts.
+                    if self._tx_halted_in_report(report):
+                        self._skip_halted_batch(batch[mid:], report)
+                        return
+                    self._submit_batch(
+                        batch[mid:],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    return
+                env, url = batch[0]
+                # M-13: Never permanently quarantine on transient broadcast errors.
                 report.skipped.append(
                     SkippedJob(
                         channel=env.channel,
                         job=env.receipt.job,
                         reason="tx_reverted",
-                        index=idx,
-                        tx_hash=tx_hash,
+                        index=0,
                         provider_url=url,
                     )
                 )
-            return
+                return
 
-        self._parse_receipt_logs(
-            receipt,
-            tx_hash,
-            url_by_key,
-            env_by_key,
-            report,
-            to_ack,
-            gas_budget=gas_budget,
-        )
+            tx_hash = bytes(receipt["transactionHash"])
+            gas_used = int(receipt["gasUsed"])
+            report.tx_hashes.append(tx_hash)
+            report.gas_used += gas_used
+            gas_budget.record(batch, gas_used)
+
+            if receipt["status"] != 1:
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    self._submit_batch(
+                        batch[:mid],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    if self._tx_halted_in_report(report):
+                        self._skip_halted_batch(batch[mid:], report)
+                        return
+                    self._submit_batch(
+                        batch[mid:],
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
+                    )
+                    return
+                for idx, (env, url) in enumerate(batch):
+                    # M-13: Never permanently quarantine on unknown receipt reverts.
+                    report.skipped.append(
+                        SkippedJob(
+                            channel=env.channel,
+                            job=env.receipt.job,
+                            reason="tx_reverted",
+                            index=idx,
+                            tx_hash=tx_hash,
+                            provider_url=url,
+                        )
+                    )
+                return
+
+            self._parse_receipt_logs(
+                receipt,
+                tx_hash,
+                url_by_key,
+                env_by_key,
+                report,
+                to_ack,
+                gas_budget=gas_budget,
+            )
 
     def _parse_receipt_logs(
         self,
@@ -3236,6 +3735,19 @@ class KeeperService:
                 # quarantining (handles capped batch EIP-1271 checks and batch gas skips, and
                 # ensures transient RPC errors never inherit batch revert selectors).
                 if env is not None:
+                    if self._tx_halted_in_report(report):
+                        report.skipped.append(
+                            SkippedJob(
+                                channel=ch,
+                                job=jb,
+                                reason=self._halt_skip_reason(report),
+                                index=idx,
+                                tx_hash=tx_hash,
+                                provider_url=url,
+                                revert_data=revert_bytes,
+                            )
+                        )
+                        continue
                     self._try_direct_claim(
                         env,
                         url,
@@ -3267,52 +3779,61 @@ class KeeperService:
 
     def close_expired_channels(self, channel_ids: Iterable[bytes | str]) -> list[ClosedChannel]:
         """Call `close(channel)` for every channel in `channel_ids` that is past deadline and open."""
-        now = int(self.w3.eth.get_block("latest")["timestamp"])
-        closed_results: list[ClosedChannel] = []
-        close_errors: dict[str, str] = {}
+        with self._get_tx_lock():
+            now = int(self.w3.eth.get_block("latest")["timestamp"])
+            closed_results: list[ClosedChannel] = []
+            close_errors: dict[str, str] = {}
 
-        for raw_id in channel_ids:
-            ch_label = raw_id.hex() if isinstance(raw_id, (bytes, bytearray)) else str(raw_id)
-            try:
-                ch = _normalize_bytes32(raw_id)
-                ch_label = "0x" + ch.hex()
-                state = self.contract.functions.state(ch).call()
-                terms, buyer, _deposited, _spent, is_closed = state
-                deadline = int(terms[3])
-                if buyer == ZERO_ADDRESS or is_closed or now < deadline:
-                    continue
+            for raw_id in channel_ids:
+                ch_label = raw_id.hex() if isinstance(raw_id, (bytes, bytearray)) else str(raw_id)
+                try:
+                    ch = _normalize_bytes32(raw_id)
+                    ch_label = "0x" + ch.hex()
+                    state = self.contract.functions.state(ch).call()
+                    terms, buyer, _deposited, _spent, is_closed = state
+                    deadline = int(terms[3])
+                    if buyer == ZERO_ADDRESS or is_closed or now < deadline:
+                        continue
 
-                receipt = self._send_tx(self.contract.functions.close(ch))
-                if receipt["status"] != 1:
-                    close_errors[ch_label] = f"close tx reverted (status={receipt['status']})"
-                    logger.warning("close_expired_channels: channel %s tx reverted", ch_label)
-                    continue
-                tx_hash = bytes(receipt["transactionHash"])
-                returned = 0
-                closed_logs = self.contract.events.Closed().process_receipt(receipt, errors=DISCARD)
-                for log in closed_logs:
-                    if bytes(log["args"]["channel"]) == ch:
-                        returned = int(log["args"]["returned"])
-                        break
-                closed_results.append(
-                    ClosedChannel(
-                        channel=ch,
-                        returned=returned,
-                        tx_hash=tx_hash,
-                        gas_used=int(receipt["gasUsed"]),
+                    receipt = self._send_tx(self.contract.functions.close(ch))
+                    if receipt["status"] != 1:
+                        close_errors[ch_label] = f"close tx reverted (status={receipt['status']})"
+                        logger.warning("close_expired_channels: channel %s tx reverted", ch_label)
+                        continue
+                    tx_hash = bytes(receipt["transactionHash"])
+                    returned = 0
+                    closed_logs = self.contract.events.Closed().process_receipt(receipt, errors=DISCARD)
+                    for log in closed_logs:
+                        if bytes(log["args"]["channel"]) == ch:
+                            returned = int(log["args"]["returned"])
+                            break
+                    closed_results.append(
+                        ClosedChannel(
+                            channel=ch,
+                            returned=returned,
+                            tx_hash=tx_hash,
+                            gas_used=int(receipt["gasUsed"]),
+                        )
                     )
-                )
-            except Exception as exc:
-                close_errors[ch_label] = str(exc)
-                logger.warning(
-                    "close_expired_channels: skipping channel %s after error: %s",
-                    ch_label,
-                    exc,
-                )
-                continue
+                except (TimeExhausted, PendingTxConflictError, KeeperTxPausedError) as exc:
+                    close_errors[ch_label] = str(exc)
+                    logger.warning(
+                        "close_expired_channels: halting remaining closes after tx error on %s: %s",
+                        ch_label,
+                        exc,
+                    )
+                    break
+                except Exception as exc:
+                    close_errors[ch_label] = str(exc)
+                    logger.warning(
+                        "close_expired_channels: skipping channel %s after error: %s",
+                        ch_label,
+                        exc,
+                    )
+                    continue
 
-        self._last_close_errors = close_errors
-        return closed_results
+            self._last_close_errors = close_errors
+            return closed_results
 
     # ------------------------------------------------------------------
     # Optional Polling Loop

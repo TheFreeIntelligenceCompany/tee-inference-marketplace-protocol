@@ -712,6 +712,9 @@ class ChannelOpenIntent:
     updated_at: int
     confirmations: int = 0
     opened_block: int | None = None
+    approval_phase: str = "none"
+    approve_tx_hashes: tuple[str, ...] = ()
+    open_tx_hashes: tuple[str, ...] = ()
 
 
 class InsufficientChannelCapacityError(ValueError):
@@ -883,8 +886,13 @@ class BuyerWallet:
                     expected_channel_id BLOB NOT NULL UNIQUE,
                     approve_nonce       INTEGER,
                     approve_tx_hash     TEXT,
+                    approval_phase      TEXT NOT NULL DEFAULT 'none' CHECK(
+                        approval_phase IN ('none', 'zero_reset', 'approve')
+                    ),
+                    approve_tx_hashes   TEXT NOT NULL DEFAULT '[]',
                     open_nonce          INTEGER,
                     open_tx_hash        TEXT,
+                    open_tx_hashes      TEXT NOT NULL DEFAULT '[]',
                     tls_spki_sha256     BLOB,
                     confirmations       INTEGER NOT NULL DEFAULT 0,
                     opened_block        INTEGER,
@@ -996,6 +1004,18 @@ class BuyerWallet:
                 )
             if "opened_block" not in intent_cols:
                 self._db.execute("ALTER TABLE channel_open_intents ADD COLUMN opened_block INTEGER")
+            if "approval_phase" not in intent_cols:
+                self._db.execute(
+                    "ALTER TABLE channel_open_intents ADD COLUMN approval_phase TEXT NOT NULL DEFAULT 'none'"
+                )
+            if "approve_tx_hashes" not in intent_cols:
+                self._db.execute(
+                    "ALTER TABLE channel_open_intents ADD COLUMN approve_tx_hashes TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "open_tx_hashes" not in intent_cols:
+                self._db.execute(
+                    "ALTER TABLE channel_open_intents ADD COLUMN open_tx_hashes TEXT NOT NULL DEFAULT '[]'"
+                )
             self._db.execute("COMMIT")
         except BaseException:
             if self._db.in_transaction:
@@ -1119,8 +1139,13 @@ class BuyerWallet:
                             expected_channel_id BLOB NOT NULL UNIQUE,
                             approve_nonce       INTEGER,
                             approve_tx_hash     TEXT,
+                            approval_phase      TEXT NOT NULL DEFAULT 'none' CHECK(
+                                approval_phase IN ('none', 'zero_reset', 'approve')
+                            ),
+                            approve_tx_hashes   TEXT NOT NULL DEFAULT '[]',
                             open_nonce          INTEGER,
                             open_tx_hash        TEXT,
+                            open_tx_hashes      TEXT NOT NULL DEFAULT '[]',
                             tls_spki_sha256     BLOB,
                             confirmations       INTEGER NOT NULL DEFAULT 0,
                             opened_block        INTEGER,
@@ -1140,12 +1165,14 @@ class BuyerWallet:
                         INSERT INTO channel_open_intents (
                             intent_id, chain_id, contract, token_address, provider_url, model,
                             buyer, salt, terms_json, deposit, expected_channel_id,
-                            approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                            approve_nonce, approve_tx_hash, approval_phase, approve_tx_hashes,
+                            open_nonce, open_tx_hash, open_tx_hashes,
                             tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
                         )
                         SELECT intent_id, chain_id, contract, token_address, provider_url, model,
                                buyer, salt, terms_json, deposit, expected_channel_id,
-                               approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                               approve_nonce, approve_tx_hash, approval_phase, approve_tx_hashes,
+                               open_nonce, open_tx_hash, open_tx_hashes,
                                tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
                         FROM channel_open_intents_old
                         """
@@ -1250,8 +1277,38 @@ class BuyerWallet:
         )
 
     @staticmethod
+    def _parse_tx_hashes(raw_json: Any, fallback_hash: str | None = None) -> tuple[str, ...]:
+        items: list[str] = []
+        if isinstance(raw_json, str) and raw_json.strip():
+            try:
+                decoded = json.loads(raw_json)
+            except json.JSONDecodeError:
+                decoded = []
+            if isinstance(decoded, list):
+                for entry in decoded:
+                    if isinstance(entry, str) and entry and entry not in items:
+                        items.append(entry)
+        if fallback_hash is not None and fallback_hash and fallback_hash not in items:
+            items.append(fallback_hash)
+        return tuple(items)
+
+    @staticmethod
     def _row_to_open_intent(row: sqlite3.Row) -> ChannelOpenIntent:
         raw_spki = row["tls_spki_sha256"]
+        keys = set(row.keys())
+        approve_tx_hash = str(row["approve_tx_hash"]) if row["approve_tx_hash"] is not None else None
+        open_tx_hash = str(row["open_tx_hash"]) if row["open_tx_hash"] is not None else None
+        raw_phase = str(row["approval_phase"]) if "approval_phase" in keys and row["approval_phase"] is not None else "none"
+        if raw_phase not in ("none", "zero_reset", "approve"):
+            raw_phase = "none"
+        approve_tx_hashes = BuyerWallet._parse_tx_hashes(
+            row["approve_tx_hashes"] if "approve_tx_hashes" in keys else None,
+            approve_tx_hash,
+        )
+        open_tx_hashes = BuyerWallet._parse_tx_hashes(
+            row["open_tx_hashes"] if "open_tx_hashes" in keys else None,
+            open_tx_hash,
+        )
         return ChannelOpenIntent(
             intent_id=str(row["intent_id"]),
             chain_id=int(row["chain_id"]),
@@ -1265,15 +1322,18 @@ class BuyerWallet:
             deposit=int(row["deposit"]),
             expected_channel_id=bytes(row["expected_channel_id"]),
             approve_nonce=int(row["approve_nonce"]) if row["approve_nonce"] is not None else None,
-            approve_tx_hash=str(row["approve_tx_hash"]) if row["approve_tx_hash"] is not None else None,
+            approve_tx_hash=approve_tx_hash,
             open_nonce=int(row["open_nonce"]) if row["open_nonce"] is not None else None,
-            open_tx_hash=str(row["open_tx_hash"]) if row["open_tx_hash"] is not None else None,
+            open_tx_hash=open_tx_hash,
             tls_spki_sha256=bytes(raw_spki) if raw_spki is not None else None,
             status=str(row["status"]),
             created_at=int(row["created_at"]),
             updated_at=int(row["updated_at"]),
-            confirmations=int(row["confirmations"]) if "confirmations" in row.keys() and row["confirmations"] is not None else 0,
-            opened_block=int(row["opened_block"]) if "opened_block" in row.keys() and row["opened_block"] is not None else None,
+            confirmations=int(row["confirmations"]) if "confirmations" in keys and row["confirmations"] is not None else 0,
+            opened_block=int(row["opened_block"]) if "opened_block" in keys and row["opened_block"] is not None else None,
+            approval_phase=raw_phase,
+            approve_tx_hashes=approve_tx_hashes,
+            open_tx_hashes=open_tx_hashes,
         )
 
     def enroll_provider_tls_pin(
@@ -1700,6 +1760,7 @@ class BuyerWallet:
         """Build, journal, send, and wait for a transaction with same-nonce +20% fee-bumped replacement."""
         bump_bps = int(initial_fee_bump_bps)
         prev_hash = previous_tx_hash
+        candidate_hashes: list[str] = [previous_tx_hash] if previous_tx_hash is not None else []
         for attempt in range(max_replacements + 1):
             if attempt > 0:
                 bump_bps = int(round(((10_000 + max(0, bump_bps)) * 1.20) - 10_000))
@@ -1711,6 +1772,8 @@ class BuyerWallet:
                 fee_bump_bps=bump_bps,
                 previous_tx_hash=prev_hash,
             )
+            if tx_hash_hex not in candidate_hashes:
+                candidate_hashes.append(tx_hash_hex)
             if on_signed is not None:
                 on_signed(nonce, tx_hash_hex)
             try:
@@ -1722,12 +1785,13 @@ class BuyerWallet:
                 elif ("underpriced" in msg or "fee too low" in msg) and attempt < max_replacements:
                     prev_hash = tx_hash_hex
                     continue
-                elif "nonce too low" in msg and prev_hash is not None:
-                    try:
-                        existing_receipt = w3.eth.get_transaction_receipt(prev_hash)
-                        return existing_receipt, prev_hash
-                    except Exception:
-                        pass
+                elif "nonce too low" in msg and candidate_hashes:
+                    for cand_hash in reversed(candidate_hashes):
+                        try:
+                            existing_receipt = w3.eth.get_transaction_receipt(cand_hash)
+                            return existing_receipt, cand_hash
+                        except Exception:
+                            continue
                     raise
                 else:
                     raise
@@ -1756,13 +1820,15 @@ class BuyerWallet:
         intent_id: str,
         initial_fee_bump_bps: int = 0,
         previous_tx_hash: str | None = None,
+        resume_zero_reset: bool = False,
     ) -> tuple[int, bool, str | None]:
         """Ensure `allowance(buyer, spender) >= deposit`.
 
         Skips `approve` when existing allowance already covers `deposit`. If
         `0 < allowance < deposit` and a direct `approve(spender, deposit)`
-        reverts (e.g. USDT-style tokens), resets allowance to `0` first and
-        retries `approve(spender, deposit)`.
+        reverts (e.g. USDT-style tokens), resets allowance to `0` first
+        (`approval_phase="zero_reset"`) and retries `approve(spender, deposit)`
+        (`approval_phase="approve"`).
 
         Returns `(next_nonce, ok, last_tx_hash_hex)`.
         """
@@ -1773,54 +1839,71 @@ class BuyerWallet:
             self._update_open_intent(intent_id, status="approved")
             return nonce, True, None
 
-        def _journal_approve(used_nonce: int, tx_hex: str) -> None:
+        def _journal_approve_positive(used_nonce: int, tx_hex: str) -> None:
             self._update_open_intent(
                 intent_id,
                 status="approve_sent",
+                approval_phase="approve",
                 approve_nonce=used_nonce,
                 approve_tx_hash=tx_hex,
             )
 
-        needs_zero_reset = False
+        def _journal_approve_zero_reset(used_nonce: int, tx_hex: str) -> None:
+            self._update_open_intent(
+                intent_id,
+                status="approve_sent",
+                approval_phase="zero_reset",
+                approve_nonce=used_nonce,
+                approve_tx_hash=tx_hex,
+            )
+
+        needs_zero_reset = bool(resume_zero_reset and current_allowance > 0)
         consumed_nonce = False
         last_tx_hex: str | None = None
-        try:
-            approve_receipt, approve_tx_hex = self._send_and_wait_tx(
-                w3,
-                token_contract.functions.approve(spender, int(deposit)),
-                nonce=nonce,
-                chain_id=chain_id,
-                tx_timeout=tx_timeout,
-                on_signed=_journal_approve,
-                initial_fee_bump_bps=initial_fee_bump_bps,
-                previous_tx_hash=previous_tx_hash,
-            )
-            consumed_nonce = True
-            last_tx_hex = approve_tx_hex
-            if int(approve_receipt.status) == 1:
-                self._update_open_intent(intent_id, status="approved")
-                return nonce + 1, True, approve_tx_hex
-            if current_allowance > 0:
-                needs_zero_reset = True
-            else:
-                self._update_open_intent(intent_id, status="failed")
-                return nonce + 1, False, approve_tx_hex
-        except Exception as exc:
-            is_revert = isinstance(exc, ContractLogicError) or "revert" in str(exc).lower()
-            if current_allowance > 0 and is_revert:
-                needs_zero_reset = True
-            else:
-                raise
+        if not needs_zero_reset:
+            try:
+                approve_receipt, approve_tx_hex = self._send_and_wait_tx(
+                    w3,
+                    token_contract.functions.approve(spender, int(deposit)),
+                    nonce=nonce,
+                    chain_id=chain_id,
+                    tx_timeout=tx_timeout,
+                    on_signed=_journal_approve_positive,
+                    initial_fee_bump_bps=initial_fee_bump_bps,
+                    previous_tx_hash=previous_tx_hash,
+                )
+                consumed_nonce = True
+                last_tx_hex = approve_tx_hex
+                if int(approve_receipt.status) == 1:
+                    self._update_open_intent(
+                        intent_id, status="approved", approval_phase="approve"
+                    )
+                    return nonce + 1, True, approve_tx_hex
+                if current_allowance > 0:
+                    needs_zero_reset = True
+                else:
+                    self._update_open_intent(intent_id, status="failed")
+                    return nonce + 1, False, approve_tx_hex
+            except Exception as exc:
+                is_revert = isinstance(exc, ContractLogicError) or "revert" in str(exc).lower()
+                if current_allowance > 0 and is_revert:
+                    needs_zero_reset = True
+                else:
+                    raise
 
         if needs_zero_reset:
             reset_nonce = nonce + 1 if consumed_nonce else nonce
+            reset_bump = initial_fee_bump_bps if (resume_zero_reset and not consumed_nonce) else 0
+            reset_prev = previous_tx_hash if (resume_zero_reset and not consumed_nonce) else None
             reset_receipt, reset_tx_hex = self._send_and_wait_tx(
                 w3,
                 token_contract.functions.approve(spender, 0),
                 nonce=reset_nonce,
                 chain_id=chain_id,
                 tx_timeout=tx_timeout,
-                on_signed=_journal_approve,
+                on_signed=_journal_approve_zero_reset,
+                initial_fee_bump_bps=reset_bump,
+                previous_tx_hash=reset_prev,
             )
             if int(reset_receipt.status) != 1:
                 self._update_open_intent(intent_id, status="failed")
@@ -1831,12 +1914,12 @@ class BuyerWallet:
                 nonce=reset_nonce + 1,
                 chain_id=chain_id,
                 tx_timeout=tx_timeout,
-                on_signed=_journal_approve,
+                on_signed=_journal_approve_positive,
             )
             if int(approve_receipt.status) != 1:
                 self._update_open_intent(intent_id, status="failed")
                 return reset_nonce + 2, False, approve_tx_hex
-            self._update_open_intent(intent_id, status="approved")
+            self._update_open_intent(intent_id, status="approved", approval_phase="approve")
             return reset_nonce + 2, True, approve_tx_hex
 
         return nonce, False, last_tx_hex
@@ -1846,37 +1929,76 @@ class BuyerWallet:
         intent_id: str,
         *,
         status: str | None = None,
+        approval_phase: str | None = None,
         approve_nonce: int | None = None,
         approve_tx_hash: str | None = None,
         open_nonce: int | None = None,
         open_tx_hash: str | None = None,
         opened_block: int | None = None,
     ) -> None:
+        if approval_phase is not None and approval_phase not in ("none", "zero_reset", "approve"):
+            raise ValueError(f"invalid approval_phase: {approval_phase!r}")
         now = int(time.time())
-        sets = ["updated_at = ?"]
-        params: list[Any] = [now]
-        if status is not None:
-            sets.append("status = ?")
-            params.append(status)
-        if approve_nonce is not None:
-            sets.append("approve_nonce = ?")
-            params.append(int(approve_nonce))
-        if approve_tx_hash is not None:
-            sets.append("approve_tx_hash = ?")
-            params.append(approve_tx_hash)
-        if open_nonce is not None:
-            sets.append("open_nonce = ?")
-            params.append(int(open_nonce))
-        if open_tx_hash is not None:
-            sets.append("open_tx_hash = ?")
-            params.append(open_tx_hash)
-        if opened_block is not None:
-            sets.append("opened_block = ?")
-            params.append(int(opened_block))
-        params.append(intent_id)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                sets = ["updated_at = ?"]
+                params: list[Any] = [now]
+                if status is not None:
+                    sets.append("status = ?")
+                    params.append(status)
+                if approval_phase is not None:
+                    sets.append("approval_phase = ?")
+                    params.append(approval_phase)
+                if approve_nonce is not None:
+                    sets.append("approve_nonce = ?")
+                    params.append(int(approve_nonce))
+                if approve_tx_hash is not None or open_tx_hash is not None:
+                    row = self._db.execute(
+                        """
+                        SELECT approve_tx_hash, approve_tx_hashes, open_tx_hash, open_tx_hashes
+                        FROM channel_open_intents
+                        WHERE intent_id = ?
+                        """,
+                        (intent_id,),
+                    ).fetchone()
+                    if approve_tx_hash is not None:
+                        existing_approve = list(
+                            self._parse_tx_hashes(
+                                row["approve_tx_hashes"] if row is not None else None,
+                                str(row["approve_tx_hash"])
+                                if row is not None and row["approve_tx_hash"] is not None
+                                else None,
+                            )
+                        )
+                        if approve_tx_hash not in existing_approve:
+                            existing_approve.append(approve_tx_hash)
+                        sets.append("approve_tx_hash = ?")
+                        params.append(approve_tx_hash)
+                        sets.append("approve_tx_hashes = ?")
+                        params.append(json.dumps(existing_approve, separators=(",", ":")))
+                    if open_tx_hash is not None:
+                        existing_open = list(
+                            self._parse_tx_hashes(
+                                row["open_tx_hashes"] if row is not None else None,
+                                str(row["open_tx_hash"])
+                                if row is not None and row["open_tx_hash"] is not None
+                                else None,
+                            )
+                        )
+                        if open_tx_hash not in existing_open:
+                            existing_open.append(open_tx_hash)
+                        sets.append("open_tx_hash = ?")
+                        params.append(open_tx_hash)
+                        sets.append("open_tx_hashes = ?")
+                        params.append(json.dumps(existing_open, separators=(",", ":")))
+                if open_nonce is not None:
+                    sets.append("open_nonce = ?")
+                    params.append(int(open_nonce))
+                if opened_block is not None:
+                    sets.append("opened_block = ?")
+                    params.append(int(opened_block))
+                params.append(intent_id)
                 self._db.execute(
                     f"UPDATE channel_open_intents SET {', '.join(sets)} WHERE intent_id = ?",
                     params,
@@ -2155,9 +2277,10 @@ class BuyerWallet:
                     INSERT INTO channel_open_intents (
                         intent_id, chain_id, contract, token_address, provider_url, model,
                         buyer, salt, terms_json, deposit, expected_channel_id,
-                        approve_nonce, approve_tx_hash, open_nonce, open_tx_hash,
+                        approve_nonce, approve_tx_hash, approval_phase, approve_tx_hashes,
+                        open_nonce, open_tx_hash, open_tx_hashes,
                         tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, 'pending', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'none', '[]', NULL, NULL, '[]', ?, ?, NULL, 'pending', ?, ?)
                     """,
                     (
                         resolved_intent_id,
@@ -2253,6 +2376,39 @@ class BuyerWallet:
             raise KeyError(f"unknown channel open intent {intent_id!r}")
         return self._row_to_open_intent(row)
 
+    @staticmethod
+    def _candidate_tx_hashes(
+        tx_hashes: Sequence[str],
+        fallback_hash: str | None,
+    ) -> tuple[str, ...]:
+        seen: list[str] = []
+        for h in tx_hashes:
+            if h and h not in seen:
+                seen.append(h)
+        if fallback_hash is not None and fallback_hash and fallback_hash not in seen:
+            seen.append(fallback_hash)
+        return tuple(seen)
+
+    @staticmethod
+    def _find_candidate_receipt(
+        w3: Web3,
+        tx_hashes: Sequence[str],
+    ) -> tuple[Any | None, str | None]:
+        """Search all candidate tx hashes for a mined receipt, preferring any succeeded receipt."""
+        reverted: tuple[Any, str] | None = None
+        for tx_hash in reversed(tx_hashes):
+            try:
+                receipt = w3.eth.get_transaction_receipt(tx_hash)
+            except TransactionNotFound:
+                continue
+            if int(receipt.status) == 1:
+                return receipt, tx_hash
+            if reverted is None:
+                reverted = (receipt, tx_hash)
+        if reverted is not None:
+            return reverted
+        return None, None
+
     def resume_open_intents(
         self,
         rpc_or_w3: Web3 | str,
@@ -2269,6 +2425,15 @@ class BuyerWallet:
           is supplied, raising `ValueError("rpc_chain_id_mismatch")` on mismatch.
         - Uses each intent's persisted `confirmations` depth (or `max(intent.confirmations, confirmations)`
           when `confirmations` is explicitly supplied).
+        - Acquires `self._tx_lock` per intent, then rereads the intent row from SQLite and
+          checks anchored on-chain channel state before acting, skipping cleanly if another
+          worker already completed, failed, or abandoned it.
+        - Checks receipts and mempool presence across ALL candidate tx hashes
+          (`open_tx_hashes` / `approve_tx_hashes`) rather than only the latest hash.
+        - ALWAYS reads live on-chain `allowance(buyer, contract)` before deciding whether
+          approval is complete or before abandoning an approval intent: never abandons when
+          `allowance >= deposit`, and never treats `approve(0)` as sufficient when
+          `allowance < deposit` (resumes positive approval instead).
         - Before abandoning any intent, ALWAYS inspects `DeliveryChannel.state(expected_channel_id)`
           at the confirmed anchor; if the channel is funded on-chain (e.g. via a same-nonce
           replacement tx), promotes it to active instead of abandoning.
@@ -2297,20 +2462,20 @@ class BuyerWallet:
         with self._lock:
             rows = self._db.execute(
                 """
-                SELECT * FROM channel_open_intents
+                SELECT intent_id FROM channel_open_intents
                 WHERE chain_id = ? AND status NOT IN ('confirmed', 'failed', 'abandoned')
                 ORDER BY created_at ASC
                 """,
                 (rpc_chain_id,),
             ).fetchall()
-        intents = [self._row_to_open_intent(r) for r in rows]
+        intent_ids = [str(r["intent_id"]) for r in rows]
 
         confirmed_count = 0
         pending_count = 0
         failed_count = 0
         abandoned_count = 0
         needs_rebroadcast_count = 0
-        if not intents:
+        if not intent_ids:
             return {
                 "confirmed": 0,
                 "pending": 0,
@@ -2319,220 +2484,301 @@ class BuyerWallet:
                 "needs_rebroadcast": 0,
             }
 
-        latest_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
+        for intent_id in intent_ids:
+            wait_open_receipt_block: int | None = None
+            wait_effective_confs: int = 0
 
-        for intent in intents:
-            effective_confs = (
-                intent.confirmations
-                if confirmations is None
-                else max(intent.confirmations, confirmations)
-            )
-            head = int(w3.eth.block_number)
-            if head < effective_confs:
-                pending_count += 1
-                continue
-            anchor_num = head - effective_confs
-            anchor = w3.eth.get_block(anchor_num)
-            anchor_hash = bytes(anchor["hash"])
-            confirmed_timestamp = int(anchor["timestamp"])
-            confirmed_nonce = int(w3.eth.get_transaction_count(self.buyer_address, anchor_num))
-
-            # 1. ALWAYS check on-chain DeliveryChannel.state(expected_channel_id) at confirmed anchor.
-            #    If funded (e.g. via original tx or same-nonce replacement), activate immediately!
-            anchor_state = self._check_onchain_channel_at_anchor(
-                w3, intent, anchor_num=anchor_num, anchor_hash=anchor_hash
-            )
-            if anchor_state == "funded":
-                self._activate_open_intent(intent)
-                confirmed_count += 1
-                continue
-
-            channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
-            token_contract = w3.eth.contract(address=intent.token_address, abi=ERC20_ABI)
-            rebroadcast_now = False
-            rebroadcast_kind: str | None = None
-
-            # 2. If `open` was journaled, check its receipt/confirmation depth.
-            if intent.open_tx_hash is not None:
+            # Acquire self._tx_lock FIRST, then reread intent & anchored on-chain state
+            # so concurrent open_channel / resume_open_intents workers never act on stale rows.
+            with self._tx_lock:
                 try:
-                    receipt = w3.eth.get_transaction_receipt(intent.open_tx_hash)
-                except TransactionNotFound:
-                    can_abandon = anchor_state == "empty" and (
-                        (intent.open_nonce is not None and confirmed_nonce > intent.open_nonce)
-                        or confirmed_timestamp >= intent.terms.deadline
-                    )
-                    if can_abandon:
-                        self._update_open_intent(intent.intent_id, status="abandoned")
-                        abandoned_count += 1
-                        continue
-                    tx_absent = not self._tx_in_mempool(w3, intent.open_tx_hash)
-                    if (
-                        tx_absent
-                        and intent.open_nonce is not None
-                        and latest_nonce == intent.open_nonce
-                    ):
-                        if rebroadcast_unseen:
-                            rebroadcast_now = True
-                            rebroadcast_kind = "open"
-                        else:
-                            if intent.status != "needs_rebroadcast":
-                                self._update_open_intent(
-                                    intent.intent_id, status="needs_rebroadcast"
-                                )
-                            needs_rebroadcast_count += 1
-                            continue
-                    else:
-                        pending_count += 1
-                        continue
-                if not rebroadcast_now:
-                    if int(receipt.status) != 1:
-                        self._update_open_intent(intent.intent_id, status="failed")
-                        failed_count += 1
-                        continue
-                    receipt_block = int(receipt["blockNumber"])
-                    if intent.opened_block is None:
-                        self._update_open_intent(intent.intent_id, opened_block=receipt_block)
-                        intent = self._get_open_intent(intent.intent_id)
-                    if int(w3.eth.block_number) - receipt_block < effective_confs:
-                        if not wait_for_confirmations or not self._wait_for_confirmations(
-                            w3, receipt_block, confirmations=effective_confs, timeout=tx_timeout
-                        ):
-                            pending_count += 1
-                            continue
-                    if self._verify_onchain_channel_state(w3, intent, confirmations=effective_confs):
-                        self._activate_open_intent(intent)
-                        confirmed_count += 1
-                    else:
-                        pending_count += 1
+                    intent = self._get_open_intent(intent_id)
+                except KeyError:
+                    continue
+                if intent.status in ("confirmed", "failed", "abandoned"):
                     continue
 
-            # 3. If `approve` was journaled (without open_tx_hash), verify its receipt before `open`.
-            if (
-                not rebroadcast_now
-                and intent.approve_tx_hash is not None
-                and intent.open_tx_hash is None
-                and intent.status in ("approve_sent", "needs_rebroadcast")
-            ):
-                try:
-                    approve_receipt = w3.eth.get_transaction_receipt(intent.approve_tx_hash)
-                except TransactionNotFound:
-                    can_abandon = anchor_state == "empty" and (
-                        (intent.approve_nonce is not None and confirmed_nonce > intent.approve_nonce)
-                        or confirmed_timestamp >= intent.terms.deadline
+                effective_confs = (
+                    intent.confirmations
+                    if confirmations is None
+                    else max(intent.confirmations, confirmations)
+                )
+                head = int(w3.eth.block_number)
+                if head < effective_confs:
+                    pending_count += 1
+                    continue
+                anchor_num = head - effective_confs
+                anchor = w3.eth.get_block(anchor_num)
+                anchor_hash = bytes(anchor["hash"])
+                confirmed_timestamp = int(anchor["timestamp"])
+                confirmed_nonce = int(w3.eth.get_transaction_count(self.buyer_address, anchor_num))
+                latest_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
+
+                # 1. ALWAYS check on-chain DeliveryChannel.state(expected_channel_id) at confirmed anchor.
+                #    If funded (e.g. via original tx or same-nonce replacement), activate immediately!
+                anchor_state = self._check_onchain_channel_at_anchor(
+                    w3, intent, anchor_num=anchor_num, anchor_hash=anchor_hash
+                )
+                if anchor_state == "funded":
+                    self._activate_open_intent(intent)
+                    confirmed_count += 1
+                    continue
+
+                channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
+                token_contract = w3.eth.contract(address=intent.token_address, abi=ERC20_ABI)
+                rebroadcast_now = False
+                rebroadcast_kind: str | None = None
+
+                # 2. If `open` was journaled, check receipts across ALL candidate open tx hashes.
+                open_candidates = self._candidate_tx_hashes(
+                    intent.open_tx_hashes, intent.open_tx_hash
+                )
+                if open_candidates:
+                    receipt, _ = self._find_candidate_receipt(w3, open_candidates)
+                    if receipt is None:
+                        can_abandon = anchor_state == "empty" and (
+                            (intent.open_nonce is not None and confirmed_nonce > intent.open_nonce)
+                            or confirmed_timestamp >= intent.terms.deadline
+                        )
+                        if can_abandon:
+                            self._update_open_intent(intent.intent_id, status="abandoned")
+                            abandoned_count += 1
+                            continue
+                        any_open_in_mempool = any(
+                            self._tx_in_mempool(w3, h) for h in open_candidates
+                        )
+                        if (
+                            not any_open_in_mempool
+                            and intent.open_nonce is not None
+                            and latest_nonce == intent.open_nonce
+                        ):
+                            if rebroadcast_unseen:
+                                rebroadcast_now = True
+                                rebroadcast_kind = "open"
+                            else:
+                                if intent.status != "needs_rebroadcast":
+                                    self._update_open_intent(
+                                        intent.intent_id, status="needs_rebroadcast"
+                                    )
+                                needs_rebroadcast_count += 1
+                                continue
+                        else:
+                            pending_count += 1
+                            continue
+                    if not rebroadcast_now:
+                        assert receipt is not None
+                        if int(receipt.status) != 1:
+                            self._update_open_intent(intent.intent_id, status="failed")
+                            failed_count += 1
+                            continue
+                        receipt_block = int(receipt["blockNumber"])
+                        if intent.opened_block is None:
+                            self._update_open_intent(intent.intent_id, opened_block=receipt_block)
+                        wait_open_receipt_block = receipt_block
+                        wait_effective_confs = effective_confs
+
+                # 3. If `approve` was journaled (without open_tx_hash), check live allowance +
+                #    receipts across ALL candidate approval tx hashes before marking approved or abandoning.
+                if (
+                    wait_open_receipt_block is None
+                    and not rebroadcast_now
+                    and not open_candidates
+                    and intent.status in ("approve_sent", "needs_rebroadcast")
+                ):
+                    approve_candidates = self._candidate_tx_hashes(
+                        intent.approve_tx_hashes, intent.approve_tx_hash
                     )
-                    if can_abandon:
+                    if approve_candidates:
+                        live_allowance = int(
+                            token_contract.functions.allowance(
+                                self.buyer_address, intent.contract
+                            ).call()
+                        )
+                        if live_allowance >= intent.deposit:
+                            # Live on-chain allowance already covers deposit (e.g. an earlier
+                            # candidate mined even if a replacement hash was never broadcast).
+                            self._update_open_intent(
+                                intent.intent_id,
+                                status="approved",
+                                approval_phase="approve",
+                            )
+                            intent = self._get_open_intent(intent.intent_id)
+                        else:
+                            approve_receipt, _ = self._find_candidate_receipt(w3, approve_candidates)
+                            any_approve_in_mempool = any(
+                                self._tx_in_mempool(w3, h) for h in approve_candidates
+                            )
+                            nonce_not_mined_yet = (
+                                intent.approve_nonce is not None
+                                and latest_nonce <= intent.approve_nonce
+                            )
+                            if nonce_not_mined_yet:
+                                if (
+                                    confirmed_timestamp >= intent.terms.deadline
+                                    and anchor_state == "empty"
+                                ):
+                                    self._update_open_intent(intent.intent_id, status="abandoned")
+                                    abandoned_count += 1
+                                    continue
+                                if (
+                                    not any_approve_in_mempool
+                                    and intent.approve_nonce is not None
+                                    and latest_nonce == intent.approve_nonce
+                                ):
+                                    if rebroadcast_unseen:
+                                        rebroadcast_now = True
+                                        rebroadcast_kind = "approve"
+                                    else:
+                                        if intent.status != "needs_rebroadcast":
+                                            self._update_open_intent(
+                                                intent.intent_id, status="needs_rebroadcast"
+                                            )
+                                        needs_rebroadcast_count += 1
+                                        continue
+                                else:
+                                    pending_count += 1
+                                    continue
+                            elif approve_receipt is not None:
+                                if int(approve_receipt.status) == 1:
+                                    # Receipt succeeded (e.g. approve(0) zero_reset) but live
+                                    # allowance < deposit: NEVER treat as approved; fall through
+                                    # to Step 4 to resume positive approve(spender, deposit).
+                                    pass
+                                else:
+                                    if intent.approval_phase == "zero_reset" or live_allowance == 0:
+                                        self._update_open_intent(intent.intent_id, status="failed")
+                                        failed_count += 1
+                                        continue
+                                    # Direct approve reverted with live_allowance > 0 (USDT-style):
+                                    # fall through to Step 4 so _ensure_erc20_allowance performs zero-reset.
+                            else:
+                                if (
+                                    confirmed_timestamp >= intent.terms.deadline
+                                    and anchor_state == "empty"
+                                ):
+                                    self._update_open_intent(intent.intent_id, status="abandoned")
+                                    abandoned_count += 1
+                                    continue
+                                if (
+                                    intent.approval_phase == "zero_reset"
+                                    and live_allowance == 0
+                                    and anchor_state == "empty"
+                                    and intent.approve_nonce is not None
+                                    and confirmed_nonce > intent.approve_nonce
+                                ):
+                                    # Zero-reset nonce was consumed and allowance is now 0:
+                                    # fall through to Step 4 to submit positive approval.
+                                    pass
+                                else:
+                                    can_abandon = anchor_state == "empty" and (
+                                        (
+                                            intent.approve_nonce is not None
+                                            and confirmed_nonce > intent.approve_nonce
+                                        )
+                                        or confirmed_timestamp >= intent.terms.deadline
+                                    )
+                                    if can_abandon:
+                                        self._update_open_intent(
+                                            intent.intent_id, status="abandoned"
+                                        )
+                                        abandoned_count += 1
+                                        continue
+                                    pending_count += 1
+                                    continue
+
+                # 4. Pending, approved, resumed approval, or clean re-broadcast of unseen
+                #    pre-broadcast crash: abandon if past confirmed deadline and unfunded,
+                #    else complete with exact same salt/terms/deposit.
+                if wait_open_receipt_block is None:
+                    if confirmed_timestamp >= intent.terms.deadline and anchor_state == "empty":
                         self._update_open_intent(intent.intent_id, status="abandoned")
                         abandoned_count += 1
                         continue
-                    tx_absent = not self._tx_in_mempool(w3, intent.approve_tx_hash)
-                    if (
-                        tx_absent
-                        and intent.approve_nonce is not None
-                        and latest_nonce == intent.approve_nonce
-                    ):
-                        if rebroadcast_unseen:
-                            rebroadcast_now = True
-                            rebroadcast_kind = "approve"
-                        else:
-                            if intent.status != "needs_rebroadcast":
-                                self._update_open_intent(
-                                    intent.intent_id, status="needs_rebroadcast"
-                                )
-                            needs_rebroadcast_count += 1
-                            continue
+
+                    if rebroadcast_kind == "open" and intent.open_nonce is not None:
+                        nonce = int(intent.open_nonce)
+                    elif rebroadcast_kind == "approve" and intent.approve_nonce is not None:
+                        nonce = int(intent.approve_nonce)
                     else:
-                        pending_count += 1
-                        continue
-                if not rebroadcast_now:
-                    if int(approve_receipt.status) != 1:
-                        self._update_open_intent(intent.intent_id, status="failed")
-                        failed_count += 1
-                        continue
-                    self._update_open_intent(intent.intent_id, status="approved")
-                    intent = self._get_open_intent(intent.intent_id)
+                        nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
 
-            # 4. Pending, approved, or clean re-broadcast of unseen pre-broadcast crash:
-            #    abandon if past confirmed deadline and unfunded, else complete with same salt/terms.
-            if confirmed_timestamp >= intent.terms.deadline and anchor_state == "empty":
-                self._update_open_intent(intent.intent_id, status="abandoned")
-                abandoned_count += 1
-                continue
+                    if rebroadcast_kind != "open":
+                        approve_bump = 2000 if rebroadcast_kind == "approve" else 0
+                        nonce, approve_ok, _ = self._ensure_erc20_allowance(
+                            w3,
+                            token_contract,
+                            spender=intent.contract,
+                            deposit=intent.deposit,
+                            nonce=nonce,
+                            chain_id=rpc_chain_id,
+                            tx_timeout=tx_timeout,
+                            intent_id=intent.intent_id,
+                            initial_fee_bump_bps=approve_bump,
+                            previous_tx_hash=(
+                                intent.approve_tx_hash if rebroadcast_kind == "approve" else None
+                            ),
+                            resume_zero_reset=(intent.approval_phase == "zero_reset"),
+                        )
+                        if not approve_ok:
+                            failed_count += 1
+                            continue
 
-            # Release self._lock during RPC / tx broadcast / receipt waits; serialize only
-            # on-chain EOA submissions via self._tx_lock.
-            with self._tx_lock:
-                if rebroadcast_kind == "open" and intent.open_nonce is not None:
-                    nonce = int(intent.open_nonce)
-                elif rebroadcast_kind == "approve" and intent.approve_nonce is not None:
-                    nonce = int(intent.approve_nonce)
-                else:
-                    nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
+                    open_bump = 2000 if rebroadcast_kind == "open" else 0
 
-                if rebroadcast_kind != "open" and intent.status in (
-                    "pending",
-                    "approve_sent",
-                    "needs_rebroadcast",
-                ):
-                    approve_bump = 2000 if rebroadcast_kind == "approve" else 0
-                    nonce, approve_ok, _ = self._ensure_erc20_allowance(
+                    def _journal_resume_open(
+                        used_nonce: int, tx_hex: str, _intent_id: str = intent.intent_id
+                    ) -> None:
+                        self._update_open_intent(
+                            _intent_id,
+                            status="open_sent",
+                            open_nonce=used_nonce,
+                            open_tx_hash=tx_hex,
+                        )
+
+                    open_receipt, _ = self._send_and_wait_tx(
                         w3,
-                        token_contract,
-                        spender=intent.contract,
-                        deposit=intent.deposit,
+                        channel_contract.functions.open(
+                            intent.salt, intent.terms.as_tuple(), intent.deposit
+                        ),
                         nonce=nonce,
                         chain_id=rpc_chain_id,
                         tx_timeout=tx_timeout,
-                        intent_id=intent.intent_id,
-                        initial_fee_bump_bps=approve_bump,
-                        previous_tx_hash=intent.approve_tx_hash if rebroadcast_kind == "approve" else None,
+                        on_signed=_journal_resume_open,
+                        initial_fee_bump_bps=open_bump,
+                        previous_tx_hash=(
+                            intent.open_tx_hash if rebroadcast_kind == "open" else None
+                        ),
                     )
-                    if not approve_ok:
+                    if int(open_receipt.status) != 1:
+                        self._update_open_intent(intent.intent_id, status="failed")
                         failed_count += 1
                         continue
 
-                open_bump = 2000 if rebroadcast_kind == "open" else 0
+                    wait_open_receipt_block = int(open_receipt["blockNumber"])
+                    wait_effective_confs = effective_confs
+                    self._update_open_intent(intent.intent_id, opened_block=wait_open_receipt_block)
 
-                def _journal_resume_open(
-                    used_nonce: int, tx_hex: str, _intent_id: str = intent.intent_id
-                ) -> None:
-                    self._update_open_intent(
-                        _intent_id,
-                        status="open_sent",
-                        open_nonce=used_nonce,
-                        open_tx_hash=tx_hex,
-                    )
-
-                open_receipt, _ = self._send_and_wait_tx(
-                    w3,
-                    channel_contract.functions.open(
-                        intent.salt, intent.terms.as_tuple(), intent.deposit
-                    ),
-                    nonce=nonce,
-                    chain_id=rpc_chain_id,
-                    tx_timeout=tx_timeout,
-                    on_signed=_journal_resume_open,
-                    initial_fee_bump_bps=open_bump,
-                    previous_tx_hash=intent.open_tx_hash if rebroadcast_kind == "open" else None,
-                )
-                if int(open_receipt.status) != 1:
-                    self._update_open_intent(intent.intent_id, status="failed")
-                    failed_count += 1
+            if wait_open_receipt_block is not None:
+                if int(w3.eth.block_number) - wait_open_receipt_block < wait_effective_confs:
+                    if not wait_for_confirmations or not self._wait_for_confirmations(
+                        w3,
+                        wait_open_receipt_block,
+                        confirmations=wait_effective_confs,
+                        timeout=tx_timeout,
+                    ):
+                        pending_count += 1
+                        continue
+                refreshed = self._get_open_intent(intent_id)
+                if refreshed.status == "confirmed":
+                    confirmed_count += 1
                     continue
-
-            receipt_block = int(open_receipt["blockNumber"])
-            self._update_open_intent(intent.intent_id, opened_block=receipt_block)
-            if int(w3.eth.block_number) - receipt_block < effective_confs:
-                if not wait_for_confirmations or not self._wait_for_confirmations(
-                    w3, receipt_block, confirmations=effective_confs, timeout=tx_timeout
+                if self._verify_onchain_channel_state(
+                    w3, refreshed, confirmations=wait_effective_confs
                 ):
+                    self._activate_open_intent(refreshed)
+                    confirmed_count += 1
+                else:
                     pending_count += 1
-                    continue
-            refreshed = self._get_open_intent(intent.intent_id)
-            if self._verify_onchain_channel_state(w3, refreshed, confirmations=effective_confs):
-                self._activate_open_intent(refreshed)
-                confirmed_count += 1
-            else:
-                pending_count += 1
 
         return {
             "confirmed": confirmed_count,
@@ -3450,7 +3696,10 @@ def _normalize_completion_payload(
             decoded.setdefault("created", int(time.time()))
             decoded.setdefault("model", model)
             return decoded
-        if "content" in decoded and isinstance(decoded.get("content"), str):
+        if (
+            ("content" in decoded and isinstance(decoded.get("content"), str))
+            or ("reasoning_content" in decoded and isinstance(decoded.get("reasoning_content"), str))
+        ):
             usage_raw = decoded.get("usage")
             usage_obj: dict[str, Any] | None = None
             if isinstance(usage_raw, dict):
@@ -3470,6 +3719,10 @@ def _normalize_completion_payload(
                         "prompt_tokens_details": {"cached_tokens": cached},
                         "completion_tokens_details": {"reasoning_tokens": reasoning},
                     }
+            content_val = decoded.get("content") if isinstance(decoded.get("content"), str) else ""
+            message_obj: dict[str, Any] = {"role": "assistant", "content": content_val}
+            if isinstance(decoded.get("reasoning_content"), str):
+                message_obj["reasoning_content"] = decoded["reasoning_content"]
             completion: dict[str, Any] = {
                 "id": f"chatcmpl-{job_id.hex()}",
                 "object": "chat.completion",
@@ -3478,7 +3731,7 @@ def _normalize_completion_payload(
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": decoded["content"]},
+                        "message": message_obj,
                         "finish_reason": str(decoded.get("finish_reason") or "stop"),
                     }
                 ],
@@ -3520,6 +3773,8 @@ def _completion_to_sse_chunks(completion: Mapping[str, Any]) -> list[bytes]:
         message = choice.get("message") or {}
         role = str(message.get("role", "assistant"))
         content = message.get("content") or ""
+        raw_reasoning = message.get("reasoning_content")
+        reasoning_content = raw_reasoning if isinstance(raw_reasoning, str) else ""
         finish_reason = choice.get("finish_reason") or "stop"
 
         _emit(
@@ -3531,6 +3786,22 @@ def _completion_to_sse_chunks(completion: Mapping[str, Any]) -> list[bytes]:
                 "choices": [{"index": c_index, "delta": {"role": role, "content": ""}, "finish_reason": None}],
             }
         )
+        if reasoning_content:
+            _emit(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": c_index,
+                            "delta": {"reasoning_content": reasoning_content},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
         if content:
             _emit(
                 {
@@ -4167,6 +4438,8 @@ class BuyerProxyServer(ThreadingHTTPServer):
         self._thread: threading.Thread | None = None
         self._reconcile_stop = threading.Event()
         self._reconcile_thread: threading.Thread | None = None
+        self._last_reconcile_error: str | None = None
+        self._reconcile_error_count: int = 0
         super().__init__(server_address, _BuyerProxyHandler)
 
     def _get_or_create_web3(self, chain_id: int, rpc: Web3 | str) -> Web3:
@@ -4232,8 +4505,15 @@ class BuyerProxyServer(ThreadingHTTPServer):
                     confirmations=self.reconcile_confirmations,
                     wait_for_confirmations=False,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self._reconcile_error_count += 1
+                self._last_reconcile_error = f"chain {expected_chain_id} resume_open_intents: {exc}"
+                _LOG.warning(
+                    "BuyerProxyServer resume_open_intents failed on chain %s: %s",
+                    expected_chain_id,
+                    exc,
+                    exc_info=True,
+                )
             try:
                 res = self.wallet.reconcile_expired(
                     w3,
@@ -4244,7 +4524,15 @@ class BuyerProxyServer(ThreadingHTTPServer):
                 totals["settled"] += int(res.get("settled", 0))
                 totals["settled_pending_amount"] += int(res.get("settled_pending_amount", 0))
                 totals["expired"] += int(res.get("expired", 0))
-            except Exception:
+            except Exception as exc:
+                self._reconcile_error_count += 1
+                self._last_reconcile_error = f"chain {expected_chain_id} reconcile_expired: {exc}"
+                _LOG.warning(
+                    "BuyerProxyServer reconcile_expired failed on chain %s: %s",
+                    expected_chain_id,
+                    exc,
+                    exc_info=True,
+                )
                 # Isolate transient per-chain RPC errors so other chains still reconcile.
                 if len(rpcs) == 1:
                     raise
@@ -4255,8 +4543,15 @@ class BuyerProxyServer(ThreadingHTTPServer):
         while not self._reconcile_stop.wait(self.reconcile_interval):
             try:
                 self.reconcile_once()
-            except Exception:
+            except Exception as exc:
                 # Transient RPC errors must not kill the background reconciliation thread.
+                self._reconcile_error_count += 1
+                self._last_reconcile_error = f"reconcile_once: {exc}"
+                _LOG.warning(
+                    "BuyerProxyServer background reconcile_once failed: %s",
+                    exc,
+                    exc_info=True,
+                )
                 continue
 
     def start_background(self) -> threading.Thread:
@@ -4267,8 +4562,14 @@ class BuyerProxyServer(ThreadingHTTPServer):
             if self.reconcile_on_startup:
                 try:
                     self.reconcile_once()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._reconcile_error_count += 1
+                    self._last_reconcile_error = f"startup reconcile_once: {exc}"
+                    _LOG.warning(
+                        "BuyerProxyServer startup reconcile_once failed: %s",
+                        exc,
+                        exc_info=True,
+                    )
             if self.reconcile_interval > 0:
                 self._reconcile_stop.clear()
                 self._reconcile_thread = threading.Thread(

@@ -8,8 +8,10 @@ for direct `claim`, batched `settleMany`, and forwarded/relayed calls.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+import random
 import time
 from typing import Any
 
@@ -369,6 +371,46 @@ def _extract_error_details(exc: Exception) -> tuple[int | None, int | None, str]
     return http_status, rpc_code, " ".join(parts).lower()
 
 
+def _extract_retry_after_seconds(exc: Exception, *, max_delay: float = 10.0) -> float | None:
+    """Parse a safely capped `Retry-After` delay (seconds or HTTP-date) from an HTTP exception."""
+    headers: Any = None
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        headers = getattr(resp, "headers", None)
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+
+    raw_val: Any = None
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                raw_val = value
+                break
+    else:
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            raw_val = getter("Retry-After")
+            if raw_val is None:
+                raw_val = getter("retry-after")
+
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        delay = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+            delay = dt.timestamp() - time.time()
+        except Exception:
+            return None
+    return max(0.0, min(delay, float(max_delay)))
+
+
 def _is_rate_limit_error(exc: Exception) -> bool:
     http_status, rpc_code, msg = _extract_error_details(exc)
     if http_status == 429 or rpc_code == 429:
@@ -378,6 +420,8 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 
 def _is_log_range_or_size_error(exc: Exception) -> bool:
     http_status, rpc_code, msg = _extract_error_details(exc)
+    if http_status == 429 or rpc_code == 429:
+        return False
     if http_status == 413:
         return True
     if any(tok in msg for tok in _LOG_RANGE_OR_SIZE_SUBSTRINGS):
@@ -398,11 +442,16 @@ def _get_logs_chunked(
     *,
     max_429_retries: int = 5,
     retry_backoff_base: float = 0.25,
+    max_429_delay: float = 10.0,
+    restore_after_successes: int = 3,
 ) -> list[Any]:
     """Fetch logs in bounded block chunks with adaptive halving down to 1 block.
 
-    Halves `chunk_size` on RPC block-range, too-many-results, and HTTP 413/429
-    errors, with exponential backoff on HTTP 429 rate-limit responses.
+    - Pure HTTP 429 / rate-limit errors back off with capped `Retry-After` +
+      bounded jitter WITHOUT shrinking `current_chunk`.
+    - Confirmed block-range / result-size / HTTP 413 errors halve `current_chunk`
+      down to 1 block, and gradually restore `current_chunk` back toward
+      `chunk_size` after consecutive successful chunks.
     """
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
@@ -413,8 +462,10 @@ def _get_logs_chunked(
     logs: list[Any] = []
     cursor = int(from_block)
     target = int(to_block)
-    current_chunk = int(chunk_size)
+    initial_chunk = int(chunk_size)
+    current_chunk = initial_chunk
     rate_limit_retries = 0
+    consecutive_successes = 0
 
     while cursor <= target:
         end = min(cursor + current_chunk - 1, target)
@@ -428,21 +479,32 @@ def _get_logs_chunked(
         except Exception as exc:
             if _is_rate_limit_error(exc):
                 if rate_limit_retries < max_429_retries:
-                    backoff = min(retry_backoff_base * (2**rate_limit_retries), 4.0)
+                    retry_after = _extract_retry_after_seconds(exc, max_delay=max_429_delay)
+                    if retry_after is not None:
+                        base_delay = retry_after
+                    else:
+                        base_delay = min(retry_backoff_base * (2**rate_limit_retries), min(4.0, max_429_delay))
+                    jitter_cap = min(0.25, max(0.05, base_delay * 0.25))
+                    delay = min(max_429_delay, base_delay + random.uniform(0.0, jitter_cap))
                     rate_limit_retries += 1
-                    if current_chunk > 1:
-                        current_chunk = max(1, current_chunk // 2)
-                    time.sleep(backoff)
+                    consecutive_successes = 0
+                    time.sleep(delay)
                     continue
                 raise
             if _is_log_range_or_size_error(exc) and current_chunk > 1:
                 current_chunk = max(1, current_chunk // 2)
                 rate_limit_retries = 0
+                consecutive_successes = 0
                 continue
             raise
         logs.extend(batch)
         rate_limit_retries = 0
         cursor = end + 1
+        if current_chunk < initial_chunk:
+            consecutive_successes += 1
+            if consecutive_successes >= restore_after_successes:
+                current_chunk = min(initial_chunk, current_chunk * 2)
+                consecutive_successes = 0
 
     return logs
 

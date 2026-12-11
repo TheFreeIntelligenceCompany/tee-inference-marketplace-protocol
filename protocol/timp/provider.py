@@ -23,14 +23,17 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import datetime
+from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
+import random
 import secrets
 import shutil
 import socket
@@ -86,6 +89,8 @@ _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES = 256
 _MAX_BYTES_PER_OUTPUT_TOKEN = 32
 # Max bind variables per SQL IN (...) clause to stay well below SQLite's bind limit (R3-M2)
 _SQL_IN_CHUNK_SIZE = 50
+# Maximum Retry-After delay honored on transient RPC responses (L-2)
+_MAX_RETRY_AFTER_SEC = 30.0
 
 # Minimal ABI subset of BilateralChannel / DeliveryChannel needed for confirmed reads.
 CHANNEL_CONTRACT_ABI: list[dict[str, Any]] = [
@@ -1455,6 +1460,8 @@ class OpenAICompatBackend(InferenceBackend):
         api_key: str | None = None,
         timeout: float = 120.0,
         strict_usage: bool = False,
+        require_cached_tokens: bool = False,
+        require_reasoning_tokens: bool = False,
         send_cache_salt: bool = False,
         extra_headers: Mapping[str, str] | None = None,
         max_response_bytes: int = DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES,
@@ -1473,6 +1480,8 @@ class OpenAICompatBackend(InferenceBackend):
         self.api_key = api_key
         self.timeout = timeout
         self.strict_usage = strict_usage
+        self.require_cached_tokens = bool(require_cached_tokens)
+        self.require_reasoning_tokens = bool(require_reasoning_tokens)
         self.send_cache_salt = send_cache_salt
         self.extra_headers = dict(extra_headers or {})
         self.max_response_bytes = max(1024, int(max_response_bytes))
@@ -1490,6 +1499,8 @@ class OpenAICompatBackend(InferenceBackend):
         *,
         max_tokens: int | None = None,
         strict: bool = False,
+        require_cached_tokens: bool = False,
+        require_reasoning_tokens: bool = False,
     ) -> MeterCounts:
         """Extract disjoint `(uncached, cached, visible, reasoning)` counts from OpenAI usage."""
         if not isinstance(usage, Mapping):
@@ -1505,6 +1516,10 @@ class OpenAICompatBackend(InferenceBackend):
         if cached_raw is None:
             if strict:
                 raise ValueError("strict usage mode requires prompt_tokens_details.cached_tokens")
+            if require_cached_tokens:
+                raise ValueError(
+                    "prompt_tokens_details.cached_tokens is required when cached/uncached rates differ"
+                )
             cached_tokens = 0
         else:
             cached_tokens = _require_nonneg_int(
@@ -1529,6 +1544,10 @@ class OpenAICompatBackend(InferenceBackend):
             if strict:
                 raise ValueError(
                     "strict usage mode requires completion_tokens_details.reasoning_tokens"
+                )
+            if require_reasoning_tokens:
+                raise ValueError(
+                    "completion_tokens_details.reasoning_tokens is required when visible/reasoning rates differ"
                 )
             reasoning_tokens = 0
         else:
@@ -1666,6 +1685,8 @@ class OpenAICompatBackend(InferenceBackend):
                 data.get("usage"),
                 max_tokens=request.max_tokens,
                 strict=self.strict_usage,
+                require_cached_tokens=self.require_cached_tokens,
+                require_reasoning_tokens=self.require_reasoning_tokens,
             )
         except ValueError as exc:
             raise ProviderError(
@@ -1882,6 +1903,40 @@ def _is_retryable_rpc_error(exc: BaseException) -> bool:
     return "429" in msg or "too many requests" in msg or "rate limit" in msg
 
 
+def _extract_retry_after_sec(exc: BaseException, *, max_sec: float = _MAX_RETRY_AFTER_SEC) -> float | None:
+    """Parse a safely capped Retry-After header from an HTTP/RPC exception, if present."""
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) if response is not None else None
+    if headers is None:
+        return None
+    raw: Any = None
+    if hasattr(headers, "get"):
+        raw = headers.get("Retry-After")
+        if raw is None:
+            raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        delta = dt.timestamp() - time.time()
+        return max(0.0, min(float(max_sec), delta))
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(float(max_sec), seconds)
+
+
 class Web3ChannelVerifier(ChannelVerifier):
     """Confirmed on-chain channel state reader using `web3.Web3`.
 
@@ -1926,7 +1981,7 @@ class Web3ChannelVerifier(ChannelVerifier):
         self._cached_latest_ts_mono: float = 0.0
 
     def _rpc_call(self, fn: Callable[[], Any]) -> Any:
-        """Execute an RPC call with exponential backoff retry on 429 / transient errors."""
+        """Execute an RPC call with exponential backoff, Retry-After support, and jitter."""
         last_exc: Exception | None = None
         for attempt in range(self.rpc_max_retries):
             try:
@@ -1937,7 +1992,12 @@ class Web3ChannelVerifier(ChannelVerifier):
                 if attempt + 1 >= self.rpc_max_retries or not _is_retryable_rpc_error(exc):
                     raise
                 last_exc = exc
-                time.sleep(self.rpc_backoff_base_sec * (2**attempt))
+                retry_after = _extract_retry_after_sec(exc, max_sec=_MAX_RETRY_AFTER_SEC)
+                if retry_after is not None:
+                    delay = retry_after
+                else:
+                    delay = self.rpc_backoff_base_sec * (2**attempt) * random.uniform(0.8, 1.2)
+                time.sleep(delay)
         assert last_exc is not None
         raise last_exc
 
@@ -2250,6 +2310,8 @@ class ProviderConfig:
     reconcile_batch_limit: int = 25
     max_expiry_channels_per_poll: int = 8
     max_expiry_elapsed_sec: float = 0.5
+    prefix_caching_enabled: bool = False
+    reasoning_enabled: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_address", to_checksum_address(self.provider_address))
@@ -2292,12 +2354,29 @@ class ProviderService:
         clock: Callable[[], int] | None = None,
         tls_pubkey_sha256: bytes | None = None,
         verify_domain_on_init: bool = True,
+        require_cached_tokens: bool | None = None,
+        require_reasoning_tokens: bool | None = None,
     ) -> None:
         self.config = config
         self.signer = signer
         self.journal = journal
         self.backend = backend
         self.verifier = verifier
+        self.require_cached_tokens = bool(
+            require_cached_tokens
+            if require_cached_tokens is not None
+            else (config.rates[0] != config.rates[1] and config.prefix_caching_enabled)
+        )
+        self.require_reasoning_tokens = bool(
+            require_reasoning_tokens
+            if require_reasoning_tokens is not None
+            else (config.rates[2] != config.rates[3] and config.reasoning_enabled)
+        )
+        if isinstance(backend, OpenAICompatBackend) and not backend.strict_usage:
+            if self.require_cached_tokens:
+                backend.require_cached_tokens = True
+            if self.require_reasoning_tokens:
+                backend.require_reasoning_tokens = True
         self.clock = clock or (lambda: int(time.time()))
         self.separator = domain_separator(config.chain_id, config.contract_address)
         self._tls_pubkey_sha256: bytes | None = None
@@ -3838,15 +3917,40 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
+def _parse_confirmations_env(raw: str | None) -> int | None:
+    """Parse TIMP_CONFIRMATIONS as a positive integer or 'finalized' (case-insensitive -> None)."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "finalized":
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"TIMP_CONFIRMATIONS must be a positive integer or 'finalized', got {raw!r}"
+        ) from exc
+    if value <= 0:
+        raise ValueError("TIMP_CONFIRMATIONS must be a positive integer or 'finalized'")
+    return value
+
+
 def _build_service_from_env() -> ProviderService:
     model_id = os.environ.get("TIMP_MODEL_ID", "dev-deterministic-v1")
     signer_mode = os.environ.get("TIMP_SIGNER_MODE", "dev").lower()
     if signer_mode == "dstack":
+        enable_gpu_attestation = os.environ.get("TIMP_ENABLE_GPU_ATTESTATION", "0") == "1"
+        nvattest_bin = os.environ.get("TIMP_NVATTEST_BIN", "nvattest")
+        if enable_gpu_attestation and shutil.which(nvattest_bin) is None:
+            raise RuntimeError(
+                f"TIMP_ENABLE_GPU_ATTESTATION=1 requires '{nvattest_bin}' to be installed and on PATH"
+            )
         signer: MeterSigner = DstackTdxSigner(
             socket_path=os.environ.get("DSTACK_SOCKET"),
             key_path=os.environ.get("TIMP_DSTACK_KEY_PATH", "timp/v1/meter"),
             model_id=model_id,
-            enable_gpu_attestation=os.environ.get("TIMP_ENABLE_GPU_ATTESTATION", "1") == "1",
+            enable_gpu_attestation=enable_gpu_attestation,
+            nvattest_bin=nvattest_bin,
         )
     elif signer_mode == "dev":
         priv_hex = os.environ.get("TIMP_DEV_METER_PRIVKEY")
@@ -3875,6 +3979,9 @@ def _build_service_from_env() -> ProviderService:
             "TIMP_ALLOW_EIP1271 is disabled in TIMP v1; provider only admits AUTH_EOA_ONLY channels"
         )
 
+    prefix_caching_enabled = os.environ.get("TIMP_PREFIX_CACHING_ENABLED", "0") == "1"
+    reasoning_enabled = os.environ.get("TIMP_REASONING_ENABLED", "0") == "1"
+
     config = ProviderConfig(
         provider_address=os.environ.get("TIMP_PROVIDER_ADDRESS", signer.address),
         chain_id=int(os.environ.get("TIMP_CHAIN_ID", "31337")),
@@ -3888,6 +3995,8 @@ def _build_service_from_env() -> ProviderService:
         allowed_model_aliases=allowed_aliases,
         max_concurrent_attestations=int(os.environ.get("TIMP_MAX_CONCURRENT_ATTESTATIONS", "2")),
         max_attestations_per_minute=int(os.environ.get("TIMP_MAX_ATTESTATIONS_PER_MINUTE", "60")),
+        prefix_caching_enabled=prefix_caching_enabled,
+        reasoning_enabled=reasoning_enabled,
     )
 
     journal_path = os.environ.get("TIMP_JOURNAL_PATH", "/data/provider.db")
@@ -3896,13 +4005,18 @@ def _build_service_from_env() -> ProviderService:
     backend_kind = os.environ.get("TIMP_BACKEND", "dev").lower()
     if backend_kind == "openai":
         upstream_url = os.environ.get("TIMP_UPSTREAM_URL", "http://vllm:8000")
+        strict_usage = os.environ.get("TIMP_STRICT_USAGE", "0") == "1"
+        require_cached_tokens = not strict_usage and rates[0] != rates[1] and prefix_caching_enabled
+        require_reasoning_tokens = not strict_usage and rates[2] != rates[3] and reasoning_enabled
         backend: InferenceBackend = OpenAICompatBackend(
             upstream_url,
             upstream_model=os.environ.get("TIMP_UPSTREAM_MODEL") or model_id,
             allowed_model_aliases=allowed_aliases,
             api_key=os.environ.get("TIMP_UPSTREAM_API_KEY") or None,
             timeout=float(os.environ.get("TIMP_UPSTREAM_TIMEOUT_SEC", "120.0")),
-            strict_usage=os.environ.get("TIMP_STRICT_USAGE", "0") == "1",
+            strict_usage=strict_usage,
+            require_cached_tokens=require_cached_tokens,
+            require_reasoning_tokens=require_reasoning_tokens,
             send_cache_salt=os.environ.get("TIMP_SEND_CACHE_SALT", "0") == "1",
         )
     elif backend_kind == "dev":
@@ -3912,8 +4026,7 @@ def _build_service_from_env() -> ProviderService:
 
     rpc_url = os.environ.get("TIMP_RPC_URL")
     if rpc_url:
-        conf_env = os.environ.get("TIMP_CONFIRMATIONS")
-        confirmations = int(conf_env) if conf_env else None
+        confirmations = _parse_confirmations_env(os.environ.get("TIMP_CONFIRMATIONS"))
         anchor_cache_ttl = float(os.environ.get("TIMP_ANCHOR_CACHE_TTL_SEC", "2.0"))
         verifier: ChannelVerifier = Web3ChannelVerifier(
             rpc_url,

@@ -44,16 +44,29 @@ from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
 from web3.exceptions import TimeExhausted
 
-from timp.buyer import BuyerProxyServer, BuyerWallet
+from timp.buyer import (
+    BuyerProxyServer,
+    BuyerWallet,
+    _completion_to_sse_chunks,
+    _normalize_completion_payload,
+)
 from timp.enclave import DstackTdxSigner
-from timp.keeper import KeeperService, SettlementReport
+from timp.keeper import (
+    KeeperService,
+    KeeperTxPausedError,
+    PendingTxConflictError,
+    PendingTxIntent,
+    SettlementReport,
+)
 from timp.provider import (
     InferenceRequest,
     OpenAICompatBackend,
     ProviderError,
     _build_service_from_env,
+    _parse_confirmations_env,
 )
 from timp.recovery import RecoveryReader, get_logs_chunked
+from web3.exceptions import TransactionNotFound
 from timp.wire import (
     ClaimEnvelope,
     FinalReceipt,
@@ -919,6 +932,653 @@ class PreInfraHardeningTests(unittest.TestCase):
         self.assertIn("0x" + ch_fail_state.hex(), keeper._last_close_errors)
         self.assertIn("0x" + ch_fail_tx.hex(), keeper._last_close_errors)
         self.assertNotIn("0x" + ch_ok.hex(), keeper._last_close_errors)
+
+    # ------------------------------------------------------------------
+    # Daybreak Blue Audit HIGH 1: Different calldata deferred while pending
+    # ------------------------------------------------------------------
+    def test_audit_high_1_keeper_defers_different_calldata_while_nonce_pending(self) -> None:
+        sent_tx_params: list[dict[str, Any]] = []
+        tx_seq = {"n": 0}
+
+        class _FakeFn:
+            def __init__(self, data: bytes) -> None:
+                self.address = CONTRACT_ADDR
+                self.data = data
+
+            def call(self, tx_params: dict[str, Any]) -> int:
+                return 1
+
+            def estimate_gas(self, tx_params: dict[str, Any]) -> int:
+                return 200_000
+
+            def build_transaction(self, params: dict[str, Any]) -> dict[str, Any]:
+                sent_tx_params.append(dict(params))
+                return dict(params)
+
+        def _send_raw(raw_tx: bytes) -> bytes:
+            tx_seq["n"] += 1
+            return tx_seq["n"].to_bytes(32, "big")
+
+        fake_contract = SimpleNamespace(address=CONTRACT_ADDR)
+        fake_w3 = SimpleNamespace(
+            eth=SimpleNamespace(
+                chain_id=CHAIN_ID,
+                max_priority_fee=1_000_000_000,
+                get_block=lambda ident: {
+                    "baseFeePerGas": 10_000_000_000,
+                    "timestamp": int(time.time()),
+                    "number": 100,
+                    "hash": b"\x99" * 32,
+                },
+                get_transaction_count=lambda addr, tag="pending": 7,
+                get_transaction_receipt=lambda h: None,
+                send_raw_transaction=_send_raw,
+                wait_for_transaction_receipt=mock.Mock(
+                    side_effect=TimeExhausted("timed out waiting for tx")
+                ),
+                account=SimpleNamespace(
+                    sign_transaction=lambda built, pk: SimpleNamespace(raw_transaction=b"\x01\x02")
+                ),
+            )
+        )
+
+        keeper = KeeperService(
+            fake_w3,
+            fake_contract,
+            sender=KEEPER_ADDR,
+            private_key=KEEPER_PRIVKEY,
+            max_fee_bumps=0,
+            tx_receipt_timeout_sec=0.05,
+        )
+
+        fn_a = _FakeFn(b"\xaa\xaa\xaa\xaa\x01")
+        fn_b = _FakeFn(b"\xbb\xbb\xbb\xbb\x02")
+
+        with self.assertRaises(TimeExhausted):
+            keeper._send_tx(fn_a)
+
+        self.assertEqual(len(sent_tx_params), 1)
+        self.assertEqual(sent_tx_params[0]["nonce"], 7)
+        self.assertIsInstance(keeper._inflight_tx, PendingTxIntent)
+        assert keeper._inflight_tx is not None
+        first_calldata_hash = keeper._inflight_tx.calldata_hash
+
+        # Second call with different calldata MUST be deferred and NEVER replace nonce 7.
+        with self.assertRaises(PendingTxConflictError):
+            keeper._send_tx(fn_b)
+
+        self.assertEqual(len(sent_tx_params), 1)
+        self.assertIsNotNone(keeper._inflight_tx)
+        assert keeper._inflight_tx is not None
+        self.assertEqual(keeper._inflight_tx.nonce, 7)
+        self.assertEqual(keeper._inflight_tx.calldata_hash, first_calldata_hash)
+
+    # ------------------------------------------------------------------
+    # Daybreak Blue Audit HIGH 2: Lifetime max_fee_bumps & absolute gas cap
+    # ------------------------------------------------------------------
+    def test_audit_high_2_keeper_pauses_on_lifetime_bump_limit_and_fee_cap(self) -> None:
+        class _FakeFn:
+            def __init__(self, data: bytes) -> None:
+                self.address = CONTRACT_ADDR
+                self.data = data
+
+            def call(self, tx_params: dict[str, Any]) -> int:
+                return 1
+
+            def estimate_gas(self, tx_params: dict[str, Any]) -> int:
+                return 200_000
+
+            def build_transaction(self, params: dict[str, Any]) -> dict[str, Any]:
+                return dict(params)
+
+        def _make_fake_w3(sent_params: list[dict[str, Any]]) -> Any:
+            tx_seq = {"n": 0}
+
+            def _sign(built: dict[str, Any], pk: Any) -> Any:
+                sent_params.append(dict(built))
+                return SimpleNamespace(raw_transaction=b"\x01\x02")
+
+            def _send_raw(raw_tx: bytes) -> bytes:
+                tx_seq["n"] += 1
+                return tx_seq["n"].to_bytes(32, "big")
+
+            return SimpleNamespace(
+                eth=SimpleNamespace(
+                    chain_id=CHAIN_ID,
+                    max_priority_fee=1_000_000_000,
+                    get_block=lambda ident: {
+                        "baseFeePerGas": 10_000_000_000,
+                        "timestamp": int(time.time()),
+                        "number": 100,
+                        "hash": b"\x99" * 32,
+                    },
+                    get_transaction_count=lambda addr, tag="pending": 7,
+                    get_transaction_receipt=lambda h: None,
+                    send_raw_transaction=_send_raw,
+                    wait_for_transaction_receipt=mock.Mock(
+                        side_effect=TimeExhausted("timed out")
+                    ),
+                    account=SimpleNamespace(sign_transaction=_sign),
+                )
+            )
+
+        # Case A: Lifetime max_fee_bumps enforced across cycles.
+        sent_a: list[dict[str, Any]] = []
+        keeper_a = KeeperService(
+            _make_fake_w3(sent_a),
+            SimpleNamespace(address=CONTRACT_ADDR),
+            sender=KEEPER_ADDR,
+            private_key=KEEPER_PRIVKEY,
+            max_fee_bumps=2,
+            max_fee_per_gas_wei=500_000_000_000,
+            max_priority_fee_per_gas_wei=50_000_000_000,
+            tx_receipt_timeout_sec=0.05,
+        )
+        fn = _FakeFn(b"\x12\x34\x56\x78")
+
+        with self.assertRaises(TimeExhausted):
+            keeper_a._send_tx(fn)
+        self.assertEqual(len(sent_a), 3)  # initial + 2 bumps
+        assert keeper_a._inflight_tx is not None
+        self.assertEqual(keeper_a._inflight_tx.bump_count, 2)
+
+        # Next cycle with same calldata must pause immediately without broadcasting.
+        with self.assertRaises(KeeperTxPausedError):
+            keeper_a._send_tx(fn)
+        self.assertEqual(len(sent_a), 3)
+
+        # Case B: Absolute max_fee_per_gas_wei cap stops bumping before exceeding ceiling.
+        # baseFee=10 gwei, prio=1 gwei -> initial maxFee=21 gwei (<= 25 gwei cap).
+        # First +25% bump would be 26.25 gwei > 25 gwei cap -> KeeperTxPausedError.
+        sent_b: list[dict[str, Any]] = []
+        keeper_b = KeeperService(
+            _make_fake_w3(sent_b),
+            SimpleNamespace(address=CONTRACT_ADDR),
+            sender=KEEPER_ADDR,
+            private_key=KEEPER_PRIVKEY,
+            max_fee_bumps=5,
+            max_fee_per_gas_wei=25_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
+            tx_receipt_timeout_sec=0.05,
+        )
+        with self.assertRaises(KeeperTxPausedError):
+            keeper_b._send_tx(fn)
+        self.assertEqual(len(sent_b), 1)
+        self.assertLessEqual(sent_b[0]["maxFeePerGas"], 25_000_000_000)
+
+    # ------------------------------------------------------------------
+    # Daybreak Blue Audit MEDIUM 1 & 2: Buyer approval recovery, candidate
+    # hashes, live allowance check, and _tx_lock reread
+    # ------------------------------------------------------------------
+    def test_audit_medium_1_2_buyer_approval_recovery_and_tx_lock_reread(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wallet = BuyerWallet(
+                Path(td) / "buyer.db",
+                evm_private_key=BUYER_PRIVKEY,
+                reader_private_key=X25519PrivateKey.generate(),
+                allow_insecure_http=True,
+            )
+            try:
+                now = int(time.time())
+                deposit = 5_000_000
+                deadline = now + 7200
+                rates = (300_000, 60_000, 1_200_000, 1_200_000)
+                salt = b"\x88" * 32
+                terms_dict = {
+                    "provider": PROVIDER_ADDR,
+                    "meter": METER_ADDR,
+                    "reader": "0x" + wallet.reader_public_key.hex(),
+                    "deadline": deadline,
+                    "rates": list(rates),
+                    "auth_mode": 0,
+                }
+                from timp.buyer import compute_channel_id
+                from timp.wire import ChannelTerms
+
+                terms = ChannelTerms(
+                    provider=PROVIDER_ADDR,
+                    meter=METER_ADDR,
+                    reader=wallet.reader_public_key,
+                    deadline=deadline,
+                    rates=rates,
+                    auth_mode=0,
+                )
+                expected_ch = compute_channel_id(
+                    CHAIN_ID, CONTRACT_ADDR, wallet.buyer_address, salt, terms, deposit
+                )
+
+                # Seed intent in 'approve_sent' with approval_phase='zero_reset' and
+                # multiple candidate hashes preserved via _update_open_intent.
+                intent_id = "open-medium1-test"
+                with wallet._lock:
+                    wallet._db.execute(
+                        """
+                        INSERT INTO channel_open_intents (
+                            intent_id, chain_id, contract, token_address, provider_url, model,
+                            buyer, salt, terms_json, deposit, expected_channel_id,
+                            approve_nonce, approve_tx_hash, approval_phase, approve_tx_hashes,
+                            open_nonce, open_tx_hash, open_tx_hashes,
+                            tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'none', '[]', NULL, NULL, '[]', NULL, 0, NULL, 'pending', ?, ?)
+                        """,
+                        (
+                            intent_id,
+                            CHAIN_ID,
+                            CONTRACT_ADDR,
+                            TOKEN_ADDR,
+                            "http://127.0.0.1:9999",
+                            MODEL_ID,
+                            wallet.buyer_address,
+                            salt,
+                            json.dumps(terms_dict, sort_keys=True, separators=(",", ":")),
+                            str(deposit),
+                            expected_ch,
+                            now,
+                            now,
+                        ),
+                    )
+                    wallet._db.commit()
+
+                h_zero_1 = "0x" + ("11" * 32)
+                h_zero_2 = "0x" + ("22" * 32)
+                wallet._update_open_intent(
+                    intent_id,
+                    status="approve_sent",
+                    approval_phase="zero_reset",
+                    approve_nonce=3,
+                    approve_tx_hash=h_zero_1,
+                )
+                wallet._update_open_intent(
+                    intent_id,
+                    status="approve_sent",
+                    approval_phase="zero_reset",
+                    approve_nonce=3,
+                    approve_tx_hash=h_zero_2,
+                )
+                stored = wallet._get_open_intent(intent_id)
+                self.assertEqual(stored.approve_tx_hashes, (h_zero_1, h_zero_2))
+                self.assertEqual(stored.approval_phase, "zero_reset")
+
+                # Simulate: earlier candidate hash h_zero_1 (approve(0)) mined (status=1),
+                # live allowance is now 0 (< deposit), channel not yet funded.
+                # resume_open_intents MUST NOT treat approve(0) as sufficient; it must
+                # submit positive approve(CONTRACT_ADDR, deposit) and then open(...).
+                approve_amounts: list[int] = []
+                open_calls: list[int] = []
+                state_holder = {"allowance": 0, "funded": False, "tx_seq": 10}
+
+                class _FakeReceipt(dict):
+                    @property
+                    def status(self) -> int:
+                        return self["status"]
+
+                class _FakeCall:
+                    def __init__(self, fn_name: str, args: tuple[Any, ...], result: Any = None) -> None:
+                        self._fn_name = fn_name
+                        self._args = args
+                        self._result = result
+
+                    def call(self, *args: Any, **kwargs: Any) -> Any:
+                        return self._result() if callable(self._result) else self._result
+
+                    def build_transaction(self, params: dict[str, Any]) -> dict[str, Any]:
+                        return {**params, "_fn": self._fn_name, "_args": self._args}
+
+                def _make_contract(address: str, abi: Any) -> Any:
+                    if to_checksum_address(address) == TOKEN_ADDR:
+                        return SimpleNamespace(
+                            functions=SimpleNamespace(
+                                allowance=lambda owner, spender: _FakeCall(
+                                    "allowance", (owner, spender), lambda: state_holder["allowance"]
+                                ),
+                                approve=lambda spender, amt: _FakeCall("approve", (spender, amt), True),
+                            )
+                        )
+                    return SimpleNamespace(
+                        functions=SimpleNamespace(
+                            open=lambda s, t, d: _FakeCall("open", (s, t, d), expected_ch),
+                            state=lambda ch: _FakeCall(
+                                "state",
+                                (ch,),
+                                lambda: (
+                                    (
+                                        PROVIDER_ADDR,
+                                        METER_ADDR,
+                                        wallet.reader_public_key,
+                                        deadline,
+                                        list(rates),
+                                        0,
+                                    ),
+                                    wallet.buyer_address if state_holder["funded"] else "0x" + "00" * 20,
+                                    deposit if state_holder["funded"] else 0,
+                                    0,
+                                    False,
+                                ),
+                            ),
+                        )
+                    )
+
+                def _sign_tx(tx: dict[str, Any], private_key: Any) -> Any:
+                    state_holder["tx_seq"] += 1
+                    tx_h = state_holder["tx_seq"].to_bytes(32, "big")
+                    return SimpleNamespace(
+                        raw_transaction=json.dumps({"fn": tx["_fn"], "args": [str(a) for a in tx["_args"]]}).encode(),
+                        hash=tx_h,
+                    )
+
+                def _send_raw(raw: bytes) -> bytes:
+                    decoded = json.loads(raw.decode())
+                    if decoded["fn"] == "approve":
+                        amt = int(decoded["args"][1])
+                        approve_amounts.append(amt)
+                        state_holder["allowance"] = amt
+                    elif decoded["fn"] == "open":
+                        open_calls.append(int(decoded["args"][2]))
+                        state_holder["funded"] = True
+                    return state_holder["tx_seq"].to_bytes(32, "big")
+
+                def _get_receipt(tx_h: Any) -> Any:
+                    if str(tx_h) == h_zero_1:
+                        return _FakeReceipt(status=1, blockNumber=50)
+                    raise TransactionNotFound(f"not found: {tx_h}")
+
+                fake_w3 = SimpleNamespace(
+                    eth=SimpleNamespace(
+                        chain_id=CHAIN_ID,
+                        block_number=60,
+                        max_priority_fee=1_000_000_000,
+                        get_block=lambda ident: {
+                            "baseFeePerGas": 1_000_000_000,
+                            "number": 60,
+                            "hash": b"\xaa" * 32,
+                            "timestamp": now,
+                        },
+                        get_transaction_count=lambda addr, tag="pending": 4,
+                        get_transaction_receipt=_get_receipt,
+                        send_raw_transaction=_send_raw,
+                        wait_for_transaction_receipt=lambda h, timeout=120: _FakeReceipt(
+                            status=1, blockNumber=60
+                        ),
+                        account=SimpleNamespace(sign_transaction=_sign_tx),
+                        contract=_make_contract,
+                    )
+                )
+
+                summary = wallet.resume_open_intents(fake_w3, confirmations=0, tx_timeout=5)
+                self.assertEqual(summary["confirmed"], 1)
+                self.assertEqual(approve_amounts, [deposit])
+                self.assertEqual(open_calls, [deposit])
+                self.assertIsNotNone(wallet.get_channel(expected_ch))
+
+                # MEDIUM 2: resume_open_intents rereads intent after acquiring _tx_lock.
+                salt2 = b"\x77" * 32
+                expected_ch2 = compute_channel_id(
+                    CHAIN_ID, CONTRACT_ADDR, wallet.buyer_address, salt2, terms, deposit
+                )
+                intent_id2 = "open-medium2-lock-reread"
+                with wallet._lock:
+                    wallet._db.execute(
+                        """
+                        INSERT INTO channel_open_intents (
+                            intent_id, chain_id, contract, token_address, provider_url, model,
+                            buyer, salt, terms_json, deposit, expected_channel_id,
+                            approve_nonce, approve_tx_hash, approval_phase, approve_tx_hashes,
+                            open_nonce, open_tx_hash, open_tx_hashes,
+                            tls_spki_sha256, confirmations, opened_block, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'none', '[]', NULL, NULL, '[]', NULL, 0, NULL, 'pending', ?, ?)
+                        """,
+                        (
+                            intent_id2,
+                            CHAIN_ID,
+                            CONTRACT_ADDR,
+                            TOKEN_ADDR,
+                            "http://127.0.0.1:9999",
+                            MODEL_ID,
+                            wallet.buyer_address,
+                            salt2,
+                            json.dumps(terms_dict, sort_keys=True, separators=(",", ":")),
+                            str(deposit),
+                            expected_ch2,
+                            now,
+                            now,
+                        ),
+                    )
+                    wallet._db.commit()
+
+                # Hold _tx_lock while resume_open_intents starts, then mark intent confirmed
+                # before releasing _tx_lock.
+                send_spy = mock.Mock(side_effect=AssertionError("must not send tx for already-confirmed intent"))
+                fake_w3_reread = SimpleNamespace(
+                    eth=SimpleNamespace(
+                        chain_id=CHAIN_ID,
+                        block_number=60,
+                        send_raw_transaction=send_spy,
+                    )
+                )
+                res_holder: dict[str, Any] = {}
+
+                def _run_resume() -> None:
+                    res_holder["summary"] = wallet.resume_open_intents(
+                        fake_w3_reread, confirmations=0, tx_timeout=5
+                    )
+
+                with wallet._tx_lock:
+                    t = threading.Thread(target=_run_resume, daemon=True)
+                    t.start()
+                    # Give the thread time to select intent_ids and block on _tx_lock.
+                    time.sleep(0.05)
+                    wallet._update_open_intent(intent_id2, status="confirmed")
+
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(
+                    res_holder["summary"],
+                    {
+                        "confirmed": 0,
+                        "pending": 0,
+                        "failed": 0,
+                        "abandoned": 0,
+                        "needs_rebroadcast": 0,
+                    },
+                )
+                send_spy.assert_not_called()
+            finally:
+                wallet.close()
+
+    # ------------------------------------------------------------------
+    # Daybreak Blue Audit MEDIUM 3: Buyer proxy preserves reasoning_content
+    # in both JSON completion and SSE streaming chunks
+    # ------------------------------------------------------------------
+    def test_audit_medium_3_buyer_proxy_preserves_reasoning_content_json_and_sse(self) -> None:
+        job_id = b"\xab" * 32
+        reasoning_text = "Step 1: 2 + 2 = 4. Step 2: done."
+        raw_plaintext = json.dumps(
+            {
+                "model": MODEL_ID,
+                "content": None,
+                "reasoning_content": reasoning_text,
+                "finish_reason": "length",
+                "usage": {"uncached": 10, "cached": 0, "visible": 0, "reasoning": 16},
+            }
+        ).encode("utf-8")
+
+        completion = _normalize_completion_payload(raw_plaintext, model=MODEL_ID, job_id=job_id)
+        self.assertEqual(completion["object"], "chat.completion")
+        msg = completion["choices"][0]["message"]
+        self.assertEqual(msg["role"], "assistant")
+        self.assertEqual(msg["content"], "")
+        self.assertEqual(msg["reasoning_content"], reasoning_text)
+        self.assertEqual(completion["choices"][0]["finish_reason"], "length")
+
+        # SSE streaming chunks must emit a delta containing reasoning_content before final chunk.
+        frames = _completion_to_sse_chunks(completion)
+        self.assertEqual(frames[-1], b"data: [DONE]\n\n")
+        parsed_chunks = [
+            json.loads(frame.decode("utf-8").removeprefix("data: ").strip())
+            for frame in frames[:-1]
+        ]
+        reasoning_deltas = [
+            c["choices"][0]["delta"].get("reasoning_content")
+            for c in parsed_chunks
+            if "reasoning_content" in c["choices"][0]["delta"]
+        ]
+        self.assertEqual(reasoning_deltas, [reasoning_text])
+
+    # ------------------------------------------------------------------
+    # Daybreak Blue Audit MEDIUM 4, 5, 6: Provider differentiated-rate
+    # usage guard, fail-fast GPU attestation, and TIMP_CONFIRMATIONS=finalized
+    # ------------------------------------------------------------------
+    def test_audit_medium_4_5_6_provider_usage_guard_gpu_attestation_and_confirmations(self) -> None:
+        # MEDIUM 4: differentiated uncached/cached rates + TIMP_PREFIX_CACHING_ENABLED=1
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "TIMP_PROVIDER_ADDRESS": PROVIDER_ADDR,
+                "TIMP_CONTRACT_ADDRESS": CONTRACT_ADDR,
+                "TIMP_CHAIN_ID": str(CHAIN_ID),
+                "TIMP_JOURNAL_PATH": str(Path(td) / "journal.db"),
+                "TIMP_SIGNER_MODE": "dev",
+                "TIMP_BACKEND": "openai",
+                "TIMP_UPSTREAM_URL": "http://127.0.0.1:8000",
+                "TIMP_RATES": "300000,60000,1200000,1200000",
+                "TIMP_STRICT_USAGE": "0",
+                "TIMP_PREFIX_CACHING_ENABLED": "1",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                service = _build_service_from_env()
+                try:
+                    assert isinstance(service.backend, OpenAICompatBackend)
+                    self.assertTrue(service.backend.require_cached_tokens)
+                    self.assertFalse(service.backend.require_reasoning_tokens)
+                finally:
+                    service.journal.close()
+
+        with self.assertRaisesRegex(ValueError, "cached_tokens is required"):
+            OpenAICompatBackend.parse_usage(
+                {"prompt_tokens": 25, "completion_tokens": 10},
+                max_tokens=64,
+                strict=False,
+                require_cached_tokens=True,
+            )
+
+        ok_counts = OpenAICompatBackend.parse_usage(
+            {
+                "prompt_tokens": 25,
+                "completion_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 5},
+            },
+            max_tokens=64,
+            strict=False,
+            require_cached_tokens=True,
+        )
+        self.assertEqual(ok_counts, MeterCounts(uncached=20, cached=5, visible=10, reasoning=0))
+
+        # MEDIUM 5: TIMP_ENABLE_GPU_ATTESTATION=1 without nvattest fails startup fast.
+        with tempfile.TemporaryDirectory() as td:
+            env_gpu = {
+                "TIMP_PROVIDER_ADDRESS": PROVIDER_ADDR,
+                "TIMP_CONTRACT_ADDRESS": CONTRACT_ADDR,
+                "TIMP_CHAIN_ID": str(CHAIN_ID),
+                "TIMP_JOURNAL_PATH": str(Path(td) / "journal.db"),
+                "TIMP_SIGNER_MODE": "dstack",
+                "TIMP_ENABLE_GPU_ATTESTATION": "1",
+                "TIMP_BACKEND": "dev",
+            }
+            with (
+                mock.patch.dict(os.environ, env_gpu, clear=True),
+                mock.patch("timp.provider.shutil.which", return_value=None),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "nvattest"):
+                    _build_service_from_env()
+
+        # MEDIUM 6: TIMP_CONFIRMATIONS=finalized parses to None (finalized anchor).
+        self.assertIsNone(_parse_confirmations_env("finalized"))
+        self.assertIsNone(_parse_confirmations_env("FINALIZED"))
+        self.assertEqual(_parse_confirmations_env("15"), 15)
+        with tempfile.TemporaryDirectory() as td:
+            env_fin = {
+                "TIMP_PROVIDER_ADDRESS": PROVIDER_ADDR,
+                "TIMP_CONTRACT_ADDRESS": CONTRACT_ADDR,
+                "TIMP_CHAIN_ID": str(CHAIN_ID),
+                "TIMP_JOURNAL_PATH": str(Path(td) / "journal.db"),
+                "TIMP_SIGNER_MODE": "dev",
+                "TIMP_BACKEND": "dev",
+                "TIMP_RPC_URL": "http://127.0.0.1:8545",
+                "TIMP_CONFIRMATIONS": "finalized",
+            }
+            with (
+                mock.patch.dict(os.environ, env_fin, clear=True),
+                mock.patch("timp.provider.Web3ChannelVerifier") as mock_verifier_cls,
+            ):
+                mock_verifier_cls.return_value = SimpleNamespace(
+                    confirmations=None,
+                    verify_domain=lambda *a, **kw: None,
+                )
+                service = _build_service_from_env()
+                try:
+                    mock_verifier_cls.assert_called_once()
+                    _, call_kwargs = mock_verifier_cls.call_args
+                    self.assertIsNone(call_kwargs["confirmations"])
+                finally:
+                    service.journal.close()
+
+    # ------------------------------------------------------------------
+    # Daybreak Blue Audit LOW 1 & 3: get_logs_chunked does NOT shrink on
+    # pure 429s; keeper raises on head < confirmations instead of genesis
+    # ------------------------------------------------------------------
+    def test_audit_low_1_3_get_logs_429_no_shrink_and_keeper_head_below_confirmations(self) -> None:
+        # LOW 1: Pure HTTP 429 must back off without shrinking chunk_size.
+        class _Fake429Error(Exception):
+            def __init__(self) -> None:
+                super().__init__("429 Too Many Requests")
+                self.response = SimpleNamespace(status_code=429, headers={"Retry-After": "0"})
+
+        seen_ranges: list[tuple[int, int]] = []
+        attempts = {"n": 0}
+
+        class _RateLimitedEvent:
+            def get_logs(
+                self,
+                *,
+                from_block: int,
+                to_block: int,
+                argument_filters: dict[str, Any] | None = None,
+            ) -> list[dict[str, Any]]:
+                seen_ranges.append((from_block, to_block))
+                attempts["n"] += 1
+                if attempts["n"] <= 2:
+                    raise _Fake429Error()
+                return [{"blockNumber": 10, "id": "ok"}]
+
+        with mock.patch("timp.recovery.time.sleep", return_value=None):
+            logs = get_logs_chunked(
+                _RateLimitedEvent(),
+                from_block=0,
+                to_block=199,
+                chunk_size=200,
+            )
+        self.assertEqual(logs, [{"blockNumber": 10, "id": "ok"}])
+        # All 3 calls requested the exact same (0, 199) chunk without shrinking!
+        self.assertEqual(seen_ranges, [(0, 199), (0, 199), (0, 199)])
+
+        # LOW 3: KeeperService._anchor_block raises when head < confirmations (never genesis).
+        get_block_calls: list[Any] = []
+        fake_w3 = SimpleNamespace(
+            eth=SimpleNamespace(
+                chain_id=CHAIN_ID,
+                block_number=5,
+                get_block=lambda ident: (get_block_calls.append(ident), {"number": ident})[1],
+                contract=lambda address, abi: SimpleNamespace(address=CONTRACT_ADDR),
+            )
+        )
+        keeper = KeeperService(
+            fake_w3,
+            SimpleNamespace(address=CONTRACT_ADDR),
+            sender=KEEPER_ADDR,
+            confirmations=15,
+        )
+        with self.assertRaisesRegex(RuntimeError, "chain_depth_below_confirmations"):
+            keeper._anchor_block()
+        self.assertEqual(get_block_calls, [])
 
 
 if __name__ == "__main__":
