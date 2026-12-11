@@ -654,7 +654,7 @@ class TimpClient:
                 return existing
 
             already_committed = sum(
-                int(ch.deposited) for ch in self._wallet.list_channels(active_only=True)
+                int(ch.deposit) for ch in self._wallet.list_channels(active_only=True)
             )
             remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
             if min_capacity > remaining_budget:
@@ -665,7 +665,7 @@ class TimpClient:
 
             target_deposit = min(
                 remaining_budget,
-                max(min_capacity * 4, min_capacity),
+                max(min_capacity * 10, min_capacity),
             )
             usdc_balance = self._get_usdc_balance()
             if usdc_balance < min_capacity:
