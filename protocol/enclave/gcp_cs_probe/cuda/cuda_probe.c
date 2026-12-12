@@ -5,6 +5,93 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef CUDA_RUNTIME_CHECK_ONLY
+
+typedef int CUresult;
+typedef int nvmlReturn_t;
+typedef struct nvmlDevice_st *nvmlDevice_t;
+
+enum { CUDA_SUCCESS = 0, NVML_SUCCESS = 0 };
+
+static int library_available(const char *name) {
+    void *library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+    if (library == NULL) {
+        return 0;
+    }
+    dlclose(library);
+    return 1;
+}
+
+int main(void) {
+    void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    int driver_api_version = 0;
+    if (driver != NULL) {
+        typedef CUresult (*cuDriverGetVersion_fn)(int *);
+        cuDriverGetVersion_fn cuDriverGetVersion =
+            (cuDriverGetVersion_fn)dlsym(driver, "cuDriverGetVersion");
+        if (cuDriverGetVersion != NULL) {
+            (void)cuDriverGetVersion(&driver_api_version);
+        }
+        dlclose(driver);
+    }
+    if (driver_api_version > 0) {
+        printf("runtime_check: driver_api_version=%d\n", driver_api_version);
+    } else {
+        puts("runtime_check: driver_api_version=unavailable");
+    }
+
+    void *nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    typedef nvmlReturn_t (*nvmlInit_fn)(void);
+    typedef nvmlReturn_t (*nvmlShutdown_fn)(void);
+    typedef nvmlReturn_t (*nvmlDeviceGetHandleByIndex_fn)(unsigned int,
+                                                          nvmlDevice_t *);
+    typedef nvmlReturn_t (*nvmlDeviceGetPersistenceMode_fn)(nvmlDevice_t,
+                                                            unsigned int *);
+    int persistence_known = 0;
+    unsigned int persistence_mode = 0;
+    if (nvml != NULL) {
+        nvmlInit_fn nvmlInit = (nvmlInit_fn)dlsym(nvml, "nvmlInit_v2");
+        nvmlShutdown_fn nvmlShutdown =
+            (nvmlShutdown_fn)dlsym(nvml, "nvmlShutdown");
+        nvmlDeviceGetHandleByIndex_fn nvmlDeviceGetHandleByIndex =
+            (nvmlDeviceGetHandleByIndex_fn)dlsym(
+                nvml, "nvmlDeviceGetHandleByIndex_v2");
+        nvmlDeviceGetPersistenceMode_fn nvmlDeviceGetPersistenceMode =
+            (nvmlDeviceGetPersistenceMode_fn)dlsym(
+                nvml, "nvmlDeviceGetPersistenceMode");
+        if (nvmlInit != NULL && nvmlShutdown != NULL &&
+            nvmlDeviceGetHandleByIndex != NULL &&
+            nvmlDeviceGetPersistenceMode != NULL &&
+            nvmlInit() == NVML_SUCCESS) {
+            nvmlDevice_t device = NULL;
+            if (nvmlDeviceGetHandleByIndex(0, &device) == NVML_SUCCESS &&
+                nvmlDeviceGetPersistenceMode(device, &persistence_mode) ==
+                    NVML_SUCCESS) {
+                persistence_known = 1;
+            }
+            nvmlShutdown();
+        }
+        dlclose(nvml);
+    }
+    if (persistence_known) {
+        puts(persistence_mode == 1
+                 ? "runtime_check: nvml_persistence=enabled"
+                 : "runtime_check: nvml_persistence=disabled");
+    } else {
+        puts("runtime_check: nvml_persistence=unavailable");
+    }
+
+    puts(library_available("libcudart.so.13")
+             ? "runtime_check: libcudart=available"
+             : "runtime_check: libcudart=unavailable");
+    puts(library_available("libcrypto.so.3")
+             ? "runtime_check: libcrypto.so.3=available"
+             : "runtime_check: libcrypto.so.3=unavailable");
+    return 0;
+}
+
+#else
+
 typedef int CUresult;
 typedef int CUdevice;
 typedef unsigned long long CUdeviceptr;
@@ -200,3 +287,5 @@ cleanup:
     dlclose(driver);
     return result;
 }
+
+#endif
