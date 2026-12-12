@@ -2,7 +2,7 @@
 
 The existing Base Sepolia registry describes a CPU gateway. It does not qualify the model execution path. Keep private prompts off the experimental profile. Use synthetic inputs until a specific deployment has passed hardware and privacy qualification.
 
-These components exercise independent parts of the [review plan](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/49bfb1784e41d54c6b034d38b18a8354c33ecf21/docs/artifacts/confidential-inference-review/TIMP-review.md). The existing wallet and provider do not automatically issue the new execution record. A successful settlement or TLS connection does not establish model identity.
+These components exercise independent parts of the [review plan](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/49bfb1784e41d54c6b034d38b18a8354c33ecf21/docs/artifacts/confidential-inference-review/TIMP-review.md). Only an explicitly configured local test provider can issue the new execution record. A successful settlement or TLS connection does not establish model identity.
 
 ## Independently checking a model
 
@@ -33,15 +33,25 @@ The descriptor format follows the research implementation in [D/identity.mjs](..
 
 For an entry requiring GPU verification, the buyer must have an authenticated TDX verifier and an independently approved GPU policy. The proposed registry field `gpu_policy` specifies `ueid`, `hwmodel`, `driver_version` and `vbios_version`. An untrusted seller cannot establish the reference values. Review those values before trusting a signed registry. The verifier uses the buyer's local `nvattest` binary to appraise raw evidence. Reported success flags from the seller do not suffice.
 
-The experimental check applies to GPU-required registry entries used by `TimpClient`. A display name such as `gpu_model` cannot replace the signed device identity. The prototype does not persist the buyer's full policy with each voucher. Keep the same independently approved registry throughout a job, including retries. Do not assume that a bare endpoint, a direct wallet call or a different client inherits these checks.
+The experimental check applies to GPU-required registry entries used by `TimpClient`. A display name such as `gpu_model` cannot replace the signed device identity. For new requests with a GPU requirement, the buyer binds its local retry record to a digest of the selected channel and registry policy. Reusing that idempotency key requires the same request and policy, including after a wallet restart. This protects a pending job from being silently retried under weaker policy. The digest cannot reconstruct historical policy or vendor evidence. Preserve the independently approved policy separately. Older unbound records cannot establish what policy applied if the original registry is gone. Do not assume that a bare endpoint, a direct wallet call or a different client inherits these checks.
 
 The experimental seller option `TIMP_NVATTEST_VERIFIER=local-pinned` uses `TIMP_GPU_POLICY_JSON` with the same four public reference fields for its own check. Keep GPU evidence collection and the mandatory startup check enabled. A seller's local check cannot replace buyer verification. Transporting the evidence and sharing a challenge do not prove which physical device executed a job. This still needs an observed protected device connection, worker association and a measured workload.
 
-The NVIDIA command and claim formats require confirmation on the target hardware. Tests with mocked command output cover rejection and parsing only. Do not relax the verifier if a particular release emits a different schema. Capture the version and sanitized example first, then add a tested version-specific parser.
+The [archived NVIDIA diagnostic](tests/test_archived_nvidia.py) exercised the local CLI with a single public, historical report using `nvattest` 2.1.0.1795211591 on Linux ARM64. The verifier accepted its recorded challenge and rejected a one-bit change. The diagnostic derives transient policy values from that same report, so it checks compatibility only. It makes no claim about a live worker, a fresh challenge or independent approval.
+
+Run this optional check from the repository root in a separate Linux test environment with the reviewed NVIDIA CLI and access to vendor certificate status and reference measurements. It does not need an attached GPU. Vendor collateral status may change. Inspect the [NVIDIA SDK return codes](https://docs.nvidia.com/attestation/nv-attestation-sdk-cpp/latest/api/group__return__codes.html) before qualifying a different SDK release.
+
+```sh
+TIMP_TEST_ARCHIVED_NV=1 python3 protocol/tests/test_archived_nvidia.py -v
+```
+
+Confirm the actual evidence format, device assignment and verifier version on the target host. Record discrepancies and sanitized examples before adding support for any new format.
 
 ### First confidential H100 trial
 
 Use an isolated test environment with synthetic inputs and no funded channel. Record the approved host, duration, spending cap, stop condition and operator responsible for teardown before provisioning. A CPU gateway that forwards to another inference service cannot substitute for this trial.
+
+First use the [isolated engine trial](enclave/H100_ENGINE_TRIAL.md) to check model staging and offline loading. Its private network has no provider. The integrated trial below requires a separate reviewed provider connection and egress controls.
 
 1. Start from the [GPU template](enclave/docker-compose.gpu-tdx.yml). The stock [provider image](enclave/Dockerfile) omits `nvattest` and the template omits the two local verification settings. Build a candidate image containing a pinned verifier. Supply `TIMP_NVATTEST_VERIFIER` and `TIMP_GPU_POLICY_JSON` inside the provider service. Record image digests and exact software versions. Never publish expanded environment files, RPC credentials, outbox tokens or raw logs.
 2. Account for every input to both containers. Compare the resolved configuration against the measured boot log and the quote. Record the guest image, MRTD, RTMRs, device allocation, cache and log controls, local upstream and allowed outbound destinations. Mark unmeasured values as unresolved. The stock mutable HF cache and floating revision cannot qualify.
@@ -53,11 +63,29 @@ Use an isolated test environment with synthetic inputs and no funded channel. Re
 
 The opt-in provider setting `strict_settings=True` validates the supported request subset and disallows lowering a requested output limit without a new agreement. The check reaches the request passed to the backend. A separate measured engine adapter must confirm what vLLM actually applied. The default provider keeps the legacy behavior.
 
-The offline execution record in [execution_evidence.py](timp/execution_evidence.py) uses the original salted request commitment and four independently approved identities for the model, runtime, effective settings and buyer policy. The buyer must retain these expectations together with the channel, job, workload generation, attestation reference and approved execution signer. Never derive the expected signer from the recovered record alone.
+The experimental execution record in [execution_evidence.py](timp/execution_evidence.py) uses the original salted request commitment and four independently approved identities for the model, runtime, effective settings and buyer policy. The buyer must retain these expectations together with the channel, job, workload generation, attestation reference and approved execution signer. Never derive the expected signer from the recovered record alone.
 
 The workload signs the result and usage inside the encrypted delivery. The existing meter signs the outer job, counters, ciphertext hash and release hash. On recovery the buyer must check canonical events, validate the encrypted package and charge, decrypt it, and verify the inner signature and prior context. Keep settlement status separate from execution verification. A rejected inner signature does not undo an on-chain payment.
 
 The settlement events expose the total charge. Different combinations of token counts can cost the same amount. Checking the exact counters requires the corresponding signed receipt, which the direct and batch test transactions include in their input. A buyer with only the events can recover the delivery but cannot infer those counters from the amount alone.
+
+### Reproduce the local lifecycle
+
+Use a disposable environment with Foundry, Anvil, Python 3.12 and uv. From the repository root, build the local contracts and run the focused tests.
+
+```sh
+(cd protocol/contracts && forge build)
+uv run --project protocol pytest -q \
+  protocol/tests/test_synthetic_execution.py \
+  protocol/tests/test_synthetic_lifecycle_anvil.py \
+  protocol/tests/test_execution_recovery_anvil.py \
+  protocol/tests/test_tenant_privacy.py
+```
+
+- The [provider profile](timp/synthetic_execution.py) requires chain 31337, strict settings, the deterministic backend and the local development meter. It rejects streaming. An ordinary provider cannot enable the profile by request or environment variable. The test chooses synthetic values for runtime, policy, attestation reference and execution key. None is a hardware measurement.
+- In the [lifecycle test](tests/test_synthetic_lifecycle_anvil.py) a buyer retains its own expectations before submitting each voucher. The test discards both responses, and the keeper uses the reopened seller outbox to settle both jobs in one transaction. The buyer reopens its wallet, uses its retained reader key and checks two distinct execution signers. The channel meter stays the same. The test then replaces the settlement block, rejects the old evidence and verifies that repeated outbox entries do not pay twice on the replacement chain. The test's separate local approval files demonstrate which fields are needed. They are not an integrated wallet evidence store.
+- The [recovery verifier](timp/execution_recovery.py) requires a buyer-controlled chain view with historical state, transaction input and receipts. Apply the intended confirmation policy in the recovery reader first. The verifier supports direct `claim` and `settleMany` transactions for externally owned buyer accounts with a unique matching job. Contract-based buyer signatures and indirect calls are unsupported. Reorganizations after verification need a new check.
+- The [tenant test](tests/test_tenant_privacy.py) checks cache separation, encrypted replay and synthetic conversation markers in selected journal files and diagnostics. It cannot establish GPU memory isolation, side-channel resistance or deletion after a guest crash.
 
 ## Qualification still required
 
