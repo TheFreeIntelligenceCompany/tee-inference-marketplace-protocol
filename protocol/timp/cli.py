@@ -208,6 +208,32 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         attestation_verifier = make_dcap_tdx_attestation_verifier(
             expected_measurements=parsed_measurements
         )
+    elif not allow_dev_attestation and (registry_path or registry_url):
+        try:
+            import dcap_qvl  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            from timp.buyer import make_dcap_tdx_attestation_verifier
+            from timp.registry import ProviderRegistry
+
+            reg = (
+                ProviderRegistry.from_file(registry_path, expected_signer=registry_signer)
+                if registry_path
+                else ProviderRegistry.from_url(str(registry_url), expected_signer=registry_signer)
+            )
+            reg_entries = reg.select_providers()
+            mrtds = sorted({p.expected_mrtd for p in reg_entries if p.expected_mrtd})
+            rtmr3s = sorted({p.expected_rtmr3 for p in reg_entries if p.expected_rtmr3})
+            reg_measurements: dict[str, list[str]] = {}
+            if mrtds:
+                reg_measurements["mrtd"] = mrtds
+            if rtmr3s:
+                reg_measurements["rtmr3"] = rtmr3s
+            if reg_measurements:
+                attestation_verifier = make_dcap_tdx_attestation_verifier(
+                    expected_measurements=reg_measurements
+                )
 
     return TimpConfig(
         rpc_url=str(rpc_url).strip(),
