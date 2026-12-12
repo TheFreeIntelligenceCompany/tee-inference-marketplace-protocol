@@ -19,7 +19,13 @@ from .execution_evidence import create_job_commitment
 from .execution_recovery import BuyerExecutionApproval
 from .settings import normalize_settings
 from .synthetic_execution import synthetic_policy_id
-from .wire import AUTH_EOA_ONLY, JobVoucher, canonical_request_job_id, verify_voucher
+from .wire import (
+    AUTH_EOA_ONLY,
+    JobVoucher,
+    canonical_request_job_id,
+    channel_id as derive_channel_id,
+    verify_voucher,
+)
 
 if TYPE_CHECKING:
     from .buyer import ChannelRecord
@@ -66,25 +72,29 @@ class SyntheticApproval:
         """Construct the private commitment before a voucher or envelope exists."""
         allowed = {
             "model", "messages", "max_tokens", "temperature", "cache_salt",
-            "tools", "tool_choice", "parallel_tool_calls",
+            "tools", "tool_choice", "parallel_tool_calls", "stream",
         }
         if not isinstance(request, Mapping) or set(request) - allowed:
             raise ValueError("unsupported synthetic request field")
-        model, messages = request.get("model"), request.get("messages")
+        if "stream" in request and request["stream"] is not False:
+            raise ValueError("synthetic execution requires stream to be false or omitted")
+        request_fields = dict(request)
+        request_fields.pop("stream", None)
+        model, messages = request_fields.get("model"), request_fields.get("messages")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("a model name is required")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             raise ValueError("messages must be a non-empty list of objects")
-        if request.get("cache_salt") is not None and not isinstance(request["cache_salt"], str):
+        if request_fields.get("cache_salt") is not None and not isinstance(request_fields["cache_salt"], str):
             raise ValueError("cache_salt must be a string")
-        if request.get("tools") is not None and not isinstance(request["tools"], list):
+        if request_fields.get("tools") is not None and not isinstance(request_fields["tools"], list):
             raise ValueError("tools must be a list")
-        settings = normalize_settings(request)
+        settings = normalize_settings(request_fields)
         if settings.tool_choice not in ("none", "auto"):
             raise ValueError("synthetic execution cannot guarantee a tool call")
         # Preserve omission on the private request, while committing the explicit
         # engine defaults separately in the settings identity.
-        fields = dict(request)
+        fields = dict(request_fields)
         fields["max_tokens"] = settings.max_tokens
         return cls(
             private_job=canonical_request_job_id(salt, **fields), model_id=model_id,
@@ -135,6 +145,16 @@ class SyntheticApproval:
             raise ValueError("invalid retained voucher signature for this buyer")
         if bytes(reader_private_key.public_key) != channel.reader_pk:
             raise ValueError("reader key does not match the funded channel")
+        expected_channel_id = derive_channel_id(
+            channel.chain_id,
+            channel.contract,
+            buyer_address,
+            channel.salt,
+            channel.terms,
+            channel.deposit,
+        )
+        if expected_channel_id != channel.channel_id:
+            raise ValueError("channel ID does not match funded terms")
         return BuyerExecutionApproval(
             expected_context={
                 "channel": channel.channel_id, "job_id": self.job_id,
