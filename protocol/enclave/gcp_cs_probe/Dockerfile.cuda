@@ -1,0 +1,15 @@
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS build
+WORKDIR /src
+COPY cuda/cuda_probe.c ./cuda_probe.c
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
+    && rm -rf /var/lib/apt/lists/* \
+    && x86_64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -o /cuda_probe ./cuda_probe.c -ldl
+
+FROM --platform=linux/amd64 debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64
+COPY --chmod=0555 probe /probe
+COPY --from=build --chmod=0555 /cuda_probe /cuda_probe
+EXPOSE 22/tcp
+ENTRYPOINT ["/bin/sh", "-ec", "/cuda_probe && exec /probe"]
