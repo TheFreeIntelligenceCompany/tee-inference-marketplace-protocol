@@ -140,8 +140,8 @@ def _lfs_descriptor(git: _GitObjects, path: str, role: str, oid: str) -> dict[st
         raise ValueError(f"invalid or missing canonical LFS pointer for {path}")
     digest = match.group(1).decode("ascii")
     size = int(match.group(2))
-    if size > _MAX_SAFE_INTEGER:
-        raise ValueError(f"LFS object size exceeds canonical integer range: {path}")
+    if size == 0 or size > _MAX_SAFE_INTEGER:
+        raise ValueError(f"LFS object size is outside the canonical weight range: {path}")
     return {"path": path, "role": role, "size": size, "digest": "sha256:" + digest}
 
 
@@ -206,7 +206,7 @@ def derive_git_model_identity(
         "quantization_config.json", "chat_template.jinja", *_TOKENIZER_FILES, *shards,
     }
     extras = [path for path in tree if path not in allowed
-              and path.rsplit("/", 1)[-1].lower() not in _KNOWN_NON_MODEL]
+              and not _non_model_metadata(path)]
     if extras:
         raise ValueError("unrecognized snapshot artifacts: " + ", ".join(sorted(extras)))
 

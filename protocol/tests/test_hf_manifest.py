@@ -38,6 +38,7 @@ def _git_repo(root: Path, weight: bytes, *, pointer_oid: str | None = None) -> s
         f"size {len(weight)}\n"
     ).encode()
     (root / "model.safetensors").write_bytes(pointer)
+    (root / ".gitattributes").write_text("*.safetensors -text\n", encoding="ascii")
     _run(["git", "init", "--quiet"], root)
     _run(["git", "add", "."], root)
     env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -63,7 +64,8 @@ def test_git_lfs_pointer_and_materialized_snapshot_have_identical_d1_identity(tm
                 shutil.rmtree(path)
             else:
                 path.unlink()
-    actual = derive_git_model_identity(repo, revision=revision, quantization="none")
+    actual = derive_git_model_identity(repo, revision=revision, quantization="none",
+                                       expected_model_id=expected["model_id"])
     assert actual["model_id"] == expected["model_id"]
     assert actual["identity"] == expected["identity"]
     assert actual["generation_defaults"] == expected["generation_defaults"]
