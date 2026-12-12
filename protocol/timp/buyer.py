@@ -16,7 +16,7 @@ import argparse
 import asyncio
 import base64
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -94,7 +94,8 @@ AttestationVerifier = Callable[[dict[str, Any], bytes, str, str], None]
 
 if TYPE_CHECKING:
     from .execution_approval import SyntheticApproval
-    from .execution_recovery import BuyerExecutionApproval
+    from .execution_recovery import BuyerExecutionApproval, VerifiedExecutionRecovery
+    from .recovery import RecoveredDelivery
 
 
 class TLSPinMismatchError(RuntimeError):
@@ -3112,6 +3113,12 @@ class BuyerWallet:
 
     @staticmethod
     def _ensure_synthetic_approvals_table_unlocked(db: sqlite3.Connection) -> None:
+        # The marker lives on the voucher, independent of the approval row.
+        # NULL is legacy, an empty blob requires approval, and 32 bytes pin the
+        # first accepted statement. Only the opt-in transaction adds this column.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(vouchers)")}
+        if "synthetic_statement_hash" not in columns:
+            db.execute("ALTER TABLE vouchers ADD COLUMN synthetic_statement_hash BLOB")
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS synthetic_approvals (
@@ -3158,13 +3165,19 @@ class BuyerWallet:
                 or int(actual_charge) > voucher.ceiling
             ):
                 raise ValueError("settled voucher amount is not verified")
-            return approval.as_approval(
+            marker = voucher_row["synthetic_statement_hash"]
+            if not isinstance(marker, bytes) or len(marker) not in (0, 32):
+                raise ValueError("invalid synthetic voucher marker")
+            if status == "delivered" and not marker:
+                raise ValueError("delivered synthetic voucher is missing its statement hash")
+            verified = approval.as_approval(
                 channel=channel,
                 voucher=voucher,
                 voucher_signature=bytes(voucher_row["voucher_sig"]),
                 buyer_address=self.buyer_address,
                 reader_private_key=self.reader_sk,
             )
+            return replace(verified, first_statement_hash=marker or None)
         except Exception as exc:
             raise ValueError("retained synthetic approval is invalid") from exc
 
@@ -3198,10 +3211,14 @@ class BuyerWallet:
         """List retained synthetic job IDs without creating the opt-in table."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         with self._lock:
-            if not self._synthetic_approvals_table_exists_unlocked(self._db):
+            columns = {row["name"] for row in self._db.execute("PRAGMA table_info(vouchers)")}
+            if "synthetic_statement_hash" not in columns:
+                if self._synthetic_approvals_table_exists_unlocked(self._db):
+                    raise ValueError("synthetic approval index has no voucher markers")
                 return []
             rows = self._db.execute(
-                "SELECT job_id FROM synthetic_approvals WHERE channel_id = ? ORDER BY job_id",
+                "SELECT job_id FROM vouchers WHERE channel_id = ? "
+                "AND synthetic_statement_hash IS NOT NULL ORDER BY job_id",
                 (ch_id,),
             ).fetchall()
         jobs = [bytes(row["job_id"]) for row in rows]
@@ -3670,6 +3687,10 @@ class BuyerWallet:
                         buyer_address=self.buyer_address, reader_private_key=self.reader_sk,
                     )
                     self._db.execute(
+                        "UPDATE vouchers SET synthetic_statement_hash = ? WHERE channel_id = ? AND job_id = ?",
+                        (b"", ch_id, jb_id),
+                    )
+                    self._db.execute(
                         "INSERT INTO synthetic_approvals (channel_id, job_id, approval) VALUES (?, ?, ?)",
                         (ch_id, jb_id, synthetic_approval.to_bytes()),
                     )
@@ -3728,6 +3749,43 @@ class BuyerWallet:
         if result is None:
             raise ValueError("missing verified synthetic execution")
         return result, amount
+
+    def verify_synthetic_recovery(
+        self,
+        w3: Web3,
+        channel_id: bytes | str,
+        job_id: bytes | str,
+        recovered: RecoveredDelivery,
+    ) -> VerifiedExecutionRecovery:
+        """Verify historical settlement and remember the result independently of payment state."""
+        from .execution_recovery import verify_recovered_execution
+
+        approval = self.get_synthetic_approval(channel_id, job_id)
+        # Historical RPCs can take time. Keep the wallet unlocked until the
+        # conditional write, which also handles a racing immediate delivery.
+        verified = verify_recovered_execution(w3, recovered, approval)
+        with self._lock:
+            self._pin_synthetic_statement_unlocked(approval.voucher, recovered.plaintext)
+        return verified
+
+    def _pin_synthetic_statement_unlocked(self, voucher: JobVoucher, plaintext: bytes) -> None:
+        from .execution_recovery import ExecutionRecoveryError
+
+        digest = hashlib.sha256(plaintext).digest()
+        cursor = self._db.execute(
+            """
+            UPDATE vouchers SET synthetic_statement_hash = ?
+            WHERE channel_id = ? AND job_id = ?
+              AND synthetic_statement_hash IN (?, ?)
+              AND EXISTS (
+                  SELECT 1 FROM synthetic_approvals AS a
+                  WHERE a.channel_id = vouchers.channel_id AND a.job_id = vouchers.job_id
+              )
+            """,
+            (digest, voucher.channel, voucher.job, b"", digest),
+        )
+        if cursor.rowcount != 1:
+            raise ExecutionRecoveryError("execution statement conflicts with retained wallet state")
 
     def _verify_delivery(
         self,
@@ -3803,8 +3861,11 @@ class BuyerWallet:
                         if approval.voucher_signature != env.voucher_sig:
                             raise ValueError("execution voucher signature differs from the retained authorization")
                         result = approval.verify_inner_result(plaintext, env.receipt)
-                if require_synthetic and result is None:
+                marked = "synthetic_statement_hash" in row.keys() and row["synthetic_statement_hash"] is not None
+                if (require_synthetic or marked) and result is None:
                     raise ValueError("missing buyer execution approval")
+                if result is not None and row["synthetic_statement_hash"] == b"":
+                    self._pin_synthetic_statement_unlocked(voucher, plaintext)
                 if row["status"] == "pending":
                     self._db.execute(
                         """

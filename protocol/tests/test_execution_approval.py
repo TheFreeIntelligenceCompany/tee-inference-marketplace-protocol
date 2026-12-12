@@ -120,3 +120,51 @@ def test_offline_delivery_requires_approved_complete_statement_before_wallet_upd
         assert result == statement.result
         assert wallet.get_voucher(channel, job).status == "delivered"
         assert wallet.get_voucher(channel, job).actual_charge == amount
+
+
+def test_generic_delivery_cannot_downgrade_a_missing_approval(tmp_path):
+    with _synthetic_stack(tmp_path) as fx:
+        wallet = fx["wallet"]
+        approval, env = _approved_job(fx)
+        channel, job = env.channel, approval.job_id
+        # Emulate a lost wallet row in this disposable synthetic database.
+        wallet._db.execute("DELETE FROM synthetic_approvals WHERE job_id = ?", (job,))
+        with pytest.raises(ValueError, match="approval"):
+            wallet.verify_and_decrypt(channel, env.voucher, env)
+        assert wallet.list_synthetic_jobs(channel) == [job]
+        assert wallet.get_voucher(channel, job).status == "pending"
+
+
+def test_wallet_remembers_first_signed_result_across_restart(tmp_path):
+    from timp.buyer import BuyerWallet
+
+    with _synthetic_stack(tmp_path) as fx:
+        wallet = fx["wallet"]
+        approval, env = _approved_job(fx)
+        channel, job = env.channel, approval.job_id
+        result, amount = wallet.verify_synthetic_delivery(channel, job, env)
+        buyer_key, reader_key = wallet._evm_sk, wallet.reader_sk
+        db_path = wallet.db_path
+        original = decrypt_delivery(env.encrypted, env.release_key, channel, job, reader_key)
+        context = wallet.get_synthetic_approval(channel, job).expected_context
+        other = encode_execution_package(sign_execution_statement(
+            fx["execution_sk"], **context, result={**result, "content": "different answer"},
+        ))
+        signer = fx["signer"]
+        separator = fx["service"].separator
+
+    with BuyerWallet(db_path, buyer_key, reader_key, allow_insecure_http=True) as reopened:
+        assert reopened.verify_synthetic_delivery(channel, job, env) == (result, amount)
+        encrypted, release = encrypt_delivery(channel, job, reopened.reader_public_key, other)
+        receipt = replace(env.receipt, package_hash=keccak(encrypted), release_hash=keccak(release))
+        changed = replace(
+            env, receipt=receipt, encrypted=encrypted, release_key=release,
+            witness_sig=signer.sign_digest(receipt_digest(separator, channel, receipt)),
+        )
+        with pytest.raises(ValueError, match="conflict"):
+            reopened.verify_synthetic_delivery(channel, job, changed)
+        saved = reopened.get_synthetic_approval(channel, job)
+        with pytest.raises(ValueError, match="conflict"):
+            saved.verify_inner_result(other, receipt)
+        assert saved.verify_inner_result(original, env.receipt) == result
+        assert reopened.get_voucher(channel, job).actual_charge == amount

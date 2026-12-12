@@ -160,7 +160,14 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
                 reader.recover(channel, job, ReaderKey.generate())
             recovered = reader.recover(channel, job, reader_key)
             original_deliveries.append(recovered)
-            verified = verify_recovered_execution(w3, recovered, saved)
+            with closing(BuyerWallet(tmp_path / "buyer.db", buyer_key, reader_key,
+                                     allow_insecure_http=True)) as restored:
+                verified = restored.verify_synthetic_recovery(w3, channel, job, recovered)
+                saved = restored.get_synthetic_approval(channel, job)
+                assert saved.first_statement_hash == hashlib.sha256(recovered.plaintext).digest()
+                approvals[i] = saved
+            with pytest.raises(ExecutionRecoveryError, match="conflict"):
+                verify_recovered_execution(w3, recovered, replace(saved, first_statement_hash=b"x" * 32))
             assert f"synthetic-generation-{i + 1}" in verified.result["content"]
             with pytest.raises(ValueError, match="contract-based buyer signatures"):
                 verify_recovered_execution(w3, recovered, replace(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import hashlib
 from types import MappingProxyType
 from typing import Any
 
@@ -62,6 +63,7 @@ class BuyerExecutionApproval:
     expected_contract_address: str
     rates: tuple[int, int, int, int]
     reader_private_key: X25519PrivateKey | bytes = field(repr=False)
+    first_statement_hash: bytes | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.expected_context, Mapping):
@@ -92,6 +94,8 @@ class BuyerExecutionApproval:
             raise ExecutionRecoveryError("execution evidence is invalid") from exc
         if result["status"] != "complete":
             raise ExecutionRecoveryError("buyer did not authorize an incomplete execution")
+        if self.first_statement_hash is not None and hashlib.sha256(plaintext).digest() != self.first_statement_hash:
+            raise ExecutionRecoveryError("execution result conflicts with the first accepted signed statement")
         return result
 
 

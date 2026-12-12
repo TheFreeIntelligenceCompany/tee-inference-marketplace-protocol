@@ -229,6 +229,9 @@ def test_synthetic_table_creation_rolls_back_with_failed_voucher_write(tmp_path:
         with pytest.raises(ValueError, match="synthetic authorization transaction failed"):
             _create(wallet, channel, _approval())
         assert not wallet._synthetic_approvals_table_exists_unlocked(wallet._db)
+        assert "synthetic_statement_hash" not in {
+            row["name"] for row in wallet._db.execute("PRAGMA table_info(vouchers)")
+        }
         assert wallet.channel_capacity(channel) == 10_000
 
 
