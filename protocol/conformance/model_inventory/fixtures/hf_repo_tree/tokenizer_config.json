@@ -1,0 +1,12 @@
+{
+  "_fixture": "SYNTHETIC TIMP T06 conformance fixture - not a real tokenizer config - DO NOT LOAD",
+  "tokenizer_class": "SyntheticTinyTokenizer",
+  "bos_token": "<s>",
+  "eos_token": "</s>",
+  "pad_token": "<pad>",
+  "unk_token": null,
+  "model_max_length": 32,
+  "add_bos_token": true,
+  "add_eos_token": false,
+  "chat_template": "chat_template.jinja"
+}
