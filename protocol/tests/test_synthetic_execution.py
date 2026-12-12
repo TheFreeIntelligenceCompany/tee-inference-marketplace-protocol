@@ -7,7 +7,6 @@ from pathlib import Path
 import secrets
 import time
 from typing import Any, Iterator
-from unittest import mock
 
 import pytest
 from coincurve import PrivateKey as SigningKey
@@ -28,7 +27,7 @@ from timp.provider import (
     StaticChannelVerifier,
 )
 from timp.settings import normalize_settings
-from timp.synthetic_execution import SyntheticExecutionProfile
+from timp.synthetic_execution import SyntheticExecutionProfile, synthetic_policy_id
 from timp.wire import (
     ChannelTerms,
     address_from_privkey,
@@ -175,26 +174,43 @@ def _authorized_payload(
     model_id: bytes | None = None,
     runtime_id: bytes | None = None,
     settings_id: bytes | None = None,
+    generation: int | None = None,
+    attestation_ref: bytes | None = None,
+    execution_signer: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     model = MODEL_LABEL
     messages = [{"role": "user", "content": "Synthetic evidence integration prompt"}]
     request_salt = secrets.token_bytes(32)
     settings_payload = {"max_tokens": 24, "temperature": 0.25}
-    settings = normalize_settings(settings_payload)
+    if tools is not None:
+        settings_payload["tools"] = tools
+    if tool_choice is not None:
+        settings_payload["tool_choice"] = tool_choice
+    settings = normalize_settings(settings_payload, tools=tools)
     private_job = canonical_request_job_id(
         request_salt,
         model=model,
         messages=messages,
         max_tokens=24,
         temperature=0.25,
+        tools=tools,
+        tool_choice=tool_choice,
     )
     profile: SyntheticExecutionProfile = fx["profile"]
+    bound_policy = synthetic_policy_id(
+        profile.policy_id,
+        profile.generation if generation is None else generation,
+        profile.attestation_ref if attestation_ref is None else attestation_ref,
+        execution_signer or address_from_privkey(fx["execution_sk"]),
+    )
     commitment = create_job_commitment(
         private_job,
         model_id=model_id or profile.model_id,
         runtime_id=runtime_id or profile.runtime_id,
         settings_id=settings_id or bytes.fromhex(settings.digest),
-        policy_id=profile.policy_id,
+        policy_id=bound_policy,
     )
     voucher, signature = fx["wallet"].authorize_job(
         fx["channel"],
@@ -212,6 +228,36 @@ def _authorized_payload(
         "messages": messages,
         **settings_payload,
     }
+
+
+def test_bound_synthetic_policy_changes_with_signer_generation_and_attestation_reference(tmp_path: Path) -> None:
+    with _synthetic_stack(tmp_path) as fx:
+        profile: SyntheticExecutionProfile = fx["profile"]
+        signer = address_from_privkey(fx["execution_sk"])
+        baseline = synthetic_policy_id(
+            profile.policy_id,
+            profile.generation,
+            profile.attestation_ref,
+            signer,
+        )
+        assert synthetic_policy_id(
+            profile.policy_id,
+            profile.generation,
+            profile.attestation_ref,
+            address_from_privkey(SigningKey()),
+        ) != baseline
+        assert synthetic_policy_id(
+            profile.policy_id,
+            profile.generation + 1,
+            profile.attestation_ref,
+            signer,
+        ) != baseline
+        assert synthetic_policy_id(
+            profile.policy_id,
+            profile.generation,
+            keccak(text="rotated synthetic attestation reference"),
+            signer,
+        ) != baseline
 
 
 def test_synthetic_execution_binds_before_generation_and_recovers_signed_outbox(tmp_path: Path) -> None:
@@ -265,7 +311,7 @@ def test_synthetic_execution_binds_before_generation_and_recovers_signed_outbox(
                 "model_id": fx["profile"].model_id,
                 "runtime_id": fx["profile"].runtime_id,
                 "settings_id": bytes.fromhex(normalize_settings(payload).digest),
-                "policy_id": fx["profile"].policy_id,
+                "policy_id": fx["profile"].bound_policy_id,
                 "attestation_ref": fx["profile"].attestation_ref,
             },
             receipt_usage=envelope.receipt.counters,
@@ -297,17 +343,42 @@ def test_synthetic_execution_binds_before_generation_and_recovers_signed_outbox(
         assert stored.receipt.package_hash == envelope.receipt.package_hash
         assert stored.encrypted == envelope.encrypted
 
-        profile: SyntheticExecutionProfile = fx["profile"]
         wrong_commits = (
             {"model_id": keccak(text="wrong synthetic model")},
             {"runtime_id": keccak(text="wrong synthetic runtime")},
             {"settings_id": keccak(text="wrong normalized settings")},
+            {"execution_signer": address_from_privkey(SigningKey())},
+            {"generation": fx["profile"].generation + 1},
+            {"attestation_ref": keccak(text="wrong synthetic attestation reference")},
         )
+        before_rejections = fx["journal"].channel_summary(fx["channel"])
         for wrong in wrong_commits:
             with pytest.raises(ProviderError) as raised:
                 service.handle_infer(_authorized_payload(fx, **wrong))
             assert raised.value.code == "request_binding_mismatch"
         assert len(generation_calls) == 1
+        after_rejections = fx["journal"].channel_summary(fx["channel"])
+        assert before_rejections is not None and after_rejections is not None
+        assert after_rejections["active_jobs"] == before_rejections["active_jobs"]
+        assert after_rejections["reserved_ceiling"] == before_rejections["reserved_ceiling"]
+        assert len(fx["journal"].get_outbox(include_settled=False)) == 1
+
+        tool = [{"type": "function", "function": {"name": "lookup"}}]
+        for tool_choice in (
+            {"type": "function", "function": {"name": "lookup"}},
+            "required",
+        ):
+            with pytest.raises(ProviderError) as tool_error:
+                service.handle_infer(
+                    _authorized_payload(fx, tools=tool, tool_choice=tool_choice)
+                )
+            assert tool_error.value.code == "synthetic_execution_tool_choice_unsupported"
+        assert len(generation_calls) == 1
+        final_summary = fx["journal"].channel_summary(fx["channel"])
+        assert final_summary is not None
+        assert final_summary["active_jobs"] == before_rejections["active_jobs"]
+        assert final_summary["reserved_ceiling"] == before_rejections["reserved_ceiling"]
+        assert len(fx["journal"].get_outbox(include_settled=False)) == 1
 
         with pytest.raises(ProviderError) as stream_error:
             list(service.handle_infer_stream({}))

@@ -3143,6 +3143,14 @@ class ProviderService:
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
         normalized_settings = self._normalize_strict_settings(payload, tools)
+        if self.synthetic_execution is not None and (
+            isinstance(tool_choice, Mapping) or tool_choice == "required"
+        ):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "synthetic_execution_tool_choice_unsupported",
+                "the deterministic synthetic backend cannot honor named or required tool choices",
+            )
         # 0. Verify the private request job. Synthetic mode then commits that
         # job to the separately approved model, runtime, settings, and policy IDs.
         if self.config.require_request_binding or normalized_settings is not None:
@@ -3166,7 +3174,7 @@ class ProviderService:
                     model_id=self.synthetic_execution.model_id,
                     runtime_id=self.synthetic_execution.runtime_id,
                     settings_id=bytes.fromhex(normalized_settings.digest),
-                    policy_id=self.synthetic_execution.policy_id,
+                    policy_id=self.synthetic_execution.bound_policy_id,
                 )
                 expected_job = commitment.job_id
             if expected_job != voucher.job:
