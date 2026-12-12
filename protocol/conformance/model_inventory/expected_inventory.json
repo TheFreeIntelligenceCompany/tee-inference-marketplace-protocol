@@ -112,7 +112,7 @@
     }
   ],
   "lfs_pointer_note": "Pointer samples live OUTSIDE the repo tree under fixtures/lfs_pointers/ so the fixture can represent both representations a manifest generator may meet: an ordinary Git blob (digest by git_blob_sha1 of the pointer text itself) and the LFS object identity (oid sha256 + size of the pointed-at content). Each sample's declared oid/size MUST equal the sha256 and byte length of its repo_path stand-in.",
-  "approved_negatives": [
+  "planned_negatives": [
     {
       "path": "model-00002-of-00002.safetensors.txt",
       "mutation": "flip one bit in the first byte",
@@ -130,7 +130,7 @@
     },
     {
       "path": "generation_config.json",
-      "mutation": "flip one bit in the first byte",
+      "mutation": "change max_new_tokens from 8 to 9",
       "maps_to": "M07 - changed defaults: a single-byte edit MUST invalidate the recorded sha256 and git blob id."
     }
   ],

@@ -11,7 +11,7 @@ Use the [acceptance matrix and run checker](../conformance/qualification/README.
 Every statement is labeled in one of two ways.
 
 - **v1** marks behavior that exists at the baseline. Each v1 claim names a code path or a test verified at the baseline.
-- **proposed** marks decided strict-profile behavior. Proposed behavior is unimplemented and untested unless a named v1 test already exercises part of it.
+- **proposed** marks a draft requirement for independent review. Proposed behavior is unimplemented and untested unless a named v1 test already exercises part of it.
 
 Normative keywords follow RFC 2119.
 
@@ -39,7 +39,7 @@ The buyer must answer two questions at two different times. Before disclosure, i
 | G8 | Delivery recovery | With its keys and available canonical chain history, the buyer can recover and verify settled results after disconnecting. | S05, S11, P09 |
 | G9 | Tenant isolation | Buyers cannot recover each other's conversations or reuse another buyer's private inference state. | P06, P07, P08, P09 |
 | G10 | Permissionless participation | Buyers can choose independent sellers and keepers without mandatory TIMP-operated discovery or approval. | design rule, see participants.md |
-| G11 | Independent verification | Another implementation can reproduce identifiers, verify evidence and interpret failures from the specification and fixtures. | M11 |
+| G11 | Independent verification | Another implementation can reproduce identifiers, verify evidence and interpret failures from the specification and fixtures. | M11 covers model IDs only. Other encodings require the cross-implementation procedure below. |
 | G12 | Safe upgrades | An unapproved change to the model, runtime, device set, configuration or key invalidates prior approval for new jobs. | H09, H10, M10 |
 
 ## Trust assumptions
@@ -126,3 +126,11 @@ Each row is one planned acceptance case. The status column applies to the strict
 ## Fixtures and independence
 
 Shared positive, negative, interruption and recovery fixtures MUST be published before implementations integrate (G11). Synthetic evidence MUST be marked so that production policy always rejects it (H11). Software tests MUST NOT be counted as hardware qualification.
+
+## Additional conformance procedures
+
+The 49-case matrix does not cover these three obligations. Record separate results before qualifying a deployment.
+
+- **Concurrent reservations.** Start two distinct jobs on a channel that can fund only one ceiling. Check that only one is admitted, then release its reservation under the expiry rules and check that the next eligible job can start.
+- **Seller restart.** Restart after journaling but before acknowledgement. Confirm that the same encrypted claim is available, can settle once and disappears from the pending queue after canonical confirmation.
+- **Independent implementations.** Exchange positive and negative vectors for every versioned record and signature domain between two implementations. Compare canonical bytes, identifiers, verification outcomes and error categories. M11 covers only the model manifest.

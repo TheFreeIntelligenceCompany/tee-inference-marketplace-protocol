@@ -63,10 +63,9 @@ The synthetic pinned revision is `0000000000000000000000000000000000000000`
   tested without real LFS objects. Pointers are kept outside the repo
   tree so both representations can be enumerated independently.
 
-## Approved negatives: change one file, check the digest
+## Planned negatives: change one file, check the digest
 
-Each row is a single-file mutation (the test flips one bit in the first
-byte of a throwaway copy). The recorded `sha256` **and**
+Each row is a single-file mutation (the test changes one byte in a temporary copy). The recorded `sha256` **and**
 `git_blob_sha1` must no longer match — that mismatch is the signal a
 manifest generator uses to reject the artifact. Sizes intentionally do
 not change: byte length alone is not an integrity check.
@@ -76,7 +75,7 @@ not change: byte length alone is not an integrity check.
 | `model-00002-of-00002.safetensors.txt` | M02 — different weight shard | SHA-256 (and LFS `oid`) mismatch → reject |
 | `tokenizer.json` | M03 — changed tokenizer | SHA-256 + blob id mismatch → reject |
 | `chat_template.jinja` | M04 — changed template | SHA-256 + blob id mismatch → reject |
-| `generation_config.json` | M07 — changed defaults | SHA-256 + blob id mismatch → reject |
+| `generation_config.json` | M07 — change max_new_tokens from 8 to 9 | Changed digest. The protocol must reject or renegotiate before authorization |
 
 ## Running the integrity test
 
@@ -94,5 +93,5 @@ size, SHA-256 and Git blob id; the tree contains no undocumented files;
 required roles are covered; shard stand-ins are UTF-8 text marked
 DO NOT LOAD; the shard index's `weight_map` targets exist and
 `metadata.total_size` equals the summed shard sizes; each LFS pointer's
-`oid`/`size` matches its shard; and each approved negative changes both
+`oid`/`size` matches its shard; and each planned negative changes both
 digests.

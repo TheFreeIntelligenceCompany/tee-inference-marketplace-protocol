@@ -6,7 +6,7 @@ Git blob identifier recorded in ``expected_inventory.json``, that the
 Git LFS pointer samples match the synthetic shard stand-ins they claim
 to describe, and that the shard stand-ins carry their never-load marker.
 
-Also exercises the approved negative: mutating a single byte of one
+Also exercises the planned negative: mutating a single byte of one
 fixture file in a throwaway copy must change both digests, which is the
 signal a manifest generator relies on to reject a changed artifact.
 
@@ -152,9 +152,9 @@ class FixtureIntegrity(unittest.TestCase):
                 self.assertEqual(fields["size"], len(shard))
                 self.assertEqual(fields["size"], pointer["declared_size"])
 
-    def test_approved_negative_single_byte_mutation_changes_digests(self):
+    def test_planned_negative_single_byte_mutation_changes_digests(self):
         """Change one file, check the digest: both ids must differ."""
-        for target in self.expected["approved_negatives"]:
+        for target in self.expected["planned_negatives"]:
             with self.subTest(path=target["path"]):
                 source = self.repo_root / target["path"]
                 expected_entry = next(
@@ -164,8 +164,13 @@ class FixtureIntegrity(unittest.TestCase):
                     mutated = Path(tmp) / source.name
                     shutil.copyfile(source, mutated)
                     data = bytearray(mutated.read_bytes())
-                    # Flip one bit in the first byte.
-                    data[0] ^= 0x01
+                    if source.name == "generation_config.json":
+                        before = json.loads(data)
+                        self.assertEqual(before["max_new_tokens"], 8)
+                        data = data.replace(b'"max_new_tokens": 8', b'"max_new_tokens": 9')
+                        self.assertEqual(json.loads(data), {**before, "max_new_tokens": 9})
+                    else:
+                        data[0] ^= 0x01
                     mutated.write_bytes(bytes(data))
 
                     self.assertNotEqual(

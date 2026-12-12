@@ -20,8 +20,9 @@ The protocol specifies the exchange. The buyer approves it. The seller operates 
 | --- | --- |
 | Prompts and private request fields | Buyer and workload only (P01). |
 | Completions, reasoning content, tool call arguments and results | Buyer and workload only, including during recovery (P02, P03, P09). |
-| Buyer decryption keys and the request salt | Buyer only. |
-| Workload signing keys and inference parameters | Workload only. Never present in the keeper interface (P10). |
+| Buyer decryption keys | Buyer only. |
+| Request salt and inference parameters | Buyer and verified workload only. |
+| Workload signing keys | Workload only. Never present in the keeper interface (P10). |
 | Channel, job, ceiling, rates, usage counters, ciphertext package and its hashes, release material and timing | Seller operator, keeper and public chain history (P11). |
 | Registry entries, advertisements, manifests and evidence | Public. The registry is discovery only and carries no approval authority (G10). |
 
@@ -62,10 +63,10 @@ An unsalted hash of a guessable private message MUST NOT be placed on-chain (G3)
 
 1. The workload MUST start only the approved guest, launcher and inference engine. It MUST verify the device inventory and the model bytes and MUST establish the effective configuration and protected keys before becoming ready (H01, H06, M01).
 2. The workload MUST bind evidence to this workload generation, its protected connection, the model loaded and the device actually used (H07). It MUST stop accepting new private work when approval changes (G12, H09, H10).
-3. The workload MUST verify funding, the buyer voucher, the ceiling, the job, the rate schedule, expiry and the remaining settlement margin. It MUST reserve funds atomically across concurrent requests (P08) and MUST deduplicate retries (S03).
+3. The workload MUST verify funding, the buyer voucher, the ceiling, the job, the rate schedule, expiry and the remaining settlement margin. It MUST reserve funds atomically across concurrent requests ([concurrent reservations procedure](README.md#additional-conformance-procedures)) and MUST deduplicate retries (S03).
 4. The workload MUST compare the normalized settings with the engine parameters and MUST reject any unapproved change before generation (M07-M09). It MUST meter the actual work and enforce the agreed disclosure, cancellation and partial-delivery policy (S10).
 5. The workload MUST sign the execution record, encrypt it with the completion for the buyer and sign the existing settlement receipt over the resulting package (G5). It MUST durably journal the encrypted claim before acknowledging final delivery (S05). It MUST retain no seller-readable private content (P01-P05).
-6. The workload MUST reconcile confirmed payment and MUST preserve pending claims across restarts (H09). It SHOULD support alternate submission when the first keeper is unavailable (G10, S05). It MUST clear private execution state on completion, error and cancellation (P04, P05, P06).
+6. The workload MUST reconcile confirmed payment and MUST preserve pending claims across restarts ([seller restart procedure](README.md#additional-conformance-procedures)). It SHOULD support alternate submission when the first keeper is unavailable (G10, S05). It MUST clear private execution state on completion, error and cancellation (P04, P05, P06).
 
 **Lifecycle.** Provision → verify boot and devices → verify and load model → establish keys and readiness → serve → drain → stop. Per job the states are admit → reserve → execute → encrypt and sign → persist → submit → reconcile. Expired, rejected and incomplete jobs MUST have explicit outcomes.
 
@@ -122,7 +123,7 @@ An unsalted hash of a guessable private message MUST NOT be placed on-chain (G3)
 | `POST /v1/infer` and `POST /v1/chat/completions` | Buyer ↔ workload | One authorized job. Identical execution policy for streaming and normal delivery. Explicit partial outcomes (S10). | Both endpoints exist in v1 (`protocol/timp/provider.py`, `test_provider_and_buyer_wallet_streaming_e2e` in `test_streaming_sse.py`). The strict job policy is proposed. |
 | `GET /v1/outbox` | Workload → keeper | Bounded authenticated delivery of opaque claims, durable across restarts (P10, S05). | v1 (`protocol/timp/provider.py`, `test_m1_expired_envelopes_do_not_block_live_outbox_and_pagination_works` in `test_security_regressions.py`). |
 | `POST /v1/outbox/ack` | Keeper → workload | Idempotent per-job reconciliation against canonical settlement. | v1 (`test_h1_ack_does_not_abort_in_progress_reservation_or_suppress_unpaid_claim` in `test_security_regressions.py`). |
-| `Delivered` and `RecoveryData` | Contract → buyer and keeper | Match transaction, channel, job and canonical block. Verify the encrypted package, decrypt and validate execution evidence (S05, S11, P09). | v1 events in `protocol/contracts/src/DeliveryChannel.sol`. Execution-evidence validation is proposed. |
+| `Delivered` and `RecoveryData` | Contract → buyer and keeper | Match transaction, channel, job and canonical block. Both parties reconcile public commitments. Only the buyer decrypts the package and verifies private execution evidence (S05, S11, P09). | v1 events in `protocol/contracts/src/DeliveryChannel.sol`. Execution-evidence validation is proposed. |
 
 ## Shared records
 
@@ -143,7 +144,7 @@ Canonicalization MUST define field widths, units, absent versus null, Unicode an
 ## Order of operations and recovery
 
 1. The buyer stores its policy, the approved evidence, the generation and the expected terms before authorizing a job. The attested session MUST be live at disclosure (H04, H08).
-2. Both parties compute the same job from the agreed model, runtime, settings and private request. The buyer signs the existing voucher. The seller verifies it and reserves it once (S03). v1 implements this through `canonical_request_job_id` and the EIP-712 voucher.
+2. Both parties compute the same job from the agreed model, runtime, settings and private request. The buyer signs the existing voucher. The seller verifies it and reserves it once (S03). In v1, `canonical_request_job_id` binds a model name, messages and selected parameters. Binding a particular runtime and artifact inventory is proposed.
 3. The measured engine confirms the execution parameters and signs an inner execution record over the job and the actual result. The response commitment excludes its own signature. The record and the response are encrypted together for the channel reader (G5). Proposed.
 4. The meter signs the existing outer receipt over the job, counters, encrypted package hash and release hash. This order avoids a circular dependency between the inner proof and its ciphertext. v1 outer receipt exists in `protocol/timp/wire.py` (`test_receipt_digest_and_signature_roundtrip` in `test_wire.py`).
 5. The buyer compares the decrypted record to its prior approval and the received text, tool calls, reasoning and completion status (S08, S09). The keeper can submit the outer claim independently (S05).
