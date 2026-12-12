@@ -1,0 +1,143 @@
+{
+  "fixture": "timp-conformance/model_inventory",
+  "synthetic": true,
+  "purpose": "Expected inventory facts for a tiny, complete, non-executable, synthetic pinned Hugging Face-style repo tree. Exists so that manifest-generator implementations (task T06) can be tested offline against fully documented bytes, digests, roles and paths. This file is test expectation data: it is NOT a ModelManifest schema, NOT a manifest identifier, and makes no serialization or canonicalization decision.",
+  "safety": "Every byte under fixtures/ is synthetic placeholder content. The two .txt 'shards' are expressly labeled DO NOT LOAD and contain no real weights. Nothing here may be loaded, parsed as safetensors, or used as a real model, tokenizer or template.",
+  "repository": {
+    "id": "synthetic-fixtures/tiny-instruct",
+    "pinned_revision": "0000000000000000000000000000000000000000",
+    "revision_note": "Stand-in for a full immutable HF commit SHA. All zeros - deliberately not a real commit."
+  },
+  "repo_tree": {
+    "relative_root": "hf_repo_tree",
+    "note": "Paths below are relative to fixtures/hf_repo_tree/. git_blob_sha1 is the Git blob object id (SHA-1 of 'blob <len>\\0' + content). sha256 is the raw-content SHA-256 used for LFS-tracked files."
+  },
+  "files": [
+    {
+      "path": "chat_template.jinja",
+      "role": "chat_template",
+      "size_bytes": 281,
+      "sha256": "d6056c0a29f9c02e8c581c1eede914978a512d1ba17119c9cd9e36c36451778d",
+      "git_blob_sha1": "2292f974031ac6fd6b8ee203c33c7fae5a417fbc",
+      "storage": "ordinary_git_blob"
+    },
+    {
+      "path": "config.json",
+      "role": "config",
+      "size_bytes": 524,
+      "sha256": "5f31e4af3ad0f81fa18d05e7c3b6e529b400e219b148d9e0bfa64ddd8d4d2db7",
+      "git_blob_sha1": "ba0eb3f7d8839455e06f7e90234258552744e34a",
+      "storage": "ordinary_git_blob"
+    },
+    {
+      "path": "generation_config.json",
+      "role": "generation_config",
+      "size_bytes": 293,
+      "sha256": "4e5587abbb9a5e937c0b7d5e3de7fbde60f40b0e3f55a063c2cd4659f56b39a9",
+      "git_blob_sha1": "3566ae78e28f3c4871e0039d5ed049a79c960977",
+      "storage": "ordinary_git_blob"
+    },
+    {
+      "path": "model-00001-of-00002.safetensors.txt",
+      "role": "weight_shard",
+      "size_bytes": 804,
+      "sha256": "cf14b55b88ec53a7403d51dccac00f5f1fea697efebfb395d8047d97cc31f9e9",
+      "git_blob_sha1": "db4a004180648fd0de3b8537b235c321b5b3f073",
+      "storage": "synthetic_lfs_stand_in",
+      "note": "Plain-text stand-in for a binary weight shard. In a real pinned HF revision this content is LFS-addressed by its SHA-256; the matching sample pointer lives under fixtures/lfs_pointers/. Marked DO NOT LOAD - never feed to a loader.",
+      "lfs_pointer_sample": "lfs_pointers/model-00001-of-00002.safetensors.pointer"
+    },
+    {
+      "path": "model-00002-of-00002.safetensors.txt",
+      "role": "weight_shard",
+      "size_bytes": 802,
+      "sha256": "d18bade116feb509aaa326177d89c5389dce87f20a6c131233a12d6588774458",
+      "git_blob_sha1": "f1d427f99d48a4edf7c2318f28a07c670226835e",
+      "storage": "synthetic_lfs_stand_in",
+      "note": "Plain-text stand-in for a binary weight shard. In a real pinned HF revision this content is LFS-addressed by its SHA-256; the matching sample pointer lives under fixtures/lfs_pointers/. Marked DO NOT LOAD - never feed to a loader.",
+      "lfs_pointer_sample": "lfs_pointers/model-00002-of-00002.safetensors.pointer"
+    },
+    {
+      "path": "model.safetensors.index.json",
+      "role": "weight_shard_index",
+      "size_bytes": 446,
+      "sha256": "02fc039f59a596a0fd9561dc9b8efe16729263b217e805df959fa84a35c36c8d",
+      "git_blob_sha1": "cb4b2539aa34f78b29120afaadddceadefd0b8ad",
+      "storage": "ordinary_git_blob"
+    },
+    {
+      "path": "tokenizer.json",
+      "role": "tokenizer",
+      "size_bytes": 1215,
+      "sha256": "907d46b577dac7edd1cde84eeab31512851c02d9edcff7c1be52cf6c02b18441",
+      "git_blob_sha1": "1bea06bea68f326997b210381355467cfb2de293",
+      "storage": "ordinary_git_blob"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "role": "tokenizer_config",
+      "size_bytes": 359,
+      "sha256": "c5dfd40673074537807762d22c681c7955e9b8eef952050bddf91fe698816bd0",
+      "git_blob_sha1": "57f7bab7453d933afb347948bea970f03d0cd46a",
+      "storage": "ordinary_git_blob"
+    }
+  ],
+  "required_roles": [
+    "config",
+    "generation_config",
+    "tokenizer",
+    "tokenizer_config",
+    "chat_template",
+    "weight_shard_index",
+    "weight_shard"
+  ],
+  "lfs_pointer_samples": [
+    {
+      "path": "lfs_pointers/model-00001-of-00002.safetensors.pointer",
+      "repo_path": "model-00001-of-00002.safetensors.txt",
+      "declared_oid_sha256": "cf14b55b88ec53a7403d51dccac00f5f1fea697efebfb395d8047d97cc31f9e9",
+      "declared_size": 804,
+      "size_bytes": 128,
+      "sha256": "210c88a421e6477848e244417828101cad55ddde2b4e5444852444c06fc77a0e",
+      "git_blob_sha1": "45f8d5de5f14bd17111c56d7bc4b31c080b259fd"
+    },
+    {
+      "path": "lfs_pointers/model-00002-of-00002.safetensors.pointer",
+      "repo_path": "model-00002-of-00002.safetensors.txt",
+      "declared_oid_sha256": "d18bade116feb509aaa326177d89c5389dce87f20a6c131233a12d6588774458",
+      "declared_size": 802,
+      "size_bytes": 128,
+      "sha256": "490443efcfeb3c5a8e8a523f8d756b2e94e091ec27c2c9ce377c62210908fc4e",
+      "git_blob_sha1": "80d58e51eaa441900a11190121b60278a1c7e0ac"
+    }
+  ],
+  "lfs_pointer_note": "Pointer samples live OUTSIDE the repo tree under fixtures/lfs_pointers/ so the fixture can represent both representations a manifest generator may meet: an ordinary Git blob (digest by git_blob_sha1 of the pointer text itself) and the LFS object identity (oid sha256 + size of the pointed-at content). Each sample's declared oid/size MUST equal the sha256 and byte length of its repo_path stand-in.",
+  "approved_negatives": [
+    {
+      "path": "model-00002-of-00002.safetensors.txt",
+      "mutation": "flip one bit in the first byte",
+      "maps_to": "M02 - different weight shard: any manifest digest derived from this tree MUST change."
+    },
+    {
+      "path": "tokenizer.json",
+      "mutation": "flip one bit in the first byte",
+      "maps_to": "M03 - changed tokenizer: a single-byte edit MUST invalidate the recorded sha256 and git blob id."
+    },
+    {
+      "path": "chat_template.jinja",
+      "mutation": "flip one bit in the first byte",
+      "maps_to": "M04 - changed template: a single-byte edit MUST invalidate the recorded sha256 and git blob id."
+    },
+    {
+      "path": "generation_config.json",
+      "mutation": "flip one bit in the first byte",
+      "maps_to": "M07 - changed defaults: a single-byte edit MUST invalidate the recorded sha256 and git blob id."
+    }
+  ],
+  "out_of_scope": [
+    "No real model, tokenizer or template content.",
+    "No downloads, no network, no runtime code.",
+    "No manifest identifier and no ModelManifest schema decision (T04 owns schemas).",
+    "No trusted-identity, attestation or verification implementation."
+  ]
+}
