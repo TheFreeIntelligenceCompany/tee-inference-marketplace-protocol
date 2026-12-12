@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -101,7 +105,7 @@ func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), tokenRequestTimeout)
 	defer cancel()
 	token, err := p.issuer(ctx, audience, hex.EncodeToString(nonce[:]))
-	if err != nil || !validOIDCToken(token) {
+	if err != nil || !validLauncherToken(token, hex.EncodeToString(nonce[:])) {
 		http.Error(w, "attestation unavailable", http.StatusBadGateway)
 		return
 	}
@@ -157,6 +161,73 @@ func validOIDCToken(token string) bool {
 		}
 	}
 	return true
+}
+
+func validLauncherToken(token, expectedNonce string) bool {
+	if !validOIDCToken(token) {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil || len(payload) > maxTokenBytes {
+		return false
+	}
+	claims, ok := decodeUniqueJSONObject(payload)
+	if !ok {
+		return false
+	}
+	var issuer, tokenAudience string
+	if json.Unmarshal(claims["iss"], &issuer) != nil || issuer != "https://confidentialcomputing.googleapis.com" {
+		return false
+	}
+	if json.Unmarshal(claims["aud"], &tokenAudience) != nil || tokenAudience != audience {
+		return false
+	}
+	var nonce string
+	if json.Unmarshal(claims["eat_nonce"], &nonce) == nil {
+		return nonce == expectedNonce
+	}
+	var nonces []string
+	if json.Unmarshal(claims["eat_nonce"], &nonces) != nil || len(nonces) != 1 {
+		return false
+	}
+	return nonces[0] == expectedNonce
+}
+
+func decodeUniqueJSONObject(data []byte) (map[string]json.RawMessage, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, false
+		}
+		if _, duplicate := fields[key]; duplicate {
+			return nil, false
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		fields[key] = value
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') {
+		return nil, false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	return fields, true
 }
 
 func requestAttestationToken(ctx context.Context, socketPath, nonce string) (string, error) {
@@ -219,6 +290,7 @@ func newHTTPServer(handler http.Handler) *http.Server {
 		WriteTimeout:      20 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    4 * 1024,
+		ErrorLog:          log.New(io.Discard, "", 0),
 	}
 }
 
@@ -227,9 +299,11 @@ func main() {
 		return requestAttestationToken(ctx, teeserverSocket, nonce)
 	})
 	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "gcp_cs_probe_startup_failure")
 		os.Exit(1)
 	}
 	if err := newHTTPServer(instance).ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_, _ = fmt.Fprintln(os.Stderr, "gcp_cs_probe_startup_failure")
 		os.Exit(1)
 	}
 }

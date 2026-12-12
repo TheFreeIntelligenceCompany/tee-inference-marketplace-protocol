@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,13 +19,19 @@ import (
 )
 
 const testToken = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c2ln"
+const googleIssuer = "https://confidentialcomputing.googleapis.com"
 
 func TestProofBindsOIDCTokenToChallengeAndEphemeralKey(t *testing.T) {
 	challenge := strings.Repeat("ab", 32)
-	var gotAudience, gotNonce string
+	var gotAudience, gotNonce, expectedToken string
 	p, err := newProbe(func(_ context.Context, audience, nonce string) (string, error) {
 		gotAudience, gotNonce = audience, nonce
-		return testToken, nil
+		expectedToken = testOIDCToken(map[string]any{
+			"iss":       googleIssuer,
+			"aud":       audience,
+			"eat_nonce": []string{nonce},
+		})
+		return expectedToken, nil
 	})
 	if err != nil {
 		t.Fatal("newProbe failed")
@@ -52,19 +59,84 @@ func TestProofBindsOIDCTokenToChallengeAndEphemeralKey(t *testing.T) {
 	if gotNonce != hex.EncodeToString(wantNonce[:]) {
 		t.Fatal("attestation nonce did not bind domain, challenge and public key")
 	}
-	if body.Token != testToken {
+	if body.Token != expectedToken {
 		t.Fatal("response did not preserve the attestation token")
 	}
 	signature, err := hex.DecodeString(body.Signature)
 	if err != nil || len(signature) != ed25519.SignatureSize || body.Signature != strings.ToLower(body.Signature) {
 		t.Fatal("signature must be 64-byte lowercase hex")
 	}
-	if !ed25519.Verify(ed25519.PublicKey(publicKey), []byte(testToken), signature) {
+	if !ed25519.Verify(ed25519.PublicKey(publicKey), []byte(expectedToken), signature) {
 		t.Fatal("signature does not verify over raw token bytes")
 	}
 	if response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("proof response must not be cached")
 	}
+}
+
+func TestProofRejectsWrongLauncherTokenClaims(t *testing.T) {
+	invalidClaims := []struct {
+		name   string
+		issuer string
+		aud    any
+		nonce  func(string) any
+	}{
+		{"wrong issuer", "https://attacker.invalid", audience, func(n string) any { return n }},
+		{"wrong audience", googleIssuer, "https://other.invalid", func(n string) any { return n }},
+		{"audience array", googleIssuer, []string{audience}, func(n string) any { return n }},
+		{"missing nonce", googleIssuer, audience, func(string) any { return nil }},
+		{"wrong nonce", googleIssuer, audience, func(string) any { return strings.Repeat("f", 64) }},
+		{"multiple nonces", googleIssuer, audience, func(n string) any { return []string{n, strings.Repeat("f", 64)} }},
+	}
+	for _, test := range invalidClaims {
+		t.Run(test.name, func(t *testing.T) {
+			var token string
+			p, err := newProbe(func(_ context.Context, _, nonce string) (string, error) {
+				token = testOIDCToken(map[string]any{
+					"iss":       test.issuer,
+					"aud":       test.aud,
+					"eat_nonce": test.nonce(nonce),
+				})
+				return token, nil
+			})
+			if err != nil {
+				t.Fatal("newProbe failed")
+			}
+			response := httptest.NewRecorder()
+			p.ServeHTTP(response, httptest.NewRequest(http.MethodGet,
+				"/proof?challenge="+strings.Repeat("0", 64), nil))
+			if response.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", response.Code)
+			}
+			if strings.Contains(response.Body.String(), token) {
+				t.Fatal("wrong-claims token was echoed")
+			}
+		})
+	}
+}
+
+func TestProofAcceptsMatchingNonceStringClaim(t *testing.T) {
+	p, err := newProbe(func(_ context.Context, _, nonce string) (string, error) {
+		return testOIDCToken(map[string]any{
+			"iss":       googleIssuer,
+			"aud":       audience,
+			"eat_nonce": nonce,
+		}), nil
+	})
+	if err != nil {
+		t.Fatal("newProbe failed")
+	}
+	response := httptest.NewRecorder()
+	p.ServeHTTP(response, httptest.NewRequest(http.MethodGet,
+		"/proof?challenge="+strings.Repeat("1", 64), nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+}
+
+func testOIDCToken(claims map[string]any) string {
+	payload, _ := json.Marshal(claims)
+	return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(payload) + ".c2ln"
 }
 
 func TestProofUsesDifferentInMemoryKeyPerProcess(t *testing.T) {
