@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections.abc import Mapping
+from typing import Any
 
 import pytest
 from coincurve import PrivateKey as SigningKey
@@ -31,11 +33,63 @@ from timp.wire import (
     domain_separator,
     encrypt_delivery,
     sign_receipt,
+    verify_receipt,
 )
 from timp.buyer import BuyerWallet
 
 
 RATES = (3_000_000, 1_000_000, 2_000_000, 4_000_000)
+
+
+def _field(value: Any, name: str, position: int) -> Any:
+    if isinstance(value, Mapping):
+        return value[name]
+    return value[position]
+
+
+def _outer_receipt_from_settlement_transaction(
+    w3: Any,
+    contract: Any,
+    tx_hash: bytes,
+    expected_channel: bytes,
+    expected_job: bytes,
+) -> tuple[FinalReceipt, bytes]:
+    """Read the signed outer receipt from the canonical transaction named by Delivered.
+
+    Delivered and RecoveryData expose the paid amount and encrypted package, but
+    not the receipt counters. Recovering the exact signed counters therefore
+    requires decoding the settlement transaction input associated with Delivered.
+    """
+    tx = w3.eth.get_transaction(tx_hash)
+    assert tx["to"].lower() == contract.address.lower()
+    function, decoded = contract.decode_function_input(tx["input"])
+    if function.fn_name == "claim":
+        entries = [decoded]
+    elif function.fn_name == "settleMany":
+        entries = decoded["entries"]
+    else:
+        raise AssertionError(f"unexpected settlement function {function.fn_name}")
+
+    matches = []
+    for entry in entries:
+        channel_id = bytes(_field(entry, "channel", 0))
+        receipt_value = _field(entry, "receipt", 4)
+        job_id = bytes(_field(receipt_value, "job", 0))
+        if (channel_id, job_id) == (expected_channel, expected_job):
+            counters = MeterCounts(
+                *(int(value) for value in _field(receipt_value, "counters", 1))
+            )
+            receipt = FinalReceipt(
+                job=job_id,
+                counters=counters,
+                package_hash=bytes(_field(receipt_value, "packageHash", 2)),
+                release_hash=bytes(_field(receipt_value, "releaseHash", 3)),
+            )
+            witness = bytes(_field(entry, "witness", 5))
+            matches.append((receipt, witness))
+
+    assert len(matches) == 1, "settlement transaction must contain exactly one matching channel/job"
+    return matches[0]
 
 
 @pytest.mark.parametrize("use_single_claim", [True, False], ids=["claim", "batch"])
@@ -121,7 +175,9 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
         )
 
         original_content = "synthetic model fixture response"
-        usage = {"uncached": 7, "cached": 2, "visible": 11, "reasoning": 3}
+        # With these rates, (uncached=1, cached=3) and (uncached=2, cached=0)
+        # have the same input charge, which makes counter substitution detectable.
+        usage = {"uncached": 1, "cached": 3, "visible": 11, "reasoning": 3}
         result = {
             "status": "complete",
             "model": manifest["model_id"],
@@ -215,16 +271,45 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
             confirmations=0,
             abi=delivery_abi,
         ).recover(buyer_context["channel"], buyer_context["job_id"], buyer_context["reader_key"])
+        outer_receipt, outer_signature = _outer_receipt_from_settlement_transaction(
+            w3,
+            channel,
+            recovery.tx_hash,
+            buyer_context["channel"],
+            buyer_context["job_id"],
+        )
+        assert outer_receipt.package_hash == recovery.package_hash
+        assert outer_receipt.release_hash == recovery.release_hash
+        assert verify_receipt(
+            separator,
+            buyer_context["channel"],
+            outer_receipt,
+            outer_signature,
+            meter_address,
+        )
         recovered_statement = decode_execution_package(recovery.plaintext)
         recovered_result = verify_execution_statement(
             recovered_statement,
             approved_signer=buyer_context["approved_signer"],
             expected_context=buyer_context["approved_context"],
+            receipt_usage=outer_receipt.counters,
         )
         assert recovered_result["content"] == buyer_context["expected_content"]
         assert recovered_result["usage"] == buyer_context["expected_usage"]
         assert compute_charge(MeterCounts(**recovered_result["usage"]), buyer_context["rates"]) == recovery.amount
         assert recovery.amount == charge
+
+        swapped_usage = dict(buyer_context["expected_usage"])
+        swapped_usage.update(uncached=2, cached=0)
+        swapped_counts = MeterCounts(**swapped_usage)
+        assert compute_charge(swapped_counts, buyer_context["rates"]) == recovery.amount
+        with pytest.raises(ValueError, match="result usage does not match outer receipt usage"):
+            verify_execution_statement(
+                recovered_statement,
+                approved_signer=buyer_context["approved_signer"],
+                expected_context=buyer_context["approved_context"],
+                receipt_usage=swapped_counts,
+            )
 
         changed_settings = normalize_settings({"max_tokens": 23, "temperature": 0.25})
         changed_context = {
