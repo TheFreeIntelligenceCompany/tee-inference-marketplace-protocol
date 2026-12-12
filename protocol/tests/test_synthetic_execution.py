@@ -75,7 +75,7 @@ def _model_id() -> bytes:
 
 
 @contextmanager
-def _synthetic_stack(tmp_path: Path) -> Iterator[dict[str, Any]]:
+def _synthetic_stack(tmp_path: Path, *, max_output_tokens: int = 128) -> Iterator[dict[str, Any]]:
     buyer_sk = SigningKey()
     buyer_addr = address_from_privkey(buyer_sk)
     provider_sk = SigningKey()
@@ -127,7 +127,7 @@ def _synthetic_stack(tmp_path: Path) -> Iterator[dict[str, Any]]:
         model_id=MODEL_LABEL,
         rates=RATES,
         min_margin_seconds=30,
-        max_output_tokens=128,
+        max_output_tokens=max_output_tokens,
         outbox_bearer_token="synthetic-test-token",
     )
     service = ProviderService(
@@ -180,6 +180,7 @@ def _authorized_payload(
     fx: dict[str, Any],
     *,
     messages: list[dict[str, Any]] | None = None,
+    max_tokens: int = 24,
     model_id: bytes | None = None,
     runtime_id: bytes | None = None,
     settings_id: bytes | None = None,
@@ -192,7 +193,7 @@ def _authorized_payload(
     model = MODEL_LABEL
     messages = messages or [{"role": "user", "content": "Synthetic evidence integration prompt"}]
     request_salt = secrets.token_bytes(32)
-    settings_payload = {"max_tokens": 24, "temperature": 0.25}
+    settings_payload = {"max_tokens": max_tokens, "temperature": 0.25}
     if tools is not None:
         settings_payload["tools"] = tools
     if tool_choice is not None:
@@ -202,7 +203,7 @@ def _authorized_payload(
         request_salt,
         model=model,
         messages=messages,
-        max_tokens=24,
+        max_tokens=max_tokens,
         temperature=0.25,
         tools=tools,
         tool_choice=tool_choice,
@@ -417,6 +418,23 @@ def test_oversized_synthetic_answer_rejects_before_generation_reservation_or_out
         assert generation_calls == []
         assert fx["journal"].channel_summary(fx["channel"]) is None
         assert fx["journal"].get_outbox(include_settled=False) == []
+
+
+def test_synthetic_profile_accepts_affordable_configured_4096_token_limit(tmp_path: Path) -> None:
+    with _synthetic_stack(tmp_path, max_output_tokens=4096) as fx:
+        backend: DeterministicDevBackend = fx["service"].backend
+        original_generate = backend.generate
+        generated_limits: list[int] = []
+
+        def capture(request: Any) -> Any:
+            generated_limits.append(request.max_tokens)
+            return original_generate(request)
+
+        backend.generate = capture
+        response = fx["service"].handle_infer(_authorized_payload(fx, max_tokens=4096))
+        assert generated_limits == [4096]
+        assert len(fx["journal"].get_outbox(include_settled=False)) == 1
+        assert response["envelope"]["receipt"]["counters"]["visible"] > 0
 
 
 def test_near_limit_escaped_utf8_synthetic_answer_is_accepted(tmp_path: Path) -> None:

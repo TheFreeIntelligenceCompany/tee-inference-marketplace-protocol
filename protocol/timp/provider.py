@@ -3225,21 +3225,23 @@ class ProviderService:
                 )
             effective_max_tokens = min(effective_max_tokens, affordable_out)
 
-        # Cap output tokens so serialized + encrypted delivery payload cannot exceed MAX_PACKAGE (M-1)
-        available_content_bytes = (
-            MAX_PACKAGE
-            - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
-            - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
-            - len(model.encode("utf-8"))
-        )
-        package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
-        if package_max_tokens <= 0:
-            raise ProviderError(
-                HTTPStatus.UNPROCESSABLE_ENTITY,
-                "package_size_out_of_bounds",
-                "model metadata leaves no payload budget within MAX_PACKAGE",
+        if self.synthetic_execution is None:
+            # Legacy backends retain the conservative token-to-byte estimate.
+            # Synthetic mode sizes its exact preview and signed execution record below.
+            available_content_bytes = (
+                MAX_PACKAGE
+                - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
+                - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
+                - len(model.encode("utf-8"))
             )
-        effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+            package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
+            if package_max_tokens <= 0:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    "model metadata leaves no payload budget within MAX_PACKAGE",
+                )
+            effective_max_tokens = min(effective_max_tokens, package_max_tokens)
 
         if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
             raise ProviderError(
