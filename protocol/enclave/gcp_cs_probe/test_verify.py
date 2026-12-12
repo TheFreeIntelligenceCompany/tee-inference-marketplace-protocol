@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -96,6 +97,7 @@ class VerifyProofTests(unittest.TestCase):
         header: dict[str, object] | None = None,
         public_key: bytes | None = None,
         signature_key: Ed25519PrivateKey | None = None,
+        token_signing_key: rsa.RSAPrivateKey | None = None,
     ) -> dict[str, str]:
         workload_public_key = self.public_key if public_key is None else public_key
         token_header = {"alg": "RS256", "kid": "synthetic-google-kid", "typ": "JWT"}
@@ -104,7 +106,8 @@ class VerifyProofTests(unittest.TestCase):
         encoded_header = _b64url(json.dumps(token_header, separators=(",", ":")).encode("utf-8"))
         encoded_claims = _b64url(json.dumps(token_claims, separators=(",", ":")).encode("utf-8"))
         signing_input = f"{encoded_header}.{encoded_claims}".encode("ascii")
-        token_signature = self.google_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        google_signing_key = token_signing_key or self.google_key
+        token_signature = google_signing_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
         token = f"{encoded_header}.{encoded_claims}.{_b64url(token_signature)}"
         signing_key = signature_key or self.workload_key
         workload_signature = signing_key.sign(token.encode("ascii"))
@@ -216,6 +219,29 @@ class VerifyProofTests(unittest.TestCase):
         ):
             with self.subTest(header=header), self.assertRaises(verify.VerificationError):
                 self.verify(self.make_proof(header=header))
+
+    def test_trusted_key_id_does_not_accept_signature_from_another_rsa_key(self) -> None:
+        untrusted_signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        proof = self.make_proof(token_signing_key=untrusted_signing_key)
+
+        with self.assertRaises(verify.VerificationError) as caught:
+            self.verify(proof)
+
+        self.assertEqual(caught.exception.reason, "invalid_google_token_signature")
+
+    def test_bounded_proof_envelope_fits_maximum_token_and_rejects_overflow(self) -> None:
+        proof = {
+            "token": "a" * verify.MAX_TOKEN_BYTES,
+            "public_key": "0" * 64,
+            "signature": "0" * 128,
+        }
+        encoded = json.dumps(proof, separators=(",", ":")).encode("utf-8")
+
+        self.assertEqual(verify.MAX_RESPONSE_BYTES, verify.MAX_TOKEN_BYTES + 1024)
+        self.assertEqual(verify._read_json_response(io.BytesIO(encoded), verify.MAX_RESPONSE_BYTES), proof)
+        with self.assertRaises(verify.VerificationError) as caught:
+            verify._read_json_response(io.BytesIO(encoded + b" " * (verify.MAX_RESPONSE_BYTES + 1)), verify.MAX_RESPONSE_BYTES)
+        self.assertEqual(caught.exception.reason, "response_too_large")
 
     def test_offline_negative_controls_reject_nonce_digest_and_key_changes(self) -> None:
         proof = self.make_proof()
