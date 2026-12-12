@@ -1,7 +1,7 @@
 """Provisional versioned job commitments and offline execution evidence.
 
-This module is a standalone protocol prototype. It is not connected to request
-handling, settlement, or any hardware attestation producer.
+The local synthetic provider and buyer recovery verifier exercise these records.
+No hardware attestation producer issues them for live inference.
 """
 
 from __future__ import annotations
