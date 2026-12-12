@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup: Freepi Private Inference API (home, models, dashboard)</title>
+<script src="../2026-12-11-freepi-private-inference/bots.js"></script>
+<style>
+:root{
+  --ink:#050505;--hair:#e6e6e3;--t2:#666;--t3:#737373;--wash:#f5f5f3;--pill:#eee;--pill-ink:#6a6a6a;
+  --live:rgba(62,197,168,.14);--live-ink:#1c7a68;--danger:#b91c1c;--danger-wash:#fdecec;--focus:#2563eb;
+  --mark:#e9f0ff;--r-quiet:14px;--r-card:24px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--ink);font-family:Arial,Helvetica,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+[hidden]{display:none!important}
+
+/* ---------- mockup chrome (not part of the design) ---------- */
+.mk{position:relative;z-index:50;background:#111;color:#eee;font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;padding:9px 16px}
+.mk b{font-weight:600;color:#fff;margin-right:6px}
+.mk button{background:none;border:1px solid #444;border-radius:999px;color:#ccc;padding:5px 11px;cursor:pointer}
+.mk button[aria-pressed=true]{background:#fff;color:#111;border-color:#fff}
+.mk .sep{width:1px;height:18px;background:#444;margin:0 6px}
+.mk .note{margin-left:auto;color:#999}
+.sample,.dep{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;border-radius:4px;padding:1px 5px;vertical-align:middle;margin-left:6px;font-weight:600;font-family:Arial,Helvetica,sans-serif;white-space:nowrap}
+.sample{border:1px dashed #c9a227;color:#8a6d00;background:#fffbea}
+.dep{border:1px dashed #7c8cf0;color:#3346c4;background:#f1f3ff}
+.screen{display:none}.screen.on{display:block}
+
+/* ---------- Freepi quiet look (same tokens as the 2026-12-11 mockups) ---------- */
+.wrap{max-width:1440px;margin:0 auto;padding:0 64px}
+.wrap.narrow{max-width:1128px}
+@media(max-width:767px){.wrap{padding:0 16px}}
+header.site{padding:0 32px}
+@media(max-width:767px){header.site{padding:0 16px}}
+.bar{display:flex;align-items:center;gap:20px;border-bottom:1px solid var(--hair);padding:8px 0}
+.brand{display:inline-flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em;text-decoration:none;min-height:44px}
+.brand .prod{font-weight:400;color:var(--t2);padding-left:10px;border-left:1px solid var(--hair)}
+.nav{display:flex;gap:4px;flex:1}
+.nav a{font-size:13px;color:#666;text-decoration:none;padding:0 12px;min-height:44px;display:inline-flex;align-items:center;cursor:pointer}
+.nav a[aria-current]{color:var(--ink)}
+.who{display:inline-flex;align-items:center;gap:10px;font-size:13px;color:var(--t2)}
+.who .av{width:28px;height:28px;border-radius:50%;background:var(--wash);display:inline-flex;align-items:center;justify-content:center;font-size:12px;color:var(--ink)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:0 16px;border-radius:999px;background:var(--ink);color:#fff;font-size:13px;font-weight:500;text-decoration:none;border:1px solid var(--ink);cursor:pointer;white-space:nowrap}
+.btn.ghost{background:#fff;color:var(--ink);border-color:var(--hair)}
+.btn.ghost:hover{border-color:var(--ink)}
+.btn.lg{min-height:44px;padding:0 20px;font-size:14px}
+.btn.sm{min-height:30px;padding:0 12px;font-size:12.5px}
+@media(max-width:700px){.brand .prod,.who .mail{display:none}.nav a{padding:0 8px}}
+
+.eyebrow{display:flex;align-items:center;gap:10px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t2);margin:0}
+.eyebrow::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--dot,#3EC5A8)}
+h1.page{font-size:clamp(2.5rem,5.6vw,5rem);font-weight:300;line-height:1.02;letter-spacing:-.045em;margin:20px 0 0}
+h1.sub{font-size:clamp(2rem,4vw,3.25rem);font-weight:300;line-height:1.06;letter-spacing:-.04em;margin:0}
+h2.section{font-size:clamp(1.75rem,3.2vw,2.5rem);font-weight:400;line-height:1.12;letter-spacing:-.04em;margin:20px 0 0}
+h2.panel{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:0}
+h3.title{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:0}
+.lede{font-size:18px;color:var(--t2);max-width:560px;margin:28px 0 0;line-height:1.45}
+.quiet{color:var(--t2);font-size:15px;line-height:1.5;margin:0}
+.fine{font-size:13px;color:var(--t3);margin:0;line-height:1.5}
+.linelink{border-bottom:1px solid var(--ink);font-size:14px;font-weight:500;text-decoration:none;cursor:pointer}
+section.s{border-top:1px solid var(--hair);padding:80px 0}
+@media(max-width:767px){section.s{padding:56px 0}}
+.mono{font-family:var(--mono);font-size:13px}
+
+.hero{display:grid;grid-template-columns:1.1fr 1fr;gap:64px;align-items:center;padding-top:56px;padding-bottom:96px}
+@media(max-width:980px){.hero{grid-template-columns:1fr;gap:36px;padding-top:36px;padding-bottom:56px}}
+.hero>*{min-width:0}
+.tint{border-radius:var(--r-quiet);position:relative;background:#eef2fb;padding:56px 40px}
+@media(max-width:767px){.tint{padding:40px 14px}}
+.codecard{background:#fff;border-radius:20px;padding:20px 22px;box-shadow:0 1px 0 var(--hair),0 12px 40px rgba(0,0,0,.06);font-family:var(--mono);font-size:13px;line-height:1.8;overflow:hidden;position:relative;z-index:1}
+.codecard .ln{display:block;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.codecard .ln.hl{margin:0 -22px;padding:0 22px;background:var(--mark)}
+.codecard .c{color:var(--t3)}
+.codecard .cap{font-family:Arial,Helvetica,sans-serif;font-size:12.5px;color:var(--t2);border-top:1px solid var(--hair);margin-top:14px;padding-top:12px;display:flex;gap:8px;align-items:center}
+.codecard .cap i{width:10px;height:10px;border-radius:3px;background:var(--mark);border:1px solid #c9d8fb;display:inline-block}
+@media(max-width:520px){.codecard{font-size:11.5px;padding:16px}.codecard .ln.hl{margin:0 -16px;padding:0 16px}}
+
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;white-space:nowrap;padding:3px 11px;font-size:12px;font-weight:500}
+.pill.live{background:var(--live);color:var(--live-ink)}
+.pill.muted{background:var(--pill);color:var(--pill-ink)}
+.pill.bad{background:var(--danger-wash);color:var(--danger)}
+.pill .d{width:6px;height:6px;border-radius:50%;background:currentColor}
+
+.code{position:relative;background:var(--wash);border-radius:var(--r-quiet);padding:18px 84px 18px 18px;font-family:var(--mono);font-size:13px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.copy{position:absolute;top:12px;right:12px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--t2);background:none;border:0;cursor:pointer;display:inline-flex;gap:6px;align-items:center;padding:6px}
+.copy:hover{color:var(--ink)}
+.hash{font-family:var(--mono);font-size:13px;display:inline-flex;align-items:center;gap:8px}
+.cbtn{border:0;background:none;color:var(--t3);cursor:pointer;padding:2px;display:inline-flex}
+.cbtn:hover{color:var(--ink)}
+
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:48px;margin-top:32px}
+.steps .num{font-size:13px;color:var(--t3);font-variant-numeric:tabular-nums}
+.steps h3{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:10px 0 8px}
+@media(max-width:900px){.steps{grid-template-columns:1fr;gap:28px}}
+
+table.t{width:100%;border-collapse:collapse;font-size:14px}
+.t th{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--t3);font-weight:400;text-align:left;padding:0 16px 12px 0;border-bottom:1px solid var(--hair)}
+.t td{padding:18px 16px 18px 0;border-bottom:1px solid var(--hair);font-variant-numeric:tabular-nums;vertical-align:middle}
+.t td.r,.t th.r{text-align:right;padding-right:0}
+.t td.r+td.r,.t th.r+th.r{padding-left:16px}
+.t tr.more td{background:var(--wash);padding:24px;border-radius:0}
+.t .name{font-size:16px;letter-spacing:-.01em}
+.t .id{font-family:var(--mono);font-size:12.5px;color:var(--t3);margin-top:3px}
+.t tr.dim td{color:var(--t3)}
+@media(max-width:700px){
+  .t thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  .t tr{display:block;padding:14px 0;border-bottom:1px solid var(--hair)}
+  .t td{display:flex;justify-content:space-between;gap:16px;padding:3px 0;border:0;text-align:left!important}
+  .t td[data-label]::before{content:attr(data-label);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3);padding-top:2px}
+  .t td.r+td.r,.t td.r{padding-left:0;padding-right:0}
+  .t td:empty{display:none}
+  .t td.lead{display:block;padding-bottom:8px}
+  .t tr.more{padding:0;border:0}.t tr.more td{display:block;padding:18px 14px;margin:0 0 4px}
+}
+
+.faq{list-style:none;margin:32px 0 0;padding:0;border-bottom:1px solid var(--hair)}
+.faq li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:32px;padding:28px 0;border-top:1px solid var(--hair)}
+@media(max-width:900px){.faq li{grid-template-columns:1fr;gap:10px}}
+details.tech{border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+details.tech>summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;padding:28px 0;font-size:22px;letter-spacing:-.02em}
+details.tech>summary::-webkit-details-marker{display:none}
+details.tech>summary::after{content:"+";font-size:24px;color:var(--t3)}
+details.tech[open]>summary::after{content:"–"}
+dl.ids{margin:0 0 32px;display:grid;grid-template-columns:240px 1fr;border-bottom:1px solid var(--hair)}
+dl.ids dt,dl.ids dd{margin:0;padding:13px 0;border-top:1px solid var(--hair);font-size:14px}
+dl.ids dt{color:var(--t2)}
+dl.ids dd{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+dl.ids.tight{grid-template-columns:170px 1fr;margin:0;border-bottom:0}
+dl.ids.tight dt,dl.ids.tight dd{padding:9px 0;font-size:13px}
+@media(max-width:700px){dl.ids,dl.ids.tight{grid-template-columns:1fr}dl.ids dd{border-top:0;padding-top:0}}
+footer.f{border-top:1px solid var(--hair);padding:40px 0 56px;font-size:12px;color:var(--t3)}
+
+/* ---------- models ---------- */
+.pagehead{display:flex;justify-content:space-between;align-items:flex-end;gap:24px;flex-wrap:wrap;padding:56px 0 36px}
+.search{min-height:40px;border:1px solid var(--hair);border-radius:999px;padding:0 16px;font-size:14px;width:min(320px,100%);background:#fff}
+.search::placeholder{color:var(--t3)}
+.rowbtn{border:0;background:none;cursor:pointer;color:var(--t2);font-size:13px;padding:6px 0;border-bottom:1px solid transparent}
+.rowbtn:hover{color:var(--ink);border-color:var(--ink)}
+.detail{display:grid;grid-template-columns:1fr 1fr;gap:40px}
+@media(max-width:900px){.detail{grid-template-columns:1fr;gap:24px}}
+.detail h4{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3);font-weight:400;margin:0 0 10px}
+.detail .code{background:#fff}
+details.proof{margin-top:16px}
+details.proof>summary{cursor:pointer;font-size:13px;color:var(--t2)}
+
+/* ---------- dashboard ---------- */
+.dashhead{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;padding:48px 0 28px}
+.banner{border-radius:var(--r-quiet);padding:18px 20px;display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:28px}
+.banner.bad{background:var(--danger-wash)}
+.banner.bad b{color:var(--danger);font-weight:600}
+.banner p{margin:0;font-size:14.5px;line-height:1.45;max-width:640px}
+.grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:20px}
+@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+.card{border:1px solid var(--hair);border-radius:var(--r-card);padding:28px}
+@media(max-width:767px){.card{padding:20px}}
+.card .k{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3)}
+.bal{font-size:clamp(2.5rem,4.4vw,3.75rem);font-weight:300;letter-spacing:-.04em;line-height:1;margin:16px 0 10px;font-variant-numeric:tabular-nums}
+.bal.zero{color:var(--danger)}
+.amounts{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 14px;border:0;padding:0}
+.amounts legend{font-size:13px;color:var(--t2);padding:0;margin-bottom:10px}
+.amounts label{cursor:pointer}
+.amounts input{position:absolute;opacity:0;pointer-events:none}
+.amounts span{display:inline-flex;min-height:36px;align-items:center;padding:0 16px;border:1px solid var(--hair);border-radius:999px;font-size:14px;font-variant-numeric:tabular-nums}
+.amounts input:checked+span{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}
+.amounts input:focus-visible+span{outline:2px solid var(--focus);outline-offset:2px}
+ol.start{list-style:none;margin:18px 0 0;padding:0;counter-reset:s}
+ol.start li{counter-increment:s;display:grid;grid-template-columns:28px minmax(0,1fr);gap:14px;padding:16px 0;border-top:1px solid var(--hair)}
+ol.start li::before{content:counter(s);width:24px;height:24px;border-radius:50%;border:1px solid var(--hair);display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--t2);font-variant-numeric:tabular-nums}
+ol.start li.done::before{content:"✓";background:var(--live);border-color:transparent;color:var(--live-ink)}
+ol.start .lbl{font-size:15px;margin:2px 0 0}
+ol.start li.done .btn{display:none}
+ol.start .code{padding:44px 18px 18px;white-space:pre;overflow-x:auto}
+.panelhead{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:20px;flex-wrap:wrap}
+section.p{padding:44px 0 0}
+.empty{border:1px dashed var(--hair);border-radius:var(--r-quiet);padding:28px;color:var(--t2);font-size:14.5px;text-align:center}
+.newkey{display:flex;gap:10px;flex-wrap:wrap;align-items:center;background:var(--wash);border-radius:var(--r-quiet);padding:14px 16px;margin-bottom:16px}
+.newkey input{min-height:36px;border:1px solid var(--hair);border-radius:999px;padding:0 14px;font-size:14px;flex:1;min-width:180px;background:#fff}
+.reveal{background:var(--live);border-radius:var(--r-quiet);padding:18px 20px;margin-bottom:16px}
+.reveal p{margin:0 0 10px;font-size:14.5px}
+.reveal .key{display:flex;gap:12px;align-items:center;justify-content:space-between;background:#fff;border-radius:10px;padding:10px 14px;font-family:var(--mono);font-size:13px;overflow-wrap:anywhere}
+.keepnote{margin-top:16px}
+</style>
+</head>
+<body>
+
+<!-- Mockup chrome: not part of the design. -->
+<nav class="mk" aria-label="Mockup">
+  <b>Mockup · Private Inference API</b>
+  <button data-view="home">Home</button>
+  <button data-view="models">Models</button>
+  <span class="sep"></span>
+  <button data-view="dash-new">Dashboard: new account</button>
+  <button data-view="dash-use">Dashboard: in use</button>
+  <button data-view="dash-out">Dashboard: out of credits</button>
+  <span class="sep"></span>
+  <button id="tgl-more" aria-pressed="false">Models: show a fuller list</button>
+  <span class="note"><span class="sample" style="margin:0">sample</span> made-up value &nbsp; <span class="dep" style="margin:0">open decision</span> depends on your answer</span>
+</nav>
+
+<header class="site"><div class="bar">
+  <a class="brand" data-go="home" href="#home"><svg width="28" height="28" viewBox="0 0 512 512" aria-hidden="true"><rect width="512" height="512" rx="112" fill="#fff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#fff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg>Freepi <span class="prod">Private Inference</span></a>
+  <nav class="nav" aria-label="Primary">
+    <a data-go="models" data-nav="models" href="#models">Models</a>
+    <a data-go="dash-use" data-nav="dash" href="#dash-use" data-auth="in">Dashboard</a>
+    <a href="#docs">Docs</a>
+  </nav>
+  <a class="btn" data-go="dash-new" href="#dash-new" data-auth="out">Sign in</a>
+  <span class="who" data-auth="in"><span class="mail">dev@example.com<span class="sample">sample</span></span><span class="av" aria-hidden="true">D</span></span>
+</div></header>
+
+<!-- ============================== HOME ============================== -->
+<main class="screen" id="home">
+  <div class="wrap hero">
+    <div>
+      <p class="eyebrow" style="--dot:#D9508A">Preview</p>
+      <h1 class="page">Private AI you can check.</h1>
+      <p class="lede">One API key for open models that run on sealed hardware. It works with any OpenAI client. The company that hosts the machine can't read your prompts, and neither can we.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:40px">
+        <a class="btn lg" data-go="dash-new" href="#dash-new">Get an API key</a>
+        <a class="btn lg ghost" data-go="models" href="#models">See models and prices</a>
+      </div>
+      <p class="fine" style="margin-top:14px">No wallet and nothing to install. Pay for the tokens you use.</p>
+    </div>
+    <div class="tint">
+      <span data-bot="ghost" data-size="56" style="position:absolute;left:14px;bottom:8px"></span>
+      <span data-bot="mushroom" data-size="44" style="position:absolute;right:16px;top:8px"></span>
+      <div class="codecard" aria-label="Example code">
+        <span class="ln">from openai import OpenAI</span>
+        <span class="ln"> </span>
+        <span class="ln">client = OpenAI(</span>
+        <span class="ln hl">    base_url="https://private.freepi.ai/v1",</span>
+        <span class="ln hl">    api_key="sk-fp-...",</span>
+        <span class="ln">)</span>
+        <span class="ln"> </span>
+        <span class="ln">reply = client.chat.completions.create(</span>
+        <span class="ln">    model="deepseek/deepseek-v4.1-flash-1017",</span>
+        <span class="ln">    messages=[{"role": "user", "content": "Hello"}],</span>
+        <span class="ln">)</span>
+        <div class="cap"><i></i>The only two lines you change.<span class="sample">address is a proposal</span></div>
+      </div>
+    </div>
+  </div>
+
+  <section class="s"><div class="wrap">
+    <p class="eyebrow" style="--dot:#F5A03C">Start in three steps</p>
+    <h2 class="section">From sign-in to a private answer in a few minutes.</h2>
+    <div class="steps">
+      <div><span class="num">01</span><h3>Get a key</h3><p class="quiet">Sign in and create an API key. You don't need a crypto wallet, and there is nothing to install.</p></div>
+      <div><span class="num">02</span><h3>Change two lines</h3><p class="quiet">Point your OpenAI client at our address and use your key. Streaming works the same way it does today.</p></div>
+      <div><span class="num">03</span><h3>Pay for what you use</h3><p class="quiet">Buy credits by card. Each request costs the model's listed price per token, and your dashboard shows every charge.</p></div>
+    </div>
+  </div></section>
+
+  <section class="s"><div class="wrap">
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px;flex-wrap:wrap">
+      <div><p class="eyebrow" style="--dot:#3B82F6">Models</p><h2 class="section">Open models on sealed hardware.</h2></div>
+      <a class="linelink" data-go="models" href="#models">All models →</a>
+    </div>
+    <table class="t" style="margin-top:36px">
+      <thead><tr><th>Model</th><th>Runs on</th><th class="r">Input / 1M tokens</th><th class="r">Output / 1M tokens</th></tr></thead>
+      <tbody>
+        <tr><td class="lead"><div class="name">DeepSeek V4.1 Flash</div><div class="id">deepseek/deepseek-v4.1-flash-1017</div></td><td data-label="Runs on"><span class="pill live"><span class="d"></span>Sealed hardware · Intel TDX</span></td><td class="r" data-label="Input / 1M">$0.50</td><td class="r" data-label="Output / 1M">$1.50</td></tr>
+      </tbody>
+    </table>
+    <p class="fine" style="margin-top:16px">One model today. More appear here as hardware providers join the market.</p>
+  </div></section>
+
+  <section class="s"><div class="wrap">
+    <p class="eyebrow">What private means here</p>
+    <h2 class="section">Three promises, and how each one holds.</h2>
+    <div class="steps">
+      <div><span class="num">01</span><h3>The host can't read it</h3><p class="quiet">The model runs inside a sealed area of the processor. The company that owns the machine sees only scrambled data.</p></div>
+      <div><span class="num">02</span><h3>We can't read it either<span class="dep">open decision</span></h3><p class="quiet">Our gateway, the part that checks your key and counts tokens, runs in sealed hardware too. We keep token counts and costs for billing. We never keep prompts or answers.</p></div>
+      <div><span class="num">03</span><h3>You can check it</h3><p class="quiet">The chip signs a proof of exactly which software is running. The proof is published under Technical details, and our open-source tool checks it for you.</p></div>
+    </div>
+  </div></section>
+
+  <section class="s" id="docs"><div class="wrap">
+    <p class="eyebrow">Questions</p>
+    <ul class="faq">
+      <li><h3 class="title">Who can see my prompts?</h3><p class="quiet">You, and the sealed hardware that runs the model. The company hosting the machine can't read your prompts or the answers. We can't either, because our gateway runs in sealed hardware too.<span class="dep">open decision</span></p></li>
+      <li><h3 class="title">Does it work with my tools?</h3><p class="quiet">Yes, if the tool lets you set an OpenAI address and key. That covers the OpenAI libraries and most coding tools and chat apps.</p></li>
+      <li><h3 class="title">What do you keep?</h3><p class="quiet">For each request we keep the time, the model, the token counts and the cost, so we can bill you and you can see your usage. We do not keep prompts or answers.</p></li>
+      <li><h3 class="title">Can I use it without going through you?</h3><p class="quiet">Yes. The market is an open protocol. Our open-source tool <span class="mono">timp</span> runs the hardware check on your own computer and pays the hardware provider directly from your own wallet.</p></li>
+    </ul>
+  </div></section>
+
+  <section style="padding:0 0 96px" id="tech"><div class="wrap">
+    <details class="tech">
+      <summary>Technical details</summary>
+      <dl class="ids">
+        <dt>API</dt><dd>OpenAI-compatible: <span class="mono">GET /v1/models</span>, <span class="mono">POST /v1/chat/completions</span>, with streaming</dd>
+        <dt>Hardware</dt><dd>Intel TDX, provider <span class="mono">phala-tdx-base-sepolia-1</span></dd>
+        <dt>Hardware measurement (MRTD)</dt><dd><span class="hash" data-h="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70"></span></dd>
+        <dt>Software measurement (RTMR3)</dt><dd><span class="hash" data-h="b3eb0137857d7ec16af6776219e15cf7c8708caaace92154d2a39d87512b17b14423607d6196cfd7f933869b4a941c4e"></span></dd>
+        <dt>Provider list signed by</dt><dd><span class="hash" data-h="0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7" data-addr></span></dd>
+        <dt>How providers get paid</dt><dd>USDC on Base, grouped into batches. Contract <span class="hash" data-h="0xA54538446Add7a6cCbb62087eA9a433eA712806e" data-addr></span></dd>
+        <dt>Network</dt><dd>Base Sepolia (test network) today. Moves to Base when paid credits launch.</dd>
+      </dl>
+      <p style="display:flex;gap:28px;flex-wrap:wrap;margin:0 0 32px"><a class="linelink" href="#">Protocol docs →</a><a class="linelink" href="#">Run a provider (GitHub) →</a></p>
+    </details>
+  </div></section>
+</main>
+
+<!-- ============================== MODELS ============================== -->
+<main class="screen" id="models">
+  <div class="wrap">
+    <div class="pagehead">
+      <div><h1 class="sub">Models</h1><p class="quiet" style="margin-top:14px;max-width:520px">Every model here runs on sealed hardware. The price you see is the price you pay per million tokens.</p></div>
+      <input class="search" type="search" placeholder="Search models" aria-label="Search models">
+    </div>
+    <table class="t">
+      <thead><tr><th>Model</th><th>Runs on</th><th>Providers</th><th class="r">Input / 1M tokens</th><th class="r">Output / 1M tokens</th><th class="r"><span style="position:absolute;clip:rect(0 0 0 0)">Details</span></th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="lead"><div class="name">DeepSeek V4.1 Flash</div><div class="id">deepseek/deepseek-v4.1-flash-1017</div></td>
+          <td data-label="Runs on"><span class="pill live"><span class="d"></span>Sealed hardware · Intel TDX</span></td>
+          <td data-label="Providers">1</td>
+          <td class="r" data-label="Input / 1M">$0.50</td>
+          <td class="r" data-label="Output / 1M">$1.50</td>
+          <td class="r"><button class="rowbtn" aria-expanded="true" data-toggle="m1">Hide details</button></td>
+        </tr>
+        <tr class="more" id="m1"><td colspan="6">
+          <div class="detail">
+            <div>
+              <h4>Use it</h4>
+              <pre class="code" data-copy>model="deepseek/deepseek-v4.1-flash-1017"</pre>
+              <p class="fine" style="margin-top:12px">Context length: TBD. The provider list does not publish it yet.</p>
+            </div>
+            <div>
+              <h4>Where it runs</h4>
+              <dl class="ids tight">
+                <dt>Provider</dt><dd class="mono">phala-tdx-base-sepolia-1</dd>
+                <dt>Region</dt><dd class="mono">phala-pha1-prod5</dd>
+                <dt>Hardware</dt><dd>Intel TDX (sealed processor)</dd>
+                <dt>Price</dt><dd>$0.50 in · $1.50 out, per 1M tokens</dd>
+              </dl>
+              <details class="proof"><summary>Hardware proof</summary>
+                <dl class="ids tight" style="margin-top:8px">
+                  <dt>Hardware (MRTD)</dt><dd><span class="hash" data-h="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70"></span></dd>
+                  <dt>Software (RTMR3)</dt><dd><span class="hash" data-h="b3eb0137857d7ec16af6776219e15cf7c8708caaace92154d2a39d87512b17b14423607d6196cfd7f933869b4a941c4e"></span></dd>
+                  <dt>Connection key</dt><dd><span class="hash" data-h="0xaffe9f788dde935df691d0d10640b0d2e458206a362309e1472ea5a04694f00f"></span></dd>
+                </dl>
+              </details>
+            </div>
+          </div>
+        </td></tr>
+        <tr class="dim" data-more hidden>
+          <td class="lead"><div class="name">Llama 3.3 70B<span class="sample">sample</span></div><div class="id">meta-llama/llama-3.3-70b-instruct</div></td>
+          <td data-label="Runs on"><span class="pill muted">Sealed hardware · Intel TDX + NVIDIA H100</span></td>
+          <td data-label="Providers">2</td><td class="r" data-label="Input / 1M">$0.40</td><td class="r" data-label="Output / 1M">$0.90</td>
+          <td class="r"><button class="rowbtn">Details</button></td>
+        </tr>
+        <tr class="dim" data-more hidden>
+          <td class="lead"><div class="name">Qwen 3 Coder<span class="sample">sample</span></div><div class="id">qwen/qwen3-coder</div></td>
+          <td data-label="Runs on"><span class="pill muted">Sealed hardware · Intel TDX + NVIDIA H100</span></td>
+          <td data-label="Providers">1</td><td class="r" data-label="Input / 1M">$0.30</td><td class="r" data-label="Output / 1M">$1.20</td>
+          <td class="r"><button class="rowbtn">Details</button></td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="fine" style="margin:20px 0 96px" data-less>One model today. More appear here as hardware providers join the market. When a model has several providers, we pick by our ranking first and then by lowest price, and switch to the next one if a provider is down.</p>
+    <p class="fine" style="margin:20px 0 96px" data-more hidden>The two grey rows are made up. They show how the list looks with more providers. The page is built from the signed provider list, so a model shows up here when a provider adds it to that list.</p>
+  </div>
+</main>
+
+<!-- ============================== DASHBOARD ============================== -->
+<main class="screen" id="dash">
+  <div class="wrap narrow">
+    <div class="dashhead">
+      <h1 class="sub">Dashboard</h1>
+      <p class="fine">Address <span class="mono">https://private.freepi.ai/v1</span><span class="sample">proposal</span></p>
+    </div>
+
+    <div class="banner bad" data-when="out">
+      <p><b>You're out of credits.</b> Requests are refused with error 402 until you add more. Your keys keep working once you do.</p>
+      <button class="btn" data-open-credits>Add credits</button>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="k">Credits</div>
+        <div class="bal" data-when="new">$1.00<span class="sample">sample</span></div>
+        <div class="bal" data-when="use">$4.82<span class="sample">sample</span></div>
+        <div class="bal zero" data-when="out">$0.00</div>
+        <p class="fine" data-when="new">Free credit to start. No card needed.</p>
+        <p class="fine" data-when="use">Used $5.18 of $10.00 added.<span class="sample">sample</span></p>
+        <p class="fine" data-when="out">Used all $10.00 added.<span class="sample">sample</span></p>
+        <div id="credit-closed" style="margin-top:20px"><button class="btn ghost" data-open-credits>Add credits</button></div>
+        <form id="credit-open" hidden onsubmit="return false">
+          <fieldset class="amounts">
+            <legend>How much?</legend>
+            <label><input type="radio" name="amt"><span>$5</span></label>
+            <label><input type="radio" name="amt" checked><span>$10</span></label>
+            <label><input type="radio" name="amt"><span>$25</span></label>
+            <label><input type="radio" name="amt"><span>$100</span></label>
+          </fieldset>
+          <button class="btn">Pay by card</button>
+          <p class="fine" style="margin-top:12px">You pay on Stripe's page and come back here. Credits do not expire. Fee: TBD.</p>
+        </form>
+      </div>
+
+      <div class="card" data-when="new">
+        <div class="k">Get started</div>
+        <ol class="start">
+          <li id="st1"><div><p class="lbl">Create an API key</p><p class="fine" id="st1-done" hidden>Done. Your key is shown under API keys below.</p><div style="margin-top:10px"><button class="btn sm" data-new-key>Create key</button></div></div></li>
+          <li><div><p class="lbl">Make your first request</p>
+<pre class="code" data-copy style="margin-top:10px">curl https://private.freepi.ai/v1/chat/completions \
+  -H "Authorization: Bearer $FREEPI_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'</pre></div></li>
+        </ol>
+      </div>
+
+      <div class="card" data-when="use out">
+        <div class="k">Last 30 days<span class="sample">sample</span></div>
+        <dl class="ids tight" style="margin-top:14px">
+          <dt>Requests</dt><dd>1,284</dd>
+          <dt>Tokens in</dt><dd>6.9M</dd>
+          <dt>Tokens out</dt><dd>1.15M</dd>
+          <dt>Spent</dt><dd>$5.18</dd>
+        </dl>
+        <p class="fine" style="margin-top:14px">All on DeepSeek V4.1 Flash, at $0.50 in and $1.50 out per 1M tokens.</p>
+      </div>
+    </div>
+
+    <!-- Keys -->
+    <section class="p" id="keys">
+      <div class="panelhead"><h2 class="panel">API keys</h2><button class="btn ghost sm" data-new-key>Create key</button></div>
+      <form class="newkey" id="key-form" hidden onsubmit="return false">
+        <input type="text" placeholder="Name, for example: laptop" aria-label="Key name">
+        <button class="btn sm" id="key-make">Create</button>
+        <button class="btn ghost sm" type="button" id="key-cancel">Cancel</button>
+      </form>
+      <div class="reveal" id="key-reveal" hidden>
+        <p><b style="font-weight:600">Copy your key now.</b> We can't show it again.</p>
+        <div class="key"><span>sk-fp-7Qm2xN4vK9tB1cR8wE5yHd3LpZ6uA0sJ</span><button class="cbtn" aria-label="Copy key"></button></div>
+      </div>
+      <div class="empty" data-when="new" id="keys-empty">No keys yet. Create one to make your first request.</div>
+      <table class="t" data-when="use out">
+        <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th class="r"><span style="position:absolute;clip:rect(0 0 0 0)">Actions</span></th></tr></thead>
+        <tbody>
+          <tr><td class="lead">laptop<span class="sample">sample</span></td><td data-label="Key" class="mono">sk-fp-…a41c</td><td data-label="Created">Dec 2</td><td data-label="Last used">2 minutes ago</td><td class="r"><button class="rowbtn">Revoke</button></td></tr>
+          <tr><td class="lead">ci-server<span class="sample">sample</span></td><td data-label="Key" class="mono">sk-fp-…9e07</td><td data-label="Created">Dec 9</td><td data-label="Last used">Yesterday</td><td class="r"><button class="rowbtn">Revoke</button></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- Activity -->
+    <section class="p" style="padding-bottom:96px">
+      <div class="panelhead"><h2 class="panel">Activity</h2><span class="fine" data-when="use out">Most recent first</span></div>
+      <div class="empty" data-when="new">Your requests appear here after your first call.</div>
+      <table class="t" data-when="use out">
+        <thead><tr><th>Time</th><th>Model</th><th>Key</th><th class="r">Tokens in</th><th class="r">Tokens out</th><th class="r">Cost</th><th class="r"><span style="position:absolute;clip:rect(0 0 0 0)">Details</span></th></tr></thead>
+        <tbody>
+          <tr data-when="out" class="dim"><td class="lead">12:44</td><td data-label="Model">DeepSeek V4.1 Flash</td><td data-label="Key">laptop</td><td class="r" data-label="Tokens in">–</td><td class="r" data-label="Tokens out">–</td><td class="r" data-label="Cost"><span class="pill bad">Refused · no credits</span></td><td class="r"></td></tr>
+          <tr><td class="lead">12:41</td><td data-label="Model">DeepSeek V4.1 Flash</td><td data-label="Key">laptop</td><td class="r" data-label="Tokens in">12,480</td><td class="r" data-label="Tokens out">1,912</td><td class="r" data-label="Cost">$0.0091</td><td class="r"><button class="rowbtn" aria-expanded="true" data-toggle="a1">Hide details</button></td></tr>
+          <tr class="more" id="a1"><td colspan="7">
+            <dl class="ids tight">
+              <dt>Job</dt><dd><span class="hash" data-h="0x9f2c41d07ab35e6c8812f0a9d4c7b3e25a61f8d093c4e7b1a2d5f60839cbe1b7"></span><span class="sample">sample</span></dd>
+              <dt>Ran on</dt><dd><span>Sealed hardware <span class="mono">phala-tdx-base-sepolia-1</span>, hardware check passed</span></dd>
+              <dt>Provider payment</dt><dd><span class="pill muted">Pending</span><span class="fine">Payments to providers are grouped into batches.</span></dd>
+            </dl>
+          </td></tr>
+          <tr><td class="lead">12:38</td><td data-label="Model">DeepSeek V4.1 Flash</td><td data-label="Key">laptop</td><td class="r" data-label="Tokens in">1,240</td><td class="r" data-label="Tokens out">380</td><td class="r" data-label="Cost">$0.0012</td><td class="r"><button class="rowbtn" aria-expanded="false" data-toggle="a2">Details</button></td></tr>
+          <tr class="more" id="a2" hidden><td colspan="7">
+            <dl class="ids tight">
+              <dt>Job</dt><dd><span class="hash" data-h="0x3b7e09c1d2f4a6588e0b17c39d5a2f6e4c81b0d7f3a9265e1c4d8b07a6f39e52"></span><span class="sample">sample</span></dd>
+              <dt>Ran on</dt><dd><span>Sealed hardware <span class="mono">phala-tdx-base-sepolia-1</span>, hardware check passed</span></dd>
+              <dt>Provider payment</dt><dd><span class="pill live"><span class="d"></span>Paid</span><span class="hash" data-h="0x23f6a7df5f462474a2d4c4c59949c8959be24e549127b383dfac6caf16e63135" data-tx></span><span class="fine">in a batch of 8 jobs</span></dd>
+            </dl>
+          </td></tr>
+          <tr><td class="lead">11:05</td><td data-label="Model">DeepSeek V4.1 Flash</td><td data-label="Key">ci-server</td><td class="r" data-label="Tokens in">22,300</td><td class="r" data-label="Tokens out">2,410</td><td class="r" data-label="Cost">$0.0148</td><td class="r"><button class="rowbtn">Details</button></td></tr>
+          <tr><td class="lead">10:52</td><td data-label="Model">DeepSeek V4.1 Flash</td><td data-label="Key">ci-server</td><td class="r" data-label="Tokens in">3,050</td><td class="r" data-label="Tokens out">742</td><td class="r" data-label="Cost">$0.0026</td><td class="r"><button class="rowbtn">Details</button></td></tr>
+          <tr><td class="lead">Yesterday</td><td data-label="Model">DeepSeek V4.1 Flash</td><td data-label="Key">laptop</td><td class="r" data-label="Tokens in">860</td><td class="r" data-label="Tokens out">1,204</td><td class="r" data-label="Cost">$0.0022</td><td class="r"><button class="rowbtn">Details</button></td></tr>
+        </tbody>
+      </table>
+      <p class="fine keepnote" data-when="use out">Rows are sample data. We keep these numbers for billing. We do not keep prompts or answers.</p>
+    </section>
+  </div>
+</main>
+
+<footer class="f"><div class="wrap">© 2026 Freepi · Private Inference runs on the open TIMP protocol (MIT).</div></footer>
+
+<script>
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+
+// ---- screen and state switching (mockup only) ----
+function show(view){
+  const [screen,state]=view.split('-');
+  if(!$('#'+screen)) return show('home');
+  $$('.screen').forEach(s=>s.classList.toggle('on',s.id===screen));
+  $$('.mk [data-view]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.view===view));
+  const signedIn=screen==='dash';
+  $$('[data-auth]').forEach(e=>e.hidden=(e.dataset.auth==='in')!==signedIn);
+  $$('[data-nav]').forEach(a=>a.dataset.nav===screen?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  if(state){
+    $$('#dash [data-when]').forEach(e=>e.hidden=!e.dataset.when.split(' ').includes(state));
+    $('#key-form').hidden=$('#key-reveal').hidden=$('#credit-open').hidden=true;
+    $('#credit-closed').hidden=false; $('#st1').classList.remove('done'); $('#st1-done').hidden=true;
+  }
+  if(location.hash!=='#'+view) history.replaceState(null,'','#'+view);
+  scrollTo(0,0);
+}
+$$('.mk [data-view]').forEach(b=>b.onclick=()=>show(b.dataset.view));
+$$('[data-go]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();show(a.dataset.go);}));
+addEventListener('hashchange',()=>show(location.hash.slice(1)));
+
+// ---- models: fuller list toggle ----
+$('#tgl-more').onclick=e=>{const on=e.target.getAttribute('aria-pressed')!=='true';e.target.setAttribute('aria-pressed',on);
+  $$('[data-more]').forEach(x=>x.hidden=!on);$$('[data-less]').forEach(x=>x.hidden=on);show('models');};
+
+// ---- expandable rows ----
+$$('[data-toggle]').forEach(b=>b.onclick=()=>{const row=$('#'+b.dataset.toggle);row.hidden=!row.hidden;
+  b.setAttribute('aria-expanded',!row.hidden);b.textContent=row.hidden?'Details':'Hide details';});
+
+// ---- dashboard: add credits, create key ----
+$$('[data-open-credits]').forEach(b=>b.onclick=()=>{$('#credit-open').hidden=false;$('#credit-closed').hidden=true;$('#credit-open').scrollIntoView({block:'center',behavior:'smooth'});});
+$$('[data-new-key]').forEach(b=>b.onclick=()=>{$('#key-form').hidden=false;$('#key-reveal').hidden=true;$('#key-form input').focus();});
+$('#key-cancel').onclick=()=>{$('#key-form').hidden=true;};
+$('#key-make').onclick=()=>{$('#key-form').hidden=true;$('#key-reveal').hidden=false;$('#keys-empty').hidden=true;$('#st1').classList.add('done');$('#st1-done').hidden=false;};
+
+// ---- shared bits from the 2026-12-11 mockups ----
+function botSvg(shape,size){const b=BOTS.bots[shape];const id='c'+Math.random().toString(36).slice(2);
+  return `<svg viewBox="${BOTS.viewBox}" width="${size}" height="${size}" aria-hidden="true" style="display:block"><clipPath id="${id}"><path d="${b.path}"/></clipPath><path d="${b.path}" fill="${b.color}"/><g clip-path="url(#${id})">${b.eyes}</g></svg>`;}
+if(typeof BOTS!=='undefined') $$('[data-bot]').forEach(el=>{el.innerHTML=botSvg(el.dataset.bot,+el.dataset.size);});
+const copyIcon='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+$$('.hash[data-h]').forEach(el=>{const h=el.dataset.h;const s=h.slice(0,h.startsWith('0x')?8:6)+'…'+h.slice(-6);
+  const link=el.hasAttribute('data-tx')?`https://sepolia.basescan.org/tx/${h}`:el.hasAttribute('data-addr')?`https://sepolia.basescan.org/address/${h}`:null;
+  el.title=h;el.innerHTML=(link?`<a href="${link}" target="_blank" rel="noreferrer">${s}</a>`:`<span>${s}</span>`)+`<button class="cbtn" aria-label="Copy">${copyIcon}</button>`;
+  el.querySelector('button').onclick=()=>navigator.clipboard?.writeText(h);});
+$$('pre[data-copy]').forEach(p=>{const t=p.textContent;const b=document.createElement('button');b.className='copy';b.innerHTML='Copy '+copyIcon;b.onclick=()=>navigator.clipboard?.writeText(t);p.appendChild(b);});
+$$('.reveal .cbtn').forEach(b=>{b.innerHTML=copyIcon;b.onclick=()=>navigator.clipboard?.writeText(b.previousElementSibling.textContent);});
+
+show(location.hash.slice(1)||'home');
+</script>
+</body>
+</html>
