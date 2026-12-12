@@ -38,6 +38,7 @@ from timp.buyer import (
     AttestationVerifier,
     BuyerWallet,
     ChannelRecord,
+    FundingBudgetExceededError,
     IdempotencyConflictError,
     InsufficientChannelCapacityError,
     MAX_ERROR_RESPONSE_BYTES,
@@ -1044,6 +1045,15 @@ class TimpClient:
             f"(checked {len(self.config.provider_urls)} provider URL(s))"
         )
 
+    def _refresh_reservations(self) -> None:
+        """Use confirmed chain evidence only. Keep existing reservations on RPC failures."""
+        counts = self._wallet.voucher_counts_by_status()
+        if not any(counts.get(s) for s in ("pending", "delivered", "settled_pending_amount")):
+            return
+        self._wallet.reconcile_channels(
+            self._w3, expected_chain_id=self.chain_id, confirmations=self.config.confirmations
+        )
+
     def ensure_channel(
         self,
         model: str,
@@ -1061,6 +1071,13 @@ class TimpClient:
         if entry is not None:
             self._verify_entry_allowlist(entry)
 
+        existing = self._find_usable_channel(model, min_capacity, provider_url=provider_url)
+        if existing is not None:
+            return existing
+
+        # Keep the funded hot path offline. Before opening another channel, see if
+        # confirmed settlements or unpaid expirations freed enough capacity.
+        self._refresh_reservations()
         existing = self._find_usable_channel(model, min_capacity, provider_url=provider_url)
         if existing is not None:
             return existing
@@ -1084,9 +1101,7 @@ class TimpClient:
             if existing is not None:
                 return existing
 
-            already_committed = sum(
-                int(ch.deposit) for ch in self._wallet.list_channels(active_only=True)
-            )
+            already_committed = self._wallet.committed_deposits()
             remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
             if min_capacity > remaining_budget:
                 raise InsufficientBudgetError(
@@ -1107,21 +1122,25 @@ class TimpClient:
             deposit = min(target_deposit, usdc_balance)
             deadline = int(time.time()) + self.config.channel_deadline_sec
 
-            ch_id = self._wallet.open_channel(
-                self._w3,
-                self.config.contract_address,
-                quote.provider_url,
-                quote.provider_address,
-                quote.meter_address,
-                quote.rates,
-                deposit,
-                deadline,
-                model=model,
-                token_address=self._get_token_address(),
-                confirmations=self.config.confirmations,
-                tx_timeout=self.config.tx_timeout_sec,
-                expected_chain_id=self.chain_id,
-            )
+            try:
+                ch_id = self._wallet.open_channel(
+                    self._w3,
+                    self.config.contract_address,
+                    quote.provider_url,
+                    quote.provider_address,
+                    quote.meter_address,
+                    quote.rates,
+                    deposit,
+                    deadline,
+                    model=model,
+                    token_address=self._get_token_address(),
+                    confirmations=self.config.confirmations,
+                    tx_timeout=self.config.tx_timeout_sec,
+                    expected_chain_id=self.chain_id,
+                    budget_micro_usdc=self.config.budget_micro_usdc,
+                )
+            except FundingBudgetExceededError as exc:
+                raise InsufficientBudgetError(str(exc)) from exc
             return self._wallet.get_channel(ch_id)
 
     # ------------------------------------------------------------------
@@ -2080,6 +2099,7 @@ class TimpClient:
 
     def status(self) -> BalanceStatus:
         """Return live ETH + USDC balances, active channels, remaining capacities, and voucher counts."""
+        self._refresh_reservations()
         now = int(time.time())
         eth_balance_wei = int(self._w3.eth.get_balance(self.buyer_address))
         usdc_balance_micro = self._get_usdc_balance()

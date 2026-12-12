@@ -23,6 +23,15 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Ensure the OCI copy tool is installed
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -37,29 +46,23 @@ jobs:
           OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
           echo "image=ghcr.io/${OWNER_LOWER}/timp-provider" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push reproducible TIMP enclave image
+      - name: Compare two clean builds and publish the verified OCI manifest
         id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: ./protocol
-          file: ./protocol/enclave/Dockerfile
-          platforms: linux/amd64
-          push: true
-          no-cache: true
-          build-args: |
-            SOURCE_DATE_EPOCH=0
-          outputs: |
-            type=registry,rewrite-timestamp=true
-          tags: |
-            ${{ steps.meta.outputs.image }}:latest
-            ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image }}
+          IMAGE_TAG: sha-${{ github.sha }}
+          PUSH: "1"
+          TAG_LATEST: "1"
+        run: ./protocol/enclave/build_reproducible.sh
 
       - name: Print pinned image digest
         run: |
           IMAGE="${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
-          echo "### Reproducible TIMP Enclave Image" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
-          echo "export TIMP_PROVIDER_IMAGE=${IMAGE}" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Reproducible TIMP Enclave Image"
+            echo ""
+            echo "\`\`\`bash"
+            echo "export TIMP_PROVIDER_IMAGE=${IMAGE}"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "Pinned image: ${IMAGE}"

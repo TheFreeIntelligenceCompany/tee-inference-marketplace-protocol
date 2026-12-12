@@ -766,6 +766,10 @@ class ChannelOpenIntent:
     open_tx_hashes: tuple[str, ...] = ()
 
 
+class FundingBudgetExceededError(ValueError):
+    """Opening this channel would exceed the wallet's cumulative deposit budget."""
+
+
 class InsufficientChannelCapacityError(ValueError):
     """Raised when a channel lacks enough uncommitted deposit for a requested job."""
 
@@ -2338,6 +2342,20 @@ class BuyerWallet:
                 ).fetchall()
         return [self._row_to_open_intent(row) for row in rows]
 
+    def committed_deposits(self) -> int:
+        """Count active and in-flight deposits once, preserving uint128 precision."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT deposit FROM channels WHERE closed = 0 AND deadline > ?
+                UNION ALL
+                SELECT deposit FROM channel_open_intents
+                WHERE status NOT IN ('confirmed', 'failed', 'abandoned')
+                """,
+                (int(time.time()),),
+            )
+            return sum(int(row["deposit"]) for row in rows)
+
     def open_channel(
         self,
         rpc_or_w3: Web3 | str,
@@ -2357,6 +2375,7 @@ class BuyerWallet:
         tx_timeout: int = 120,
         intent_id: str | None = None,
         expected_chain_id: int | None = None,
+        budget_micro_usdc: int | None = None,
     ) -> bytes:
         """Durably journal intent, pin provider TLS attestation, approve ERC-20 `deposit`,
         call `DeliveryChannel.open(...)`, verify confirmation depth + on-chain `state(channel)`,
@@ -2368,6 +2387,10 @@ class BuyerWallet:
             raise ValueError("rates must contain exactly 4 uint32 values")
         if deposit <= 0 or deposit >= (1 << 128):
             raise ValueError("deposit must be a positive uint128")
+        if budget_micro_usdc is not None and (
+            type(budget_micro_usdc) is not int or budget_micro_usdc <= 0
+        ):
+            raise ValueError("budget_micro_usdc must be a positive integer")
         if isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0:
             raise ValueError("confirmations must be a non-negative integer")
         if expected_chain_id is not None and (
@@ -2430,6 +2453,12 @@ class BuyerWallet:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                # Serialize the final check with the reservation across SQLite connections.
+                # Activation replaces the intent with a channel in one transaction.
+                if budget_micro_usdc is not None and self.committed_deposits() + deposit > budget_micro_usdc:
+                    raise FundingBudgetExceededError(
+                        "channel deposit exceeds remaining wallet budget including pending opens"
+                    )
                 self._db.execute(
                     """
                     INSERT INTO channel_open_intents (

@@ -11,7 +11,7 @@ Security:
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -28,7 +28,7 @@ from eth_account import Account
 from web3 import Web3
 
 from timp.buyer import DELIVERY_CHANNEL_ABI
-from timp.keeper import KeeperConfig, KeeperService
+from timp.keeper import KeeperConfig, KeeperService, SettlementReport
 
 
 def _env_int(name: str, default: int) -> int:
@@ -83,16 +83,10 @@ class _KeeperTelemetry:
         self.consecutive_errors = 0
         self.recent_settlements: deque[dict[str, Any]] = deque(maxlen=25)
 
-    def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
+    def record_cycle(self, report: SettlementReport, *, web3: Web3 | None = None) -> None:
         now = int(time.time())
-        tx_hashes = [
-            ("0x" + h.hex()) if isinstance(h, (bytes, bytearray)) else str(h)
-            for h in (getattr(report, "tx_hashes", []) or [])
-        ]
-        delivered_jobs = list(getattr(report, "delivered", []) or [])
-        delivered = len(delivered_jobs)
-        deferred = int(getattr(report, "deferred_count", 0) or 0)
-        charge = sum(int(getattr(j, "amount", 0) or 0) for j in delivered_jobs)
+        # tx_hashes also includes reverts and batches that skipped every claim.
+        jobs_by_tx = Counter(job.tx_hash for job in report.delivered)
         errors = list(getattr(report, "errors", []) or [])
         raw_provider_errors = getattr(report, "provider_errors", None) or {}
         if isinstance(raw_provider_errors, dict):
@@ -102,11 +96,13 @@ class _KeeperTelemetry:
         all_errors = errors + provider_error_msgs
 
         settlement_entries: list[dict[str, Any]] = []
-        for tx_hash in tx_hashes:
+        for raw_hash, count in jobs_by_tx.items():
+            tx_hash = "0x" + bytes(raw_hash).hex()
             entry: dict[str, Any] = {
-                "tx_hash": str(tx_hash),
+                "tx_hash": tx_hash,
                 "timestamp": now,
-                "jobs_in_cycle": delivered,
+                "jobs_in_cycle": report.settled_count,
+                "jobs_in_transaction": count,
             }
             if web3 is not None:
                 try:
@@ -121,10 +117,10 @@ class _KeeperTelemetry:
         with self._lock:
             self.cycles_total += 1
             self.last_cycle_at = now
-            self.batches_settled += len(tx_hashes)
-            self.jobs_settled += delivered
-            self.total_charge_micro_usdc += charge
-            self.total_deferred += deferred
+            self.batches_settled += len(jobs_by_tx)
+            self.jobs_settled += report.settled_count
+            self.total_charge_micro_usdc += report.total_amount
+            self.total_deferred += report.deferred_count
             if all_errors:
                 self.last_error = _redact_error(str(all_errors[-1]))
                 self.consecutive_errors += 1
@@ -145,12 +141,9 @@ class _KeeperTelemetry:
         with self._lock:
             now = int(time.time())
             recent = list(self.recent_settlements)
-            gas_samples = [
-                r["gas_used"] / max(1, r.get("jobs_in_cycle", 1))
-                for r in recent
-                if isinstance(r.get("gas_used"), int)
-            ]
-            avg_gas_per_job = int(sum(gas_samples) / len(gas_samples)) if gas_samples else None
+            samples = [r for r in recent if "gas_used" in r]
+            jobs = sum(r["jobs_in_transaction"] for r in samples)
+            avg_gas_per_job = sum(r["gas_used"] for r in samples) // jobs if jobs else None
             return {
                 "status": "ok" if self.last_error is None else "degraded",
                 "uptime_seconds": max(0, now - self.started_at),

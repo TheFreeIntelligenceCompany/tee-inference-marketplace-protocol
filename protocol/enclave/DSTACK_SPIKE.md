@@ -55,16 +55,14 @@ export TIMP_EXPECTED_MEASUREMENTS='{"mrtd":["2a674327c50218dba880066b349b8d559d7
 
 To stay well under Phala Cloud's **200 KB** compose limit and let trustless buyers verify `MRTD` + `RTMR3` end-to-end without inline source tarballs:
 
-1. **Minimal pinned runtime (`requirements-enclave.txt` + `Dockerfile`):**
-   - `protocol/enclave/requirements-enclave.txt` pins only the runtime dependencies from `protocol/pyproject.toml` (`coincurve`, `cryptography`, `pynacl`, `web3`), excluding `pytest`/`hypothesis` dev bloat.
-   - `protocol/enclave/Dockerfile` builds deterministically (`SOURCE_DATE_EPOCH=0`, `--no-cache-dir`, `PYTHONHASHSEED=0`, normalized mtimes, non-root `uid=10001`), copies only `pyproject.toml`, `README.md`, and `timp/`, and exposes port `8788` with a TLS-aware `/healthz` healthcheck.
-2. **Build & publish a digest-pinned image (`build_reproducible.sh`):**
+1. **Runtime inputs.** The Dockerfile pins the Python image index by digest. The base supplies CA certificates and the PyNaCl wheel supplies libsodium. `requirements-linux-amd64.txt` includes the exact wheel hashes for direct and transitive dependencies. When the direct pins in `requirements-enclave.txt` change, regenerate the lock with `./protocol/enclave/lock_wheels.sh` and review the diff.
+2. **Verify an image.** From the clean release checkout, create a Buildx builder matching CI and compare two uncached builds.
    ```bash
-   IMAGE_REPO=ghcr.io/<org>/timp-provider IMAGE_TAG=v1 PUSH=1 \
-     BASE_IMAGE=python:3.12-slim-bookworm@sha256:<base-digest> \
-     ./protocol/enclave/build_reproducible.sh
+   docker buildx create --name timp-repro --driver docker-container \
+     --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+   BUILDER=timp-repro LOAD=0 ./protocol/enclave/build_reproducible.sh
    ```
-   The script runs BuildKit with `--no-cache`, `SOURCE_DATE_EPOCH=0`, and `--platform linux/amd64`, prints `TIMP_PROVIDER_IMAGE=<repo>@sha256:...`, and outputs the exact reproduction command for independent verifiers.
+   Compare the printed manifest digest against the advertised digest. The script targets Linux AMD64 and normalizes layer timestamps. Omit `LOAD=0` to load the image into Docker. For releases, CI uses `skopeo copy --preserve-digests` to publish the verified archive only after the digests match. Local checks do not require registry credentials.
 3. **Deploy with `docker-compose.dstack.yml` (<4 KB):**
    - Requires `TIMP_PROVIDER_IMAGE` pinned by `@sha256:...` digest, mounts `/var/run/dstack.sock`, and exposes port `8788` for Phala's **`-8788s`** L4 SNI TLS passthrough route (`https://<app-id>-8788s.<gateway>`).
 
