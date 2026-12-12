@@ -27,6 +27,20 @@ static int fail(const char *stage) {
     return 1;
 }
 
+static int fail_cuda(const char *stage, CUresult code) {
+    fprintf(stderr, "cuda_probe: %s curesult=%d\n", stage, code);
+    return 1;
+}
+
+#define CHECK_CUDA(stage, expression)                          \
+    do {                                                       \
+        CUresult status = (expression);                        \
+        if (status != CUDA_SUCCESS) {                           \
+            result = fail_cuda((stage), status);                \
+            goto cleanup;                                       \
+        }                                                      \
+    } while (0)
+
 static const char ptx[] =
     ".version 7.8\n"
     ".target sm_90\n"
@@ -131,50 +145,46 @@ int main(void) {
     char device_name[256] = {0};
     int major = 0, minor = 0;
 
-    if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS ||
-        device_count != 1) {
+    CHECK_CUDA("init", cuInit(0));
+    CHECK_CUDA("device_count", cuDeviceGetCount(&device_count));
+    if (device_count != 1) {
         result = fail("device_count");
         goto cleanup;
     }
-    if (cuDeviceGet(&device, 0) != CUDA_SUCCESS ||
-        cuDeviceGetName(device_name, sizeof(device_name), device) != CUDA_SUCCESS ||
-        strncmp(device_name, "NVIDIA H100", strlen("NVIDIA H100")) != 0 ||
-        cuDeviceComputeCapability(&major, &minor, device) != CUDA_SUCCESS ||
-        major != 9 || minor != 0) {
-        result = fail("h100");
+    CHECK_CUDA("device_get", cuDeviceGet(&device, 0));
+    CHECK_CUDA("device_name", cuDeviceGetName(device_name, sizeof(device_name), device));
+    if (strncmp(device_name, "NVIDIA H100", strlen("NVIDIA H100")) != 0) {
+        result = fail("h100_name");
         goto cleanup;
     }
-    if (cuCtxCreate(&context, 0, device) != CUDA_SUCCESS) {
-        result = fail("context");
+    CHECK_CUDA("compute_capability",
+               cuDeviceComputeCapability(&major, &minor, device));
+    if (major != 9 || minor != 0) {
+        result = fail("h100_compute_capability");
         goto cleanup;
     }
-    if (cuModuleLoadData(&module, ptx) != CUDA_SUCCESS) {
-        result = fail("module");
-        goto cleanup;
-    }
+    CHECK_CUDA("context", cuCtxCreate(&context, 0, device));
+    CHECK_CUDA("module_load", cuModuleLoadData(&module, ptx));
 
     const float input[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     const float weights[4] = {2.0f, -1.0f, 3.0f, 4.0f};
     float score = 0.0f;
+    const float score_sentinel = -1.0f;
     CUfunction function;
-    if (cuModuleGetFunction(&function, module, "classifier_score") != CUDA_SUCCESS ||
-        cuMemAlloc(&d_input, sizeof(input)) != CUDA_SUCCESS ||
-        cuMemAlloc(&d_weights, sizeof(weights)) != CUDA_SUCCESS ||
-        cuMemAlloc(&d_score, sizeof(score)) != CUDA_SUCCESS ||
-        cuMemcpyHtoD(d_input, input, sizeof(input)) != CUDA_SUCCESS ||
-        cuMemcpyHtoD(d_weights, weights, sizeof(weights)) != CUDA_SUCCESS) {
-        result = fail("memory");
-        goto cleanup;
-    }
+    CHECK_CUDA("function_get",
+               cuModuleGetFunction(&function, module, "classifier_score"));
+    CHECK_CUDA("input_alloc", cuMemAlloc(&d_input, sizeof(input)));
+    CHECK_CUDA("weights_alloc", cuMemAlloc(&d_weights, sizeof(weights)));
+    CHECK_CUDA("score_alloc", cuMemAlloc(&d_score, sizeof(score)));
+    CHECK_CUDA("input_copy", cuMemcpyHtoD(d_input, input, sizeof(input)));
+    CHECK_CUDA("weights_copy", cuMemcpyHtoD(d_weights, weights, sizeof(weights)));
+    CHECK_CUDA("score_init", cuMemcpyHtoD(d_score, &score_sentinel, sizeof(score_sentinel)));
 
     void *arguments[] = {&d_input, &d_weights, &d_score};
-    if (cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, NULL, arguments, NULL) !=
-            CUDA_SUCCESS ||
-        cuCtxSynchronize() != CUDA_SUCCESS ||
-        cuMemcpyDtoH(&score, d_score, sizeof(score)) != CUDA_SUCCESS) {
-        result = fail("launch");
-        goto cleanup;
-    }
+    CHECK_CUDA("launch",
+               cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, NULL, arguments, NULL));
+    CHECK_CUDA("synchronize", cuCtxSynchronize());
+    CHECK_CUDA("score_copy", cuMemcpyDtoH(&score, d_score, sizeof(score)));
     if (score != 25.0f) {
         result = fail("result");
         goto cleanup;
