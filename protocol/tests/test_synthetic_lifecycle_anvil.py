@@ -20,18 +20,17 @@ import pytest
 from test_e2e_anvil import _deploy, _local_anvil
 from timp.buyer import BuyerWallet
 from timp.enclave import LocalDevSigner
-from timp.execution_evidence import create_job_commitment
-from timp.execution_recovery import BuyerExecutionApproval, ExecutionRecoveryError, verify_recovered_execution
+from timp.execution_approval import SyntheticApproval
+from timp.execution_recovery import ExecutionRecoveryError, verify_recovered_execution
 from timp.keeper import KeeperService
 from timp.model_manifest import derive_model_identity
 from timp.provider import (
     AdmissionJournal, DeterministicDevBackend, ProviderConfig, ProviderError, ProviderService, Web3ChannelVerifier,
 )
 from timp.recovery import RecoveryError, RecoveryReader
-from timp.settings import normalize_settings
-from timp.synthetic_execution import SyntheticExecutionProfile, synthetic_policy_id
+from timp.synthetic_execution import SyntheticExecutionProfile
 from timp.wire import (
-    AUTH_EIP1271, JobVoucher, address_from_privkey, canonical_request_job_id, envelope_from_dict, voucher_to_dict,
+    AUTH_EIP1271, address_from_privkey, envelope_from_dict, voucher_to_dict,
 )
 
 MODEL = "synthetic-d1"
@@ -72,8 +71,6 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
             provider_address=seller, chain_id=w3.eth.chain_id, contract_address=contract.address,
             model_id=MODEL, rates=RATES, min_margin_seconds=30,
         )
-        references = tmp_path / "buyer-approvals"
-        references.mkdir(mode=0o700)
         with closing(BuyerWallet(tmp_path / "buyer.db", buyer_key, reader_key,
                                  allow_insecure_http=True)) as buyer:
             channel = buyer.open_channel(
@@ -89,23 +86,17 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
                 marker = f"synthetic-generation-{generation}"
                 messages = [{"role": "user", "content": marker}]
                 salt = secrets.token_bytes(32)
-                request_job = canonical_request_job_id(salt, model=MODEL, messages=messages, **settings)
                 approved_signer = address_from_privkey(signing_key)
-                identities = dict(
+                authorization = SyntheticApproval.from_request(
+                    {"model": MODEL, "messages": messages, **settings}, salt=salt,
                     model_id=model_id, runtime_id=runtime_id,
-                    policy_id=synthetic_policy_id(policy_id, generation, attestation_ref, approved_signer),
-                    settings_id=bytes.fromhex(normalize_settings(settings).digest),
+                    policy_id=policy_id, generation=generation,
+                    attestation_ref=attestation_ref, execution_signer=approved_signer,
                 )
-                job = create_job_commitment(request_job, **identities).job_id
-                voucher, signature = buyer.authorize_job(channel, 3000, deadline - 60, job_id=job)
-                # Test-only buyer records. Retain expectations before releasing the
-                # voucher to the seller, without saving prompts, outputs or keys.
-                context = dict(channel=channel, job_id=job, attestation_ref=attestation_ref, **identities)
-                (references / f"{generation}.json").write_text(json.dumps({
-                    "ids": {name: value.hex() for name, value in context.items()},
-                    "generation": generation,
-                    "signer": approved_signer,
-                }), encoding="utf-8")
+                voucher, signature = buyer.authorize_job(
+                    channel, 3000, deadline - 60, job_id=authorization.job_id,
+                    synthetic_approval=authorization,
+                )
                 profile = SyntheticExecutionProfile(
                     model_id=model_id, execution_key=signing_key, runtime_id=runtime_id,
                     policy_id=policy_id, generation=generation, attestation_ref=attestation_ref,
@@ -154,28 +145,12 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
         reader = RecoveryReader(w3, contract.address, confirmations=0, abi=abi)
         # Reopen the buyer wallet after settlement. Derive every expected value
         # from local state, without consulting the provider or the claim payload.
-        approvals = []
         with closing(BuyerWallet(tmp_path / "buyer.db", buyer_key, reader_key,
                                  allow_insecure_http=True)) as restored:
-            for reference in sorted(references.glob("*.json")):
-                record = json.loads(reference.read_text(encoding="utf-8"))
-                ids = {name: bytes.fromhex(value) for name, value in record["ids"].items()}
-                stored_channel = restored.get_channel(ids["channel"])
-                v = restored.get_voucher(ids["channel"], ids["job_id"])
-                assert v is not None
-                approvals.append(BuyerExecutionApproval(
-                    expected_context={**ids, "generation": record["generation"]},
-                    buyer_address=address_from_privkey(buyer_key),
-                    voucher=JobVoucher(v.channel_id, v.job_id, v.ceiling, v.valid_until),
-                    voucher_signature=v.voucher_sig,
-                    channel_terms=stored_channel.terms,
-                    historical_meter_address=stored_channel.meter_addr,
-                    execution_signer=record["signer"],
-                    expected_chain_id=stored_channel.chain_id,
-                    expected_contract_address=stored_channel.contract,
-                    rates=stored_channel.rates, reader_private_key=reader_key,
-                ))
-        assert len(approvals) == 2
+            jobs = restored.list_synthetic_jobs(channel)
+            approvals = [restored.get_synthetic_approval(channel, job) for job in jobs]
+        approvals.sort(key=lambda a: a.expected_context["generation"])
+        assert [a.expected_context["generation"] for a in approvals] == [1, 2]
         paid = 0
         tx_hashes = set()
         original_deliveries = []
