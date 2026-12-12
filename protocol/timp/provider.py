@@ -56,6 +56,7 @@ from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
+from timp.execution_evidence import create_job_commitment
 from timp.settings import (
     NormalizedSettings,
     SettingsValidationError,
@@ -82,6 +83,7 @@ from timp.wire import (
     terms_to_dict,
     verify_voucher,
 )
+from timp.synthetic_execution import SyntheticExecutionProfile
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 DELIVERED_EVENT_TOPIC0: bytes = keccak(text="Delivered(bytes32,bytes32,bytes32,uint128)")
@@ -2778,6 +2780,7 @@ class ProviderService:
         require_cached_tokens: bool | None = None,
         require_reasoning_tokens: bool | None = None,
         strict_settings: bool = False,
+        synthetic_execution: SyntheticExecutionProfile | None = None,
     ) -> None:
         self.config = config
         # Local prototype only: this validates backend-bound settings but does
@@ -2787,6 +2790,22 @@ class ProviderService:
         self.journal = journal
         self.backend = backend
         self.verifier = verifier
+        if synthetic_execution is not None:
+            if not isinstance(synthetic_execution, SyntheticExecutionProfile):
+                raise ValueError("synthetic_execution must be a SyntheticExecutionProfile")
+            if (
+                not self.strict_settings
+                or config.chain_id != 31337
+                or type(signer) is not LocalDevSigner
+                or type(backend) is not DeterministicDevBackend
+                or signer.model_id != config.model_id
+                or backend.model_id != config.model_id
+            ):
+                raise ValueError(
+                    "synthetic execution requires strict settings, chain 31337, "
+                    "a matching LocalDevSigner, and DeterministicDevBackend"
+                )
+        self.synthetic_execution = synthetic_execution
         self.require_cached_tokens = bool(
             require_cached_tokens
             if require_cached_tokens is not None
@@ -3124,10 +3143,11 @@ class ProviderService:
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
         normalized_settings = self._normalize_strict_settings(payload, tools)
-        # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
+        # 0. Verify the private request job. Synthetic mode then commits that
+        # job to the separately approved model, runtime, settings, and policy IDs.
         if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
-            expected_job = canonical_request_job_id(
+            request_job = canonical_request_job_id(
                 request_salt,
                 model=model,
                 messages=messages,
@@ -3138,6 +3158,17 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            expected_job = request_job
+            if self.synthetic_execution is not None:
+                assert normalized_settings is not None
+                commitment = create_job_commitment(
+                    request_job,
+                    model_id=self.synthetic_execution.model_id,
+                    runtime_id=self.synthetic_execution.runtime_id,
+                    settings_id=bytes.fromhex(normalized_settings.digest),
+                    policy_id=self.synthetic_execution.policy_id,
+                )
+                expected_job = commitment.job_id
             if expected_job != voucher.job:
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
@@ -3370,11 +3401,27 @@ class ProviderService:
                 delivery_payload["reasoning_content"] = result.reasoning_content
             if result.tool_calls is not None:
                 delivery_payload["tool_calls"] = result.tool_calls
-            plaintext = json.dumps(
-                delivery_payload,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
+            if self.synthetic_execution is not None:
+                assert normalized_settings is not None
+                try:
+                    plaintext = self.synthetic_execution.encode_result(
+                        channel=channel,
+                        job_id=voucher.job,
+                        settings_id=bytes.fromhex(normalized_settings.digest),
+                        result={"status": "complete", **delivery_payload},
+                    )
+                except ValueError as exc:
+                    raise ProviderError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        "package_size_out_of_bounds",
+                        str(exc),
+                    ) from exc
+            else:
+                plaintext = json.dumps(
+                    delivery_payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
 
             try:
                 encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
@@ -3481,6 +3528,12 @@ class ProviderService:
         and SQLite WAL capacity reservation execute synchronously BEFORE this method returns,
         so callers can emit standard JSON HTTP errors before committing to HTTP 200 SSE.
         """
+        if self.synthetic_execution is not None:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "synthetic_execution_stream_unsupported",
+                "the synthetic execution profile only supports non-streaming requests",
+            )
         channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
 
         model = str(payload.get("model") or self.config.model_id)
