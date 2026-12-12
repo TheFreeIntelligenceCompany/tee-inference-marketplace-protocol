@@ -77,6 +77,8 @@ class CheckAcceptanceTest(unittest.TestCase):
         code, report = self._run(_all_pass())
         self.assertEqual(0, code)
         self.assertTrue(report["complete"])
+        self.assertTrue(report["coverage_complete"])
+        self.assertTrue(report["reported_all_passed"])
         self.assertEqual(4, report["result_counts"]["pass"])
         self.assertEqual([], report["untested"])
         self.assertEqual([], report["problems"])
@@ -171,12 +173,76 @@ class CheckAcceptanceTest(unittest.TestCase):
         self.assertTrue(report["complete"])
         self.assertEqual("hardware-acceptance", report["mode"])
 
+    def test_hardware_acceptance_rejects_combined_revision_or_profile(self):
+        records = [_record(cid) for cid in CASE_IDS]
+        records[0]["revision"] = "rev-a"
+        records[1]["revision"] = "rev-b"
+        records[2]["profile"] = "profile-b"
+        code, report = self._run({"records": records}, "--hardware-acceptance")
+        self.assertEqual(1, code)
+        self.assertFalse(report["complete"])
+        self.assertFalse(report["coverage_complete"])
+        self.assertFalse(report["reported_all_passed"])
+        self.assertEqual([], report["untested"])
+        self.assertIn("revision_mismatch", self._problem_types(report))
+        self.assertIn("profile_mismatch", self._problem_types(report))
+
+    def test_coverage_completeness_is_distinct_from_all_passed(self):
+        records = [_record(cid) for cid in CASE_IDS]
+        records[0]["result"] = "fail"
+        code, report = self._run({"records": records})
+        self.assertEqual(0, code)
+        self.assertTrue(report["coverage_complete"])
+        self.assertFalse(report["reported_all_passed"])
+
+    def test_invalid_passes_are_untested_and_expected_is_always_reported(self):
+        records = [_record(cid) for cid in CASE_IDS]
+        records[0].pop("expected", None)
+        records[1]["artifact"] = ""
+        records[2]["expected"] = "made up"
+        code, report = self._run({"records": records})
+        self.assertEqual(1, code)
+        self.assertEqual(["M01", "P01"], report["untested"])
+        matrix = {case["id"]: case for case in report["matrix"]}
+        self.assertEqual("Accept only the validated configuration.", matrix["H01"]["expected"])
+        self.assertEqual("synthetic observation", matrix["H01"]["observed"])
+        self.assertEqual("synthetic-artifact", matrix["H01"]["artifact"])
+
+    def test_conflicting_duplicates_are_untested_independent_of_order(self):
+        records = [_record(cid) for cid in CASE_IDS]
+        conflict = _record("H01", result="fail")
+        for candidate in (records + [conflict], [conflict] + records):
+            code, report = self._run({"records": candidate})
+            self.assertEqual(1, code)
+            self.assertIn("H01", report["untested"])
+
+    def test_invalid_utf8_cases_csv_is_input_error(self):
+        path = self.dir / "invalid-utf8.csv"
+        path.write_bytes(b"id,case,expected\nH01,\xff,Accept\n")
+        run = self.dir / "run.json"
+        run.write_text(json.dumps(_all_pass()))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = check_acceptance.main(
+                [str(run), "--cases", str(path)]
+            )
+        self.assertEqual(2, code)
+        self.assertEqual("", out.getvalue())
+
     def test_hardware_acceptance_rejects_failed_case(self):
         records = [_record(cid) for cid in CASE_IDS]
         records[0]["result"] = "fail"
         code, report = self._run({"records": records}, "--hardware-acceptance")
         self.assertEqual(1, code)
         self.assertIn("case_failed", self._problem_types(report))
+
+    def test_hardware_acceptance_checks_failed_case_configuration(self):
+        records = [_record(cid) for cid in CASE_IDS]
+        records[0].update(result="fail", revision="failed-rev", profile="failed-profile")
+        code, report = self._run({"records": records}, "--hardware-acceptance")
+        self.assertEqual(1, code)
+        self.assertIn("revision_mismatch", self._problem_types(report))
+        self.assertIn("profile_mismatch", self._problem_types(report))
 
     def test_self_declared_success_is_ignored(self):
         payload = {
@@ -219,7 +285,7 @@ class CheckAcceptanceTest(unittest.TestCase):
 
 
 class ShippedMatrixTest(unittest.TestCase):
-    """The shipped CSV must be a clean transcription of the 49 decided cases."""
+    """The shipped CSV must be a clean transcription of the 49 planned cases."""
 
     def test_acceptance_cases_csv_shape(self):
         path = Path(__file__).resolve().parent / "acceptance_cases.csv"

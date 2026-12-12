@@ -1,6 +1,6 @@
 # TIMP acceptance qualification records
 
-`acceptance_cases.csv` is a mechanical transcription of the 49 decided
+`acceptance_cases.csv` is a mechanical transcription of the 49 planned
 acceptance cases in section 7 of the TIMP review (`H01–H11`, `M01–M12`,
 `P01–P12`, `S01–S14`), with columns `id,case,expected`. It contains no
 claimed results.
@@ -64,16 +64,23 @@ python3 check_acceptance.py run_record.json --hardware-acceptance
 python3 check_acceptance.py run_record.json --cases other_cases.csv
 ```
 
-The report is JSON on stdout: `complete`, `result_counts`,
-`problem_counts`, `untested` (cases still missing a decided result:
-missing, untested, or blocked), `missing`, and a `problems` list.
+The report is JSON on stdout. `coverage_complete` says whether every case
+has exactly one well-formed record with complete evidence for a decided
+result. `reported_all_passed` says whether every case reports a valid pass.
+The legacy `complete` field mirrors `coverage_complete` in coverage mode and
+`reported_all_passed` in hardware mode. `matrix` contains each case's
+expected outcome and its reported result, revision, profile, evidence type,
+observed outcome and artifact reference. `untested` lists cases without a
+valid decided record; a hardware run with mixed revisions or profiles is
+incomplete as one run but does not relabel its individual records as
+untested.
 
 ## Exit status
 
-- `0` — complete. In coverage mode this means every case has a decided,
-  well-formed record; it does **not** mean the run passed. In
-  `--hardware-acceptance` mode it means every case recorded a
-  hardware-evidenced pass.
+- `0` — complete. In coverage mode every case has a decided, well-formed
+  record; inspect `reported_all_passed` to see whether every case passed.
+  In `--hardware-acceptance` mode every case recorded a hardware-evidenced
+  pass on one revision and profile.
 - `1` — incomplete or invalid records (missing, untested, blocked,
   duplicate, malformed, unknown ids, incomplete evidence, expected
   mismatch, non-hardware pass, failed case).
