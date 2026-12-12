@@ -6,6 +6,8 @@ These components exercise independent parts of the [review plan](https://github.
 
 In the [single-H100 trial](enclave/H100_TRIAL_RESULTS.md), the isolated Qwen engine handled standard and streaming requests before and after restart. The independent verifier accepted fresh hardware reports. Both quotes contained an all-zero RTMR3. We have no independent GPU identity pin or proof linking the protected device session to the worker and execution keys.
 
+In a [separate Google Confidential Space test](enclave/gcp_cs_probe/README.md), a buyer verified Google's signature over the expected NVIDIA-based container digest and a challenge tied to its signing key. The image required an H100 CUDA calculation to pass before serving a proof. The verifier rejected a changed challenge, image digest and public key. This was a startup diagnostic. It did not run Qwen or attest a buyer request. Combining these two trials into a claim of verified private inference would be incorrect.
+
 ## Independently checking a model
 
 Obtain an approved repository revision independently of the seller. The [first reference candidate](conformance/qwen-7b-candidate.json) uses [Qwen2.5-7B-Instruct at a pinned revision](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28). The two commands below derive the identity independently from local Git objects. They hash ordinary files and take each weight shard's expected SHA-256 and size from its Git LFS pointer. They do not fetch or inspect the actual weight bytes.
