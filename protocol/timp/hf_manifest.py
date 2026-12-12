@@ -17,10 +17,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .model_manifest import _DIGEST_RE, _ROLES, _QUANTIZATION_RE, model_id
+from .model_manifest import (
+    _DIGEST_RE,
+    _ROLES,
+    _QUANTIZATION_RE,
+    is_known_non_model_metadata,
+    model_id,
+    validate_quantization_metadata,
+)
 
 
-_REVISION_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _LFS_POINTER_RE = re.compile(
     rb"version https://git-lfs\.github\.com/spec/v1\n"
     rb"oid sha256:([0-9a-f]{64})\n"
@@ -29,15 +36,10 @@ _LFS_POINTER_RE = re.compile(
 _PATH_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*")
 _MAX_SMALL_BLOB = 64 * 1024 * 1024
 _MAX_SAFE_INTEGER = 2**53 - 1
-_KNOWN_NON_MODEL = {"readme.md", "license", "license.txt", "notice", "notice.txt", ".gitattributes", ".gitignore"}
 _TOKENIZER_FILES = {
     "tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt",
     "special_tokens_map.json", "added_tokens.json",
 }
-
-
-def _non_model_metadata(path: str) -> bool:
-    return "/" not in path and path.lower() in _KNOWN_NON_MODEL
 
 
 class _GitObjects:
@@ -68,7 +70,7 @@ class _GitObjects:
 
     def pinned_commit(self, revision: str) -> str:
         if not isinstance(revision, str) or not _REVISION_RE.fullmatch(revision):
-            raise ValueError("revision must be a full commit revision")
+            raise ValueError("revision must be a full 40-character commit revision")
         resolved = self.run("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
         if resolved != revision:
             raise ValueError("revision is not the exact pinned commit")
@@ -91,7 +93,7 @@ class _GitObjects:
                 raise ValueError("invalid Git tree entry") from exc
             if mode != "100644" or kind != "blob":
                 raise ValueError("unsupported Git tree mode; symlinks and executable files are rejected")
-            if (not _PATH_RE.fullmatch(path) and not _non_model_metadata(path)) or path in result:
+            if (not _PATH_RE.fullmatch(path) and not is_known_non_model_metadata(path)) or path in result:
                 raise ValueError("invalid or duplicate Git model path")
             result[path] = (oid, mode)
         return result
@@ -172,16 +174,9 @@ def derive_git_model_identity(
     if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict) or not index["weight_map"]:
         raise ValueError("missing or invalid model index")
 
-    quant_config = config.get("quantization_config")
-    if "quantization_config.json" in tree:
-        quant_config = _json_blob(git, tree, "quantization_config.json")
-    if quant_config is None:
-        quant_config = {}
-    if not isinstance(quant_config, dict):
-        raise ValueError("invalid quantization metadata")
-    quant_method = quant_config.get("quant_method")
-    if (quantization == "none" and quant_method is not None) or (quantization != "none" and quant_method != quantization):
-        raise ValueError("quantization choice does not match snapshot metadata")
+    sidecar_present = "quantization_config.json" in tree
+    sidecar = _json_blob(git, tree, "quantization_config.json") if sidecar_present else None
+    validate_quantization_metadata(config, sidecar, sidecar_present=sidecar_present, quantization=quantization)
 
     tokenizer_paths = sorted(path for path in tree if path in _TOKENIZER_FILES)
     if not any(path in tokenizer_paths for path in ("tokenizer.json", "tokenizer.model")) and not {
@@ -206,7 +201,7 @@ def derive_git_model_identity(
         "quantization_config.json", "chat_template.jinja", *_TOKENIZER_FILES, *shards,
     }
     extras = [path for path in tree if path not in allowed
-              and not _non_model_metadata(path)]
+              and not is_known_non_model_metadata(path)]
     if extras:
         raise ValueError("unrecognized snapshot artifacts: " + ", ".join(sorted(extras)))
 
@@ -248,7 +243,7 @@ def derive_git_model_identity(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository", type=Path, help="local Git repository with the pinned commit object")
-    parser.add_argument("--revision", required=True, help="full 40- or 64-character commit object ID")
+    parser.add_argument("--revision", required=True, help="full 40-character commit object ID")
     parser.add_argument("--quantization", required=True)
     parser.add_argument("--expected-model-id")
     args = parser.parse_args(argv)

@@ -94,6 +94,49 @@ def test_unquantized_snapshot_requires_explicit_none(tmp_path: Path) -> None:
     assert derive_model_identity(tmp_path, revision="e" * 40, quantization="none")["identity"]["quantization"] == "none"
 
 
+@pytest.mark.parametrize(
+    ("embedded", "sidecar", "message"),
+    [
+        ({"quant_method": "int8", "bits": 8}, {"quant_method": "int4", "bits": 4}, "competing quantization metadata"),
+        ({"quant_method": "int8"}, {}, "quantization metadata"),
+        ({"quant_method": ""}, {"quant_method": "int8"}, "quant_method"),
+    ],
+)
+def test_rejects_conflicting_or_malformed_quantization_metadata(
+    tmp_path: Path, embedded: dict, sidecar: dict, message: str,
+) -> None:
+    _snapshot(tmp_path)
+    _write(tmp_path / "config.json", json.dumps({"model_type": "fixture", "quantization_config": embedded}).encode())
+    _write(tmp_path / "quantization_config.json", json.dumps(sidecar).encode())
+    with pytest.raises(ValueError, match=message):
+        derive_model_identity(tmp_path, revision="1" * 40, quantization="int8")
+
+
+def test_verifier_requires_call_side_permission_for_synthetic_manifests(tmp_path: Path) -> None:
+    fixture_root = Path(__file__).resolve().parents[2] / "D" / "fixtures" / "model"
+    files = {"architecture.json": "architecture", "template.txt": "chat-template",
+             "tokenizer.json": "tokenizer", "weights.dat": "weights"}
+    for name in files:
+        _write(tmp_path / name, (fixture_root / name).read_bytes())
+    pinned = derive_model_identity(tmp_path, revision="2" * 40, quantization="synthetic-int8",
+                                   synthetic_files=[{"path": name, "role": role} for name, role in files.items()],
+                                   synthetic=True)
+    with pytest.raises(ValueError, match="allow_synthetic"):
+        verify_snapshot(tmp_path, pinned)
+    with pytest.raises(ValueError, match="call-side option"):
+        verify_snapshot(tmp_path, pinned, allow_synthetic="yes")
+    assert verify_snapshot(tmp_path, pinned, allow_synthetic=True) == pinned["model_id"]
+
+
+def test_snapshot_metadata_is_root_only_and_shared_with_git_path(tmp_path: Path) -> None:
+    _snapshot(tmp_path)
+    _write(tmp_path / ".gitignore", b"cache/\n")
+    derive_model_identity(tmp_path, revision="3" * 40, quantization="int8")
+    _write(tmp_path / "nested" / "README.md", b"not root metadata\n")
+    with pytest.raises(ValueError, match="unrecognized snapshot artifacts"):
+        derive_model_identity(tmp_path, revision="3" * 40, quantization="int8")
+
+
 def test_standalone_chat_template_is_included(tmp_path: Path) -> None:
     _snapshot(tmp_path)
     _write(tmp_path / "tokenizer_config.json", b'{"legacy":true}\n')

@@ -25,6 +25,44 @@ _REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _QUANTIZATION_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _KEY_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
 _ROLES = {"architecture", "chat-template", "tokenizer", "weights"}
+_NON_MODEL_METADATA = {
+    "readme.md", "license", "license.txt", "notice", "notice.txt", ".gitattributes", ".gitignore",
+}
+
+
+def is_known_non_model_metadata(path: str) -> bool:
+    """Return whether a known, root-level repository metadata file is ignorable."""
+    return "/" not in path and path.lower() in _NON_MODEL_METADATA
+
+
+def validate_quantization_metadata(
+    config: dict[str, Any],
+    sidecar: Any,
+    *,
+    sidecar_present: bool,
+    quantization: str,
+) -> None:
+    """Validate the selected quantization against all declared metadata."""
+    declarations: list[tuple[str, Any]] = []
+    if "quantization_config" in config:
+        declarations.append(("embedded", config["quantization_config"]))
+    if sidecar_present:
+        declarations.append(("sidecar", sidecar))
+    methods: list[tuple[str, str]] = []
+    for source, declaration in declarations:
+        if not isinstance(declaration, dict) or not declaration:
+            raise ValueError(f"{source} quantization metadata must be a non-empty object")
+        method = declaration.get("quant_method")
+        if (not isinstance(method, str) or not method
+            or method == "none" or not _QUANTIZATION_RE.fullmatch(method)):
+            raise ValueError(f"{source} quantization metadata must declare a valid quant_method")
+        methods.append((source, method))
+    if len(declarations) == 2 and declarations[0][1] != declarations[1][1]:
+        raise ValueError("competing quantization metadata")
+    declared_method = methods[0][1] if methods else None
+    if ((quantization == "none" and declared_method is not None)
+        or (quantization != "none" and declared_method != quantization)):
+        raise ValueError("quantization choice does not match snapshot metadata")
 
 
 def canonical_json(value: Any) -> bytes:
@@ -110,7 +148,7 @@ def _read_json(root: Path, relative: str) -> Any:
         raise ValueError(f"invalid JSON in {relative}") from exc
 
 
-def _real_artifacts(root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _real_artifacts(root: Path, quantization: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     config = _read_json(root, "config.json")
     tokenizer_config = _read_json(root, "tokenizer_config.json")
     defaults = _read_json(root, "generation_config.json")
@@ -126,13 +164,9 @@ def _real_artifacts(root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         raise ValueError("missing generation defaults")
     if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict) or not index["weight_map"]:
         raise ValueError("missing or invalid model index")
-    quant_config = config.get("quantization_config")
-    if (root / "quantization_config.json").exists():
-        quant_config = _read_json(root, "quantization_config.json")
-    elif quant_config is None:
-        quant_config = {}
-    if not isinstance(quant_config, dict):
-        raise ValueError("invalid quantization metadata")
+    sidecar_present = (root / "quantization_config.json").exists()
+    sidecar = _read_json(root, "quantization_config.json") if sidecar_present else None
+    validate_quantization_metadata(config, sidecar, sidecar_present=sidecar_present, quantization=quantization)
 
     tokenizer_paths = [name for name in (
         "tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt",
@@ -183,7 +217,7 @@ def _real_artifacts(root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         path.relative_to(root).as_posix()
         for path in entries
         if path.is_file() and path.relative_to(root).as_posix() not in allowed
-        and path.name.lower() not in {"readme.md", "license", "license.txt", "notice", "notice.txt", ".gitattributes"}
+        and not is_known_non_model_metadata(path.relative_to(root).as_posix())
     }
     if extras:
         raise ValueError("unrecognized snapshot artifacts: " + ", ".join(sorted(extras)))
@@ -230,15 +264,7 @@ def derive_model_identity(
     else:
         if synthetic_files is not None:
             raise ValueError("synthetic files require explicit synthetic mode")
-        descriptors, defaults = _real_artifacts(root)
-        config = _read_json(root, "config.json")
-        quant_config = _read_json(root, "quantization_config.json") if (root / "quantization_config.json").exists() else config.get("quantization_config")
-        quant_method = quant_config.get("quant_method") if isinstance(quant_config, dict) else None
-        if quantization == "none":
-            if quant_method is not None:
-                raise ValueError("quantization choice does not match snapshot metadata")
-        elif quant_method != quantization:
-            raise ValueError("quantization choice does not match snapshot metadata")
+        descriptors, defaults = _real_artifacts(root, quantization)
 
     descriptors.sort(key=lambda file: file["path"])
     identity = {"version": 1, "quantization": quantization, "files": descriptors}
@@ -257,8 +283,15 @@ def derive_model_identity(
     }
 
 
-def verify_snapshot(snapshot: str | os.PathLike[str], pinned: dict[str, Any]) -> str:
+def verify_snapshot(
+    snapshot: str | os.PathLike[str],
+    pinned: dict[str, Any],
+    *,
+    allow_synthetic: bool = False,
+) -> str:
     """Re-read a pinned snapshot and reject artifact or metadata changes."""
+    if not isinstance(allow_synthetic, bool):
+        raise ValueError("allow_synthetic must be a boolean call-side option")
     if (not isinstance(pinned, dict)
         or not isinstance(pinned.get("revision"), str)
         or not isinstance(pinned.get("identity"), dict)
@@ -270,6 +303,8 @@ def verify_snapshot(snapshot: str | os.PathLike[str], pinned: dict[str, Any]) ->
         or not isinstance(pinned.get("synthetic"), bool)
         or not _REVISION_RE.fullmatch(pinned.get("revision", ""))):
         raise ValueError("invalid pinned model manifest")
+    if pinned["synthetic"] and allow_synthetic is not True:
+        raise ValueError("synthetic manifests require allow_synthetic=True")
     try:
         if model_id(pinned["identity"]) != pinned["model_id"]:
             raise ValueError("invalid pinned model manifest")

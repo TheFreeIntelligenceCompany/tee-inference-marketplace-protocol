@@ -102,7 +102,52 @@ def test_requires_full_existing_commit_revision_and_expected_digest(tmp_path: Pa
     weight = b"expected bytes"
     repo = tmp_path / "git"
     revision = _git_repo(repo, weight)
-    with pytest.raises(ValueError, match="full commit revision"):
+    with pytest.raises(ValueError, match="full 40-character commit revision"):
         derive_git_model_identity(repo, revision="HEAD", quantization="none")
+    with pytest.raises(ValueError, match="full 40-character commit revision"):
+        derive_git_model_identity(repo, revision="a" * 64, quantization="none")
     with pytest.raises(ValueError, match="expected model ID mismatch"):
         derive_git_model_identity(repo, revision=revision, quantization="none", expected_model_id="sha256:" + "0" * 64)
+
+
+@pytest.mark.parametrize(
+    ("embedded", "sidecar", "message"),
+    [
+        ({"quant_method": "int8", "bits": 8}, {"quant_method": "int4", "bits": 4}, "competing quantization metadata"),
+        ({"quant_method": "int8"}, {}, "quantization metadata"),
+        ({"quant_method": ""}, {"quant_method": "int8"}, "quant_method"),
+    ],
+)
+def test_rejects_conflicting_or_malformed_quantization_metadata_in_git(
+    tmp_path: Path, embedded: dict, sidecar: dict, message: str,
+) -> None:
+    repo = tmp_path / "git"
+    _git_repo(repo, b"expected bytes")
+    (repo / "config.json").write_text(json.dumps({"model_type": "fixture", "quantization_config": embedded}), encoding="utf-8")
+    (repo / "quantization_config.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    _run(["git", "add", "config.json", "quantization_config.json"], repo)
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+           "GIT_COMMITTER_NAME": "Synthetic fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+    _run(["git", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "quantization metadata"], repo, env)
+    revision = _run(["git", "rev-parse", "HEAD"], repo)
+    with pytest.raises(ValueError, match=message):
+        derive_git_model_identity(repo, revision=revision, quantization="int8")
+
+
+def test_git_metadata_allows_known_root_gitignore_but_rejects_nested_docs(tmp_path: Path) -> None:
+    repo = tmp_path / "git"
+    revision = _git_repo(repo, b"expected bytes")
+    (repo / ".gitignore").write_text("cache/\n", encoding="utf-8")
+    _run(["git", "add", ".gitignore"], repo)
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+           "GIT_COMMITTER_NAME": "Synthetic fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+    _run(["git", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "gitignore"], repo, env)
+    revision = _run(["git", "rev-parse", "HEAD"], repo)
+    derive_git_model_identity(repo, revision=revision, quantization="none")
+    (repo / "nested").mkdir()
+    (repo / "nested" / "README.md").write_text("not root metadata\n", encoding="utf-8")
+    _run(["git", "add", "nested/README.md"], repo)
+    _run(["git", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "nested readme"], repo, env)
+    revision = _run(["git", "rev-parse", "HEAD"], repo)
+    with pytest.raises(ValueError, match="unrecognized snapshot artifacts"):
+        derive_git_model_identity(repo, revision=revision, quantization="none")
