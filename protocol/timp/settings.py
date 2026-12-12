@@ -131,7 +131,10 @@ def normalize_settings(
     raw_temperature = payload.get("temperature", 0.0)
     if isinstance(raw_temperature, bool) or not isinstance(raw_temperature, (int, float)):
         raise SettingsValidationError("temperature must be a finite number in [0, 2]")
-    temperature = float(raw_temperature)
+    try:
+        temperature = float(raw_temperature)
+    except OverflowError as exc:
+        raise SettingsValidationError("temperature must be a finite number in [0, 2]") from exc
     if not math.isfinite(temperature) or not 0.0 <= temperature <= 2.0:
         raise SettingsValidationError("temperature must be a finite number in [0, 2]")
 
@@ -146,15 +149,18 @@ def normalize_settings(
         if raw_choice not in {"auto", "none", "required"}:
             raise SettingsValidationError("tool_choice must be 'auto', 'none', 'required', or a named function")
     elif isinstance(raw_choice, Mapping):
+        function = raw_choice.get("function")
+        function_name = function.get("name") if isinstance(function, Mapping) else None
         if (
             set(raw_choice) != {"type", "function"}
             or raw_choice.get("type") != "function"
-            or not isinstance(raw_choice.get("function"), Mapping)
-            or set(raw_choice["function"]) != {"name"}
-            or raw_choice["function"].get("name") not in tool_names
+            or not isinstance(function, Mapping)
+            or set(function) != {"name"}
+            or not isinstance(function_name, str)
+            or function_name not in tool_names
         ):
             raise SettingsValidationError("tool_choice must name one of the supplied functions")
-        raw_choice = {"type": "function", "function": {"name": raw_choice["function"]["name"]}}
+        raw_choice = {"type": "function", "function": {"name": function_name}}
     else:
         raise SettingsValidationError("tool_choice must be a supported string or named function")
 

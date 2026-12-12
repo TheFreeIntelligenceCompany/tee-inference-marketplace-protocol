@@ -72,6 +72,21 @@ class NormalizeSettingsTests(unittest.TestCase):
             with self.subTest(payload=payload, limit=limit), self.assertRaises(SettingsValidationError):
                 normalize_settings(payload, max_token_limit=limit)
 
+    def test_unrepresentable_temperature_raises_validation_error(self) -> None:
+        with self.assertRaises(SettingsValidationError):
+            normalize_settings({"temperature": 10**1000})
+
+    def test_unhashable_named_tool_choice_raises_validation_error(self) -> None:
+        tools = [{"type": "function", "function": {"name": "lookup"}}]
+        with self.assertRaises(SettingsValidationError):
+            normalize_settings(
+                {
+                    "tools": tools,
+                    "tool_choice": {"type": "function", "function": {"name": ["lookup"]}},
+                },
+                tools=tools,
+            )
+
     def test_tool_policy_rejects_invalid_combinations(self) -> None:
         with self.assertRaises(SettingsValidationError):
             normalize_settings({"tool_choice": "auto"})

@@ -308,15 +308,18 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def decode_execution_package(data: bytes) -> SignedExecutionStatement:
     """Parse the recovered package bytes, requiring the exact v1 package envelope."""
-    if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_PACKAGE:
-        raise ValueError("execution package bytes exceed the package limit")
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("execution package must be bytes")
+    raw = bytes(data)
+    if len(raw) + _DELIVERY_ENCRYPTION_OVERHEAD > MAX_PACKAGE:
+        raise ValueError("execution package exceeds encrypted package limit")
     try:
-        package = json.loads(bytes(data).decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        package = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("execution package is not valid UTF-8 JSON") from exc
     if not isinstance(package, dict) or package.get("format") != EXECUTION_PACKAGE_FORMAT:
         raise ValueError("execution package format is unsupported")
-    if bytes(data) != _canonical_json(package):
+    if raw != _canonical_json(package):
         raise ValueError("execution package JSON encoding is not canonical")
     if set(package) != {"format", "statement"} or not isinstance(package["statement"], dict):
         raise ValueError("execution package has an invalid format envelope")
@@ -343,7 +346,7 @@ def decode_execution_package(data: bytes) -> SignedExecutionStatement:
         or version != 1
     ):
         raise ValueError("execution statement version or fields are unsupported")
-    return SignedExecutionStatement(
+    statement = SignedExecutionStatement(
         channel=_parse_hex(data_obj["channel"], "channel"),
         job_id=_parse_hex(data_obj["job_id"], "job_id"),
         generation=data_obj["generation"],
@@ -356,6 +359,9 @@ def decode_execution_package(data: bytes) -> SignedExecutionStatement:
         signer=data_obj["signer"],
         signature=_parse_signature(data_obj["signature"]),
     )
+    if encode_execution_package(statement) != raw:
+        raise ValueError("execution package does not use canonical encodings")
+    return statement
 
 
 def _parse_signature(value: Any) -> bytes:

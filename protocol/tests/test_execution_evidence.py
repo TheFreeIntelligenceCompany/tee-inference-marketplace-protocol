@@ -74,6 +74,13 @@ def test_committed_job_and_signed_statement_survive_encrypted_receipt_recovery()
 
     package = encode_execution_package(statement)
     encrypted, release = encrypt_delivery(channel, commitment.job_id, reader_sk.public_key, package)
+    package_object = json.loads(package)
+    package_object["statement"]["channel"] = "0x" + " ".join([channel.hex()[i:i + 2] for i in range(0, 64, 2)])
+    spaced_hex_package = json.dumps(
+        package_object, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="canonical"):
+        decode_execution_package(spaced_hex_package)
 
     separator = domain_separator(31337, "0x1111111111111111111111111111111111111111")
     counts = MeterCounts(uncached=19, cached=0, visible=7, reasoning=0)
@@ -242,3 +249,8 @@ def test_execution_package_requires_versioned_signed_inner_statement() -> None:
         decode_execution_package(json.dumps({"result": {"content": "untrusted"}}).encode())
     with pytest.raises(ValueError, match="canonical"):
         decode_execution_package(b'{ "format":"TIMPExecutionEvidenceV1", "statement": {} }')
+    reader_sk = X25519PrivateKey.generate()
+    probe, _ = encrypt_delivery(bytes(32), bytes(32), reader_sk.public_key, b"")
+    max_plaintext = MAX_PACKAGE - len(probe)
+    with pytest.raises(ValueError, match="encrypted package limit"):
+        decode_execution_package(b" " * (max_plaintext + 1))
