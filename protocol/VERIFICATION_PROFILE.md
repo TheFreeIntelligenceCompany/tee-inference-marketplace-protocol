@@ -93,3 +93,22 @@ uv run --project protocol pytest -q \
 2. Reproduce the guest and workload, verify the effective configuration and block unapproved outbound traffic. Exercise the immutable model loader, final engine settings, private logging and cross-buyer isolation.
 3. Bind fresh evidence to real jobs across all clients, streaming, retries and recovery. Verify key rotation, interruption, cancellation and post-restart behavior. Check that no private data reaches the seller, keeper or public recovery metadata.
 4. Run the hardware acceptance cases and obtain independent review before qualifying this deployment. Larger GPU topologies need separate evidence.
+
+## Implementation status by review item
+
+The [participant contract](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/spec/participants.md) and [49 planned cases](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/conformance/qualification/acceptance_cases.csv) are on the separate conformance branch. No case has been certified on the target deployment. This table distinguishes available software from the evidence needed for qualification.
+
+| Plan item | Available for review | Remaining work |
+| --- | --- | --- |
+| T01–T02 | [Trial inputs and operator checklist](enclave/H100_ENGINE_TRIAL.md) | Obtain approved H100 and TDX access. Capture live quotes, device session, measured configuration, cold start, stream and restart observations. |
+| T03–T05 | Participant responsibilities, acceptance matrix, model fixtures and provisional Python formats | Use T02 to finalize interoperability rules and publish shared vectors for valid, invalid and interrupted requests across participants. |
+| T06 | [Python](timp/hf_manifest.py) and [JavaScript](conformance/check_qwen_candidate.mjs) independently derive the same Qwen identity from Git objects. | Confirm actual staged weights and the complete engine inventory on the measured guest. |
+| T07–T08 | [Local NVIDIA verification](timp/gpu_verification.py), archived replay and a challenge bound to the TLS key and channel meter | Independently approve the current device and validate its protected connection to the actual worker and execution signer. |
+| T09–T11 | Fixed trial configuration, pinned base and [loader](enclave/verified_loader.py) with synthetic Linux tests | Measure and reproduce the whole deployment, load real weights, and bind readiness and key lifetimes to the verified worker. |
+| T12–T14 | [Strict backend request normalization](timp/settings.py) and [versioned execution records](timp/execution_evidence.py) | Compare actual engine parameters before generation. Finalize formats and enforce a delivery size budget before accepting work. |
+| T15–T16 | Selected registry GPU policy and retry checks in the Python client and wallet | Enforce an approved deployment on every entry point. Retain complete historical approvals, collateral and evidence in the buyer wallet. |
+| T17–T18 | Opt-in non-streaming synthetic provider, encrypted outbox and separate tenant checks | Wire measured inference to production signing. Reconcile stream content, reasoning, tools, incomplete work, cancellations and charges. |
+| T19–T21 | Unchanged contract, direct and batch Anvil settlement, historical buyer verification, lost replies, reorganization and duplicate tests | Qualify gas and batch limits with representative workloads, meter rotation, finality, uncertain transactions and keeper acknowledgement failures. |
+| T22–T25 | Offline single-engine restrictions, synthetic separation and retry tests | Enforce measured provider egress, restricted administration and diagnostics, build reproduction, memory cleanup, leases, revocation and in-flight key changes. |
+| T26–T28 | Local integration tests and an offline coverage checker | Complete cross-participant and live H100 qualification, preserve sanitized evidence and obtain independent review. |
+| T29–T32 | Deferred until single-GPU qualification | Separately qualify larger topologies, interconnects and models, measure comparable cost and performance, and complete independent review. |
