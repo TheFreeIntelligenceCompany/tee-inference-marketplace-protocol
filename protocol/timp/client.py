@@ -56,6 +56,7 @@ from timp.buyer import (
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
 )
+from timp.gpu_verification import verify_gpu_evidence
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -66,6 +67,7 @@ from timp.recovery import (
 from timp.registry import (
     ProviderEntry,
     ProviderRegistry,
+    _verify_measurement_allowlist,
     verify_measurement_allowlist,
 )
 from timp.wire import (
@@ -453,7 +455,16 @@ class TimpClient:
 
         self._verified_entries_lock = threading.Lock()
         self._verified_entries: set[
-            tuple[str, str | None, str | None, str | None, str | None, bool]
+            tuple[
+                str,
+                str | None,
+                str | None,
+                str | None,
+                str | None,
+                bool,
+                str | None,
+                tuple[tuple[str, str], ...] | None,
+            ]
         ] = set()
 
         self._last_proof_lock = threading.Lock()
@@ -550,7 +561,16 @@ class TimpClient:
     @staticmethod
     def _entry_cache_key(
         entry: ProviderEntry,
-    ) -> tuple[str, str | None, str | None, str | None, str | None, bool]:
+    ) -> tuple[
+        str,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        bool,
+        str | None,
+        tuple[tuple[str, str], ...] | None,
+    ]:
         return (
             entry.url.rstrip("/"),
             entry.expected_mrtd,
@@ -558,6 +578,8 @@ class TimpClient:
             entry.expected_tls_pubkey_sha256,
             entry.expected_meter_address,
             bool(entry.require_gpu_attestation),
+            entry.gpu_model,
+            tuple(sorted(entry.gpu_policy.items())) if entry.gpu_policy is not None else None,
         )
 
     def _clear_verified_entry(self, provider_url: str) -> None:
@@ -587,7 +609,23 @@ class TimpClient:
             peer_spki_hex: str,
         ) -> None:
             base_verifier(report, nonce, meter_address, peer_spki_hex)
-            verify_measurement_allowlist(entry, report)
+            if entry.require_gpu_attestation:
+                if entry.gpu_policy is None:
+                    raise ValueError(
+                        f"provider {entry.provider_id!r} requires GPU attestation but has no buyer GPU policy"
+                    )
+                verify_gpu_evidence(
+                    report,
+                    nonce,
+                    meter_address,
+                    bytes.fromhex(peer_spki_hex.removeprefix("0x")),
+                    entry.gpu_policy,
+                )
+                if entry.gpu_model is not None and entry.gpu_model != entry.gpu_policy["hwmodel"]:
+                    raise ValueError("registry gpu_model disagrees with buyer GPU hardware policy")
+                _verify_measurement_allowlist(entry, report)
+            else:
+                verify_measurement_allowlist(entry, report)
 
         return _entry_verifier
 
@@ -603,6 +641,12 @@ class TimpClient:
         allow_dev = self.config.allow_unverified_dev_attestation
         eff_verifier = self._attestation_verifier_for_entry(entry)
         has_allowlist = entry is not None and self._entry_has_allowlist(entry)
+        require_gpu = entry is not None and entry.require_gpu_attestation
+        if require_gpu and eff_verifier is None:
+            raise ValueError(
+                "require_gpu_attestation requires authenticated TDX verification; dev attestation is not allowed"
+            )
+        effective_allow_dev = allow_dev and not require_gpu
         if eff_verifier is None and allow_dev and has_allowlist:
             assert entry is not None
             # Enforce the registry entry's allowlist before persisting any pin,
@@ -614,14 +658,14 @@ class TimpClient:
                 expected_meter_addr=expected_meter_addr,
                 timeout=timeout,
                 attestation_verifier=lambda r, _n, _m, _s: verify_measurement_allowlist(entry, r),
-                allow_unverified_dev_attestation=True,
+                allow_unverified_dev_attestation=effective_allow_dev,
             )
         pin, report = self._wallet.enroll_provider_tls_pin(
             provider_url,
             expected_meter_addr=expected_meter_addr,
             timeout=timeout,
             attestation_verifier=eff_verifier,
-            allow_unverified_dev_attestation=allow_dev,
+            allow_unverified_dev_attestation=effective_allow_dev,
         )
         if eff_verifier is None and has_allowlist:
             assert entry is not None
@@ -633,9 +677,10 @@ class TimpClient:
         if not self._entry_has_allowlist(entry):
             return
         cache_key = self._entry_cache_key(entry)
-        with self._verified_entries_lock:
-            if cache_key in self._verified_entries:
-                return
+        if not entry.require_gpu_attestation:
+            with self._verified_entries_lock:
+                if cache_key in self._verified_entries:
+                    return
 
         base = entry.url.rstrip("/")
         scheme = urlsplit(base).scheme.lower()
@@ -648,6 +693,8 @@ class TimpClient:
                 entry=entry,
             )
         elif scheme == "http":
+            if entry.require_gpu_attestation:
+                raise ValueError("GPU-attested provider policy requires authenticated HTTPS and TDX")
             if not self.config.allow_insecure_http:
                 raise ValueError(
                     f"refusing plaintext HTTP provider URL {entry.url!r}; "
@@ -694,8 +741,9 @@ class TimpClient:
         else:
             raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
-        with self._verified_entries_lock:
-            self._verified_entries.add(cache_key)
+        if not entry.require_gpu_attestation:
+            with self._verified_entries_lock:
+                self._verified_entries.add(cache_key)
 
     def _select_registry_candidates(self, model: str) -> list[ProviderEntry]:
         if self._registry is None:
