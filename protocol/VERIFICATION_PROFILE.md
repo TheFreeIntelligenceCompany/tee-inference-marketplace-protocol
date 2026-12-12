@@ -2,7 +2,9 @@
 
 The existing Base Sepolia registry describes a CPU gateway. It does not qualify the model execution path. Keep private prompts off the experimental profile. Use synthetic inputs until a specific deployment has passed hardware and privacy qualification.
 
-These components exercise independent parts of the [review plan](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/49bfb1784e41d54c6b034d38b18a8354c33ecf21/docs/artifacts/confidential-inference-review/TIMP-review.md). Only an explicitly configured local test provider can issue the new execution record. A successful settlement or TLS connection does not establish model identity.
+These components exercise independent parts of the [review plan](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/49bfb1784e41d54c6b034d38b18a8354c33ecf21/docs/artifacts/confidential-inference-review/TIMP-review.md). Only an explicitly configured local test provider can issue the new execution record.
+
+In the [single-H100 trial](enclave/H100_TRIAL_RESULTS.md), the isolated Qwen engine handled standard and streaming requests before and after restart. The independent verifier accepted fresh hardware reports. Both quotes contained an all-zero RTMR3. We have no independent GPU identity pin or proof linking the protected device session to the worker and execution keys.
 
 ## Independently checking a model
 
@@ -103,22 +105,22 @@ uv run --project protocol pytest -q \
 
 ## Qualification still required
 
-1. Capture fresh TDX, GPU and worker evidence on the same confidential H100 with a synthetic request. Establish the actual device connection and the identities of the measured keys.
+1. Measure the workload and bind the verified GPU session, worker identity, TLS and signing keys to a fresh buyer challenge. Exercise this binding with a synthetic request.
 2. Reproduce the guest and workload, verify the effective configuration and block unapproved outbound traffic. Exercise the immutable model loader, final engine settings, private logging and cross-buyer isolation.
 3. Bind fresh evidence to real jobs across all clients, streaming, retries and recovery. Verify key rotation, interruption, cancellation and post-restart behavior. Check that no private data reaches the seller, keeper or public recovery metadata.
 4. Run the hardware acceptance cases and obtain independent review before qualifying this deployment. Larger GPU topologies need separate evidence.
 
 ## Implementation status by review item
 
-The [participant contract](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/spec/participants.md) and [49 planned cases](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/conformance/qualification/acceptance_cases.csv) are on the separate conformance branch. No case has been certified on the target deployment. This table distinguishes available software from the evidence needed for qualification.
+The [participant contract](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/spec/participants.md) and [49 planned cases](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/conformance/qualification/acceptance_cases.csv) were merged into master. No case has been certified on the target deployment. This table distinguishes available software from the evidence needed for qualification.
 
 | Plan item | Available for review | Remaining work |
 | --- | --- | --- |
-| T01–T02 | [Trial inputs and operator checklist](enclave/H100_ENGINE_TRIAL.md) | Obtain approved H100 and TDX access. Capture live quotes, device session, measured configuration, cold start, stream and restart observations. |
-| T03–T05 | Participant responsibilities, acceptance matrix, model fixtures and provisional Python formats | Use T02 to finalize interoperability rules and publish shared vectors for valid, invalid and interrupted requests across participants. |
-| T06 | [Python](timp/hf_manifest.py) and [JavaScript](conformance/check_qwen_candidate.mjs) independently derive the same Qwen identity from Git objects. | Confirm actual staged weights and the complete engine inventory on the measured guest. |
-| T07–T08 | [Local NVIDIA verification](timp/gpu_verification.py), archived replay and a challenge bound to the TLS key and channel meter | Independently approve the current device and validate its protected connection to the actual worker and execution signer. |
-| T09–T11 | Fixed trial configuration, pinned base and [loader](enclave/verified_loader.py) with synthetic Linux tests | Measure and reproduce the whole deployment, load real weights, and bind readiness and key lifetimes to the verified worker. |
+| T01–T02 | [H100 trial results](enclave/H100_TRIAL_RESULTS.md) cover two captures, engine startup, streaming and restart. | Measure the deployment and prove the protected device connection to the worker. |
+| T03–T05 | [Merged participant responsibilities, acceptance cases and model fixtures](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/pull/1) | Finalize interoperability rules and publish shared vectors for valid, invalid and interrupted requests. |
+| T06 | [Python](timp/hf_manifest.py) and [JavaScript](conformance/check_qwen_candidate.mjs) derived the same Qwen identity. All 11 files matched, and altered weights and tokenizer files prevented startup. | Prove the measured engine consumed the verified snapshot for the buyer's job. |
+| T07–T08 | [Local NVIDIA verification](timp/gpu_verification.py) and independent TDX checks rejected stale evidence. | Pin an independently approved device identity and bind the protected GPU session to the assigned worker and signer. |
+| T09–T11 | Fixed trial configuration, pinned base and [loader](enclave/verified_loader.py) exercised with real weights on one H100. | Measure and reproduce the whole deployment and bind readiness and key lifetimes to the verified worker. |
 | T12–T14 | [Strict backend request normalization](timp/settings.py) and [versioned execution records](timp/execution_evidence.py) | Compare actual engine parameters before generation. Finalize formats and enforce a live-engine delivery size budget before accepting work. |
 | T15–T16 | Selected registry GPU policy, wallet retry checks and atomic synthetic approval storage | Enforce an approved deployment on every entry point. Retain complete historical approvals, collateral and evidence in the buyer wallet. |
 | T17–T18 | Opt-in synthetic provider, delivery size checks, signed non-streaming responses and encrypted outbox | Wire measured inference to production signing. Reconcile stream content, reasoning, tools, incomplete work, cancellations and charges. |
