@@ -33,6 +33,8 @@ The descriptor format follows the research implementation in [D/identity.mjs](..
 
 For an entry requiring GPU verification, the buyer must have an authenticated TDX verifier and an independently approved GPU policy. The proposed registry field `gpu_policy` specifies `ueid`, `hwmodel`, `driver_version` and `vbios_version`. An untrusted seller cannot establish the reference values. Review those values before trusting a signed registry. The verifier uses the buyer's local `nvattest` binary to appraise raw evidence. Reported success flags from the seller do not suffice.
 
+The experimental check applies to GPU-required registry entries used by `TimpClient`. A display name such as `gpu_model` cannot replace the signed device identity. The prototype does not persist the buyer's full policy with each voucher. Keep the same independently approved registry throughout a job, including retries. Do not assume that a bare endpoint, a direct wallet call or a different client inherits these checks.
+
 The experimental seller option `TIMP_NVATTEST_VERIFIER=local-pinned` uses `TIMP_GPU_POLICY_JSON` with the same four public reference fields for its own check. Keep GPU evidence collection and the mandatory startup check enabled. A seller's local check cannot replace buyer verification. Transporting the evidence and sharing a challenge do not prove which physical device executed a job. This still needs an observed protected device connection, worker association and a measured workload.
 
 The NVIDIA command and claim formats require confirmation on the target hardware. Tests with mocked command output cover rejection and parsing only. Do not relax the verifier if a particular release emits a different schema. Capture the version and sanitized example first, then add a tested version-specific parser.
@@ -54,6 +56,8 @@ The opt-in provider setting `strict_settings=True` validates the supported reque
 The offline execution record in [execution_evidence.py](timp/execution_evidence.py) uses the original salted request commitment and four independently approved identities for the model, runtime, effective settings and buyer policy. The buyer must retain these expectations together with the channel, job, workload generation, attestation reference and approved execution signer. Never derive the expected signer from the recovered record alone.
 
 The workload signs the result and usage inside the encrypted delivery. The existing meter signs the outer job, counters, ciphertext hash and release hash. On recovery the buyer must check canonical events, validate the encrypted package and charge, decrypt it, and verify the inner signature and prior context. Keep settlement status separate from execution verification. A rejected inner signature does not undo an on-chain payment.
+
+The settlement events expose the total charge. Different combinations of token counts can cost the same amount. Checking the exact counters requires the corresponding signed receipt, which the direct and batch test transactions include in their input. A buyer with only the events can recover the delivery but cannot infer those counters from the amount alone.
 
 ## Qualification still required
 
