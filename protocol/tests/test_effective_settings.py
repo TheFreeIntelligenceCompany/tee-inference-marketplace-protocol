@@ -6,6 +6,7 @@ from dataclasses import replace
 import unittest
 import secrets
 import time
+from typing import Any
 
 from test_streaming_sse import _streaming_stack
 from timp.provider import ProviderError
@@ -265,6 +266,85 @@ class StrictAdmissionTests(unittest.TestCase):
                         service.handle_infer(payload)
                 self.assertEqual(raised.exception.code, "strict_settings_unavailable")
                 self.assertIsNone(fx["journal"].channel_summary(channel))
+
+    def test_authenticated_completed_stream_replays_after_new_token_cap_is_lowered(self) -> None:
+        with _streaming_stack() as fx:
+            service = fx["service"]
+            service.strict_settings = True
+            wallet = fx["wallet"]
+            channel = fx["channel_id"]
+            messages = [{"role": "user", "content": "completed strict replay"}]
+            salt = secrets.token_bytes(32)
+            job_id = canonical_request_job_id(
+                salt,
+                model=service.config.model_id,
+                messages=messages,
+                max_tokens=16,
+            )
+            voucher, signature = wallet.authorize_job(
+                channel,
+                ceiling=500_000,
+                valid_until=int(time.time()) + 600,
+                job_id=job_id,
+            )
+            payload = {
+                "channel": "0x" + channel.hex(),
+                "voucher": voucher_to_dict(voucher),
+                "voucher_sig": "0x" + signature.hex(),
+                "reader_pk": "0x" + wallet.reader_public_key.hex(),
+                "request_salt": "0x" + salt.hex(),
+                "model": service.config.model_id,
+                "messages": messages,
+                "max_tokens": 16,
+            }
+
+            backend = service.backend
+            original_generate = backend.generate
+            generated: list[Any] = []
+
+            def capture(request: Any) -> Any:
+                generated.append(request)
+                return original_generate(request)
+
+            backend.generate = capture
+            first_result = list(service.handle_infer_stream(payload, idempotency_key="strict-replay"))
+            self.assertEqual(len(generated), 1)
+            self.assertTrue(first_result[-1].get("timp"))
+
+            service.config = replace(service.config, max_output_tokens=8)
+            replay_result = list(service.handle_infer_stream(payload, idempotency_key="strict-replay"))
+            self.assertTrue(replay_result[-1].get("timp"))
+            self.assertEqual(len(generated), 1)
+
+            invalid_signature = bytes([signature[0] ^ 1]) + signature[1:]
+            invalid_payload = {**payload, "voucher_sig": "0x" + invalid_signature.hex()}
+            with self.assertRaises(ProviderError) as raised:
+                service.handle_infer_stream(invalid_payload, idempotency_key="strict-replay")
+            self.assertEqual(raised.exception.code, "invalid_voucher_signature")
+
+            fresh_salt = secrets.token_bytes(32)
+            fresh_job = canonical_request_job_id(
+                fresh_salt,
+                model=service.config.model_id,
+                messages=messages,
+                max_tokens=16,
+            )
+            fresh_voucher, fresh_signature = wallet.authorize_job(
+                channel,
+                ceiling=500_000,
+                valid_until=int(time.time()) + 600,
+                job_id=fresh_job,
+            )
+            fresh_payload = {
+                **payload,
+                "request_salt": "0x" + fresh_salt.hex(),
+                "voucher": voucher_to_dict(fresh_voucher),
+                "voucher_sig": "0x" + fresh_signature.hex(),
+            }
+            with self.assertRaises(ProviderError) as raised:
+                service.handle_infer_stream(fresh_payload, idempotency_key="fresh-request")
+            self.assertEqual(raised.exception.code, "strict_settings_unavailable")
+            self.assertEqual(len(generated), 1)
 
     def test_legacy_admission_still_ignores_unknown_engine_extensions(self) -> None:
         with _streaming_stack() as fx:

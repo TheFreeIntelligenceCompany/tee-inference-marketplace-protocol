@@ -3589,13 +3589,6 @@ class ProviderService:
             )
         effective_max_tokens = min(effective_max_tokens, package_max_tokens)
 
-        if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
-            raise ProviderError(
-                HTTPStatus.UNPROCESSABLE_ENTITY,
-                "strict_settings_unavailable",
-                f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
-            )
-
         max_possible_counts = MeterCounts(
             uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,
             cached=0 if self.config.rates[0] >= self.config.rates[1] else est_prompt_tokens,
@@ -3664,6 +3657,16 @@ class ProviderService:
                         )
                     replay_record = stored
                     break
+
+            # Apply the current-generation token cap only after checking for an
+            # authenticated replay. Existing completed work must remain replayable
+            # after provider capacity or package policy changes.
+            if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "strict_settings_unavailable",
+                    f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
+                )
 
             if state.paid_job:
                 raise ProviderError(
