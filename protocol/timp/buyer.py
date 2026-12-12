@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -665,6 +666,27 @@ def compute_request_fingerprint(
         separators=(",", ":"),
     ).encode("utf-8")
     return "0x" + hashlib.sha256(canonical).hexdigest()
+
+
+_GPU_POLICY_FINGERPRINT_PREFIX = "timp-gpu-policy-v1:"
+
+
+def bind_request_fingerprint_to_gpu_policy(
+    request_fingerprint: str, policy_hash: str
+) -> str:
+    """Bind a local request fingerprint to a buyer-computed GPU policy digest."""
+    if not isinstance(request_fingerprint, str) or not re.fullmatch(
+        r"0x[0-9a-f]{64}", request_fingerprint
+    ):
+        raise ValueError("invalid request fingerprint")
+    if not isinstance(policy_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", policy_hash):
+        raise ValueError("invalid GPU policy fingerprint")
+    digest = hashlib.sha256(
+        b"timp.idempotency.request-gpu-policy.v1\x00"
+        + bytes.fromhex(request_fingerprint[2:])
+        + bytes.fromhex(policy_hash)
+    ).hexdigest()
+    return f"{_GPU_POLICY_FINGERPRINT_PREFIX}{digest}"
 
 
 @dataclass(frozen=True)
@@ -3984,6 +4006,11 @@ class BuyerWallet:
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
         )
+        policy_hash = getattr(attestation_verifier, "_timp_gpu_policy_hash", None)
+        if isinstance(policy_hash, str):
+            request_fingerprint = bind_request_fingerprint_to_gpu_policy(
+                request_fingerprint, policy_hash
+            )
 
         selected: ChannelRecord | None = None
         request_salt: bytes | None = None
