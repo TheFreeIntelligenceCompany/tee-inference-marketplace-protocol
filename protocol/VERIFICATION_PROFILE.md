@@ -6,7 +6,18 @@ These components exercise independent parts of the [review plan](https://github.
 
 ## Independently checking a model
 
-Obtain an approved repository revision independently of the seller. Materialize a local snapshot containing regular files, including the weight shards and index, tokenizer, template and generation defaults. The command below runs from the protocol directory using the project's Python environment. Supply a full commit ID, a local model directory and a separately approved SHA-256 model identifier with the sha256 prefix.
+Obtain an approved repository revision independently of the seller. The [first reference candidate](conformance/qwen-7b-candidate.json) uses [Qwen2.5-7B-Instruct at a pinned revision](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28). The two commands below derive the identity independently from local Git objects. They hash ordinary files and take each weight shard's expected SHA-256 and size from its Git LFS pointer. They do not fetch or inspect the actual weight bytes.
+
+Run from the protocol directory in the project's Python environment with a local clone containing the exact commit. Use Node 24 for the second check, which is specific to the pinned Qwen candidate.
+
+```sh
+MODEL_REVISION=a09a35458c702b33eeacc393d103063234e8bc28
+python -m timp.hf_manifest "$MODEL_GIT_REPO" \
+  --revision "$MODEL_REVISION" --quantization none
+node conformance/check_qwen_candidate.mjs "$MODEL_GIT_REPO"
+```
+
+Then materialize a local snapshot containing regular files, including the weight shards and index, tokenizer, template and generation defaults. Supply the independently approved SHA-256 model identifier with the sha256 prefix.
 
 ```sh
 python -m timp.model_manifest "$MODEL_SNAPSHOT" \
