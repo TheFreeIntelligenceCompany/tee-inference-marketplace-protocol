@@ -151,7 +151,15 @@ def _verify_appraised_claims(
         claims.get("eat_nonce") in (expected_nonce.hex(), "0x" + expected_nonce.hex()),
         "GPU signed nonce mismatch",
     )
-    _require(claims.get("x-nvidia-attestation-warning") in (None, False), "NVIDIA attestation warning")
+    for warning_key in (
+        "x-nvidia-attestation-warning",
+        "x-nvidia-gpu-attestation-warning",
+    ):
+        warning = claims.get(warning_key)
+        _require(
+            warning is None or (type(warning) is bool and warning is False),
+            "NVIDIA attestation warning",
+        )
     for suffix in _VERIFIED_CLAIMS:
         _require(_claim(claims, suffix) is True, f"local verification claim {suffix}")
     for component in _CERT_CHAINS:
@@ -162,6 +170,17 @@ def _verify_appraised_claims(
             chain.get("x-nvidia-cert-ocsp-status") == "good",
             f"{component} revocation status not good",
         )
+        for signal in (
+            "x-nvidia-cert-ocsp-nonce-matches",
+            "x-nvidia-cert-ocsp-response-valid",
+        ):
+            if signal in chain:
+                reason = (
+                    "OCSP nonce freshness check failed"
+                    if signal.endswith("nonce-matches")
+                    else "OCSP response validity check failed"
+                )
+                _require(chain[signal] is True, f"{component} {reason}")
 
 
 def verify_collected_gpu_evidence(

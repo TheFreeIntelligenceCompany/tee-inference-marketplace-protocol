@@ -224,3 +224,45 @@ def test_gpu_verifier_rejects_wrong_device_policy_even_after_local_appraisal() -
     ):
         with pytest.raises(ValueError, match="ueid"):
             verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, wrong_policy)
+
+
+@pytest.mark.parametrize(
+    "claim_update, message",
+    [
+        ({"x-nvidia-gpu-attestation-warning": True}, "warning"),
+        ({"x-nvidia-attestation-warning": True}, "warning"),
+        ({"x-nvidia-gpu-attestation-warning": 0}, "warning"),
+        ({"x-nvidia-attestation-warning": 0}, "warning"),
+        (
+            {"x-nvidia-gpu-attestation-report-cert-chain.x-nvidia-cert-ocsp-nonce-matches": False},
+            "OCSP nonce",
+        ),
+        (
+            {"x-nvidia-gpu-attestation-report-cert-chain.x-nvidia-cert-ocsp-response-valid": False},
+            "OCSP response",
+        ),
+        ({"eat_nonce": "00" * 32}, "signed nonce"),
+        ({"x-nvidia-gpu-attestation-report-signature-verified": False}, "signature-verified"),
+    ],
+)
+def test_gpu_verifier_rejects_negative_vendor_claims(claim_update, message) -> None:
+    claims = _claims()
+    gpu = claims["claims"][0]
+    for path, value in claim_update.items():
+        if "." in path:
+            key, nested_key = path.split(".", 1)
+            gpu[key][nested_key] = value
+        else:
+            gpu[path] = value
+    output = json.dumps(claims)
+
+    class Result:
+        returncode = 0
+        stdout = output
+        stderr = ""
+
+    with patch("timp.gpu_verification.shutil.which", return_value="/usr/bin/nvattest"), patch(
+        "timp.gpu_verification.subprocess.run", return_value=Result()
+    ):
+        with pytest.raises(ValueError, match=message):
+            verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, POLICY)
