@@ -13,7 +13,7 @@ import pytest
 from timp.gpu_verification import verify_collected_gpu_evidence, verify_gpu_evidence
 from timp.client import TimpClient
 from timp.registry import ProviderEntry
-from timp.buyer import BuyerWallet
+from timp.buyer import BuyerWallet, bind_request_fingerprint_to_gpu_policy
 
 
 POLICY = {
@@ -378,6 +378,72 @@ def test_gpu_model_display_label_does_not_override_hardware_policy() -> None:
     assert client._entry_for_url(first.url, model="model-b") == first
 
 
+def test_attestation_verifier_freezes_policy_used_for_resume_fingerprint() -> None:
+    entry = _entry("gpu-a", ["model-b"], require_gpu_attestation=True, gpu_policy=dict(POLICY))
+    original_policy = dict(entry.gpu_policy)
+    client = object.__new__(TimpClient)
+    client.config = SimpleNamespace(attestation_verifier=lambda *_args: None)
+    channel = SimpleNamespace(
+        chain_id=8453,
+        contract="0x1111111111111111111111111111111111111111",
+        channel_id=b"\x01" * 32,
+        meter_addr=METER,
+        tls_spki_sha256=None,
+    )
+    expected_policy_hash = client._gpu_policy_hash_for_channel(entry, "model-b", channel)
+    bound_fingerprint = client._fingerprint_for_entry(
+        "0x" + "ab" * 32, entry, "model-b", channel
+    )
+    verifier = client._attestation_verifier_for_entry(entry, model="model-b", channel=channel)
+    assert verifier is not None
+    entry.gpu_policy["ueid"] = "GPU-mutated-after-selection"
+    entry.require_gpu_attestation = False
+
+    with patch("timp.client.verify_gpu_evidence") as verify_gpu, patch(
+        "timp.client._verify_measurement_allowlist"
+    ):
+        verifier({}, NONCE, METER, "0x" + TLS_SPKI.hex())
+
+    assert verify_gpu.call_args.args[-1] == original_policy
+    assert verifier._timp_gpu_policy_hash == expected_policy_hash
+    assert bound_fingerprint == bind_request_fingerprint_to_gpu_policy(
+        "0x" + "ab" * 32, expected_policy_hash
+    )
+
+
+def test_gpu_policy_hash_normalizes_measurement_and_tls_pin_hex() -> None:
+    prefixed = _entry(
+        "gpu-a",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy=POLICY,
+        expected_mrtd="0x" + "AB" * 48,
+        expected_rtmr3="0x" + "Cd" * 48,
+        expected_tls_pubkey_sha256="0x" + "Ef" * 32,
+    )
+    unprefixed = _entry(
+        "gpu-a",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy=POLICY,
+        expected_mrtd="ab" * 48,
+        expected_rtmr3="cd" * 48,
+        expected_tls_pubkey_sha256="ef" * 32,
+    )
+    client = object.__new__(TimpClient)
+    channel = SimpleNamespace(
+        chain_id=8453,
+        contract="0x1111111111111111111111111111111111111111",
+        channel_id=b"\x02" * 32,
+        meter_addr=METER,
+        tls_spki_sha256=None,
+    )
+
+    assert client._gpu_policy_hash_for_channel(prefixed, "model-b", channel) == client._gpu_policy_hash_for_channel(
+        unprefixed, "model-b", channel
+    )
+
+
 def test_gpu_transport_uses_fresh_pin_for_actual_channel_meter() -> None:
     entry = _entry("gpu-model", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY)
     client = object.__new__(TimpClient)
@@ -404,6 +470,36 @@ def test_gpu_transport_uses_fresh_pin_for_actual_channel_meter() -> None:
 
     assert client._ensure_provider_transport_pinned(channel, entry=entry) == fresh_pin
     assert calls == [(entry.url, channel.meter_addr, entry)]
+
+
+def test_transport_pin_uses_selected_policy_snapshot() -> None:
+    selected = _entry("selected", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY)
+    live_registry_entry = _entry(
+        "mutated",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy={**POLICY, "ueid": "GPU-mutated"},
+    )
+    channel = SimpleNamespace(
+        provider_url=selected.url,
+        meter_addr=METER,
+        channel_id=b"\x03" * 32,
+        tls_spki_sha256=None,
+    )
+    client = object.__new__(TimpClient)
+    client._registry = SimpleNamespace(entries=[live_registry_entry])
+    client.config = SimpleNamespace(provider_timeout_sec=1, allow_unverified_dev_attestation=False)
+    client._entry_for_url = lambda *_args, **_kwargs: live_registry_entry
+    enrolled = []
+
+    def fake_enroll(_url, *, expected_meter_addr, timeout, entry):
+        enrolled.append(entry)
+        return TLS_SPKI, _report()
+
+    client._enroll_pin_for_entry = fake_enroll
+    client._ensure_provider_transport_pinned(channel, entry=selected, model="model-b")
+
+    assert enrolled == [selected]
 
 
 def test_wallet_stream_pin_helper_reenrolls_for_gpu_verifier_marker() -> None:

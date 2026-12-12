@@ -13,6 +13,7 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import http.client
@@ -69,6 +70,7 @@ from timp.recovery import (
 from timp.registry import (
     ProviderEntry,
     ProviderRegistry,
+    _normalize_hex,
     _verify_measurement_allowlist,
     verify_measurement_allowlist,
 )
@@ -85,6 +87,7 @@ _MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
 _EXPIRING_SOON_SEC = 600
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _HTTP_5XX_RE = re.compile(r"\bHTTP\s+(5\d{2})\b")
+_ENTRY_NOT_PROVIDED = object()
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +666,11 @@ class TimpClient:
                 k for k in self._verified_entries if k[0] != normalized
             }
 
+    @staticmethod
+    def _snapshot_provider_entry(entry: ProviderEntry | None) -> ProviderEntry | None:
+        """Copy a mutable registry entry before using its policy for verification."""
+        return copy.deepcopy(entry) if entry is not None else None
+
     def _gpu_policy_hash_for_channel(
         self, entry: ProviderEntry, model: str, channel: ChannelRecord
     ) -> str:
@@ -688,10 +696,21 @@ class TimpClient:
             "model": model,
             "require_gpu_attestation": bool(entry.require_gpu_attestation),
             "gpu_policy": dict(entry.gpu_policy) if entry.gpu_policy is not None else None,
-            "expected_mrtd": entry.expected_mrtd.lower() if entry.expected_mrtd else None,
-            "expected_rtmr3": entry.expected_rtmr3.lower() if entry.expected_rtmr3 else None,
+            "expected_mrtd": (
+                _normalize_hex(entry.expected_mrtd, field_name="expected_mrtd")
+                if entry.expected_mrtd
+                else None
+            ),
+            "expected_rtmr3": (
+                _normalize_hex(entry.expected_rtmr3, field_name="expected_rtmr3")
+                if entry.expected_rtmr3
+                else None
+            ),
             "expected_tls_pubkey_sha256": (
-                entry.expected_tls_pubkey_sha256.lower()
+                _normalize_hex(
+                    entry.expected_tls_pubkey_sha256,
+                    field_name="expected_tls_pubkey_sha256",
+                )
                 if entry.expected_tls_pubkey_sha256
                 else None
             ),
@@ -727,6 +746,7 @@ class TimpClient:
         model: str | None = None,
         channel: ChannelRecord | None = None,
     ) -> AttestationVerifier | None:
+        entry = self._snapshot_provider_entry(entry)
         base_verifier = self.config.attestation_verifier
         # Never mask a missing cryptographic DCAP verifier with an allowlist-only
         # wrapper (doing so would cause BuyerWallet to persist appraisal_mode as
@@ -1339,18 +1359,19 @@ class TimpClient:
         self,
         channel: ChannelRecord,
         *,
-        entry: ProviderEntry | None = None,
+        entry: Any = _ENTRY_NOT_PROVIDED,
         model: str | None = None,
     ) -> bytes | None:
-        resolved_entry = (
-            self._entry_for_url(
-                channel.provider_url,
-                model=model,
-                channel=channel,
+        if entry is _ENTRY_NOT_PROVIDED:
+            resolved_entry = (
+                self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                if self._registry is not None
+                else None
             )
-            if self._registry is not None
-            else entry
-        )
+        else:
+            # Callers resolve against the funded channel and pass a snapshot. Re-reading
+            # the registry here could silently substitute a different GPU policy.
+            resolved_entry = entry
         scheme = urlsplit(channel.provider_url).scheme.lower()
         if resolved_entry is not None and resolved_entry.require_gpu_attestation:
             if scheme != "https":
@@ -1658,7 +1679,9 @@ class TimpClient:
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
     ) -> ChatResult:
+        cand_entry = self._snapshot_provider_entry(cand_entry)
         channel: ChannelRecord | None = None
+        resolved_entry: ProviderEntry | None = None
         request_salt: bytes | None = None
         voucher: JobVoucher | None = None
         voucher_sig: bytes | None = None
@@ -1671,10 +1694,13 @@ class TimpClient:
             resumed_existing_voucher = True
             channel = self._wallet.get_channel(existing.channel_id)
             resume_entry = (
-                self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                self._snapshot_provider_entry(
+                    self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                )
                 if self._registry is not None
                 else cand_entry
             )
+            resolved_entry = resume_entry
             current_fingerprint = self._fingerprint_for_entry(
                 request_fingerprint, resume_entry, model, channel
             )
@@ -1744,9 +1770,15 @@ class TimpClient:
                     model, ceiling, provider_url=cand_url, entry=cand_entry
                 )
 
+            resolved_entry = self._snapshot_provider_entry(
+                self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                if self._registry is not None
+                else cand_entry
+            )
+
             # Enforce HTTPS + SPKI attestation pinning BEFORE reserving a voucher or sending prompts.
             pinned_spki = self._ensure_provider_transport_pinned(
-                channel, entry=cand_entry, model=model
+                channel, entry=resolved_entry, model=model
             )
 
             valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
@@ -1754,8 +1786,13 @@ class TimpClient:
                 channel = self.ensure_channel(
                     model, ceiling, provider_url=cand_url, entry=cand_entry
                 )
+                resolved_entry = self._snapshot_provider_entry(
+                    self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                    if self._registry is not None
+                    else cand_entry
+                )
                 pinned_spki = self._ensure_provider_transport_pinned(
-                    channel, entry=cand_entry, model=model
+                    channel, entry=resolved_entry, model=model
                 )
                 valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
 
@@ -1774,14 +1811,7 @@ class TimpClient:
             idem_rec, created = self._wallet.authorize_or_resume_job(
                 idempotency_key=idem_key,
                 request_fingerprint=self._fingerprint_for_entry(
-                    request_fingerprint,
-                    (
-                        self._entry_for_url(channel.provider_url, model=model, channel=channel)
-                        if self._registry is not None
-                        else cand_entry
-                    ),
-                    model,
-                    channel,
+                    request_fingerprint, resolved_entry, model, channel
                 ),
                 channel_id=channel.channel_id,
                 ceiling=ceiling,
@@ -1815,11 +1845,6 @@ class TimpClient:
 
         assert channel is not None and request_salt is not None and voucher is not None and voucher_sig is not None
 
-        resolved_entry = (
-            self._entry_for_url(channel.provider_url, model=model, channel=channel)
-            if self._registry is not None
-            else cand_entry
-        )
         if pinned_spki is None:
             try:
                 pinned_spki = self._ensure_provider_transport_pinned(
@@ -1840,7 +1865,9 @@ class TimpClient:
                     ) from exc
                 raise
 
-        eff_verifier = self._attestation_verifier_for_entry(resolved_entry)
+        eff_verifier = self._attestation_verifier_for_entry(
+            resolved_entry, model=model, channel=channel
+        )
 
         # 3. POST to provider /v1/infer over SPKI-pinned HTTPS.
         infer_payload: dict[str, Any] = {
@@ -1876,12 +1903,9 @@ class TimpClient:
                     allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
                 )
             except TLSPinMismatchError:
-                rot_entry = (
-                    resolved_entry
-                    if resolved_entry is not None
-                    else self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                rot_verifier = self._attestation_verifier_for_entry(
+                    resolved_entry, model=model, channel=channel
                 )
-                rot_verifier = self._attestation_verifier_for_entry(rot_entry)
                 if self.config.attestation_verifier is None or rot_verifier is None:
                     raise
                 rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
@@ -2214,6 +2238,7 @@ class TimpClient:
                         if self._registry is not None
                         else cand_entry
                     )
+                resolved_entry = self._snapshot_provider_entry(resolved_entry)
                 eff_verifier = self._attestation_verifier_for_entry(
                     resolved_entry, model=model, channel=channel
                 )
