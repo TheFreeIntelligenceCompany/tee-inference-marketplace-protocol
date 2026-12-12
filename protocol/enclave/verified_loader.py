@@ -414,6 +414,7 @@ def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
         "TMPDIR": "/tmp",
         "TRITON_CACHE_DIR": str(COMPILER_CACHE / "triton"),
         "TORCHINDUCTOR_CACHE_DIR": str(COMPILER_CACHE / "inductor"),
+        "VLLM_CACHE_ROOT": str(COMPILER_CACHE / "vllm"),
         "HF_HOME": "/tmp/hf-home",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",

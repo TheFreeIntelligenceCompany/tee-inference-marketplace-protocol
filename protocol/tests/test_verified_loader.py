@@ -137,6 +137,7 @@ class VerifiedLoaderLinuxTests(unittest.TestCase):
         self.assertNotIn("HF_TOKEN", env)
         self.assertEqual(env["TRITON_CACHE_DIR"], "/run/timp-compiler/triton")
         self.assertEqual(env["TORCHINDUCTOR_CACHE_DIR"], "/run/timp-compiler/inductor")
+        self.assertEqual(env["VLLM_CACHE_ROOT"], "/run/timp-compiler/vllm")
 
     @unittest.skipUnless(_IN_CONTAINER_PROOF and sys.platform == "linux", "read-only source mount proof requires opt-in container")
     def test_read_only_source_mount_is_required(self) -> None:
@@ -170,7 +171,7 @@ def capture(path, argv, env):
     # Exercise the kernel's actual native-library mount permissions after
     # the privilege drop. Only copy the Python image's own math extension.
     import ctypes, math, shutil
-    for name in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+    for name in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "VLLM_CACHE_ROOT"):
         directory = Path(env[name])
         directory.mkdir(mode=0o700)
         library = shutil.copyfile(math.__file__, directory / "math.so")
