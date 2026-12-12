@@ -25,11 +25,11 @@ from timp.execution_recovery import BuyerExecutionApproval, ExecutionRecoveryErr
 from timp.keeper import KeeperService
 from timp.model_manifest import derive_model_identity
 from timp.provider import (
-    AdmissionJournal, DeterministicDevBackend, ProviderConfig, ProviderService, Web3ChannelVerifier,
+    AdmissionJournal, DeterministicDevBackend, ProviderConfig, ProviderError, ProviderService, Web3ChannelVerifier,
 )
 from timp.recovery import RecoveryError, RecoveryReader
 from timp.settings import normalize_settings
-from timp.synthetic_execution import SyntheticExecutionProfile
+from timp.synthetic_execution import SyntheticExecutionProfile, synthetic_policy_id
 from timp.wire import (
     AUTH_EIP1271, JobVoucher, address_from_privkey, canonical_request_job_id, envelope_from_dict, voucher_to_dict,
 )
@@ -90,8 +90,10 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
                 messages = [{"role": "user", "content": marker}]
                 salt = secrets.token_bytes(32)
                 request_job = canonical_request_job_id(salt, model=MODEL, messages=messages, **settings)
+                approved_signer = address_from_privkey(signing_key)
                 identities = dict(
-                    model_id=model_id, runtime_id=runtime_id, policy_id=policy_id,
+                    model_id=model_id, runtime_id=runtime_id,
+                    policy_id=synthetic_policy_id(policy_id, generation, attestation_ref, approved_signer),
                     settings_id=bytes.fromhex(normalize_settings(settings).digest),
                 )
                 job = create_job_commitment(request_job, **identities).job_id
@@ -102,26 +104,42 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
                 (references / f"{generation}.json").write_text(json.dumps({
                     "ids": {name: value.hex() for name, value in context.items()},
                     "generation": generation,
-                    "signer": address_from_privkey(signing_key),
+                    "signer": approved_signer,
                 }), encoding="utf-8")
                 profile = SyntheticExecutionProfile(
                     model_id=model_id, execution_key=signing_key, runtime_id=runtime_id,
                     policy_id=policy_id, generation=generation, attestation_ref=attestation_ref,
                 )
                 with closing(AdmissionJournal(tmp_path / "provider.db")) as journal:
-                    service = ProviderService(
-                        config, signer=meter, journal=journal, backend=DeterministicDevBackend(model_id=MODEL),
-                        verifier=Web3ChannelVerifier(w3, contract.address, confirmations=1),
-                        strict_settings=True, synthetic_execution=profile,
-                    )
-                    # Simulate the HTTP reply being lost. Only the durable outbox survives.
-                    service.handle_infer({
+                    def make_service(active_profile):
+                        return ProviderService(
+                            config, signer=meter, journal=journal, backend=DeterministicDevBackend(model_id=MODEL),
+                            verifier=Web3ChannelVerifier(w3, contract.address, confirmations=1),
+                            strict_settings=True, synthetic_execution=active_profile,
+                        )
+
+                    payload = {
                         "model": MODEL, "messages": messages, **settings,
                         "channel": "0x" + channel.hex(), "voucher": voucher_to_dict(voucher),
                         "voucher_sig": "0x" + signature.hex(), "request_salt": "0x" + salt.hex(),
                         "reader_pk": "0x" + buyer.reader_public_key.hex(),
-                    })
-                del service, profile, signing_key
+                    }
+                    # The first attempted submission lands on an unapproved generation.
+                    # No claim should be created, and the approved worker can still serve it.
+                    rotated = SyntheticExecutionProfile(
+                        model_id=model_id, execution_key=PrivateKey(), runtime_id=runtime_id,
+                        policy_id=policy_id, generation=generation + 1,
+                        attestation_ref=secrets.token_bytes(32),
+                    )
+                    before = journal.get_outbox()
+                    with pytest.raises(ProviderError) as error:
+                        make_service(rotated).handle_infer(payload)
+                    assert error.value.code == "request_binding_mismatch"
+                    assert journal.get_outbox() == before
+                    service = make_service(profile)
+                    # Simulate the HTTP reply being lost. Only the durable outbox survives.
+                    service.handle_infer(payload)
+                del service, profile, signing_key, rotated
 
         with closing(AdmissionJournal(tmp_path / "provider.db")) as restarted:
             outbox = restarted.get_outbox()
