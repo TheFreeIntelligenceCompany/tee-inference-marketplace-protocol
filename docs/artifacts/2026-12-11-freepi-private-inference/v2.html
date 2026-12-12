@@ -147,7 +147,7 @@ dl.ids dd{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 <nav class="mk" aria-label="Mockup">
   <b>Mockup v2 · simplified, one page</b>
   <a href="index.html#overview" style="color:#ccc">Compare with v1 (four tabs) →</a>
-  <span class="note"><span class="sample" style="margin:0">sample</span> placeholder value · <span class="dep" style="margin:0">needs decision</span> copy depends on an open product question</span>
+  <span class="note"><span class="sample" style="margin:0">sample</span> placeholder value</span>
 </nav>
 
 <header class="site"><div class="bar">
@@ -165,10 +165,10 @@ dl.ids dd{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
       <h1 class="page">Private AI you can check.</h1>
       <p class="lede">Your prompts run on sealed hardware. The company that hosts the machine can't read them, and your computer checks the seal before anything is sent.</p>
       <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:40px">
-        <a class="btn lg" href="#">Chat with it in Bots</a>
-        <a class="btn lg ghost" href="#run">Watch a real run</a>
+        <a class="btn lg" href="#run">Watch a real run</a>
+        <a class="btn lg ghost" href="#code">Use it from your code</a>
       </div>
-      <p class="fine" style="margin-top:14px">Testnet preview: payments use test money, not real money. <a href="#code" style="color:var(--t3)">Use it from your code →</a></p>
+      <p class="fine" style="margin-top:14px">Testnet preview: payments use test money, not real money. Chat in Bots is coming soon.</p>
     </div>
     <div class="tint" style="background:#fbeff5;height:380px">
       <span data-bot="ghost" data-size="64" style="position:absolute;left:5%;bottom:7%"></span>
@@ -218,7 +218,7 @@ dl.ids dd{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
   <section class="s"><div class="wrap">
     <p class="eyebrow">Questions</p>
     <ul class="faq">
-      <li><h3 class="title">Who can see my prompts?</h3><p class="quiet">From code: only you and the sealed hardware. In Bots, Freepi's server sends the prompt to the sealed hardware for you, so Freepi handles it the same way as any other Bots chat, but the company hosting the machine still can't read it.<span class="dep">needs decision</span></p></li>
+      <li><h3 class="title">Who can see my prompts?</h3><p class="quiet">Only you and the sealed hardware. The company hosting the machine can't read your prompts or the answers.</p></li>
       <li><h3 class="title">What is "sealed hardware"?</h3><p class="quiet">A protected area inside an Intel processor (Intel TDX). Code inside it can't be read or changed by the machine's owner, and the chip can prove what code is running.</p></li>
       <li><h3 class="title">Does it cost real money?</h3><p class="quiet">Not yet. This is a test network preview, and payments use test USDC. Pricing for the real network is TBD.</p></li>
     </ul>

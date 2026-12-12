@@ -101,3 +101,7 @@ The owner wants a live chat playground, but in Bots (bots.freepi.ai), not on the
 - Privacy wording changes. When Bots makes the call, Freepi's server sees the prompt, as it does for any Bots chat, and only the hardware host is shut out. The page needs an honest answer to "Who can see my prompts?" (open question).
 
 The simplified one-page mockup is `../v2.html`, with screenshots in `../shots/v2.png`, `../shots/v2-390.png` and `../shots/v2-hero.png`.
+
+### Update, same day: Bots entry point turned off for now
+
+The owner wants Bots to have a model selector before the product page sends anyone there. In v2 the main button is now "Watch a real run" and the second is "Use it from your code". The fine print says "Chat in Bots is coming soon". Because the page no longer routes through Bots, the "Who can see my prompts?" answer is back to "only you and the sealed hardware".
