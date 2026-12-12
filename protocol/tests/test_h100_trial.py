@@ -34,6 +34,10 @@ def test_isolated_trial_is_fixed_and_independently_comparable(tmp_path):
     assert engine["cap_drop"] == ["ALL"]
     assert set(engine["cap_add"]) == {"SETGID", "SETUID"}
     assert engine["ipc"] == "private"
+    assert engine["tmpfs"] == [
+        "/tmp:rw,nosuid,nodev,noexec,size=2g,mode=1777",
+        "/run/timp-compiler:rw,nosuid,nodev,exec,size=2g,mode=0700,uid=10001,gid=10001",
+    ]
     assert engine["ulimits"]["core"] == 0
     assert engine["logging"]["driver"] == "none"
     assert len(engine["volumes"]) == 1

@@ -31,7 +31,10 @@ def render(image: str) -> bytes:
         "network_mode": "none",
         "ipc": "private",
         "shm_size": "20g",
-        "tmpfs": ["/tmp:rw,nosuid,nodev,size=2g,mode=1777"],
+        "tmpfs": [
+            "/tmp:rw,nosuid,nodev,noexec,size=2g,mode=1777",
+            "/run/timp-compiler:rw,nosuid,nodev,exec,size=2g,mode=0700,uid=10001,gid=10001",
+        ],
         "read_only": True,
         "cap_drop": ["ALL"],
         "cap_add": ["SETUID", "SETGID"],

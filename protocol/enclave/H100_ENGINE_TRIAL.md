@@ -21,19 +21,23 @@ This builds a local image. A registry manifest digest for the final image must b
 
 The [launcher](verified_loader.py) checks the input mount, the pinned model identity and the basic container restrictions. It copies only approved files into a root-owned directory on private shared memory, verifies the new snapshot, removes write permissions and drops privileges before starting vLLM. It never passes the original source path to vLLM. The staging directory must remain isolated from any other process with write access for the entire engine lifetime.
 
-Run the synthetic loader checks from `protocol/` in a disposable Linux Docker environment with swap disabled. Use a locally provisioned Python 3.12 image. Only the three source files below are mounted. The test intercepts the final engine invocation so it can inspect the process credentials. No model or CUDA runtime is needed.
+Run the synthetic loader checks from `protocol/` in a disposable Linux Docker environment with swap disabled. Use a locally provisioned Python 3.12 image. The test mounts three source files and the synthetic fixture directory read-only. The test intercepts the final engine invocation to inspect credentials and load a native Python library in each compiler cache. No model or CUDA runtime is needed.
 
 ```sh
 docker run --rm --pull never --network none --ipc private --read-only \
   --cap-drop ALL --cap-add SETUID --cap-add SETGID \
   --security-opt no-new-privileges --ulimit core=0:0 \
   --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
-  -e TIMP_TEST_LOADER_CONTAINER=1 -e TIMP_TEST_READONLY_REPO=1 \
+  --tmpfs /run/timp-compiler:rw,nosuid,nodev,exec,size=64m,mode=0700,uid=10001,gid=10001 \
+  -v "$PWD/../D/fixtures:/model-snapshot:ro" \
+  -e TIMP_TEST_LOADER_CONTAINER=1 \
   -v "$PWD/enclave/verified_loader.py:/work/enclave/verified_loader.py:ro" \
   -v "$PWD/timp/model_manifest.py:/work/timp/model_manifest.py:ro" \
   -v "$PWD/tests/test_verified_loader.py:/work/tests/test_verified_loader.py:ro" \
   python:3.12-slim python3 -B /work/tests/test_verified_loader.py -v
 ```
+
+The only executable scratch mount is a separate, ephemeral directory owned by the engine UID. The launcher directs [Triton](https://github.com/triton-lang/triton/blob/v3.2.0/python/triton/runtime/cache.py) and [TorchInductor](https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_configuration_tutorial.html) to this directory. Keep ordinary temporary storage non-executable. The in-container test checks mount permissions. Native GPU compilation and the actual libraries loaded still require observation during the H100 trial.
 
 ## Compare the exact trial file
 

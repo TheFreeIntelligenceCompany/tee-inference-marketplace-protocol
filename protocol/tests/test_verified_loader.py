@@ -135,12 +135,15 @@ class VerifiedLoaderLinuxTests(unittest.TestCase):
         self.assertEqual(env["TRANSFORMERS_OFFLINE"], "1")
         self.assertEqual(env["VLLM_NO_USAGE_STATS"], "1")
         self.assertNotIn("HF_TOKEN", env)
+        self.assertEqual(env["TRITON_CACHE_DIR"], "/run/timp-compiler/triton")
+        self.assertEqual(env["TORCHINDUCTOR_CACHE_DIR"], "/run/timp-compiler/inductor")
 
     @unittest.skipUnless(_IN_CONTAINER_PROOF and sys.platform == "linux", "read-only source mount proof requires opt-in container")
     def test_read_only_source_mount_is_required(self) -> None:
-        if os.environ.get("TIMP_TEST_READONLY_REPO") == "1":
-            self.assertTrue(loader._read_only_mount(Path(__file__)))
-        self.assertFalse(loader._read_only_mount(self.source))
+        loader._require_source_mount(Path("/model-snapshot"))
+        for invalid in (Path("/tmp"), self.source, Path("/model-snapshot/model")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(loader.LoaderError, "exact read-only"):
+                loader._require_source_mount(invalid)
 
     @unittest.skipUnless(_IN_CONTAINER_PROOF and _has_drop_capabilities(), "privilege drop requires opt-in container root with SETUID and SETGID")
     def test_privilege_drop_clears_ids_capabilities_and_environment_before_exec(self) -> None:
@@ -164,6 +167,14 @@ def capture(path, argv, env):
         write_denied = False
     except OSError:
         write_denied = True
+    # Exercise the kernel's actual native-library mount permissions after
+    # the privilege drop. Only copy the Python image's own math extension.
+    import ctypes, math, shutil
+    for name in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+        directory = Path(env[name])
+        directory.mkdir(mode=0o700)
+        library = shutil.copyfile(math.__file__, directory / "math.so")
+        ctypes.CDLL(str(library))
     print(json.dumps({"uid": os.getresuid(), "gid": os.getresgid(),
                       "groups": os.getgroups(), "status": status, "write_denied": write_denied,
                       "argv": argv, "env_keys": sorted(env)}), flush=True)

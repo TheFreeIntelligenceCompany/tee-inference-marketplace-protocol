@@ -33,6 +33,7 @@ EXPECTED_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
 SOURCE_PATH = Path("/model-snapshot")
 CANDIDATE_PATH = Path("/opt/timp/qwen-7b-candidate.json")
 STAGING_PARENT = Path("/dev/shm")
+COMPILER_CACHE = Path("/run/timp-compiler")
 INFERENCE_UID = 10001
 INFERENCE_GID = 10001
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -153,6 +154,19 @@ def _require_loopback_only() -> None:
         raise LoaderError("container must have only the loopback network interface")
 
 
+def _require_scratch_mounts() -> None:
+    for path in (Path("/tmp"), COMPILER_CACHE):
+        mountpoint, filesystem, options = _mount_record(path)
+        if (path.is_symlink() or mountpoint != path or filesystem != "tmpfs"
+                or not {"rw", "nodev", "nosuid"} <= options):
+            raise LoaderError(f"expected a dedicated scratch mount at {path}")
+        if ("noexec" in options) != (path != COMPILER_CACHE):
+            raise LoaderError(f"unexpected execution permissions at {path}")
+    info = COMPILER_CACHE.stat()
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (INFERENCE_UID, INFERENCE_GID, 0o700):
+        raise LoaderError("compiler cache must be private to the engine user")
+
+
 def _require_container_preflight(staging_parent: Path) -> None:
     if sys.platform != "linux" or os.name != "posix":
         raise LoaderError("verified loader requires Linux")
@@ -160,6 +174,7 @@ def _require_container_preflight(staging_parent: Path) -> None:
     _require_no_swap()
     _require_core_dumps_disabled()
     _require_loopback_only()
+    _require_scratch_mounts()
     _require_private_staging_parent(staging_parent)
 
 
@@ -397,6 +412,8 @@ def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
         "PATH": "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/tmp",
         "TMPDIR": "/tmp",
+        "TRITON_CACHE_DIR": str(COMPILER_CACHE / "triton"),
+        "TORCHINDUCTOR_CACHE_DIR": str(COMPILER_CACHE / "inductor"),
         "HF_HOME": "/tmp/hf-home",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
