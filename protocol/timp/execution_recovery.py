@@ -71,6 +71,29 @@ class BuyerExecutionApproval:
         except TypeError:
             pass
 
+    def verify_inner_result(self, plaintext: bytes, receipt: FinalReceipt) -> dict[str, Any]:
+        """Check an inner statement after the caller authenticates the outer claim.
+
+        No current approval authorizes payment for interrupted work. Decoding
+        a signed partial record must not convey acceptance of that result.
+        """
+        if receipt.job != self.voucher.job or self.expected_context.get("job_id") != receipt.job:
+            raise ExecutionRecoveryError("execution job differs from the approved voucher")
+        if self.expected_context.get("channel") != self.voucher.channel:
+            raise ExecutionRecoveryError("execution channel differs from the approved voucher")
+        try:
+            result = verify_execution_statement(
+                decode_execution_package(plaintext),
+                approved_signer=self.execution_signer,
+                expected_context=self.expected_context,
+                receipt_usage=receipt.counters,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ExecutionRecoveryError("execution evidence is invalid") from exc
+        if result["status"] != "complete":
+            raise ExecutionRecoveryError("buyer did not authorize an incomplete execution")
+        return result
+
 
 @dataclass(frozen=True)
 class VerifiedExecutionRecovery:
@@ -198,7 +221,7 @@ def _verify_channel_approval(
     contract: Contract,
     block_number: int,
     approval: BuyerExecutionApproval,
-) -> tuple[bytes, bytes, str, str]:
+) -> tuple[bytes, bytes, str]:
     if not isinstance(approval.expected_context, Mapping) or set(approval.expected_context) != _EXECUTION_CONTEXT_FIELDS:
         raise ExecutionRecoveryError("buyer approval must contain the complete execution context")
     if not isinstance(approval.voucher, JobVoucher):
@@ -212,7 +235,7 @@ def _verify_channel_approval(
         job = _bytes32(approval.expected_context["job_id"], "approved job")
         buyer_address = to_checksum_address(approval.buyer_address)
         historical_meter = to_checksum_address(approval.historical_meter_address)
-        execution_signer = to_checksum_address(approval.execution_signer)
+        to_checksum_address(approval.execution_signer)
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ExecutionRecoveryError):
             raise
@@ -252,7 +275,7 @@ def _verify_channel_approval(
         "retained buyer reader key does not match the funded channel reader",
     )
     _require(int(deposited) > 0, "channel was not funded at the delivery block")
-    return channel, job, historical_meter, execution_signer
+    return channel, job, historical_meter
 
 
 def _settlement_entry(
@@ -383,7 +406,7 @@ def verify_recovered_execution(
         raise ExecutionRecoveryError("retained buyer reader key is invalid")
 
     contract, contract_address = _contract_for(w3, approval)
-    channel, job, meter_address, execution_signer = _verify_channel_approval(
+    channel, job, meter_address = _verify_channel_approval(
         contract,
         int(recovered.block_number),
         approval,
@@ -435,16 +458,7 @@ def verify_recovered_execution(
     _require(amount > 0, "signed receipt has no billable usage")
     _require(amount <= ceiling, "signed receipt exceeds its buyer-authorized ceiling")
     _require(amount == recovered.amount, "signed receipt amount differs from Delivered amount")
-    try:
-        statement = decode_execution_package(decrypted)
-        result = verify_execution_statement(
-            statement,
-            approved_signer=execution_signer,
-            expected_context=approval.expected_context,
-            receipt_usage=receipt.counters,
-        )
-    except Exception as exc:
-        raise ExecutionRecoveryError("recovered execution evidence is invalid") from exc
+    result = approval.verify_inner_result(decrypted, receipt)
     try:
         final_block = w3.eth.get_block(int(block["number"]))
     except Exception as exc:

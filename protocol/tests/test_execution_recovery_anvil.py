@@ -45,11 +45,25 @@ from timp.buyer import BuyerWallet
 RATES = (3_000_000, 1_000_000, 2_000_000, 4_000_000)
 
 
-@pytest.mark.parametrize("use_single_claim", [True, False], ids=["claim", "batch"])
-@pytest.mark.parametrize("same_cost_counter_mismatch", [False, True], ids=["matching-usage", "same-cost-mismatch"])
-@pytest.mark.parametrize("reader_key_mismatch", [False, True], ids=["funded-reader", "other-reader"])
+@pytest.mark.parametrize(
+    "use_single_claim,same_cost_counter_mismatch,reader_key_mismatch,status",
+    [
+        pytest.param(single, wrong_usage, wrong_reader, "complete", id="-".join((
+            "other-reader" if wrong_reader else "funded-reader",
+            "same-cost-mismatch" if wrong_usage else "matching-usage",
+            "claim" if single else "batch",
+        )))
+        for single in (True, False)
+        for wrong_usage in (False, True)
+        for wrong_reader in (False, True)
+    ] + [
+        pytest.param(True, False, False, "partial", id="unauthorized-partial-claim"),
+        pytest.param(False, False, False, "cancelled", id="unauthorized-cancelled-batch"),
+    ],
+)
 def test_execution_evidence_recovers_from_chain_events_after_response_is_discarded(
-    tmp_path, use_single_claim: bool, same_cost_counter_mismatch: bool, reader_key_mismatch: bool
+    tmp_path, use_single_claim: bool, same_cost_counter_mismatch: bool, reader_key_mismatch: bool,
+    status: str,
 ) -> None:
     """Exercise one committed synthetic job through direct and batch keeper settlement."""
     with _local_anvil() as (w3, _rpc_url):
@@ -145,7 +159,7 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
         # have the same input charge, which makes counter substitution detectable.
         usage = {"uncached": 1, "cached": 3, "visible": 11, "reasoning": 3}
         result = {
-            "status": "complete",
+            "status": status,
             "model": manifest["model_id"],
             "content": original_content,
             "finish_reason": "stop",
@@ -297,6 +311,10 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
         ).recover(buyer_context["channel"], buyer_context["job_id"], buyer_context["reader_key"])
         if reader_key_mismatch:
             with pytest.raises(ExecutionRecoveryError, match="reader key"):
+                verify_recovered_execution(w3, recovery, approval)
+        elif status != "complete":
+            # Payment can succeed even though the buyer never authorized partial work.
+            with pytest.raises(ExecutionRecoveryError, match="incomplete execution"):
                 verify_recovered_execution(w3, recovery, approval)
         elif same_cost_counter_mismatch:
             with pytest.raises(ExecutionRecoveryError, match="invalid") as mismatch_error:
