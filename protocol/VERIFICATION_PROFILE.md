@@ -26,6 +26,16 @@ The experimental seller option `TIMP_NVATTEST_VERIFIER=local-pinned` uses `TIMP_
 
 The NVIDIA command and claim formats require confirmation on the target hardware. Tests with mocked command output cover rejection and parsing only. Do not relax the verifier if a particular release emits a different schema. Capture the version and sanitized example first, then add a tested version-specific parser.
 
+### First confidential H100 trial
+
+Use an isolated test environment with synthetic inputs and no funded channel. Record the approved host, duration, spending cap, stop condition and operator responsible for teardown before provisioning. A CPU gateway that forwards to another inference service cannot substitute for this trial.
+
+1. Start from the [GPU template](enclave/docker-compose.gpu-tdx.yml). The stock [provider image](enclave/Dockerfile) omits `nvattest` and the template omits the two local verification settings. Build a candidate image containing a pinned verifier. Supply `TIMP_NVATTEST_VERIFIER` and `TIMP_GPU_POLICY_JSON` inside the provider service. Record image digests and exact software versions. Never publish expanded environment files, RPC credentials, outbox tokens or raw logs.
+2. Account for every input to both containers. Compare the resolved configuration against the measured boot log and the quote. Record the guest image, MRTD, RTMRs, device allocation, cache and log controls, local upstream and allowed outbound destinations. Mark unmeasured values as unresolved. The stock mutable HF cache and floating revision cannot qualify.
+3. Use a separate buyer machine to issue a fresh challenge. Check the live TLS key, meter, CPU evidence, then the NVIDIA evidence for exactly one device. Require independent evidence connecting the protected GPU session to the worker. Record which links are missing. Keep the profile unqualified if any are missing.
+4. Record time to readiness and first synthetic response. Capture the settings the engine applied. Repeat with a new challenge after restarting the workload. Check that old evidence is rejected, cached state stays isolated across buyers and synthetic markers do not survive in operator-visible files or logs.
+5. Stop at the approved limit regardless of test status. Have the authorized operator confirm the end of billing. Report each case against the [acceptance matrix](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/8c92842422bf97fca6717b16925495bf82de1bdd/protocol/conformance/qualification) with the tested revision, deployment profile and sanitized evidence.
+
 ## Effective settings and evidence
 
 The opt-in provider setting `strict_settings=True` validates the supported request subset and disallows lowering a requested output limit without a new agreement. The check reaches the request passed to the backend. A separate measured engine adapter must confirm what vLLM actually applied. The default provider keeps the legacy behavior.
