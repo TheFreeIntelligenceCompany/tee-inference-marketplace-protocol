@@ -13,6 +13,7 @@ import pytest
 from timp.gpu_verification import verify_collected_gpu_evidence, verify_gpu_evidence
 from timp.client import TimpClient
 from timp.registry import ProviderEntry
+from timp.buyer import BuyerWallet
 
 
 POLICY = {
@@ -266,3 +267,196 @@ def test_gpu_verifier_rejects_negative_vendor_claims(claim_update, message) -> N
     ):
         with pytest.raises(ValueError, match=message):
             verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, POLICY)
+
+
+def _entry(provider_id: str, models: list[str], **kwargs) -> ProviderEntry:
+    return ProviderEntry(
+        provider_id=provider_id,
+        url="https://shared.example.test",
+        models=models,
+        chain_id=8453,
+        contract_address="0x1111111111111111111111111111111111111111",
+        **kwargs,
+    )
+
+
+def test_entry_lookup_selects_same_url_policy_for_requested_model() -> None:
+    client = object.__new__(TimpClient)
+    client._registry = SimpleNamespace(
+        entries=[
+            _entry("cpu-model", ["model-a"]),
+            _entry("gpu-model", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY),
+        ]
+    )
+    client.chain_id = 8453
+    client.config = SimpleNamespace(contract_address="0x1111111111111111111111111111111111111111")
+
+    assert client._entry_for_url("https://shared.example.test", model="model-b").provider_id == "gpu-model"
+    assert client._entry_for_url("https://shared.example.test", model="model-a").provider_id == "cpu-model"
+
+
+def test_entry_lookup_rejects_missing_model_at_gpu_url() -> None:
+    client = object.__new__(TimpClient)
+    client._registry = SimpleNamespace(
+        entries=[_entry("gpu-model", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY)]
+    )
+    client.chain_id = 8453
+    client.config = SimpleNamespace(contract_address="0x1111111111111111111111111111111111111111")
+
+    with pytest.raises(ValueError, match="does not advertise model"):
+        client._entry_for_url("https://shared.example.test", model="model-a")
+
+
+def test_entry_lookup_rejects_multiple_gpu_policies_for_same_url_and_model() -> None:
+    other_policy = {**POLICY, "ueid": "GPU-other"}
+    client = object.__new__(TimpClient)
+    client._registry = SimpleNamespace(
+        entries=[
+            _entry("gpu-a", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY),
+            _entry("gpu-b", ["model-b"], require_gpu_attestation=True, gpu_policy=other_policy),
+        ]
+    )
+    client.chain_id = 8453
+    client.config = SimpleNamespace(contract_address="0x1111111111111111111111111111111111111111")
+
+    with pytest.raises(ValueError, match="ambiguous GPU policy"):
+        client._entry_for_url("https://shared.example.test", model="model-b")
+
+
+def test_entry_lookup_uses_funded_channel_pins_to_select_gpu_policy() -> None:
+    pin_a = "0x" + "11" * 32
+    pin_b = "0x" + "22" * 32
+    entry_a = _entry(
+        "gpu-a",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy=POLICY,
+        expected_meter_address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expected_tls_pubkey_sha256=pin_a,
+    )
+    entry_b = _entry(
+        "gpu-b",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy={**POLICY, "ueid": "GPU-other"},
+        expected_meter_address="0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        expected_tls_pubkey_sha256=pin_b,
+    )
+    client = object.__new__(TimpClient)
+    client._registry = SimpleNamespace(entries=[entry_a, entry_b])
+    client.chain_id = 8453
+    client.config = SimpleNamespace(contract_address="0x1111111111111111111111111111111111111111")
+    channel = SimpleNamespace(
+        model="model-b",
+        meter_addr="0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        tls_spki_sha256=bytes.fromhex(pin_b[2:]),
+    )
+
+    assert client._entry_for_url(entry_b.url, model="model-b", channel=channel) == entry_b
+
+
+def test_gpu_model_display_label_does_not_override_hardware_policy() -> None:
+    client = object.__new__(TimpClient)
+    first = _entry(
+        "gpu-a",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy=POLICY,
+        gpu_model="display label A",
+    )
+    second = _entry(
+        "gpu-b",
+        ["model-b"],
+        require_gpu_attestation=True,
+        gpu_policy=POLICY,
+        gpu_model="display label B",
+    )
+    client._registry = SimpleNamespace(entries=[first, second])
+    client.chain_id = 8453
+    client.config = SimpleNamespace(contract_address="0x1111111111111111111111111111111111111111")
+
+    assert client._entry_for_url(first.url, model="model-b") == first
+
+
+def test_gpu_transport_uses_fresh_pin_for_actual_channel_meter() -> None:
+    entry = _entry("gpu-model", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY)
+    client = object.__new__(TimpClient)
+    client._registry = SimpleNamespace(entries=[entry])
+    client.chain_id = 8453
+    client.config = SimpleNamespace(
+        contract_address="0x1111111111111111111111111111111111111111",
+        allow_unverified_dev_attestation=False,
+        provider_timeout_sec=15,
+    )
+    fresh_pin = bytes.fromhex("44" * 32)
+    calls = []
+    client._verify_entry_allowlist = lambda unused_entry: pytest.fail(
+        "strict GPU pin must not be discarded after model-only validation"
+    )
+    client._enroll_pin_for_entry = lambda url, **kwargs: (
+        calls.append((url, kwargs["expected_meter_addr"], kwargs["entry"])) or (fresh_pin, {})
+    )
+    channel = SimpleNamespace(
+        provider_url=entry.url,
+        meter_addr="0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        model="model-b",
+    )
+
+    assert client._ensure_provider_transport_pinned(channel, entry=entry) == fresh_pin
+    assert calls == [(entry.url, channel.meter_addr, entry)]
+
+
+def test_wallet_stream_pin_helper_reenrolls_for_gpu_verifier_marker() -> None:
+    wallet = object.__new__(BuyerWallet)
+    wallet.allow_insecure_http = False
+    wallet.attestation_verifier = None
+    old_pin = bytes.fromhex("55" * 32)
+    fresh_pin = bytes.fromhex("66" * 32)
+    enrollments = []
+    wallet.get_pinned_spki_record = lambda url, meter: (old_pin, "verified_dcap_v3")
+    wallet.enroll_provider_tls_pin = lambda url, **kwargs: (
+        enrollments.append((url, kwargs["expected_meter_addr"])) or (fresh_pin, {})
+    )
+
+    def gpu_verifier(*args):
+        return None
+
+    gpu_verifier._timp_require_fresh_gpu_attestation = True
+    channel = SimpleNamespace(
+        provider_url="https://shared.example.test",
+        meter_addr="0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        tls_spki_sha256=old_pin,
+    )
+
+    pin = wallet._ensure_transport_pinned_for_channel(
+        channel,
+        attestation_verifier=gpu_verifier,
+        allow_unverified_dev_attestation=False,
+    )
+
+    assert pin == fresh_pin
+    assert enrollments == [(channel.provider_url, channel.meter_addr)]
+
+
+@pytest.mark.parametrize(
+    "url, allow_dev, verifier, message",
+    [
+        ("https://shared.example.test", False, None, "authenticated TDX"),
+        ("http://shared.example.test", False, "marked", "authenticated HTTPS"),
+        ("https://shared.example.test", True, "marked", "dev-only"),
+    ],
+)
+def test_gpu_stream_requires_https_nondevelopment_local_verifier(
+    url, allow_dev, verifier, message
+) -> None:
+    client = object.__new__(TimpClient)
+    client.config = SimpleNamespace(allow_unverified_dev_attestation=allow_dev)
+    entry = _entry("gpu-model", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY)
+    if verifier == "marked":
+        def verifier(*args):
+            return None
+
+        verifier._timp_require_fresh_gpu_attestation = True
+
+    with pytest.raises(ValueError, match=message):
+        client._require_gpu_stream_verification(entry, url, verifier)

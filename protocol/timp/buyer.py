@@ -3884,6 +3884,11 @@ class BuyerWallet:
                 if allow_unverified_dev_attestation is None
                 else bool(allow_unverified_dev_attestation)
             )
+            force_fresh_gpu_attestation = bool(
+                getattr(eff_verifier, "_timp_require_fresh_gpu_attestation", False)
+            )
+            if force_fresh_gpu_attestation:
+                allow_dev = False
             pin_record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
             pin: bytes | None = None
             appraisal_mode: str | None = None
@@ -3893,7 +3898,11 @@ class BuyerWallet:
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
+            if (
+                pin is None
+                or force_fresh_gpu_attestation
+                or (not allow_dev and appraisal_mode != "verified_dcap_v3")
+            ):
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
