@@ -47,8 +47,9 @@ RATES = (3_000_000, 1_000_000, 2_000_000, 4_000_000)
 
 @pytest.mark.parametrize("use_single_claim", [True, False], ids=["claim", "batch"])
 @pytest.mark.parametrize("same_cost_counter_mismatch", [False, True], ids=["matching-usage", "same-cost-mismatch"])
+@pytest.mark.parametrize("reader_key_mismatch", [False, True], ids=["funded-reader", "other-reader"])
 def test_execution_evidence_recovers_from_chain_events_after_response_is_discarded(
-    tmp_path, use_single_claim: bool, same_cost_counter_mismatch: bool
+    tmp_path, use_single_claim: bool, same_cost_counter_mismatch: bool, reader_key_mismatch: bool
 ) -> None:
     """Exercise one committed synthetic job through direct and batch keeper settlement."""
     with _local_anvil() as (w3, _rpc_url):
@@ -59,6 +60,8 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
         buyer_key = SigningKey()
         buyer_address = address_from_privkey(buyer_key)
         reader_key = X25519PrivateKey.generate()
+        other_reader_key = X25519PrivateKey.generate()
+        delivery_reader_key = other_reader_key if reader_key_mismatch else reader_key
         meter_key = SigningKey()
         meter_address = address_from_privkey(meter_key)
         execution_key = SigningKey()
@@ -166,7 +169,7 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
         seller_response = {"content": result["content"], "usage": result["usage"]}
         package = encode_execution_package(statement)
         encrypted, release_key = encrypt_delivery(
-            channel_id, job_id, buyer.reader_public_key, package
+            channel_id, job_id, bytes(delivery_reader_key.public_key), package
         )
         inner_counts = MeterCounts(**usage)
         outer_counts = (
@@ -250,7 +253,7 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
         buyer_context = {
             "channel": channel_id,
             "job_id": job_id,
-            "reader_key": reader_key,
+            "reader_key": delivery_reader_key,
             "approved_context": approved_context,
             "settings": authorized_settings,
             "rates": RATES,
@@ -268,7 +271,7 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
             expected_chain_id=int(w3.eth.chain_id),
             expected_contract_address=channel.address,
             rates=RATES,
-            reader_private_key=reader_key,
+            reader_private_key=delivery_reader_key,
         )
         del (
             seller_response,
@@ -292,7 +295,10 @@ def test_execution_evidence_recovers_from_chain_events_after_response_is_discard
             confirmations=0,
             abi=delivery_abi,
         ).recover(buyer_context["channel"], buyer_context["job_id"], buyer_context["reader_key"])
-        if same_cost_counter_mismatch:
+        if reader_key_mismatch:
+            with pytest.raises(ExecutionRecoveryError, match="reader key"):
+                verify_recovered_execution(w3, recovery, approval)
+        elif same_cost_counter_mismatch:
             with pytest.raises(ExecutionRecoveryError, match="invalid") as mismatch_error:
                 verify_recovered_execution(w3, recovery, approval)
             assert "outer receipt usage" in str(mismatch_error.value.__cause__)

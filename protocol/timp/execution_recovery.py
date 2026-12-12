@@ -100,6 +100,19 @@ def _bytes32(value: Any, name: str) -> bytes:
     return result
 
 
+def _reader_public_key(private_key: X25519PrivateKey | bytes | bytearray) -> bytes:
+    try:
+        if isinstance(private_key, X25519PrivateKey):
+            parsed = private_key
+        elif isinstance(private_key, (bytes, bytearray)) and len(private_key) == 32:
+            parsed = X25519PrivateKey(bytes(private_key))
+        else:
+            raise ValueError("unsupported reader key type or length")
+    except Exception as exc:
+        raise ExecutionRecoveryError("retained buyer reader key is invalid") from exc
+    return bytes(parsed.public_key)
+
+
 def _component(value: Any, name: str, index: int) -> Any:
     try:
         if isinstance(value, Mapping):
@@ -234,6 +247,10 @@ def _verify_channel_approval(
         raise ExecutionRecoveryError("on-chain channel terms are invalid") from exc
     _require(to_checksum_address(onchain_buyer) == buyer_address, "on-chain channel buyer differs from retained approval")
     _require(observed_terms == approval.channel_terms, "historical channel terms differ from retained approval")
+    _require(
+        _reader_public_key(approval.reader_private_key) == observed_terms.reader,
+        "retained buyer reader key does not match the funded channel reader",
+    )
     _require(int(deposited) > 0, "channel was not funded at the delivery block")
     return channel, job, historical_meter, execution_signer
 
