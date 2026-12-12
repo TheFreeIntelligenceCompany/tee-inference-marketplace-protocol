@@ -56,7 +56,11 @@ from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
-from timp.execution_evidence import create_job_commitment
+from timp.execution_evidence import (
+    SignedExecutionStatement,
+    create_job_commitment,
+    encrypted_execution_package_size,
+)
 from timp.settings import (
     NormalizedSettings,
     SettingsValidationError,
@@ -1563,6 +1567,29 @@ class DeterministicDevBackend(InferenceBackend):
                 total += max(1, (len(tool_json.encode("utf-8")) + 2) // 3)
         return total
 
+    def preview_output(self, request: InferenceRequest) -> tuple[str, str, int, int]:
+        """Purely render the deterministic answer without changing cache or generation state."""
+        prompt_digest = hashlib.sha256(
+            json.dumps(request.messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        last_content = str(request.messages[-1].get("content", "")) if request.messages else ""
+        preview = " ".join(last_content.split()[:8])
+        full_words = [
+            f"[timp-dev:{prompt_digest}]",
+            "Deterministic",
+            "response",
+            "for:",
+            *(preview.split() or ["empty"]),
+        ]
+        max_out = max(1, int(request.max_tokens))
+        reasoning = int(max_out * self.reasoning_ratio)
+        visible_budget = max(1, max_out - reasoning)
+        emitted_words = full_words[:visible_budget]
+        content = " ".join(emitted_words)
+        visible = len(emitted_words)
+        finish_reason = "stop" if len(full_words) <= visible_budget else "length"
+        return content, finish_reason, reasoning, visible
+
     def generate(self, request: InferenceRequest) -> InferenceResult:
         prompt_tokens = self._estimate_tokens(request.messages)
         cached = 0
@@ -1583,25 +1610,7 @@ class DeterministicDevBackend(InferenceBackend):
 
         uncached = prompt_tokens - cached
 
-        prompt_digest = hashlib.sha256(
-            json.dumps(request.messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
-        last_content = str(request.messages[-1].get("content", "")) if request.messages else ""
-        preview = " ".join(last_content.split()[:8])
-        full_words = [
-            f"[timp-dev:{prompt_digest}]",
-            "Deterministic",
-            "response",
-            "for:",
-            *(preview.split() or ["empty"]),
-        ]
-        max_out = max(1, int(request.max_tokens))
-        reasoning = int(max_out * self.reasoning_ratio)
-        visible_budget = max(1, max_out - reasoning)
-        emitted_words = full_words[:visible_budget]
-        content = " ".join(emitted_words)
-        visible = len(emitted_words)
-        finish_reason = "stop" if len(full_words) <= visible_budget else "length"
+        content, finish_reason, reasoning, visible = self.preview_output(request)
 
         counts = MeterCounts(
             uncached=uncached,
@@ -3238,6 +3247,47 @@ class ProviderService:
                 "strict_settings_unavailable",
                 f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
             )
+
+        if self.synthetic_execution is not None:
+            assert normalized_settings is not None
+            preview_request = InferenceRequest(
+                model=model,
+                messages=tuple(dict(message) for message in messages),
+                max_tokens=effective_max_tokens,
+            )
+            preview_content, preview_finish_reason, _reasoning, _visible = self.backend.preview_output(
+                preview_request
+            )
+            placeholder_statement = SignedExecutionStatement(
+                channel=channel,
+                job_id=voucher.job,
+                generation=self.synthetic_execution.generation,
+                model_id=self.synthetic_execution.model_id,
+                runtime_id=self.synthetic_execution.runtime_id,
+                settings_id=bytes.fromhex(normalized_settings.digest),
+                policy_id=self.synthetic_execution.bound_policy_id,
+                attestation_ref=self.synthetic_execution.attestation_ref,
+                result={
+                    "status": "complete",
+                    "model": model,
+                    "content": preview_content,
+                    "finish_reason": preview_finish_reason,
+                    "usage": {
+                        "uncached": (1 << 32) - 1,
+                        "cached": (1 << 32) - 1,
+                        "visible": (1 << 32) - 1,
+                        "reasoning": (1 << 32) - 1,
+                    },
+                },
+                signer=self.synthetic_execution.execution_signer,
+                signature=bytes(65),
+            )
+            if encrypted_execution_package_size(placeholder_statement) > MAX_PACKAGE:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    "worst-case synthetic execution delivery exceeds MAX_PACKAGE",
+                )
 
         max_possible_counts = MeterCounts(
             uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,

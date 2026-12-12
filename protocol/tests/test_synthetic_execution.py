@@ -15,12 +15,19 @@ from nacl.public import PrivateKey as X25519PrivateKey
 
 from timp.buyer import BuyerWallet
 from timp.enclave import LocalDevSigner
-from timp.execution_evidence import create_job_commitment, decode_execution_package, verify_execution_statement
+from timp.execution_evidence import (
+    SignedExecutionStatement,
+    create_job_commitment,
+    decode_execution_package,
+    encrypted_execution_package_size,
+    verify_execution_statement,
+)
 from timp.model_manifest import derive_model_identity
 from timp.provider import (
     AdmissionJournal,
     ChannelState,
     DeterministicDevBackend,
+    InferenceRequest,
     ProviderConfig,
     ProviderError,
     ProviderService,
@@ -30,6 +37,7 @@ from timp.settings import normalize_settings
 from timp.synthetic_execution import SyntheticExecutionProfile, synthetic_policy_id
 from timp.wire import (
     ChannelTerms,
+    MAX_PACKAGE,
     address_from_privkey,
     canonical_request_job_id,
     channel_id,
@@ -171,6 +179,7 @@ def _synthetic_stack(tmp_path: Path) -> Iterator[dict[str, Any]]:
 def _authorized_payload(
     fx: dict[str, Any],
     *,
+    messages: list[dict[str, Any]] | None = None,
     model_id: bytes | None = None,
     runtime_id: bytes | None = None,
     settings_id: bytes | None = None,
@@ -181,7 +190,7 @@ def _authorized_payload(
     tool_choice: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     model = MODEL_LABEL
-    messages = [{"role": "user", "content": "Synthetic evidence integration prompt"}]
+    messages = messages or [{"role": "user", "content": "Synthetic evidence integration prompt"}]
     request_salt = secrets.token_bytes(32)
     settings_payload = {"max_tokens": 24, "temperature": 0.25}
     if tools is not None:
@@ -384,3 +393,85 @@ def test_synthetic_execution_binds_before_generation_and_recovers_signed_outbox(
             list(service.handle_infer_stream({}))
         assert stream_error.value.code == "synthetic_execution_stream_unsupported"
         assert len(generation_calls) == 1
+
+
+def test_oversized_synthetic_answer_rejects_before_generation_reservation_or_outbox(tmp_path: Path) -> None:
+    with _synthetic_stack(tmp_path) as fx:
+        service: ProviderService = fx["service"]
+        backend: DeterministicDevBackend = service.backend
+        generation_calls: list[Any] = []
+        original_generate = backend.generate
+
+        def capture(request: Any) -> Any:
+            generation_calls.append(request)
+            return original_generate(request)
+
+        backend.generate = capture
+        payload = _authorized_payload(
+            fx,
+            messages=[{"role": "user", "content": "x" * (MAX_PACKAGE * 2)}],
+        )
+        with pytest.raises(ProviderError) as raised:
+            service.handle_infer(payload)
+        assert raised.value.code == "package_size_out_of_bounds"
+        assert generation_calls == []
+        assert fx["journal"].channel_summary(fx["channel"]) is None
+        assert fx["journal"].get_outbox(include_settled=False) == []
+
+
+def test_near_limit_escaped_utf8_synthetic_answer_is_accepted(tmp_path: Path) -> None:
+    with _synthetic_stack(tmp_path) as fx:
+        service: ProviderService = fx["service"]
+        backend: DeterministicDevBackend = service.backend
+        profile: SyntheticExecutionProfile = fx["profile"]
+        settings_id = bytes.fromhex(normalize_settings({"max_tokens": 24, "temperature": 0.25}).digest)
+
+        def estimate_package(repetitions: int) -> tuple[int, str]:
+            content = '"\\é' * repetitions
+            request = InferenceRequest(
+                model=MODEL_LABEL,
+                messages=({"role": "user", "content": content},),
+                max_tokens=24,
+            )
+            rendered, finish_reason, _reasoning, _visible = backend.preview_output(request)
+            placeholder = SignedExecutionStatement(
+                channel=fx["channel"],
+                job_id=bytes(32),
+                generation=profile.generation,
+                model_id=profile.model_id,
+                runtime_id=profile.runtime_id,
+                settings_id=settings_id,
+                policy_id=profile.bound_policy_id,
+                attestation_ref=profile.attestation_ref,
+                result={
+                    "status": "complete",
+                    "model": MODEL_LABEL,
+                    "content": rendered,
+                    "finish_reason": finish_reason,
+                    "usage": {key: (1 << 32) - 1 for key in ("uncached", "cached", "visible", "reasoning")},
+                },
+                signer=profile.execution_signer,
+                signature=bytes(65),
+            )
+            return encrypted_execution_package_size(placeholder), rendered
+
+        low, high = 0, MAX_PACKAGE
+        while low < high:
+            middle = (low + high + 1) // 2
+            if estimate_package(middle)[0] <= MAX_PACKAGE:
+                low = middle
+            else:
+                high = middle - 1
+        estimated_size, rendered = estimate_package(low)
+        assert MAX_PACKAGE - estimated_size < len('"\\é'.encode("utf-8")) * 2
+        assert '"' in rendered and "\\" in rendered and "é" in rendered
+
+        payload = _authorized_payload(
+            fx,
+            messages=[{"role": "user", "content": '"\\é' * low}],
+        )
+        response = service.handle_infer(payload)
+        envelope = envelope_from_dict(response["envelope"])
+        assert len(envelope.encrypted) <= MAX_PACKAGE
+        assert len(envelope.encrypted) >= MAX_PACKAGE - 128
+        assert len(fx["journal"].get_outbox(include_settled=False)) == 1

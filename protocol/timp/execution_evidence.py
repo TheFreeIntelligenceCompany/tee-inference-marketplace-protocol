@@ -287,11 +287,20 @@ def sign_execution_statement(
     )
 
 
-def encode_execution_package(statement: SignedExecutionStatement) -> bytes:
-    """Encode the single signed inner statement for buyer-encrypted delivery."""
+def _serialize_execution_package(statement: SignedExecutionStatement) -> bytes:
     if not isinstance(statement, SignedExecutionStatement):
         raise ValueError("statement must be SignedExecutionStatement")
-    encoded = _canonical_json({"format": EXECUTION_PACKAGE_FORMAT, "statement": statement.to_dict()})
+    return _canonical_json({"format": EXECUTION_PACKAGE_FORMAT, "statement": statement.to_dict()})
+
+
+def encrypted_execution_package_size(statement: SignedExecutionStatement) -> int:
+    """Return exact encrypted delivery size using the canonical inner record serializer."""
+    return len(_serialize_execution_package(statement)) + _DELIVERY_ENCRYPTION_OVERHEAD
+
+
+def encode_execution_package(statement: SignedExecutionStatement) -> bytes:
+    """Encode the single signed inner statement for buyer-encrypted delivery."""
+    encoded = _serialize_execution_package(statement)
     if len(encoded) + _DELIVERY_ENCRYPTION_OVERHEAD > MAX_PACKAGE:
         raise ValueError("execution package exceeds the on-chain encrypted package limit")
     return encoded
