@@ -56,6 +56,13 @@ from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
+from timp.settings import (
+    NormalizedSettings,
+    SettingsValidationError,
+    STRICT_PROFILE_MAX_TOKENS,
+    compare_settings,
+    normalize_settings,
+)
 from timp.wire import (
     AUTH_EOA_ONLY,
     MAX_PACKAGE,
@@ -2770,8 +2777,12 @@ class ProviderService:
         verify_domain_on_init: bool = True,
         require_cached_tokens: bool | None = None,
         require_reasoning_tokens: bool | None = None,
+        strict_settings: bool = False,
     ) -> None:
         self.config = config
+        # Local prototype only: this validates backend-bound settings but does
+        # not establish that an inference engine honored them.
+        self.strict_settings = bool(strict_settings)
         self.signer = signer
         self.journal = journal
         self.backend = backend
@@ -3023,6 +3034,47 @@ class ProviderService:
 
         return tools, tool_choice, parallel_tool_calls
 
+    def _normalize_strict_settings(
+        self,
+        payload: Mapping[str, Any],
+        tools: Sequence[Mapping[str, Any]] | None,
+    ) -> NormalizedSettings | None:
+        """Normalize local strict-profile settings once for either admission path."""
+        if not self.strict_settings:
+            return None
+        try:
+            return normalize_settings(
+                payload,
+                max_token_limit=STRICT_PROFILE_MAX_TOKENS,
+                tools=tools,
+            )
+        except SettingsValidationError as exc:
+            raise ProviderError(HTTPStatus.BAD_REQUEST, "strict_settings_invalid", str(exc)) from exc
+
+    @staticmethod
+    def _assert_backend_settings(
+        authorized: NormalizedSettings,
+        request: InferenceRequest,
+    ) -> None:
+        """Ensure the request about to enter a backend matches the authorized profile."""
+        try:
+            compare_settings(
+                authorized,
+                {
+                    "max_tokens": request.max_tokens,
+                    "temperature": request.temperature,
+                    "tool_choice": request.tool_choice,
+                    "parallel_tool_calls": request.parallel_tool_calls,
+                    "tools": list(request.tools) if request.tools is not None else None,
+                },
+            )
+        except SettingsValidationError as exc:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "strict_settings_mismatch",
+                str(exc),
+            ) from exc
+
     def _estimate_prompt_tokens_safe(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -3071,9 +3123,9 @@ class ProviderService:
                 HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
-
+        normalized_settings = self._normalize_strict_settings(payload, tools)
         # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
-        if self.config.require_request_binding:
+        if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
             expected_job = canonical_request_job_id(
                 request_salt,
@@ -3092,6 +3144,12 @@ class ProviderService:
                     "request_binding_mismatch",
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
+
+        if normalized_settings is not None:
+            max_tokens = normalized_settings.max_tokens
+            temperature = normalized_settings.temperature
+            tool_choice = normalized_settings.tool_choice
+            parallel_tool_calls = normalized_settings.parallel_tool_calls
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
@@ -3134,6 +3192,13 @@ class ProviderService:
                 "model metadata leaves no payload budget within MAX_PACKAGE",
             )
         effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
+            raise ProviderError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "strict_settings_unavailable",
+                f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
+            )
 
         max_possible_counts = MeterCounts(
             uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,
@@ -3246,6 +3311,8 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            if normalized_settings is not None:
+                self._assert_backend_settings(normalized_settings, inf_req)
             result = self.backend.generate(inf_req)
 
             # Verify upstream returned model matches configured model or approved aliases (M-10)
@@ -3449,11 +3516,13 @@ class ProviderService:
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
 
+        normalized_settings = self._normalize_strict_settings(payload, tools)
+
         raw_idem = idempotency_key if idempotency_key is not None else payload.get("idempotency_key")
         idem_key = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
 
         # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
-        if self.config.require_request_binding:
+        if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
             expected_job = canonical_request_job_id(
                 request_salt,
@@ -3472,6 +3541,12 @@ class ProviderService:
                     "request_binding_mismatch",
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
+
+        if normalized_settings is not None:
+            max_tokens = normalized_settings.max_tokens
+            temperature = normalized_settings.temperature
+            tool_choice = normalized_settings.tool_choice
+            parallel_tool_calls = normalized_settings.parallel_tool_calls
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
@@ -3513,6 +3588,13 @@ class ProviderService:
                 "model metadata leaves no payload budget within MAX_PACKAGE",
             )
         effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
+            raise ProviderError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "strict_settings_unavailable",
+                f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
+            )
 
         max_possible_counts = MeterCounts(
             uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,
@@ -3733,6 +3815,12 @@ class ProviderService:
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
         )
+        if normalized_settings is not None:
+            try:
+                self._assert_backend_settings(normalized_settings, inf_req)
+            except ProviderError:
+                self.journal.release_reservation(channel, voucher.job, now=self.clock())
+                raise
         created_ts = int(self.clock())
 
         def _live_generator() -> Iterator[dict[str, Any]]:
