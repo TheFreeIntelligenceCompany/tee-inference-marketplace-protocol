@@ -1,0 +1,923 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TIMP | Confidential inference implementation review</title><body><main><h1>TIMP implementation plan for confidential, verifiable inference</h1>
+<p><strong>Review draft · 12 December 2026 · TEE Inference Marketplace Protocol</strong></p>
+<p><strong>Decision requested.</strong> Can four independent teams implement the buyer, seller, keeper and protocol contracts below and demonstrate that a seller cannot read conversations and a buyer can verify the model and settings used for each answer? Assess the single-GPU proposal first. Identify changes needed before freezing the interfaces or spending money on hardware.</p>
+<p><strong>Source baseline.</strong> <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/65f68831e5aef7565e39f670fc96579bf5cdbb08">TheFreeIntelligenceCompany/tee-inference-marketplace-protocol at 65f6883</a>. All paths refer to this revision. This document proposes future work. No hardware has been provisioned or qualified for this plan, no implementation has been approved, and no test result in the acceptance matrix is claimed.</p>
+<h2>1. What the reviewer should decide</h2>
+<p>Return a written review. For each concern, give the section or task ID, consequence for the buyer or seller, supporting evidence, proposed change and a test that would distinguish success from failure. Separate release blockers from items that can wait. Identify assumptions that require a live hardware experiment. Do not provision infrastructure, change the repository or initiate transactions as part of this review.</p>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Question to resolve</th>
+<th>Proposed decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R1</td>
+<td>What must be observed on a real confidential H100 before freezing the wire format?</td>
+<td>Capture CPU and GPU evidence, measured configuration, device association, engine settings and cold-start behavior first.</td>
+</tr>
+<tr>
+<td>R2</td>
+<td>What links this buyer connection to the GPU that actually executes this request?</td>
+<td>Combine fresh evidence with an approved launcher that verifies the protected device session and accounts for every worker. A shared challenge alone cannot establish attachment.</td>
+</tr>
+<tr>
+<td>R3</td>
+<td>How can a buyer identify the approved model without a TIMP registry?</td>
+<td>Reproduce a complete manifest from an independently pinned repository revision. Verify the same bytes that the engine consumes.</td>
+</tr>
+<tr>
+<td>R4</td>
+<td>How does a buyer know the settings the engine used?</td>
+<td>Agree on normalized settings before sending private data. Reject changes and verify the actual engine parameters before signing the result.</td>
+</tr>
+<tr>
+<td>R5</td>
+<td>Can the existing Solidity contracts remain unchanged?</td>
+<td>Prototype a versioned job commitment and signed execution record inside the encrypted delivery. Prove size, recovery and payment semantics before adopting it.</td>
+</tr>
+<tr>
+<td>R6</td>
+<td>Who can access private information after restart, cancellation or failure?</td>
+<td>Review the entire data lifecycle, including caches, temporary storage, support access, remote dependencies and diagnostics.</td>
+</tr>
+<tr>
+<td>R7</td>
+<td>What remains verifiable after a seller disappears or a key rotates?</td>
+<td>Retain buyer-side evidence and a self-contained signed execution record in the encrypted recovery package. Define historical verification and revocation rules.</td>
+</tr>
+<tr>
+<td>R8</td>
+<td>Can each participant be developed independently?</td>
+<td>Freeze versioned data contracts and publish shared positive, negative, interruption and recovery fixtures before integrating implementations.</td>
+</tr>
+</tbody>
+</table>
+<p>End the review with a recommendation to proceed, revise or hold each of the participant interfaces. Name the first experiment that would resolve each outstanding hardware question.</p>
+<h2>2. Guarantees and boundaries</h2>
+<p>The buyer must be able to answer two questions at different times. <strong>Before disclosure</strong>, is the connection protected all the way to the approved inference workload? <strong>After execution</strong>, does the evidence associate this answer with the approved model, settings, request and payment?</p>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Guarantee</th>
+<th>Required outcome</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>G1</td>
+<td>Model identity</td>
+<td>The buyer checks the exact model artifacts independently of the seller.</td>
+</tr>
+<tr>
+<td>G2</td>
+<td>Settings</td>
+<td>The engine uses the agreed effective parameters, defaults and precision.</td>
+</tr>
+<tr>
+<td>G3</td>
+<td>Prompt confidentiality</td>
+<td>The seller, host operator and keeper cannot read prompts under the approved threat model.</td>
+</tr>
+<tr>
+<td>G4</td>
+<td>Completion confidentiality</td>
+<td>The same protection covers answers, reasoning content and tool calls, including during recovery.</td>
+</tr>
+<tr>
+<td>G5</td>
+<td>Execution integrity</td>
+<td>The approved workload authenticates the association between job, model, runtime, settings and returned bytes.</td>
+</tr>
+<tr>
+<td>G6</td>
+<td>Buyer payment protection</td>
+<td>Settlement cannot exceed the signed ceiling or pay a job twice.</td>
+</tr>
+<tr>
+<td>G7</td>
+<td>Seller payment protection</td>
+<td>With adequate reserved funds and valid evidence, the seller can claim before expiry without another buyer signature.</td>
+</tr>
+<tr>
+<td>G8</td>
+<td>Delivery recovery</td>
+<td>With its keys and available canonical chain history, the buyer can recover and verify settled results after disconnecting.</td>
+</tr>
+<tr>
+<td>G9</td>
+<td>Tenant isolation</td>
+<td>Buyers cannot recover each other's conversations or reuse another buyer's private inference state.</td>
+</tr>
+<tr>
+<td>G10</td>
+<td>Permissionless participation</td>
+<td>Buyers can choose independent sellers and keepers without mandatory TIMP-operated discovery or approval.</td>
+</tr>
+<tr>
+<td>G11</td>
+<td>Independent verification</td>
+<td>Another implementation can reproduce identifiers, verify evidence and interpret failures from the specification and fixtures.</td>
+</tr>
+<tr>
+<td>G12</td>
+<td>Safe upgrades</td>
+<td>An unapproved change to the model, runtime, device set, configuration or key invalidates prior approval for new jobs.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Trust assumptions.</strong> Buyers rely on the chosen hardware roots, firmware, approved measured software, the source they trust for the model revision, their own device and key custody. Settlement relies on the blockchain, token, channel terms, finality and access to recovery history. Buyers select their own trusted reference values. The seller cannot unilaterally supply both an identity and the authority that approves it.</p>
+<p><strong>Limits.</strong> Hardware evidence supports a conditional claim about execution by the approved workload. It is not a mathematical proof of each generated token. Neither identical outputs across GPU batches nor elimination of all physical and timing side channels is promised. Timing, network identifiers, usage, ciphertext sizes and payments may reveal metadata. Availability, claim submission before expiry and chain inclusion remain separate obligations. A buyer who deliberately sends a verified answer to a third-party tool places that disclosure outside TIMP.</p>
+<h2>3. Starting evidence and missing work</h2>
+<table>
+<thead>
+<tr>
+<th>Existing evidence at the baseline</th>
+<th>What it establishes</th>
+<th>What remains</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/README.md#L112-L123">Testnet limitations</a> and <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/deployments/base-sepolia-registry.json#L4-L21">registry</a></td>
+<td>The documented CPU test deployment forwards inference to RedPill. Its registry entry does not require GPU attestation.</td>
+<td>Qualify an entirely local confidential GPU path. Retain the CPU deployment as a separate test profile.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/timp/registry.py#L573-L582">Buyer policy</a> and <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/timp/enclave.py#L541-L579">evidence producer</a></td>
+<td>The CPU quote binds the challenge, TLS key and meter. GPU policy checks reported status flags.</td>
+<td>Independently verify the GPU evidence, device use, loaded identity and keys as one approved execution environment.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/enclave/docker-compose.gpu-tdx.yml#L20-L51">GPU deployment template</a></td>
+<td>Separate vLLM container, a mutable model cache and a revision default of main.</td>
+<td>Verify artifacts inside the loading boundary, eliminate mutable inputs and authenticate effective configuration.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/A/A2-identity.md">Phase A loaded identity</a> and <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/D/README.md#d1-model-standardization">Phase D identifiers</a></td>
+<td>Fixture loaders check bytes and independent implementations agree on an identifier.</td>
+<td>Integrate a real model family, immutable loading and a verified GPU runtime.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/timp/wire.py#L315-L349">Request commitment</a> and <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/timp/provider.py#L3109-L3138">provider limits</a></td>
+<td>The buyer binds a model name and selected settings. The provider can reduce the token limit according to capacity, price and package size.</td>
+<td>Agree on the actual settings and never silently lower an authorized limit in the strict profile.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/contracts/src/BilateralChannel.sol#L337-L374">Settlement checks</a> and <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/protocol/contracts/src/DeliveryChannel.sol#L36-L48">recovery event</a></td>
+<td>Existing authorization and meter signatures bind a job and encrypted package. Recovery publishes encrypted bytes and release material.</td>
+<td>Demonstrate recoverable execution evidence within the existing package limit. Contract payment alone cannot establish model correctness.</td>
+</tr>
+</tbody>
+</table>
+<h2>4. Independent participant contracts</h2>
+<p>The protocol specifies the exchange. The buyer approves it, the seller operates the hardware, the confidential workload processes private content, and the keeper relays encrypted claims. The seller operator and the workload have different permissions. The settlement contract enforces only the rules encoded on-chain.</p>
+<h3>4.1 Buyer</h3>
+<p><strong>Owns</strong> the model and runtime policy, hardware approval, wallet, spending authorization, private request, decryption key, verification evidence and recovery state.</p>
+<p><strong>Receives</strong> candidate endpoints, advertised terms, signed or independently pinned reference data, hardware evidence, the model and runtime manifests, streamed or complete delivery, and canonical chain events.</p>
+<p><strong>Must do</strong></p>
+<ol>
+<li>Resolve the expected model independently and select an approved runtime, hardware profile, maximum rate and verification policy. Treat a seller advertisement as a candidate.</li>
+<li>Send a fresh challenge without private content. Validate the hardware, software, model, configuration, worker inventory, signing identities and live TLS peer before disclosure. Verify the same authenticated destination will receive the request.</li>
+<li>Check channel terms against the approved seller, meter, reader, chain, contract, deadline and rates before funding or reusing a channel. Reserve capacity and persist one authorization per logical request.</li>
+<li>Compute expected settings and the blinded job commitment. Authorize a bounded amount. Send the private request only through the verified connection.</li>
+<li>Verify signatures, usage, cost, job, encrypted package, execution evidence and the returned content. Keep streamed content provisional until the relevant evidence has been checked. Do not run consequential tool calls from provisional content.</li>
+<li>Preserve enough private evidence for retries and recovery without placing prompts or decryption keys in diagnostics. Validate a recovered response using the same execution rules as a direct response.</li>
+</ol>
+<p><strong>Failure contract.</strong> Reject incompatible profiles, missing evidence, stale approval, unsupported settings, unaffordable work or changed identities. Permit another qualified seller before authorization. After authorization, reconcile the original job and never silently issue a second payable job. A missing or invalid execution record must remain distinguishable from an unpaid transaction.</p>
+<p><strong>Lifecycle.</strong> Discover → verify environment and connection → confirm channel → authorize once → receive provisional or complete result → verify delivery. Track settlement separately because settlement and client receipt can occur in either order.</p>
+<p><strong>Owned code.</strong> <code>protocol/timp/{buyer,client,sdk,cli,mcp_server,recovery}.py</code>. Add buyer-side verification modules for policy, hardware, execution and lifecycle as needed. Keep the shared registry schema under protocol ownership.</p>
+<p><strong>Independent completion test.</strong> A buyer interoperates with the reference seller, refuses an unapproved connection before sending a synthetic marker, verifies delivery, restarts and independently recovers a settled job.</p>
+<h3>4.2 Seller and confidential workload</h3>
+<p><strong>Operator rights.</strong> Provision hardware, choose approved deployments, advertise capacity and prices, observe permitted aggregates, drain or restart workloads, receive payment and withdraw funds. The operator must have no plaintext inspection, guest administration, unrestricted signing or private key export capability in a qualified workload.</p>
+<p><strong>Workload inputs.</strong> Approved deployment, model artifacts, attached hardware, buyer challenges, authorized encrypted requests, channel state and settlement acknowledgements.</p>
+<p><strong>Workload outputs.</strong> Public capabilities and terms, hardware and loaded model evidence, protected responses, signed execution records and encrypted claims available to the keeper.</p>
+<ol>
+<li>Start only the approved guest, launcher and inference engine. Verify the device inventory and model bytes. Establish effective configuration and protected keys before becoming ready.</li>
+<li>Bind evidence to this workload generation, its protected connection, the model loaded and the device actually used. Stop accepting new private work when approval changes.</li>
+<li>Verify funding, buyer voucher, ceiling, job, rate schedule, expiry and remaining settlement margin. Reserve funds atomically across concurrent requests. Deduplicate retries.</li>
+<li>Compare the normalized settings with engine parameters. Reject any unapproved change before generation. Meter the actual work and enforce the agreed disclosure, cancellation and partial-delivery policy.</li>
+<li>Sign the execution record, encrypt it with the completion for the buyer, and sign the existing settlement receipt over the resulting package. Durably journal the encrypted claim before acknowledging final delivery. Retain no seller-readable private content.</li>
+<li>Reconcile confirmed payment. Preserve pending claims across restarts and support alternate submission if the first keeper is unavailable. Clear private execution state on completion, error and cancellation.</li>
+</ol>
+<p><strong>Lifecycle.</strong> Provision → verify boot and devices → verify and load model → establish keys and readiness → serve → drain → stop. Per job, admit → reserve → execute → encrypt and sign → persist → submit → reconcile. Expired, rejected and incomplete jobs must have explicit outcomes.</p>
+<p><strong>Owned code.</strong> <code>protocol/timp/{provider,enclave}.py</code>, <code>protocol/enclave/</code>, the measured launcher and engine adapter.</p>
+<p><strong>Independent completion test.</strong> A seller serves a reference buyer and produces a claim accepted by the reference keeper, including after a disconnect. Operator-visible outputs contain no synthetic conversation markers.</p>
+<h3>4.3 Keeper</h3>
+<p><strong>Owns</strong> authorized outbox access, claim validation, batching, submission, durable transaction reconciliation and acknowledgement. A keeper has no authority to select the model, verify private conversation content, sign on the buyer's behalf or redirect payment.</p>
+<p><strong>Receives</strong> provider origin, chain and channel identifiers, authorized voucher, signed meter receipt, usage, encrypted package, release material and chain state. <strong>Returns</strong> per-job settlement, skip, rejection, pending or retry outcomes and confirmed settlement coordinates.</p>
+<ol>
+<li>Poll bounded pages from the authorized origin. Check channel, provider, meter, domain, signatures, package hashes, ceiling, capacity, deadlines and prior settlement.</li>
+<li>Batch within byte, gas and deadline budgets. Isolate invalid entries. Preserve direct submission by a seller or another relayer that has the valid claim.</li>
+<li>Persist transaction intent before submission. Reconcile unknown outcomes and reorganizations before retrying. Acknowledge per job against canonical settlement according to the configured finality policy.</li>
+<li>Keep prompts, plaintext answers, inference parameters, buyer decryption keys and workload signing keys out of the interface. Rate, timing, usage and ciphertext length remain visible.</li>
+</ol>
+<p><strong>Lifecycle.</strong> Discover → validate → queue → submit → confirm → finalize → acknowledge. Separate duplicates, permanent invalidity, expired claims, temporary failures and uncertain outcomes.</p>
+<p><strong>Owned code.</strong> <code>protocol/timp/keeper.py</code> and <code>protocol/keeper/runner.py</code>. Contract changes require a separate review if T19 proves they are necessary.</p>
+<p><strong>Independent completion test.</strong> A keeper settles mixed valid and invalid fixtures from multiple origins, resumes after restart, reconciles a duplicate and survives a simulated reorganization without access to plaintext.</p>
+<h3>4.4 Protocol and settlement rules</h3>
+<p><strong>Owns</strong> version negotiation, canonical encodings, identity and policy fields, proof formats, capability negotiation, rate units, counter semantics, signature domains, errors, conformance vectors and chain compatibility.</p>
+<ul>
+<li>Publish role-specific requirements using MUST, SHOULD and MAY. Associate every MUST with a test ID or hardware procedure.</li>
+<li>Treat the registry as discovery. A buyer can supply its own endpoint, manifest, trusted measurements and policy. No TIMP-operated online approval service is mandatory.</li>
+<li>Define a strict confidential execution profile separately from existing software development and CPU gateway profiles. Keep legacy jobs replayable under their original rules and label their assurance accurately.</li>
+<li>Keep on-chain duties explicit. The contract validates the buyer voucher, authorized meter signature, job uniqueness, package commitments, deadline, price and available balance. The buyer checks hardware and execution. The keeper cannot substitute for either.</li>
+<li>Own shared definitions in <code>protocol/timp/wire.py</code>, the registry schema in <code>protocol/timp/registry.py</code>, protocol specifications and common fixtures. Assign one integrator to shared files.</li>
+</ul>
+<p><strong>Independent completion test.</strong> Two implementations calculate identical identifiers and signatures for fixed inputs, reject the same invalid vectors, and complete the authorization, delivery and recovery flow without undocumented state.</p>
+<h2>5. Interfaces that teams can implement separately</h2>
+<p>These are proposed fields and behaviors. Freeze the precise serialization only after the H100 evidence trial. Each artifact needs a version, canonical byte representation, identifier, validation rules, example, negative vector and compatibility policy.</p>
+<table>
+<thead>
+<tr>
+<th>Interface</th>
+<th>Producer → consumer</th>
+<th>Required behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET /healthz</td>
+<td>Seller → operator and buyer</td>
+<td>Distinguish startup, ready, draining and unavailable. Never expose private job data.</td>
+</tr>
+<tr>
+<td>GET /v1/quote</td>
+<td>Seller → buyer</td>
+<td>Bind offer expiry, seller, meter, model and runtime identities, rates, limits, chain and contract to the approved session.</td>
+</tr>
+<tr>
+<td>GET /v1/attestation</td>
+<td>Workload → buyer</td>
+<td>Answer a fresh challenge with verifiable evidence. No private input required.</td>
+</tr>
+<tr>
+<td>GET /v1/manifests/{digest}</td>
+<td>Optional mirror → buyer</td>
+<td>Proposed public manifest retrieval. Buyer independently checks the expected digest.</td>
+</tr>
+<tr>
+<td>GET /v1/capabilities</td>
+<td>Seller → buyer</td>
+<td>Proposed profile, settings and limits discovery. Consider folding into the quote if it always travels together.</td>
+</tr>
+<tr>
+<td>POST /v1/infer and /v1/chat/completions</td>
+<td>Buyer ↔ workload</td>
+<td>One authorized job, identical execution policy for streaming and normal delivery, explicit partial outcomes.</td>
+</tr>
+<tr>
+<td>GET /v1/outbox</td>
+<td>Workload → keeper</td>
+<td>Bounded authenticated delivery of opaque claims, durable across restarts.</td>
+</tr>
+<tr>
+<td>POST /v1/outbox/ack</td>
+<td>Keeper → workload</td>
+<td>Idempotent per-job reconciliation against canonical settlement.</td>
+</tr>
+<tr>
+<td>Delivered and RecoveryData</td>
+<td>Contract → buyer and keeper</td>
+<td>Match transaction, channel, job and canonical block. Verify the encrypted package, decrypt and validate execution evidence.</td>
+</tr>
+</tbody>
+</table>
+<h3>Shared records</h3>
+<table>
+<thead>
+<tr>
+<th>Proposed record</th>
+<th>Fields to standardize</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ModelManifest</td>
+<td>Schema, repository and immutable revision, architecture, sorted artifact descriptors with path, role, byte length and SHA-256, shard index, tokenizer, template, quantization and scales, generation configuration, adapters and required code. Separate provenance metadata from byte identity so mirrors can agree.</td>
+</tr>
+<tr>
+<td>RuntimeManifest</td>
+<td>Guest and image digests, launcher, engine, CUDA and relevant dependencies, precision, parallelism, configuration, cache, logging, egress, remote code and metering policy.</td>
+</tr>
+<tr>
+<td>AttestationBundle</td>
+<td>Fresh challenge, signed CPU quote and event log, per-device evidence and inventory, model and runtime hashes, configuration, generation, TLS public key identity, meter address, execution public key and authenticated validity information.</td>
+</tr>
+<tr>
+<td>EffectiveSettings</td>
+<td>Token limit, sampling parameters, penalties, seed semantics, ordered stops, reasoning mode, tool schemas and choice, parallel calls, response format and all applicable defaults. Unsupported fields fail explicitly.</td>
+</tr>
+<tr>
+<td>Job authorization</td>
+<td>Domain-separated versioned commitment to the request, private salt, selected model, runtime, settings and policy. Preserve the existing voucher's channel, job, ceiling and expiry.</td>
+</tr>
+<tr>
+<td>ExecutionReceipt</td>
+<td>Channel, job, model, runtime, settings, generation, evidence reference, private request and response commitments, uncached input, cached input, visible output and reasoning counts, completion or partial status, and protected workload signature.</td>
+</tr>
+<tr>
+<td>ClaimEnvelope</td>
+<td>Existing voucher, meter-signed settlement receipt, encrypted package and release material. Keep private evidence within buyer encryption.</td>
+</tr>
+</tbody>
+</table>
+<p>Define field widths, units, absent versus null, Unicode and numeric canonicalization, ordering, maximum lengths, duplicate fields, unknown critical fields and signature domains. Publish independent encoding vectors. Never put unsalted hashes of guessable private messages on-chain.</p>
+<h3>Order of operations and recovery</h3>
+<ol>
+<li>The buyer stores its policy, approved evidence, generation and the expected terms before authorizing a job. The attested session must be live at disclosure. A quote about a public key alone does not demonstrate possession.</li>
+<li>Both parties compute the same job from the agreed model, runtime, settings and private request. The buyer signs the existing voucher. The seller verifies and reserves it once.</li>
+<li>The measured engine confirms the execution parameters and signs an inner execution record over the job and actual result. The response commitment excludes its own signature. Encrypt the record and response together for the channel reader.</li>
+<li>The meter signs the existing outer receipt over the job, counters, encrypted package hash and release hash. This order avoids a circular dependency between the inner proof and its ciphertext.</li>
+<li>The buyer compares the decrypted record to its prior approval and the received text, tool calls, reasoning and completion status. The keeper can submit the outer claim independently.</li>
+<li>After a disconnect the buyer pairs canonical recovery events, decrypts, validates the inner signature against retained evidence and recomputes the billed amount. The event alone does not contain the whole signed execution history. Define a portable buyer evidence export. If history is unavailable, report what was recovered and what could not be verified.</li>
+<li>Review whether a contract-valid payment can coexist with rejected execution evidence. Under an unchanged contract the approved meter must enforce all required execution checks before signing. A buyer-side rejection cannot reverse settlement. Require a separate decision if stronger on-chain enforcement is needed.</li>
+</ol>
+<h3>Failure and compatibility rules</h3>
+<table>
+<thead>
+<tr>
+<th>Condition</th>
+<th>Required result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Unapproved profile, stale evidence, wrong keys or invalid configuration</td>
+<td>No private request. Attempt another approved seller only before authorization.</td>
+</tr>
+<tr>
+<td>Unsupported setting or lower capacity than requested</td>
+<td>Reject or negotiate a new explicit agreement. Never silently change an issued job.</td>
+</tr>
+<tr>
+<td>Uncertain response after authorization</td>
+<td>Resume the same job or recover it. Keep the reservation until reconciled.</td>
+</tr>
+<tr>
+<td>Partial stream or cancellation</td>
+<td>Record the verified prefix and permitted charge separately from a full completion. Never execute incomplete tool calls.</td>
+</tr>
+<tr>
+<td>Invalid proof after delivery</td>
+<td>Do not label the result verified. Preserve evidence and distinguish actual chain payment from execution status.</td>
+</tr>
+<tr>
+<td>Restart, policy revocation or key change</td>
+<td>Reverify before new work. Preserve historical evidence separately. A changed meter needs a compatible new channel.</td>
+</tr>
+<tr>
+<td>Rollback of a release</td>
+<td>Disable new admissions to the affected profile. Drain valid prior claims and preserve buyer recovery. Never downgrade a strict request.</td>
+</tr>
+</tbody>
+</table>
+<h2>6. Implementation sequence and ownership</h2>
+<p>The IDs below are proposed work items, not issued tickets. Start T01 and T03 together after obtaining any required hardware budget approval. Only T01 requires hardware provisioning. Draft the interfaces immediately and freeze the evidence format after T02. The branches can then advance in parallel against fixtures.</p>
+<h3>Stage A · Real hardware and common specification</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Owner</th>
+<th>Deliverable and acceptance gate</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T01</td>
+<td>Seller</td>
+<td>Establish a time-bounded, synthetic-only H100 confidential TDX environment using the existing GPU template and one pinned Qwen/Qwen2.5-7B-Instruct revision. Confirm provider access, budget and teardown plan first.</td>
+<td>Hardware access and spending approval</td>
+</tr>
+<tr>
+<td>T02</td>
+<td>Seller + buyer</td>
+<td>Capture real CPU and GPU evidence, protected device identity, boot and configuration measurements, engine startup, cold-start timings, stream and restart behavior. Record actual versions and repeatability constraints.</td>
+<td>T01</td>
+</tr>
+<tr>
+<td>T03</td>
+<td>Protocol</td>
+<td>Publish participant responsibilities, trust boundaries, public versus private data, lifecycles, errors and a requirement-to-test map.</td>
+<td>None</td>
+</tr>
+<tr>
+<td>T04</td>
+<td>Protocol</td>
+<td>Specify canonical schemas, capability negotiation, settings, domain separation, error handling and version coexistence using real evidence.</td>
+<td>T02, T03</td>
+</tr>
+<tr>
+<td>T05</td>
+<td>Conformance</td>
+<td>Provide reference buyers, sellers and encrypted keeper claims. Publish valid, invalid, partial and recovery vectors. Mark synthetic evidence so production policy always rejects it.</td>
+<td>T04</td>
+</tr>
+</tbody>
+</table>
+<h3>Stage B · Hardware, model and runtime identity</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Owner</th>
+<th>Deliverable and acceptance gate</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T06</td>
+<td>Protocol</td>
+<td>Derive a full model manifest from a pinned Hugging Face revision in two implementations. Check every required artifact role.</td>
+<td>T04</td>
+</tr>
+<tr>
+<td>T07</td>
+<td>Buyer</td>
+<td>Verify GPU evidence locally using vendor-signed evidence, reference integrity measurements, certificates, revocation information and challenge freshness. Treat signed remote appraisal as a separate optional policy.</td>
+<td>T02, T04</td>
+</tr>
+<tr>
+<td>T08</td>
+<td>Buyer + seller</td>
+<td>Associate CPU evidence, protected device communication, assigned workers, fresh challenge, TLS, meter and execution keys. Hold qualification if the deployment cannot establish this association.</td>
+<td>T07</td>
+</tr>
+<tr>
+<td>T09</td>
+<td>Seller + protocol</td>
+<td>Pin and measure guest, images, launcher, engine, model selection, endpoints, devices, cache, logging, egress and metering configuration. Document what is outside the guest measurements.</td>
+<td>T02, T04</td>
+</tr>
+<tr>
+<td>T10</td>
+<td>Seller</td>
+<td>Place the verified launcher inside the inference container. Verify and load an immutable model source. Prove later file changes cannot affect the loaded identity.</td>
+<td>T06, T09</td>
+</tr>
+<tr>
+<td>T11</td>
+<td>Seller</td>
+<td>Make readiness depend on successful loading, worker registration and protected keys. Reissue evidence after restart or relevant changes.</td>
+<td>T08, T10</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Hardware decision.</strong> Prefer buyer-local GPU evidence verification. Verify signed appraisal tokens directly if a buyer elects the online NVIDIA service. Document availability and collateral-refresh dependencies. Never accept an unsigned success flag. Establish which exact signed claims and device-session observations support the single-GPU profile before freezing it. See <a href="https://docs.nvidia.com/attestation/advanced-documentation/latest/claims-guide/gpu_claims.html">NVIDIA GPU claims</a>, <a href="https://developer.nvidia.com/blog/?p=68661">H100 protected communication</a> and the <a href="https://github.com/Dstack-TEE/dstack/blob/next/docs/security/security-model.md">dstack verification checklist</a>. Recheck the versions installed in T01.</p>
+<p><strong>Manifest decision.</strong> Use the approved repository and full immutable commit to enumerate the inventory. For large files, validate published LFS SHA-256 identifiers where available. Ordinary Git blob IDs use a different scheme. Read and hash their actual bytes. The loader must check every artifact it consumes. The proposed first implementation verifies a pre-staged snapshot inside the engine boundary, removes write access and disables runtime downloads before startup. Evaluate a verified read-only image such as dm-verity with a buyer-approved root if the platform supports it. A read-only container view of an operator-mutable source is insufficient. See <a href="https://huggingface.co/docs/huggingface_hub/package_reference/file_download">Hugging Face file identity</a>.</p>
+<h3>Stage C · Authorization, execution, settlement and recovery</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Owner</th>
+<th>Deliverable and acceptance gate</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T12</td>
+<td>Protocol</td>
+<td>Define engine capability and parameter normalization vectors with explicit defaults, ranges and unsupported combinations.</td>
+<td>T04, T05</td>
+</tr>
+<tr>
+<td>T13</td>
+<td>Seller</td>
+<td>Verify parameters at the vLLM execution boundary after all defaults and transformations. Reject differences before generation.</td>
+<td>T10, T12</td>
+</tr>
+<tr>
+<td>T14</td>
+<td>Protocol</td>
+<td>Version the job commitment and execution receipt. Specify blinded private inputs and the inner and outer signature order.</td>
+<td>T04, T12</td>
+</tr>
+<tr>
+<td>T15</td>
+<td>Buyer</td>
+<td>Enforce independent hardware, model and runtime policy on every admission path including cached pins and direct URLs.</td>
+<td>T06, T08, T09</td>
+</tr>
+<tr>
+<td>T16</td>
+<td>Buyer</td>
+<td>Integrate wallet, SDK, CLI, proxy and MCP behavior. Save approved evidence, reject downgrades and preserve idempotency across restart.</td>
+<td>T14, T15</td>
+</tr>
+<tr>
+<td>T17</td>
+<td>Seller</td>
+<td>Verify normalized job contents, meter engine work, seal proof and response, sign the claim and persist it durably.</td>
+<td>T11, T13, T14</td>
+</tr>
+<tr>
+<td>T18</td>
+<td>Buyer + seller</td>
+<td>Compare streamed content, reasoning and tool calls with signed delivery. Specify provisional results, partial status, disconnect billing and cancellation.</td>
+<td>T16, T17</td>
+</tr>
+<tr>
+<td>T19</td>
+<td>Protocol + keeper</td>
+<td>Demonstrate unchanged contract compatibility for direct and batch claims, package size, gas, legacy channels and meter rotation. Document any unresolved settlement guarantee.</td>
+<td>T14</td>
+</tr>
+<tr>
+<td>T20</td>
+<td>Buyer</td>
+<td>Recover and verify execution evidence from events and retained buyer state without a live seller. Include key rotation and historical approval.</td>
+<td>T14, T19</td>
+</tr>
+<tr>
+<td>T21</td>
+<td>Keeper</td>
+<td>Reconcile mixed batches, duplicate jobs, interruptions, uncertain transactions and reorganizations without private data.</td>
+<td>T19</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Engine decision.</strong> Choose the generation-default policy explicitly. The <a href="https://docs.vllm.ai/en/v0.8.5/getting_started/quickstart.html">vLLM 0.8.5 server documentation</a> describes repository generation defaults. Include those in the approved profile or explicitly select the approved engine defaults. Compare realized parameters with the authorization. Test evidence consistency rather than identical output across batches.</p>
+<p><strong>Size decision.</strong> The contract permits at most 32,768 encrypted bytes per package. Measure serialization, encryption, proof, tool calls, reasoning and partial-result overhead. Keep large hardware evidence in the buyer's durable evidence store and bind it by authenticated reference. Reject requests without a supportable delivery budget. Test the keeper's current 110,000-byte default batch budget separately from the contract's 16-entry maximum. No contract migration is assumed.</p>
+<h3>Stage D · Privacy and live qualification</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Owner</th>
+<th>Deliverable and acceptance gate</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T22</td>
+<td>Seller</td>
+<td>Enforce measured startup and serving network rules, remove guest administration and restrict signing, quote and diagnostic access.</td>
+<td>T09, T10</td>
+</tr>
+<tr>
+<td>T23</td>
+<td>Seller</td>
+<td>Isolate tenants and enforce memory, cache, storage and cancellation cleanup. Test crashes, concurrent buyers and restarts.</td>
+<td>T17, T22</td>
+</tr>
+<tr>
+<td>T24</td>
+<td>Seller + conformance</td>
+<td>Pin dependencies and publish source, build recipe, independent rebuild comparison and the mapping to the measured deployment.</td>
+<td>T09, T22</td>
+</tr>
+<tr>
+<td>T25</td>
+<td>Buyer + seller</td>
+<td>Define lease validity, policy epochs, stale collateral, revocation, in-flight requests, history, restarts and key rotation.</td>
+<td>T11, T15</td>
+</tr>
+<tr>
+<td>T26</td>
+<td>Conformance</td>
+<td>Run every participant against shared fixtures, then exercise integrated software settlement and failure recovery.</td>
+<td>T05, T18, T20, T21, T23, T25</td>
+</tr>
+<tr>
+<td>T27</td>
+<td>Conformance</td>
+<td>Run the complete real H100 qualification with synthetic data. Archive sanitized evidence, versions, measurements, outcomes and exceptions.</td>
+<td>T24, T26</td>
+</tr>
+<tr>
+<td>T28</td>
+<td>Independent reviewer</td>
+<td>Review implementation, residual assumptions and live evidence. Resolve material findings before any production claim.</td>
+<td>T27</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Network policy.</strong> Prefer pre-staged weights. Permit controlled model distribution only at startup if required. Isolate chain reads to approved RPC operations. Restrict collateral refresh and any optional appraisal calls to the approved verification component. Disable external inference, unrestricted DNS and network access, telemetry and unapproved downloads. Check the effective policy and controls governing every security-relevant environment variable. Do not assume a compose hash authenticates arbitrary external values.</p>
+<p><strong>Data policy.</strong> Keep prompts, completions, tool calls and inference caches within protected memory for the required processing lifetime. Disable shared prefix caching in the first profile. Review temporary files, crash output, diagnostic logs, operator consoles, provider.db and memory reuse. Only approved encrypted claims and necessary metadata may persist outside that boundary. Report measured timing effects separately from conversation isolation.</p>
+<h3>Stage E · Expansion after single-GPU qualification</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Priority</th>
+<th>Deliverable and acceptance gate</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T29</td>
+<td>P1</td>
+<td>Qualify all participating devices, worker membership, shard mapping, confidential interconnects and failure behavior on one multi-GPU host.</td>
+<td>T27</td>
+</tr>
+<tr>
+<td>T30</td>
+<td>P1</td>
+<td>Qualify a production-sized model against its actual precision, memory, architecture, worker and topology requirements. DeepSeek requires its own evidence.</td>
+<td>T29</td>
+</tr>
+<tr>
+<td>T31</td>
+<td>P1</td>
+<td>Compare cost and performance for matched confidential and conventional deployments. Start with the single GPU and repeat for the larger model.</td>
+<td>T27, then T30</td>
+</tr>
+<tr>
+<td>T32</td>
+<td>P1</td>
+<td>Complete independent multi-GPU acceptance and review. Multi-host execution needs a separate approved profile.</td>
+<td>T28, T29, T30, T31</td>
+</tr>
+</tbody>
+</table>
+<p>Build on <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/65f68831e5aef7565e39f670fc96579bf5cdbb08/A/A3-multi-gpu.md">Phase A multi-GPU research</a>. Measure cold boot, model verification and loading, initial and repeat appraisal, first token, throughput, concurrency, receipt latency and bytes, settlement gas and cost per million input and output tokens. Report exact hardware, workload, sample sizes and percentiles. Cost, dates and performance thresholds remain TBD until paired measurements exist.</p>
+<h2>7. Acceptance matrix</h2>
+<p>Each case below is planned. Record pass, fail, blocked or untested, the revision, profile, evidence type, expected and observed outcome, and a sanitized artifact reference. Software tests must never be counted as hardware qualification.</p>
+<table>
+<thead>
+<tr>
+<th>Hardware case</th>
+<th>Expected result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>H01 Approved TDX and H100</td>
+<td>Accept only the validated configuration.</td>
+</tr>
+<tr>
+<td>H02 Missing CPU evidence</td>
+<td>Reject before private disclosure.</td>
+</tr>
+<tr>
+<td>H03 Missing GPU evidence or status flags alone</td>
+<td>Reject before private disclosure.</td>
+</tr>
+<tr>
+<td>H04 Expired evidence</td>
+<td>Reject and require new evidence.</td>
+</tr>
+<tr>
+<td>H05 Unapproved firmware or device state</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>H06 Unapproved software measurement</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>H07 Inconsistent device, session or worker inventory</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>H08 Wrong live connection identity</td>
+<td>Send no private request.</td>
+</tr>
+<tr>
+<td>H09 Workload restart</td>
+<td>Reverify before a new job.</td>
+</tr>
+<tr>
+<td>H10 Revoked identity</td>
+<td>Reject new work and apply historical policy to older jobs.</td>
+</tr>
+<tr>
+<td>H11 Development evidence on strict path</td>
+<td>Reject without downgrade.</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Model and settings case</th>
+<th>Expected result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M01 Approved pinned model</td>
+<td>Accept and verify identity.</td>
+</tr>
+<tr>
+<td>M02 Different weight shard</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>M03 Changed tokenizer</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>M04 Changed template</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>M05 Changed quantization</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>M06 Unapproved adapter</td>
+<td>Reject.</td>
+</tr>
+<tr>
+<td>M07 Changed defaults</td>
+<td>Reject or explicitly renegotiate before authorization.</td>
+</tr>
+<tr>
+<td>M08 Unsupported sampling field</td>
+<td>Reject clearly.</td>
+</tr>
+<tr>
+<td>M09 Reduced effective token limit</td>
+<td>Require new agreement.</td>
+</tr>
+<tr>
+<td>M10 Model replacement</td>
+<td>Prevent substitution and invalidate prior approval for a new load.</td>
+</tr>
+<tr>
+<td>M11 Two manifest implementations</td>
+<td>Produce identical IDs for the same approved contents.</td>
+</tr>
+<tr>
+<td>M12 Different GPU batch sizes</td>
+<td>Validate execution commitments without assuming identical text.</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Privacy case</th>
+<th>Expected result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P01 Normal completion</td>
+<td>No synthetic conversation marker in seller-accessible outputs.</td>
+</tr>
+<tr>
+<td>P02 Streaming</td>
+<td>Same protection for all deltas and intermediate state.</td>
+</tr>
+<tr>
+<td>P03 Tool calls and reasoning</td>
+<td>No private arguments or reasoning in operational outputs.</td>
+</tr>
+<tr>
+<td>P04 Cancellation</td>
+<td>Release private state under the declared policy.</td>
+</tr>
+<tr>
+<td>P05 Crash</td>
+<td>No plaintext in diagnostics, temporary storage or persistent journal.</td>
+</tr>
+<tr>
+<td>P06 Restart</td>
+<td>No previous conversation visible to a subsequent buyer.</td>
+</tr>
+<tr>
+<td>P07 Overlapping buyer prompts</td>
+<td>Confirm disabled shared prefix reuse and inspect isolation observations.</td>
+</tr>
+<tr>
+<td>P08 Concurrent buyers</td>
+<td>Independent contexts and no cross-delivery.</td>
+</tr>
+<tr>
+<td>P09 Public recovery</td>
+<td>Intended reader decrypts. A different reader cannot.</td>
+</tr>
+<tr>
+<td>P10 Keeper</td>
+<td>No plaintext in outbox, transaction state or reports.</td>
+</tr>
+<tr>
+<td>P11 Monitoring</td>
+<td>Approved metadata only.</td>
+</tr>
+<tr>
+<td>P12 Unapproved outbound policy</td>
+<td>Reject the environment.</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Settlement and recovery case</th>
+<th>Expected result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>S01 Valid claim</td>
+<td>Correct amount credited to the agreed seller.</td>
+</tr>
+<tr>
+<td>S02 Above ceiling</td>
+<td>Rejected.</td>
+</tr>
+<tr>
+<td>S03 Duplicate claim</td>
+<td>No duplicate payment.</td>
+</tr>
+<tr>
+<td>S04 Buyer leaves after authorization</td>
+<td>Valid completed work remains claimable and recoverable.</td>
+</tr>
+<tr>
+<td>S05 Seller leaves after durable delivery</td>
+<td>Available claim remains recoverable through the defined submission path.</td>
+</tr>
+<tr>
+<td>S06 Keeper restarts</td>
+<td>Pending transaction reconciled.</td>
+</tr>
+<tr>
+<td>S07 Ambiguous transaction result</td>
+<td>No additional unauthorized charge.</td>
+</tr>
+<tr>
+<td>S08 Altered completion</td>
+<td>Buyer rejects it.</td>
+</tr>
+<tr>
+<td>S09 Incorrect execution evidence</td>
+<td>Buyer reports verification failure separately from payment state.</td>
+</tr>
+<tr>
+<td>S10 Interrupted stream</td>
+<td>Only explicitly authorized partial delivery may be charged.</td>
+</tr>
+<tr>
+<td>S11 Seller unavailable during recovery</td>
+<td>Verify the recovered package using previously saved evidence.</td>
+</tr>
+<tr>
+<td>S12 Near-limit answer</td>
+<td>Enforce byte budget including the proof.</td>
+</tr>
+<tr>
+<td>S13 Existing v1 channel</td>
+<td>Preserve legacy behavior with an explicit assurance level.</td>
+</tr>
+<tr>
+<td>S14 Mixed batch</td>
+<td>Other valid jobs settle independently.</td>
+</tr>
+</tbody>
+</table>
+<h3>Execution and review gates</h3>
+<ol>
+<li>Start with focused regressions for canonical encoding, evidence policy, unsupported settings and failure transitions. Use the Mac Studio for automated code and contract tests per project working agreements.</li>
+<li>Run each participant independently against reference fixtures. Extend existing registry, streaming, tool-call, keeper, recovery and contract tests in place.</li>
+<li>Exercise local settlement with synthetic inputs, an ephemeral chain and a test token. Include recovery after restart, interruption, invalid claims and the existing partial-delivery cases.</li>
+<li>Qualify one actual H100 with one independent buyer, one seller and one keeper. Derive the model independently, verify the running workload, submit a synthetic request, verify evidence, settle on the approved test network and recover after taking the seller offline. Record negative cases alongside the successful case.</li>
+<li>Obtain independent review of the exact measured software, trust assumptions, evidence and recovery semantics. Review production funds and deployment separately. A failed profile is unavailable for new strict requests while valid historical claims remain recoverable.</li>
+</ol>
+<h2>8. Release decisions</h2>
+<table>
+<thead>
+<tr>
+<th>Gate</th>
+<th>Evidence required</th>
+<th>Permitted scope</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Research</td>
+<td>T01 and T02 observations</td>
+<td>Synthetic hardware experiments only.</td>
+</tr>
+<tr>
+<td>Verified testnet</td>
+<td>Independent checks, immutable model loading, execution evidence and T27 results</td>
+<td>Only named deployments, models, software versions and settings tested.</td>
+</tr>
+<tr>
+<td>Single-GPU production candidate</td>
+<td>T28, privacy, economic and recovery evidence plus independent settlement readiness</td>
+<td>Only the reviewed single-GPU profile, subject to release approval.</td>
+</tr>
+<tr>
+<td>Multi-GPU candidate</td>
+<td>T32 and a reviewed topology and model inventory</td>
+<td>Only the qualified distributed configuration.</td>
+</tr>
+</tbody>
+</table>
+<p>The first complete demonstration is one independent buyer, one seller, one confidential H100, one pinned model, one keeper and one settled job that the buyer can recover and verify without the seller. The review should identify any reason this demonstration would give a misleading impression of the broader guarantees.</p>
+</main></body></html>
