@@ -21,7 +21,7 @@ from test_e2e_anvil import _deploy, _local_anvil
 from timp.buyer import BuyerWallet
 from timp.enclave import LocalDevSigner
 from timp.execution_evidence import create_job_commitment
-from timp.execution_recovery import BuyerExecutionApproval, verify_recovered_execution
+from timp.execution_recovery import BuyerExecutionApproval, ExecutionRecoveryError, verify_recovered_execution
 from timp.keeper import KeeperService
 from timp.model_manifest import derive_model_identity
 from timp.provider import (
@@ -130,6 +130,7 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
         envelopes = [envelope_from_dict(row["envelope"]) for row in outbox]
         keeper = KeeperService(w3, contract, sender=relayer, max_batch=2,
                                deadline_margin_sec=0, confirmations=0)
+        before_claims = w3.provider.make_request("evm_snapshot", [])["result"]
         report = keeper.settle_envelopes(envelopes, use_single_claim=False)
         assert report.settled_count == 2
         reader = RecoveryReader(w3, contract.address, confirmations=0, abi=abi)
@@ -159,11 +160,13 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
         assert len(approvals) == 2
         paid = 0
         tx_hashes = set()
+        original_deliveries = []
         for i, saved in enumerate(approvals):
             job = saved.voucher.job
             with pytest.raises(RecoveryError):
                 reader.recover(channel, job, ReaderKey.generate())
             recovered = reader.recover(channel, job, reader_key)
+            original_deliveries.append(recovered)
             verified = verify_recovered_execution(w3, recovered, saved)
             assert f"synthetic-generation-{i + 1}" in verified.result["content"]
             with pytest.raises(ValueError, match="contract-based buyer signatures"):
@@ -179,3 +182,35 @@ def test_buyer_checks_two_provider_signed_deliveries_after_restart_and_key_rotat
             assert contract.functions.paidJob(channel, job).call()
         assert len(tx_hashes) == 1
         assert paid == report.total_amount
+
+        # Replace the settlement block on this disposable Anvil chain. The
+        # signed statements remain authentic, but their old payments are gone.
+        assert w3.provider.make_request("evm_revert", [before_claims])["result"]
+        w3.provider.make_request("evm_mine", [])
+        for saved, orphan in zip(approvals, original_deliveries, strict=True):
+            assert not contract.functions.paidJob(channel, saved.voucher.job).call()
+            with pytest.raises(ExecutionRecoveryError):
+                verify_recovered_execution(w3, orphan, saved)
+            with pytest.raises(RecoveryError):
+                reader.recover(channel, saved.voucher.job, reader_key)
+
+        # The restarted keeper sees a repeated outbox row. Settle each unique
+        # job once, then simulate another restart after losing the RPC reply.
+        restarted_keeper = KeeperService(w3, contract, sender=relayer, max_batch=2,
+                                         deadline_margin_sec=0, confirmations=0)
+        replacement = restarted_keeper.settle_envelopes(
+            [envelopes[0], *envelopes], use_single_claim=False,
+        )
+        assert replacement.settled_count == 2 and replacement.total_amount == paid
+        after_loss = KeeperService(w3, contract, sender=relayer, max_batch=2,
+                                    deadline_margin_sec=0, confirmations=0)
+        duplicate = after_loss.settle_envelopes(envelopes, use_single_claim=False)
+        assert not duplicate.tx_hashes and duplicate.total_amount == 0
+        assert set(duplicate.already_paid) == {(channel, a.voucher.job) for a in approvals}
+        for saved, orphan in zip(approvals, original_deliveries, strict=True):
+            recovered = reader.recover(channel, saved.voucher.job, reader_key)
+            assert recovered.block_hash != orphan.block_hash
+            assert recovered.plaintext == orphan.plaintext
+            assert verify_recovered_execution(w3, recovered, saved).amount == orphan.amount
+            with pytest.raises(ExecutionRecoveryError):
+                verify_recovered_execution(w3, orphan, saved)
