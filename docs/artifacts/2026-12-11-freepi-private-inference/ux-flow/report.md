@@ -90,3 +90,14 @@ Note: one critic saw an empty settlements table in the phone screenshot. That sc
 - The empty states and the failed-signature state are clear. Keep them for later, when they are needed.
 
 Details: `journeys/J1-understand.md`, `journeys/J2-J3-try-it.md`, `redundancy.md`.
+
+## Owner decision, 2026-12-11: the live chat playground moves to Bots
+
+The owner wants a live chat playground, but in Bots (bots.freepi.ai), not on the Private Inference product page. Consequences:
+
+- The product page drops the playground screens (v1 screens 4a and 4b). Its main button becomes "Chat with it in Bots". The secondary button is "Watch a real run".
+- The CORS and in-browser wallet blockers no longer apply to the product page. Inside Bots, the Bots server would call the sealed hardware, so it would need to hold the TIMP buyer key and pay the provider.
+- Bots' existing payment wallet is a Stripe Link card, not USDC (`packages/adapters/src/providers/payment-wallet/link/`). That makes a USDC wallet for each user unnecessary in Bots.
+- Privacy wording changes. When Bots makes the call, Freepi's server sees the prompt, as it does for any Bots chat, and only the hardware host is shut out. The page needs an honest answer to "Who can see my prompts?" (open question).
+
+The simplified one-page mockup is `../v2.html`, with screenshots in `../shots/v2.png`, `../shots/v2-390.png` and `../shots/v2-hero.png`.

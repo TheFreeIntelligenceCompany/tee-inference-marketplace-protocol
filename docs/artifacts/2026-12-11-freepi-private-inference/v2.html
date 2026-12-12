@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup v2: Freepi Private Inference, simplified</title>
+<script src="bots.js"></script>
+<style>
+:root{
+  --ink:#050505;--hair:#e6e6e3;--t2:#666;--t3:#737373;--wash:#f5f5f3;--wash-h:#fafaf9;--pill:#eee;--pill-ink:#6a6a6a;
+  --live:rgba(62,197,168,.14);--live-ink:#1c7a68;--danger:#b91c1c;--focus:#2563eb;--r-quiet:14px;--r-card:24px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--ink);font-family:Arial,Helvetica,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+
+/* ---------- mockup chrome (not part of the design) ---------- */
+.mk{position:relative;z-index:50;background:#111;color:#eee;font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:9px 16px}
+.mk b{font-weight:600;color:#fff;margin-right:6px}
+.mk button{background:none;border:1px solid #444;border-radius:999px;color:#ccc;padding:5px 11px;cursor:pointer}
+.mk button[aria-pressed=true]{background:#fff;color:#111;border-color:#fff}
+.mk .note{margin-left:auto;color:#999}
+.screen{display:none}.screen.on{display:block}
+.sample{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;border:1px dashed #c9a227;color:#8a6d00;background:#fffbea;border-radius:4px;padding:1px 5px;vertical-align:middle;margin-left:6px;font-weight:600}
+
+/* ---------- Freepi quiet look ---------- */
+.wrap{max-width:1440px;margin:0 auto;padding:0 64px}
+@media(max-width:767px){.wrap{padding:0 16px}}
+header.site{padding:0 32px}
+@media(max-width:767px){header.site{padding:0 16px}}
+.bar{display:flex;align-items:center;gap:24px;border-bottom:1px solid var(--hair);padding:8px 0}
+.brand{display:inline-flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em;text-decoration:none;min-height:44px}
+.nav{display:flex;gap:4px;flex:1}
+.nav a{font-size:13px;color:#666;text-decoration:none;padding:0 12px;min-height:44px;display:inline-flex;align-items:center}
+.nav a[aria-current]{color:var(--ink)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:0 16px;border-radius:999px;background:var(--ink);color:#fff;font-size:13px;font-weight:500;text-decoration:none;border:1px solid var(--ink);cursor:pointer}
+.btn.ghost{background:#fff;color:var(--ink);border-color:var(--hair)}
+.btn.ghost:hover{border-color:var(--ink)}
+.btn.lg{min-height:44px;padding:0 20px;font-size:14px}
+@media(max-width:1180px){.nav{display:none}.bar{justify-content:space-between}}
+
+.crumb{font-size:12px;color:var(--t3);padding-top:28px}.crumb b{color:var(--ink);font-weight:400}
+.eyebrow{display:flex;align-items:center;gap:10px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t2);margin:0}
+.eyebrow::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--dot,#3EC5A8)}
+h1.page{font-size:clamp(2.5rem,5.6vw,5rem);font-weight:300;line-height:1.02;letter-spacing:-.045em;margin:20px 0 0}
+h2.display{font-size:clamp(2rem,4.4vw,3.5rem);font-weight:400;line-height:1.1;letter-spacing:-.04em;margin:20px 0 0}
+h2.section{font-size:clamp(1.75rem,3.2vw,2.5rem);font-weight:400;line-height:1.12;letter-spacing:-.04em;margin:20px 0 0}
+h3.item{font-size:17px;font-weight:400;letter-spacing:-.01em;margin:0}
+h3.title{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:0}
+.lede{font-size:18px;color:var(--t2);max-width:560px;margin:28px 0 0;line-height:1.45}
+.quiet{color:var(--t2);font-size:15px;line-height:1.5;margin:0}
+.fine{font-size:13px;color:var(--t3);margin:0;line-height:1.5}
+.linelink{border-bottom:1px solid var(--ink);font-size:14px;font-weight:500;text-decoration:none}
+section.s{border-top:1px solid var(--hair);padding:80px 0}
+@media(max-width:767px){section.s{padding:56px 0}}
+
+.hero{display:grid;grid-template-columns:1.25fr 1fr;gap:64px;align-items:center;padding-top:32px;padding-bottom:96px}
+@media(max-width:900px){.hero{grid-template-columns:1fr;gap:32px;padding-bottom:56px}}
+.tint{border-radius:var(--r-quiet);position:relative;overflow:hidden}
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;white-space:nowrap;padding:3px 11px;font-size:12px;font-weight:500}
+.pill.live{background:var(--live);color:var(--live-ink)}
+.pill.muted{background:var(--pill);color:var(--pill-ink)}
+.pill.outline{border:1px solid var(--hair);color:var(--ink)}
+.pill.bad{background:#fdecec;color:var(--danger)}
+.pill .d{width:6px;height:6px;border-radius:50%;background:currentColor}
+
+.subnav{display:flex;gap:28px;border-bottom:1px solid var(--hair);overflow-x:auto}
+.subnav a{font-size:14px;color:var(--t2);text-decoration:none;padding:14px 0;border-bottom:2px solid transparent;white-space:nowrap;cursor:pointer}
+.subnav a[aria-current]{color:var(--ink);border-color:var(--ink)}
+
+.code{position:relative;background:var(--wash);border-radius:var(--r-quiet);padding:18px 84px 18px 18px;font-family:var(--mono);font-size:13.5px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.copy{position:absolute;top:12px;right:12px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--t2);background:none;border:0;cursor:pointer;display:inline-flex;gap:6px;align-items:center;padding:6px}
+.copy:hover{color:var(--ink)}
+.mono{font-family:var(--mono);font-size:13px}
+.hash{font-family:var(--mono);font-size:13px;display:inline-flex;align-items:center;gap:8px}
+.cbtn{border:0;background:none;color:var(--t3);cursor:pointer;padding:2px;display:inline-flex}
+.cbtn:hover{color:var(--ink)}
+
+/* stats strip */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+.stat{padding:28px 28px 28px 0}
+.stat+.stat{padding-left:28px;border-left:1px solid var(--hair)}
+.stat .k{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3)}
+.stat .v{font-size:clamp(2rem,3.4vw,3.25rem);font-weight:300;letter-spacing:-.04em;margin-top:14px;line-height:1}
+.stat .v small{font-size:.38em;letter-spacing:0;color:var(--t2);margin-left:6px}
+.stat .n{margin-top:12px;font-size:13px;color:var(--t2);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+@media(max-width:900px){.stats{grid-template-columns:1fr 1fr}.stat:nth-child(3){padding-left:0;border-left:0}.stat:nth-child(n+3){border-top:1px solid var(--hair)}}
+
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:48px;margin-top:32px}
+.steps .num{font-size:13px;color:var(--t3);font-variant-numeric:tabular-nums}
+.steps h3{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:10px 0 8px}
+@media(max-width:900px){.steps{grid-template-columns:1fr;gap:28px}}
+
+table.t{width:100%;border-collapse:collapse;margin-top:28px;font-size:14px}
+.t th{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--t3);font-weight:400;text-align:left;padding:0 16px 12px 0;border-bottom:1px solid var(--hair)}
+.t td{padding:18px 16px 18px 0;border-bottom:1px solid var(--hair);font-variant-numeric:tabular-nums}
+.t td.r,.t th.r{text-align:right}
+.t tr.pending td{color:var(--t3)}
+@media(max-width:639px){.t thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.t tr{display:block;padding:12px 0;border-bottom:1px solid var(--hair)}.t td{display:block;padding:3px 0;border:0;text-align:left!important}.t td[data-label]::before{content:attr(data-label);display:block;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--t3)}}
+
+.split{display:grid;grid-template-columns:1fr 1fr;gap:64px}
+@media(max-width:900px){.split{grid-template-columns:1fr;gap:24px}}
+.stepper{list-style:none;margin:0;padding:0}
+.stepper li{display:grid;grid-template-columns:28px 1fr;gap:14px;padding:14px 0;border-top:1px solid var(--hair);cursor:pointer}
+.stepper .dot{width:22px;height:22px;border-radius:50%;border:1px solid var(--hair);display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--t3);margin-top:1px}
+.stepper li.done .dot{background:var(--live);border-color:transparent;color:var(--live-ink)}
+.stepper li.cur .dot{background:var(--ink);border-color:var(--ink);color:#fff}
+.stepper li.cur .lbl{color:var(--ink)}
+.stepper .lbl{font-size:15px;color:var(--t2)}
+.stepper .sub{font-size:13px;color:var(--t3);margin-top:3px}
+
+footer.f{border-top:1px solid var(--hair);margin-top:0;padding:40px 0 56px;font-size:12px;color:var(--t3)}
+/* ---------- v2 additions ---------- */
+.chat{background:#fff;border-radius:20px;padding:22px;box-shadow:0 1px 0 var(--hair),0 12px 40px rgba(0,0,0,.06);width:min(400px,86%);position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:14.5px;line-height:1.5}
+.chat .me{margin-left:auto;width:fit-content;max-width:85%;background:var(--wash);border-radius:16px 16px 4px 16px;padding:10px 14px}
+.chat .ai{margin-top:14px}
+.costline{margin-top:14px;padding-top:12px;border-top:1px solid var(--hair);font-size:12.5px;color:var(--t2);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.costline a{color:var(--t2)}
+.run{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:40px}
+.run .c{border:1px solid var(--hair);border-radius:var(--r-card);padding:28px}
+.run .c .num{font-size:13px;color:var(--t3)}
+.run .c h3{font-size:22px;font-weight:400;letter-spacing:-.02em;margin:10px 0 10px}
+.run .c .q{background:var(--wash);border-radius:12px;padding:10px 12px;font-size:14px;margin-top:14px}
+@media(max-width:900px){.run{grid-template-columns:1fr}}
+details.tech{border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+details.tech>summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;padding:28px 0;font-size:22px;letter-spacing:-.02em}
+details.tech>summary::-webkit-details-marker{display:none}
+details.tech>summary::after{content:"+";font-size:24px;color:var(--t3)}
+details.tech[open]>summary::after{content:"–"}
+dl.ids{margin:0 0 32px;display:grid;grid-template-columns:240px 1fr;border-bottom:1px solid var(--hair)}
+dl.ids dt,dl.ids dd{margin:0;padding:13px 0;border-top:1px solid var(--hair);font-size:14px}
+dl.ids dt{color:var(--t2)}
+dl.ids dd{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+@media(max-width:700px){dl.ids{grid-template-columns:1fr}dl.ids dd{border-top:0;padding-top:0}}
+.faq{list-style:none;margin:32px 0 0;padding:0;border-bottom:1px solid var(--hair)}
+.faq li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:32px;padding:28px 0;border-top:1px solid var(--hair)}
+@media(max-width:900px){.faq li{grid-template-columns:1fr;gap:10px}}
+.dep{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;border:1px dashed #7c8cf0;color:#3346c4;background:#f1f3ff;border-radius:4px;padding:1px 5px;vertical-align:middle;margin-left:6px;font-weight:600}
+</style>
+</head>
+<body>
+
+<!-- Mockup chrome: not part of the design. -->
+<nav class="mk" aria-label="Mockup">
+  <b>Mockup v2 · simplified, one page</b>
+  <a href="index.html#overview" style="color:#ccc">Compare with v1 (four tabs) →</a>
+  <span class="note"><span class="sample" style="margin:0">sample</span> placeholder value · <span class="dep" style="margin:0">needs decision</span> copy depends on an open product question</span>
+</nav>
+
+<header class="site"><div class="bar">
+<a class="brand" href="#"><svg width="28" height="28" viewBox="0 0 512 512" aria-hidden="true"><rect width="512" height="512" rx="112" fill="#fff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#fff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg>Freepi</a>
+  <nav class="nav" aria-label="Primary"><a href="#">Bots ⌄</a><a href="#">Models</a><a href="#">Video</a><a href="#">Pricing</a><a href="#">Docs</a><a href="#">Blog</a><a href="#">Compare</a><a href="#">Download</a><a href="#">GitHub</a></nav>
+  <a class="btn" href="#">Sign in</a>
+</div></header>
+<div class="wrap"><p class="crumb">Products / <b>Private Inference</b></p></div>
+
+<main>
+  <!-- Hero -->
+  <div class="wrap hero">
+    <div>
+      <p class="eyebrow" style="--dot:#D9508A">Testnet preview</p>
+      <h1 class="page">Private AI you can check.</h1>
+      <p class="lede">Your prompts run on sealed hardware. The company that hosts the machine can't read them, and your computer checks the seal before anything is sent.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:40px">
+        <a class="btn lg" href="#">Chat with it in Bots</a>
+        <a class="btn lg ghost" href="#run">Watch a real run</a>
+      </div>
+      <p class="fine" style="margin-top:14px">Testnet preview: payments use test money, not real money. <a href="#code" style="color:var(--t3)">Use it from your code →</a></p>
+    </div>
+    <div class="tint" style="background:#fbeff5;height:380px">
+      <span data-bot="ghost" data-size="64" style="position:absolute;left:5%;bottom:7%"></span>
+      <span data-bot="mushroom" data-size="48" style="position:absolute;right:6%;top:7%"></span>
+      <div class="chat">
+        <div class="me">Summarize this contract clause for me.</div>
+        <div class="ai">It says either side can end the agreement with 30 days' written notice, and unpaid invoices are still owed after it ends.</div>
+        <div class="costline"><span>Cost $0.0003<span class="sample">sample</span></span><span>·</span><span class="pill live" style="padding:2px 8px"><span class="d"></span>Hardware checked</span><span>·</span><a href="#tech">Details</a></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- How it works -->
+  <section class="s"><div class="wrap">
+    <p class="eyebrow" style="--dot:#F5A03C">How it works</p>
+    <h2 class="section">Three things happen on every message.</h2>
+    <div class="steps">
+      <div><span class="num">01</span><h3>Check the hardware</h3><p class="quiet">The AI runs inside a sealed area of an Intel processor. Before sending anything, your side checks the chip's proof that the seal is intact and the software is the published version. If it isn't, nothing is sent.</p></div>
+      <div><span class="num">02</span><h3>Send it sealed</h3><p class="quiet">Your prompt is encrypted all the way into the sealed area. The cloud host only ever sees scrambled data. Answers stream back at normal chat speed.</p></div>
+      <div><span class="num">03</span><h3>Pay for what you use</h3><p class="quiet">You pay per word the model reads and writes, about $0.50 to read and $1.50 to write a million tokens. Payments are grouped and recorded publicly, so anyone can audit them.</p></div>
+    </div>
+  </div></section>
+
+  <!-- One real run -->
+  <section class="s" id="run"><div class="wrap">
+    <p class="eyebrow" style="--dot:#3B82F6">One real run</p>
+    <h2 class="section">A job from start to finish.</h2>
+    <p class="quiet" style="margin-top:16px;max-width:560px">This happened on the Base test network. Every step can be checked.</p>
+    <div class="run">
+      <div class="c"><span class="num">01</span><h3>Asked</h3><p class="quiet">The prompt left the user's computer only after the hardware check passed.</p><div class="q">Prompt: TBD from the recorded run</div></div>
+      <div class="c"><span class="num">02</span><h3>Answered</h3><p class="quiet">DeepSeek answered from inside the sealed hardware, which signed the bill for exactly the tokens used.</p><div class="q">Answer and charge: TBD from the recorded run</div></div>
+      <div class="c"><span class="num">03</span><h3>Paid</h3><p class="quiet">The payment was recorded on Base together with 7 other jobs in a single transaction.</p><p style="margin-top:16px"><a class="linelink" href="https://sepolia.basescan.org/tx/0x23f6a7df5f462474a2d4c4c59949c8959be24e549127b383dfac6caf16e63135" target="_blank" rel="noreferrer">See the transaction ↗</a></p></div>
+    </div>
+  </div></section>
+
+  <!-- From your code -->
+  <section class="s" id="code"><div class="wrap split">
+    <div><p class="eyebrow">Use it from your code</p><h2 class="section">Works with any OpenAI client.</h2><p class="quiet" style="margin-top:16px;max-width:460px">Run one command. It checks the hardware, then gives you a local address that works like the OpenAI API.</p></div>
+    <div>
+      <pre class="code" data-copy>timp up</pre>
+      <p class="quiet" style="margin-top:16px">Then point your client at <span class="mono">http://127.0.0.1:8787/v1</span>.</p>
+      <p class="fine" style="margin-top:10px">Install command TBD: the package isn't published yet. Today <span class="mono">timp up</span> also needs a registry address and a wallet key; the goal is one command that sets these up on first run.</p>
+    </div>
+  </div></section>
+
+  <!-- FAQ -->
+  <section class="s"><div class="wrap">
+    <p class="eyebrow">Questions</p>
+    <ul class="faq">
+      <li><h3 class="title">Who can see my prompts?</h3><p class="quiet">From code: only you and the sealed hardware. In Bots, Freepi's server sends the prompt to the sealed hardware for you, so Freepi handles it the same way as any other Bots chat, but the company hosting the machine still can't read it.<span class="dep">needs decision</span></p></li>
+      <li><h3 class="title">What is "sealed hardware"?</h3><p class="quiet">A protected area inside an Intel processor (Intel TDX). Code inside it can't be read or changed by the machine's owner, and the chip can prove what code is running.</p></li>
+      <li><h3 class="title">Does it cost real money?</h3><p class="quiet">Not yet. This is a test network preview, and payments use test USDC. Pricing for the real network is TBD.</p></li>
+    </ul>
+  </div></section>
+
+  <!-- Technical details -->
+  <section style="padding:0 0 96px" id="tech"><div class="wrap">
+    <details class="tech">
+      <summary>Technical details</summary>
+      <dl class="ids">
+        <dt>Network</dt><dd>Base Sepolia (test network), chain ID 84532</dd>
+        <dt>Payment contract</dt><dd><span class="hash" data-h="0xA54538446Add7a6cCbb62087eA9a433eA712806e" data-addr></span></dd>
+        <dt>Provider list signed by</dt><dd><span class="hash" data-h="0x5811Ee3aFB4B09c8843ddf88Da4B8e79eE0586a7" data-addr></span></dd>
+        <dt>Hardware measurement (MRTD)</dt><dd><span class="hash" data-h="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70"></span></dd>
+        <dt>Software measurement (RTMR3)</dt><dd><span class="hash" data-h="b3eb0137857d7ec16af6776219e15cf7c8708caaace92154d2a39d87512b17b14423607d6196cfd7f933869b4a941c4e"></span></dd>
+        <dt>Enclave TLS key</dt><dd><span class="hash" data-h="0xaffe9f788dde935df691d0d10640b0d2e458206a362309e1472ea5a04694f00f"></span></dd>
+        <dt>Example batch</dt><dd><span class="hash" data-h="0x23f6a7df5f462474a2d4c4c59949c8959be24e549127b383dfac6caf16e63135" data-tx></span><span class="fine">8 jobs · 78,776 gas per job</span></dd>
+        <dt>Model</dt><dd class="mono">deepseek/deepseek-v4.1-flash-1017</dd>
+      </dl>
+      <p style="display:flex;gap:28px;flex-wrap:wrap;margin:0 0 32px"><a class="linelink" href="#">Protocol docs →</a><a class="linelink" href="#">Run a provider (GitHub) →</a></p>
+    </details>
+  </div></section>
+</main>
+<footer class="f"><div class="wrap">© 2026 Freepi · Private Inference runs on the open TIMP protocol (MIT). Testnet preview.</div></footer>
+
+<script>
+function botSvg(shape,size){const b=BOTS.bots[shape];const id='c'+Math.random().toString(36).slice(2);
+  return `<svg viewBox="${BOTS.viewBox}" width="${size}" height="${size}" aria-hidden="true" style="display:block"><clipPath id="${id}"><path d="${b.path}"/></clipPath><path d="${b.path}" fill="${b.color}"/><g clip-path="url(#${id})">${b.eyes}</g></svg>`;}
+document.querySelectorAll('[data-bot]').forEach(el=>{el.innerHTML=botSvg(el.dataset.bot,+el.dataset.size);});
+const copyIcon='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+document.querySelectorAll('.hash[data-h]').forEach(el=>{const h=el.dataset.h;const s=h.slice(0,h.startsWith('0x')?8:6)+'…'+h.slice(-6);
+  const link=el.hasAttribute('data-tx')?`https://sepolia.basescan.org/tx/${h}`:el.hasAttribute('data-addr')?`https://sepolia.basescan.org/address/${h}`:null;
+  el.title=h;el.innerHTML=(link?`<a href="${link}" target="_blank" rel="noreferrer">${s}</a>`:`<span>${s}</span>`)+`<button class="cbtn" aria-label="Copy">${copyIcon}</button>`;
+  el.querySelector('button').onclick=()=>navigator.clipboard?.writeText(h);});
+document.querySelectorAll('pre[data-copy]').forEach(p=>{const b=document.createElement('button');b.className='copy';b.innerHTML='Copy '+copyIcon;b.onclick=()=>navigator.clipboard?.writeText(p.firstChild.textContent);p.appendChild(b);});
+document.querySelector('a[href="#tech"]').addEventListener('click',()=>{document.querySelector('details.tech').open=true;});
+</script>
+</body>
+</html>
