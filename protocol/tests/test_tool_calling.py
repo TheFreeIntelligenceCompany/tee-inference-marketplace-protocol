@@ -887,6 +887,31 @@ class TestToolsCeilingEstimation(unittest.TestCase):
         )
         self.assertGreater(ceil_custom, ceil_without)
 
+    def test_provider_backend_estimator_prices_tool_call_history_and_utf8(self) -> None:
+        backend = OpenAICompatBackend("http://127.0.0.1:9999", upstream_model=MODEL_ID)
+        base_messages = [{"role": "user", "content": "Inspect repository"}]
+        tool_args = json.dumps({"note": "日本語テスト 🚀 " * 40, "diff": "+line\n" * 200}, ensure_ascii=False)
+        messages_with_tool_calls = [
+            {"role": "user", "content": "Inspect repository"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_utf8_1",
+                        "type": "function",
+                        "function": {"name": "write_patch", "arguments": tool_args},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_utf8_1", "content": "applied"},
+        ]
+
+        est_base = backend.estimate_prompt_tokens(base_messages, tools=SAMPLE_TOOLS)
+        est_full = backend.estimate_prompt_tokens(messages_with_tool_calls, tools=SAMPLE_TOOLS)
+        self.assertEqual(est_full, estimate_prompt_tokens(messages_with_tool_calls, tools=SAMPLE_TOOLS))
+        self.assertGreater(est_full, est_base + len(tool_args.encode("utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()

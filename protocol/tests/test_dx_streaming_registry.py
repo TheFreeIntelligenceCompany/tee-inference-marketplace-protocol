@@ -5,8 +5,9 @@ Covers:
 2. `TimpClient` discovering a provider via `ProviderRegistry` by model name, enforcing
    allowlisted `expected_mrtd` / `expected_rtmr3` / `expected_tls_pubkey_sha256` /
    `expected_meter_address`, and rejecting mismatched measurements.
-3. Automatic failover from a 500-failing or dead primary registry provider to a healthy
-   secondary provider for both `TimpClient.chat()` and `TimpClient.chat_stream()`.
+3. Automatic failover from a pre-voucher 500-failing (`/v1/quote`) or dead primary
+   registry provider to a healthy secondary provider for both `TimpClient.chat()` and
+   `TimpClient.chat_stream()`, while post-voucher HTTP 500/502/503/504 never fail over.
 4. `AutoPilotProxyServer` (`timp up`) transparent SSE streaming for `stream: true`.
 5. CLI (`--registry`, `--registry-signer`, `timp chat --stream`, `timp models`) and
    MCP `config_from_env()` registry configuration.
@@ -23,6 +24,8 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
+import struct
 import tempfile
 import threading
 import time
@@ -51,6 +54,7 @@ from timp.cli import (
     build_config_from_args,
     build_parser,
 )
+from timp.client import ProviderInferenceError
 from timp.enclave import LocalDevSigner
 from timp.mcp_server import config_from_env
 from timp.provider import (
@@ -584,10 +588,11 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 _start_failing_500_provider(
                     provider_addr=secondary["provider_addr"],
                     meter_addr=secondary["meter_addr"],
-                    fail_on_quote=False,
+                    fail_on_quote=True,
                 ) as primary_500,
             ):
-                # Case A: Primary returns 500 on /v1/infer -> TimpClient.chat() fails over to secondary.
+                # Case A: Primary returns 500 on /v1/quote (pre-voucher) -> TimpClient.chat()
+                # fails over cleanly to secondary using the EXACT same idempotency_key.
                 registry_500 = ProviderRegistry.from_entries(
                     [
                         ProviderEntry(
@@ -622,18 +627,39 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 )
                 with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
                     _bind_auto_open(client, {secondary["base_url"]: secondary["verifier"]})
+                    chat_idem = "idem-pre-voucher-quote-500"
                     result = client.chat(
                         MODEL_ID,
-                        [{"role": "user", "content": "Failover from 500 primary"}],
+                        [{"role": "user", "content": "Failover from 500 quote primary"}],
                         max_tokens=24,
+                        idempotency_key=chat_idem,
                     )
                     self.assertEqual(result.provider_url, secondary["base_url"])
                     self.assertIn("Deterministic response for:", result.content)
-                    self.assertGreaterEqual(primary_500["hits"]["infer"], 1)
+                    self.assertGreaterEqual(primary_500["hits"]["quote"], 1)
+                    self.assertEqual(primary_500["hits"]["infer"], 0)
                     self.assertFalse(registry_500.is_healthy(primary_500["base_url"]))
                     self.assertTrue(registry_500.is_healthy(secondary["base_url"]))
+                    idem_rec = client.wallet.get_idempotency_record(chat_idem)
+                    self.assertIsNotNone(idem_rec)
+                    assert idem_rec is not None
+                    self.assertEqual("0x" + idem_rec.job_id.hex(), result.job_id_hex)
+                    self.assertIsNone(
+                        client.wallet.get_idempotency_record(f"{chat_idem}::failover-1")
+                    )
+                    # Retrying with the exact same idempotency_key returns the delivered result
+                    # without authorizing a second voucher.
+                    retry_res = client.chat(
+                        MODEL_ID,
+                        [{"role": "user", "content": "Failover from 500 quote primary"}],
+                        max_tokens=24,
+                        idempotency_key=chat_idem,
+                    )
+                    self.assertEqual(retry_res.job_id_hex, result.job_id_hex)
+                    self.assertEqual(retry_res.provider_url, secondary["base_url"])
 
-                # Case B: Dead primary (connection refused) -> TimpClient.chat_stream() fails over to secondary.
+                # Case B: Dead primary (connection refused, pre-voucher) -> TimpClient.chat_stream()
+                # fails over cleanly to secondary using the EXACT same idempotency_key.
                 dead_url = _unused_local_url()
                 registry_dead = ProviderRegistry.from_entries(
                     [
@@ -669,17 +695,29 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 )
                 with TimpClient(cfg_stream, w3=_FakeWeb3()) as stream_client:  # type: ignore[arg-type]
                     _bind_auto_open(stream_client, {secondary["base_url"]: secondary["verifier"]})
+                    stream_idem = "idem-pre-voucher-dead-stream"
                     chunks = list(
                         stream_client.chat_stream(
                             MODEL_ID,
                             [{"role": "user", "content": "Streaming failover from dead primary"}],
                             max_tokens=24,
+                            idempotency_key=stream_idem,
                         )
                     )
                     self.assertGreaterEqual(len(chunks), 3)
                     self.assertFalse(registry_dead.is_healthy(dead_url))
                     self.assertTrue(registry_dead.is_healthy(secondary["base_url"]))
                     self.assertIn("timp", chunks[-1])
+                    stream_rec = stream_client.wallet.get_idempotency_record(stream_idem)
+                    self.assertIsNotNone(stream_rec)
+                    assert stream_rec is not None
+                    self.assertEqual(
+                        "0x" + stream_rec.job_id.hex(),
+                        chunks[-1]["timp"]["job_id"],
+                    )
+                    self.assertIsNone(
+                        stream_client.wallet.get_idempotency_record(f"{stream_idem}::failover-1")
+                    )
 
     def test_autopilot_proxy_transparent_sse_streaming(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -954,10 +992,18 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         self.assertEqual(ch["meter"], prov["meter_addr"])
                         self.assertGreater(ch["deposit_micro_usdc"], 0)
                         self.assertGreater(ch["spent_micro_usdc"], 0)
+                        self.assertGreaterEqual(ch["reserved_micro_usdc"], 0)
+                        self.assertEqual(ch["spent_micro_usdc"], chat_res.charge_micro_usdc)
                         self.assertEqual(
                             ch["deposit_micro_usdc"],
-                            ch["spent_micro_usdc"] + ch["remaining_micro_usdc"],
+                            ch["spent_micro_usdc"]
+                            + ch["reserved_micro_usdc"]
+                            + ch["remaining_micro_usdc"],
                         )
+                        self.assertEqual(after_chat["deposit_micro_usdc"], ch["deposit_micro_usdc"])
+                        self.assertEqual(after_chat["reserved_micro_usdc"], ch["reserved_micro_usdc"])
+                        self.assertEqual(after_chat["spent_micro_usdc"], ch["spent_micro_usdc"])
+                        self.assertEqual(after_chat["remaining_micro_usdc"], ch["remaining_micro_usdc"])
                         self.assertIn("deadline", ch)
                         self.assertIn("opened_block", ch)
 
@@ -1021,6 +1067,1102 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         self.assertIn("witness_sig", last_stream)
                     finally:
                         proxy.stop()
+
+    def test_ambiguous_post_send_timeout_does_not_failover_or_double_charge(self) -> None:
+        """Astra #4: post-send timeout after voucher transmission MUST NOT fail over to secondary."""
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+
+            with _start_provider(workdir, "secondary_no_double", tls_enabled=False) as secondary:
+                hits: dict[str, int] = {"quote": 0, "infer": 0}
+                release_hang = threading.Event()
+
+                class _TimeoutAfterSendHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        path = self.path.split("?", 1)[0]
+                        if path == "/v1/quote":
+                            hits["quote"] += 1
+                            payload = json.dumps(
+                                {
+                                    "chain_id": CHAIN_ID,
+                                    "contract": CONTRACT_ADDR,
+                                    "provider": secondary["provider_addr"],
+                                    "meter": secondary["meter_addr"],
+                                    "model_id": MODEL_ID,
+                                    "rates": list(RATES),
+                                }
+                            ).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                            return
+                        self.send_response(404)
+                        self.end_headers()
+
+                    def do_POST(self) -> None:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length > 0:
+                            self.rfile.read(length)
+                        hits["infer"] += 1
+                        # Hold connection open past client's provider_timeout_sec so the
+                        # voucher has been transmitted and the response is lost ambiguously.
+                        release_hang.wait(timeout=2.0)
+
+                primary_server = ThreadingHTTPServer(("127.0.0.1", 0), _TimeoutAfterSendHandler)
+                primary_thread = threading.Thread(target=primary_server.serve_forever, daemon=True)
+                primary_thread.start()
+                p_host, p_port = primary_server.server_address[:2]
+                primary_url = f"http://{p_host}:{p_port}"
+
+                try:
+                    registry = ProviderRegistry.from_entries(
+                        [
+                            ProviderEntry(
+                                provider_id="primary-timeout",
+                                url=primary_url,
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=10,
+                            ),
+                            ProviderEntry(
+                                provider_id="secondary-ok",
+                                url=secondary["base_url"],
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=20,
+                            ),
+                        ]
+                    )
+                    cfg = TimpConfig(
+                        rpc_url="http://127.0.0.1:8545",
+                        contract_address=CONTRACT_ADDR,
+                        provider_urls=(),
+                        private_key="0x" + buyer_sk.secret.hex(),
+                        db_path=workdir / "wallet_no_double_charge.db",
+                        reader_private_key=bytes(X25519PrivateKey.generate()),
+                        allow_insecure_http=True,
+                        allow_unverified_dev_attestation=True,
+                        auto_recover_timeout_sec=0.0,
+                        provider_timeout_sec=0.2,
+                        registry=registry,
+                    )
+                    with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                        _bind_auto_open(client, {secondary["base_url"]: secondary["verifier"]})
+
+                        # 1. chat() MUST NOT fail over to secondary on ambiguous post-send timeout.
+                        with self.assertRaises(ProviderInferenceError) as exc_ctx:
+                            client.chat(
+                                MODEL_ID,
+                                [{"role": "user", "content": "Ambiguous timeout chat"}],
+                                max_tokens=16,
+                            )
+                        err = exc_ctx.exception
+                        self.assertTrue(err.ambiguous_commitment)
+                        self.assertIsNotNone(err.job_id_hex)
+                        assert err.job_id_hex is not None
+                        self.assertIn(err.job_id_hex, str(err))
+                        self.assertEqual(hits["infer"], 1)
+                        # Secondary provider must have zero channels / zero vouchers.
+                        secondary_channels = [
+                            ch
+                            for ch in client.wallet.list_channels(active_only=False)
+                            if ch.provider_url.rstrip("/") == secondary["base_url"].rstrip("/")
+                        ]
+                        self.assertEqual(secondary_channels, [])
+
+                        # 2. chat_stream() MUST NOT fail over to secondary on ambiguous post-send timeout.
+                        with self.assertRaises(ProviderInferenceError) as stream_exc_ctx:
+                            list(
+                                client.chat_stream(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": "Ambiguous timeout stream"}],
+                                    max_tokens=16,
+                                )
+                            )
+                        stream_err = stream_exc_ctx.exception
+                        self.assertTrue(stream_err.ambiguous_commitment)
+                        self.assertIsNotNone(stream_err.job_id_hex)
+                        assert stream_err.job_id_hex is not None
+                        self.assertIn(stream_err.job_id_hex, str(stream_err))
+                        self.assertEqual(hits["infer"], 2)
+                        secondary_channels_after = [
+                            ch
+                            for ch in client.wallet.list_channels(active_only=False)
+                            if ch.provider_url.rstrip("/") == secondary["base_url"].rstrip("/")
+                        ]
+                        self.assertEqual(secondary_channels_after, [])
+                finally:
+                    release_hang.set()
+                    primary_server.shutdown()
+                    primary_server.server_close()
+                    primary_thread.join(timeout=2.0)
+
+    def test_try_recover_once_handles_opened_block_none(self) -> None:
+        """Astra #16: opened_block=None on ChannelRecord MUST NOT crash auto-recovery with TypeError."""
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+            provider_addr = address_from_privkey(SigningKey())
+            meter_addr = address_from_privkey(SigningKey())
+
+            cfg = TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=("http://127.0.0.1:19999",),
+                private_key="0x" + buyer_sk.secret.hex(),
+                db_path=workdir / "wallet_opened_block_none.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                allow_insecure_http=True,
+                allow_unverified_dev_attestation=True,
+                auto_recover_timeout_sec=0.0,
+            )
+            with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                ch_id = secrets.token_bytes(32)
+                job_id = secrets.token_bytes(32)
+                client.wallet.register_channel(
+                    chain_id=CHAIN_ID,
+                    contract=CONTRACT_ADDR,
+                    channel_id=ch_id,
+                    provider_url="http://127.0.0.1:19999",
+                    provider_addr=provider_addr,
+                    meter_addr=meter_addr,
+                    rates=RATES,
+                    deposit=1_000_000,
+                    deadline=int(time.time()) + 3600,
+                    model=MODEL_ID,
+                    opened_block=None,
+                )
+                ch = client.wallet.get_channel(ch_id)
+                self.assertIsNone(ch.opened_block)
+
+                seen_from_blocks: list[int | None] = []
+                sentinel = object()
+
+                class _FakePaidFunctions:
+                    def paidJob(self, _c: bytes, _j: bytes) -> _FakeCall:
+                        return _FakeCall(True)
+
+                class _FakePaidContract:
+                    functions = _FakePaidFunctions()
+
+                class _FakeRecoveryReader:
+                    contract = _FakePaidContract()
+
+                    def anchor_block(self) -> dict[str, int]:
+                        return {"number": 100}
+
+                    def recover(
+                        self,
+                        _channel_id: bytes,
+                        _job_id: bytes,
+                        _reader_sk: Any,
+                        *,
+                        from_block: int | None = 0,
+                    ) -> Any:
+                        seen_from_blocks.append(from_block)
+                        return sentinel
+
+                client._recovery_reader = _FakeRecoveryReader()  # type: ignore[assignment]
+                recovered = client._try_recover_once(ch, job_id)
+                self.assertIs(recovered, sentinel)
+                self.assertEqual(seen_from_blocks, [0])
+
+    def test_strict_mode_rejects_dev_unverified_pins_even_with_hardware_shaped_report(self) -> None:
+        """Astra #2: dev-mode enrollment with allowlist MUST persist dev_unverified and strict mode MUST reject it."""
+        good_mrtd = "0x" + ("12" * 48)
+        good_rtmr3 = "0x" + ("34" * 48)
+
+        class _HardwareShapedUnverifiedSigner(_MeasuredDevSigner):
+            def attestation_report(
+                self,
+                nonce: bytes,
+                *,
+                tls_pubkey_sha256: bytes | None = None,
+            ) -> dict[str, Any]:
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                # Claim hardware mode with structurally valid (but unverified) TDX v4 quote bytes.
+                header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
+                body = bytearray(584)
+                body[136:184] = bytes.fromhex(self.mrtd[2:])
+                body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
+                report["mode"] = "tdx-hardware"
+                report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()
+                return report
+
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+            provider_sk = SigningKey()
+            provider_addr = address_from_privkey(provider_sk)
+            meter_sk = SigningKey()
+            signer = _HardwareShapedUnverifiedSigner(
+                meter_sk.secret,
+                model_id=MODEL_ID,
+                mrtd=good_mrtd,
+                rtmr3=good_rtmr3,
+            )
+            journal = AdmissionJournal(workdir / "hw_shaped.db")
+            verifier = StaticChannelVerifier()
+            service = ProviderService(
+                ProviderConfig(
+                    provider_address=provider_addr,
+                    chain_id=CHAIN_ID,
+                    contract_address=CONTRACT_ADDR,
+                    model_id=MODEL_ID,
+                    rates=RATES,
+                    min_margin_seconds=30,
+                    outbox_bearer_token="outbox-hw-shaped",
+                ),
+                signer=signer,
+                journal=journal,
+                backend=DeterministicDevBackend(model_id=MODEL_ID),
+                verifier=verifier,
+            )
+            server = ProviderServer(
+                ("127.0.0.1", 0),
+                service,
+                tls_enabled=True,
+                tls_cert_path=workdir / "hw-cert.pem",
+                tls_key_path=workdir / "hw-key.pem",
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                assert server.tls_pubkey_sha256 is not None
+                entry = ProviderEntry(
+                    provider_id="hw-shaped-1",
+                    url=server.base_url,
+                    models=[MODEL_ID],
+                    chain_id=CHAIN_ID,
+                    contract_address=CONTRACT_ADDR,
+                    expected_mrtd=good_mrtd,
+                    expected_rtmr3=good_rtmr3,
+                    expected_tls_pubkey_sha256="0x" + server.tls_pubkey_sha256.hex(),
+                    expected_meter_address=signer.address,
+                )
+                db_path = workdir / "shared_wallet.db"
+                reader_sk = bytes(X25519PrivateKey.generate())
+
+                # 1. Dev-mode client enrolls pin and enforces entry allowlist, but MUST store dev_unverified.
+                dev_cfg = TimpConfig(
+                    rpc_url="http://127.0.0.1:8545",
+                    contract_address=CONTRACT_ADDR,
+                    provider_urls=(),
+                    private_key="0x" + buyer_sk.secret.hex(),
+                    db_path=db_path,
+                    reader_private_key=reader_sk,
+                    allow_unverified_dev_attestation=True,
+                    attestation_verifier=None,
+                    auto_recover_timeout_sec=0.0,
+                    registry=ProviderRegistry.from_entries([entry]),
+                )
+                with TimpClient(dev_cfg, w3=_FakeWeb3()) as dev_client:  # type: ignore[arg-type]
+                    _bind_auto_open(dev_client, {server.base_url: verifier})
+                    res = dev_client.chat(
+                        MODEL_ID,
+                        [{"role": "user", "content": "Dev mode enroll"}],
+                        max_tokens=16,
+                    )
+                    self.assertIn("Deterministic response for:", res.content)
+                    self.assertEqual(
+                        dev_client.wallet.get_pin_appraisal_mode(server.base_url, signer.address),
+                        "dev_unverified",
+                    )
+
+                # 2. Strict-mode client sharing the same DB MUST refuse to reuse the dev_unverified pin.
+                strict_cfg = TimpConfig(
+                    rpc_url="http://127.0.0.1:8545",
+                    contract_address=CONTRACT_ADDR,
+                    provider_urls=(),
+                    private_key="0x" + buyer_sk.secret.hex(),
+                    db_path=db_path,
+                    reader_private_key=reader_sk,
+                    allow_unverified_dev_attestation=False,
+                    attestation_verifier=None,
+                    auto_recover_timeout_sec=0.0,
+                    registry=ProviderRegistry.from_entries([entry]),
+                )
+                with TimpClient(strict_cfg, w3=_FakeWeb3()) as strict_client:  # type: ignore[arg-type]
+                    self.assertIsNone(strict_client._find_pinned_spki_for_url(server.base_url))
+                    ch = strict_client.wallet.list_channels(active_only=True)[0]
+                    with self.assertRaisesRegex(ValueError, "attestation_verifier is required"):
+                        strict_client._ensure_provider_transport_pinned(ch)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+                journal.close()
+
+    def test_h4_legacy_verified_dcap_v2_pin_rejected_and_reappraised_to_v3(self) -> None:
+        """H4: Pre-existing 'verified_dcap_v2' SQLite pin MUST be rejected/re-appraised in strict mode, while fresh 'verified_dcap_v3' is accepted."""
+        good_mrtd = "0x" + ("12" * 48)
+        good_rtmr3 = "0x" + ("34" * 48)
+
+        class _HardwareShapedSigner(_MeasuredDevSigner):
+            def attestation_report(
+                self,
+                nonce: bytes,
+                *,
+                tls_pubkey_sha256: bytes | None = None,
+            ) -> dict[str, Any]:
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
+                body = bytearray(584)
+                body[136:184] = bytes.fromhex(self.mrtd[2:])
+                body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
+                report["mode"] = "tdx-hardware"
+                report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()
+                return report
+
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+            provider_sk = SigningKey()
+            provider_addr = address_from_privkey(provider_sk)
+            meter_sk = SigningKey()
+            signer = _HardwareShapedSigner(
+                meter_sk.secret,
+                model_id=MODEL_ID,
+                mrtd=good_mrtd,
+                rtmr3=good_rtmr3,
+            )
+            journal = AdmissionJournal(workdir / "h4_prov.db")
+            verifier = StaticChannelVerifier()
+            service = ProviderService(
+                ProviderConfig(
+                    provider_address=provider_addr,
+                    chain_id=CHAIN_ID,
+                    contract_address=CONTRACT_ADDR,
+                    model_id=MODEL_ID,
+                    rates=RATES,
+                    min_margin_seconds=30,
+                    outbox_bearer_token="outbox-h4",
+                ),
+                signer=signer,
+                journal=journal,
+                backend=DeterministicDevBackend(model_id=MODEL_ID),
+                verifier=verifier,
+            )
+            server = ProviderServer(
+                ("127.0.0.1", 0),
+                service,
+                tls_enabled=True,
+                tls_cert_path=workdir / "h4-cert.pem",
+                tls_key_path=workdir / "h4-key.pem",
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                assert server.tls_pubkey_sha256 is not None
+                db_path = workdir / "h4_wallet.db"
+                reader_sk = bytes(X25519PrivateKey.generate())
+
+                # 1. Seed a legacy SQLite DB containing a pre-existing 'verified_dcap_v2' pin
+                #    under the old Round 1 CHECK constraint (lacking 'verified_dcap_v3').
+                conn = sqlite3.connect(db_path)
+                conn.execute(
+                    """
+                    CREATE TABLE provider_tls_pins (
+                        provider_url    TEXT NOT NULL,
+                        meter_addr      TEXT NOT NULL,
+                        tls_spki_sha256 BLOB NOT NULL,
+                        appraisal_mode  TEXT NOT NULL CHECK(
+                            appraisal_mode IN ('verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                        ),
+                        updated_at      INTEGER NOT NULL,
+                        PRIMARY KEY (provider_url, meter_addr)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO provider_tls_pins (
+                        provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                    ) VALUES (?, ?, ?, 'verified_dcap_v2', ?)
+                    """,
+                    (
+                        server.base_url.rstrip("/"),
+                        signer.address,
+                        server.tls_pubkey_sha256,
+                        int(time.time()),
+                    ),
+                )
+                conn.commit()
+                conn.close()
+
+                # 2. Strict mode without attestation_verifier MUST reject legacy 'verified_dcap_v2'
+                #    and force fresh appraisal (which fails closed without a verifier).
+                strict_no_ver_cfg = TimpConfig(
+                    rpc_url="http://127.0.0.1:8545",
+                    contract_address=CONTRACT_ADDR,
+                    provider_urls=(server.base_url,),
+                    private_key="0x" + buyer_sk.secret.hex(),
+                    db_path=db_path,
+                    reader_private_key=reader_sk,
+                    allow_unverified_dev_attestation=False,
+                    attestation_verifier=None,
+                    auto_recover_timeout_sec=0.0,
+                )
+                with TimpClient(strict_no_ver_cfg, w3=_FakeWeb3()) as strict_client:  # type: ignore[arg-type]
+                    ch_id = secrets.token_bytes(32)
+                    strict_client.wallet.register_channel(
+                        chain_id=CHAIN_ID,
+                        contract=CONTRACT_ADDR,
+                        channel_id=ch_id,
+                        provider_url=server.base_url,
+                        provider_addr=provider_addr,
+                        meter_addr=signer.address,
+                        rates=RATES,
+                        deposit=1_000_000,
+                        deadline=int(time.time()) + 3600,
+                        model=MODEL_ID,
+                    )
+                    self.assertEqual(
+                        strict_client.wallet.get_pin_appraisal_mode(server.base_url, signer.address),
+                        "verified_dcap_v2",
+                    )
+                    self.assertIsNone(
+                        strict_client.wallet.get_pinned_spki(
+                            server.base_url, signer.address, require_verified=True
+                        )
+                    )
+                    self.assertIsNone(strict_client._find_pinned_spki_for_url(server.base_url))
+                    ch = strict_client.wallet.get_channel(ch_id)
+                    with self.assertRaisesRegex(ValueError, "attestation_verifier is required"):
+                        strict_client._ensure_provider_transport_pinned(ch)
+
+                # 3. Strict mode with a cryptographic attestation_verifier MUST force fresh
+                #    appraisal, upgrade the pin to 'verified_dcap_v3', and then accept/reuse it.
+                verifier_calls = 0
+
+                def _cryptographic_verifier(
+                    _report: dict[str, Any],
+                    _nonce: bytes,
+                    _meter: str,
+                    _spki_hex: str,
+                ) -> None:
+                    nonlocal verifier_calls
+                    verifier_calls += 1
+
+                strict_ver_cfg = TimpConfig(
+                    rpc_url="http://127.0.0.1:8545",
+                    contract_address=CONTRACT_ADDR,
+                    provider_urls=(server.base_url,),
+                    private_key="0x" + buyer_sk.secret.hex(),
+                    db_path=db_path,
+                    reader_private_key=reader_sk,
+                    allow_unverified_dev_attestation=False,
+                    attestation_verifier=_cryptographic_verifier,
+                    auto_recover_timeout_sec=0.0,
+                )
+                with TimpClient(strict_ver_cfg, w3=_FakeWeb3()) as verified_client:  # type: ignore[arg-type]
+                    ch = verified_client.wallet.list_channels(active_only=True)[0]
+                    pin = verified_client._ensure_provider_transport_pinned(ch)
+                    self.assertEqual(pin, server.tls_pubkey_sha256)
+                    self.assertEqual(verifier_calls, 1)
+                    self.assertEqual(
+                        verified_client.wallet.get_pin_appraisal_mode(
+                            server.base_url, signer.address
+                        ),
+                        "verified_dcap_v3",
+                    )
+                    self.assertEqual(
+                        verified_client.wallet.get_pinned_spki(
+                            server.base_url, signer.address, require_verified=True
+                        ),
+                        server.tls_pubkey_sha256,
+                    )
+                    self.assertEqual(
+                        verified_client._find_pinned_spki_for_url(server.base_url),
+                        server.tls_pubkey_sha256,
+                    )
+                    # Second call MUST accept the persisted 'verified_dcap_v3' pin without re-appraising.
+                    pin_again = verified_client._ensure_provider_transport_pinned(ch)
+                    self.assertEqual(pin_again, server.tls_pubkey_sha256)
+                    self.assertEqual(verifier_calls, 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+                journal.close()
+
+    def test_h5_http_504_and_502_after_post_do_not_failover(self) -> None:
+        """H5 / Additional HIGH: Post-POST HTTP 500/502/503/504 MUST NOT fail over to a secondary provider."""
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+
+            with _start_provider(workdir, "secondary_no_5xx_failover", tls_enabled=False) as secondary:
+                status_box: dict[str, int] = {"status": 504}
+                hits: dict[str, int] = {"quote": 0, "infer": 0}
+
+                class _PostVoucher5xxHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        path = self.path.split("?", 1)[0]
+                        if path == "/v1/quote":
+                            hits["quote"] += 1
+                            payload = json.dumps(
+                                {
+                                    "chain_id": CHAIN_ID,
+                                    "contract": CONTRACT_ADDR,
+                                    "provider": secondary["provider_addr"],
+                                    "meter": secondary["meter_addr"],
+                                    "model_id": MODEL_ID,
+                                    "rates": list(RATES),
+                                }
+                            ).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                            return
+                        self.send_response(404)
+                        self.end_headers()
+
+                    def do_POST(self) -> None:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length > 0:
+                            self.rfile.read(length)
+                        hits["infer"] += 1
+                        body = b'{"error":"post_voucher_5xx"}'
+                        self.send_response(status_box["status"])
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                primary_server = ThreadingHTTPServer(("127.0.0.1", 0), _PostVoucher5xxHandler)
+                primary_thread = threading.Thread(target=primary_server.serve_forever, daemon=True)
+                primary_thread.start()
+                p_host, p_port = primary_server.server_address[:2]
+                primary_url = f"http://{p_host}:{p_port}"
+
+                try:
+                    registry = ProviderRegistry.from_entries(
+                        [
+                            ProviderEntry(
+                                provider_id="primary-5xx-err",
+                                url=primary_url,
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=10,
+                            ),
+                            ProviderEntry(
+                                provider_id="secondary-ok",
+                                url=secondary["base_url"],
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=20,
+                            ),
+                        ]
+                    )
+                    cfg = TimpConfig(
+                        rpc_url="http://127.0.0.1:8545",
+                        contract_address=CONTRACT_ADDR,
+                        provider_urls=(),
+                        private_key="0x" + buyer_sk.secret.hex(),
+                        db_path=workdir / "wallet_no_5xx_failover.db",
+                        reader_private_key=bytes(X25519PrivateKey.generate()),
+                        allow_insecure_http=True,
+                        allow_unverified_dev_attestation=True,
+                        auto_recover_timeout_sec=0.0,
+                        registry=registry,
+                    )
+                    with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                        _bind_auto_open(client, {secondary["base_url"]: secondary["verifier"]})
+
+                        for code in (500, 502, 503, 504):
+                            status_box["status"] = code
+                            chat_idem = f"idem-post-voucher-chat-{code}"
+                            stream_idem = f"idem-post-voucher-stream-{code}"
+
+                            with self.assertRaises(ProviderInferenceError) as chat_ctx:
+                                client.chat(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": f"Post-voucher {code} chat"}],
+                                    max_tokens=16,
+                                    idempotency_key=chat_idem,
+                                )
+                            self.assertTrue(chat_ctx.exception.ambiguous_commitment)
+                            self.assertIsNotNone(chat_ctx.exception.job_id_hex)
+
+                            # Retrying with the exact same idempotency_key MUST resume the same
+                            # voucher on primary without authorizing a second voucher or failing over.
+                            with self.assertRaises(ProviderInferenceError) as chat_retry_ctx:
+                                client.chat(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": f"Post-voucher {code} chat"}],
+                                    max_tokens=16,
+                                    idempotency_key=chat_idem,
+                                )
+                            self.assertTrue(chat_retry_ctx.exception.ambiguous_commitment)
+                            self.assertEqual(
+                                chat_retry_ctx.exception.job_id_hex,
+                                chat_ctx.exception.job_id_hex,
+                            )
+
+                            with self.assertRaises(ProviderInferenceError) as stream_ctx:
+                                list(
+                                    client.chat_stream(
+                                        MODEL_ID,
+                                        [{"role": "user", "content": f"Post-voucher {code} stream"}],
+                                        max_tokens=16,
+                                        idempotency_key=stream_idem,
+                                    )
+                                )
+                            self.assertTrue(stream_ctx.exception.ambiguous_commitment)
+                            self.assertIsNotNone(stream_ctx.exception.job_id_hex)
+
+                            with self.assertRaises(ProviderInferenceError) as stream_retry_ctx:
+                                list(
+                                    client.chat_stream(
+                                        MODEL_ID,
+                                        [{"role": "user", "content": f"Post-voucher {code} stream"}],
+                                        max_tokens=16,
+                                        idempotency_key=stream_idem,
+                                    )
+                                )
+                            self.assertTrue(stream_retry_ctx.exception.ambiguous_commitment)
+                            self.assertEqual(
+                                stream_retry_ctx.exception.job_id_hex,
+                                stream_ctx.exception.job_id_hex,
+                            )
+
+                        self.assertEqual(hits["infer"], 16)
+                        # Exactly 8 vouchers persisted (4 codes x {chat, stream}), zero on retries.
+                        self.assertEqual(
+                            client.wallet.voucher_counts_by_status().get("pending", 0),
+                            8,
+                        )
+                        secondary_channels = [
+                            ch
+                            for ch in client.wallet.list_channels(active_only=False)
+                            if ch.provider_url.rstrip("/") == secondary["base_url"].rstrip("/")
+                        ]
+                        self.assertEqual(secondary_channels, [])
+                finally:
+                    primary_server.shutdown()
+                    primary_server.server_close()
+                    primary_thread.join(timeout=2.0)
+
+    def test_h5_pre_voucher_failover_then_post_voucher_500_503_504_preserves_idempotency_key(
+        self,
+    ) -> None:
+        """H5 + Additional HIGH: Pre-voucher failover uses the exact caller idempotency_key (never
+        `::failover-N`), post-voucher 500/503/504 on secondary does NOT fail over to tertiary, and
+        retrying the same idempotency_key resumes the exact voucher sent to secondary.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+
+            with (
+                _start_provider(workdir, "tertiary_healthy", tls_enabled=False) as tertiary,
+                _start_failing_500_provider(
+                    provider_addr=tertiary["provider_addr"],
+                    meter_addr=tertiary["meter_addr"],
+                    fail_on_quote=True,
+                ) as primary_quote_500,
+            ):
+                sec_status_box: dict[str, int] = {"status": 500}
+                sec_hits: dict[str, int] = {"quote": 0, "infer": 0}
+                sec_provider_addr = address_from_privkey(SigningKey())
+                sec_meter_addr = address_from_privkey(SigningKey())
+
+                class _SecondaryPost5xxHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        path = self.path.split("?", 1)[0]
+                        if path == "/v1/quote":
+                            sec_hits["quote"] += 1
+                            payload = json.dumps(
+                                {
+                                    "chain_id": CHAIN_ID,
+                                    "contract": CONTRACT_ADDR,
+                                    "provider": sec_provider_addr,
+                                    "meter": sec_meter_addr,
+                                    "model_id": MODEL_ID,
+                                    "rates": list(RATES),
+                                }
+                            ).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                            return
+                        self.send_response(404)
+                        self.end_headers()
+
+                    def do_POST(self) -> None:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length > 0:
+                            self.rfile.read(length)
+                        sec_hits["infer"] += 1
+                        body = b'{"error":"secondary_post_voucher_5xx"}'
+                        self.send_response(sec_status_box["status"])
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                secondary_server = ThreadingHTTPServer(("127.0.0.1", 0), _SecondaryPost5xxHandler)
+                secondary_thread = threading.Thread(
+                    target=secondary_server.serve_forever, daemon=True
+                )
+                secondary_thread.start()
+                s_host, s_port = secondary_server.server_address[:2]
+                secondary_url = f"http://{s_host}:{s_port}"
+
+                try:
+                    registry = ProviderRegistry.from_entries(
+                        [
+                            ProviderEntry(
+                                provider_id="primary-quote-500",
+                                url=primary_quote_500["base_url"],
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=10,
+                            ),
+                            ProviderEntry(
+                                provider_id="secondary-post-5xx",
+                                url=secondary_url,
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=20,
+                            ),
+                            ProviderEntry(
+                                provider_id="tertiary-ok",
+                                url=tertiary["base_url"],
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=30,
+                            ),
+                        ]
+                    )
+                    cfg = TimpConfig(
+                        rpc_url="http://127.0.0.1:8545",
+                        contract_address=CONTRACT_ADDR,
+                        provider_urls=(),
+                        private_key="0x" + buyer_sk.secret.hex(),
+                        db_path=workdir / "wallet_h5_exact_idem.db",
+                        reader_private_key=bytes(X25519PrivateKey.generate()),
+                        allow_insecure_http=True,
+                        allow_unverified_dev_attestation=True,
+                        auto_recover_timeout_sec=0.0,
+                        registry=registry,
+                    )
+                    with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                        _bind_auto_open(client, {tertiary["base_url"]: tertiary["verifier"]})
+
+                        expected_vouchers = 0
+                        for code in (500, 503, 504):
+                            sec_status_box["status"] = code
+                            chat_idem = f"idem-h5-failover-chat-{code}"
+                            stream_idem = f"idem-h5-failover-stream-{code}"
+
+                            # 1. chat(): primary fails on /v1/quote (500) -> fails over to
+                            #    secondary with exact chat_idem -> secondary fails post-POST
+                            #    with `code` -> MUST NOT fail over to tertiary.
+                            with self.assertRaises(ProviderInferenceError) as chat_ctx:
+                                client.chat(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": f"Failover then {code} chat"}],
+                                    max_tokens=16,
+                                    idempotency_key=chat_idem,
+                                )
+                            expected_vouchers += 1
+                            self.assertTrue(chat_ctx.exception.ambiguous_commitment)
+                            self.assertIsNotNone(chat_ctx.exception.job_id_hex)
+                            chat_rec = client.wallet.get_idempotency_record(chat_idem)
+                            self.assertIsNotNone(chat_rec)
+                            assert chat_rec is not None
+                            self.assertEqual(
+                                "0x" + chat_rec.job_id.hex(),
+                                chat_ctx.exception.job_id_hex,
+                            )
+                            self.assertEqual(
+                                client.wallet.get_channel(chat_rec.channel_id).provider_url.rstrip(
+                                    "/"
+                                ),
+                                secondary_url.rstrip("/"),
+                            )
+                            self.assertIsNone(
+                                client.wallet.get_idempotency_record(f"{chat_idem}::failover-1")
+                            )
+
+                            # Caller retry with exact chat_idem MUST find secondary's voucher
+                            # and NEVER authorize a second voucher.
+                            with self.assertRaises(ProviderInferenceError) as chat_retry_ctx:
+                                client.chat(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": f"Failover then {code} chat"}],
+                                    max_tokens=16,
+                                    idempotency_key=chat_idem,
+                                )
+                            self.assertTrue(chat_retry_ctx.exception.ambiguous_commitment)
+                            self.assertEqual(
+                                chat_retry_ctx.exception.job_id_hex,
+                                chat_ctx.exception.job_id_hex,
+                            )
+
+                            # 2. chat_stream(): same invariant on /v1/chat/completions.
+                            with self.assertRaises(ProviderInferenceError) as stream_ctx:
+                                list(
+                                    client.chat_stream(
+                                        MODEL_ID,
+                                        [
+                                            {
+                                                "role": "user",
+                                                "content": f"Failover then {code} stream",
+                                            }
+                                        ],
+                                        max_tokens=16,
+                                        idempotency_key=stream_idem,
+                                    )
+                                )
+                            expected_vouchers += 1
+                            self.assertTrue(stream_ctx.exception.ambiguous_commitment)
+                            self.assertIsNotNone(stream_ctx.exception.job_id_hex)
+                            stream_rec = client.wallet.get_idempotency_record(stream_idem)
+                            self.assertIsNotNone(stream_rec)
+                            assert stream_rec is not None
+                            self.assertEqual(
+                                "0x" + stream_rec.job_id.hex(),
+                                stream_ctx.exception.job_id_hex,
+                            )
+                            self.assertEqual(
+                                client.wallet.get_channel(
+                                    stream_rec.channel_id
+                                ).provider_url.rstrip("/"),
+                                secondary_url.rstrip("/"),
+                            )
+                            self.assertIsNone(
+                                client.wallet.get_idempotency_record(f"{stream_idem}::failover-1")
+                            )
+
+                            with self.assertRaises(ProviderInferenceError) as stream_retry_ctx:
+                                list(
+                                    client.chat_stream(
+                                        MODEL_ID,
+                                        [
+                                            {
+                                                "role": "user",
+                                                "content": f"Failover then {code} stream",
+                                            }
+                                        ],
+                                        max_tokens=16,
+                                        idempotency_key=stream_idem,
+                                    )
+                                )
+                            self.assertTrue(stream_retry_ctx.exception.ambiguous_commitment)
+                            self.assertEqual(
+                                stream_retry_ctx.exception.job_id_hex,
+                                stream_ctx.exception.job_id_hex,
+                            )
+
+                        self.assertGreaterEqual(primary_quote_500["hits"]["quote"], 1)
+                        self.assertEqual(primary_quote_500["hits"]["infer"], 0)
+                        self.assertEqual(sec_hits["infer"], 12)
+                        self.assertEqual(
+                            client.wallet.voucher_counts_by_status().get("pending", 0),
+                            expected_vouchers,
+                        )
+                        tertiary_channels = [
+                            ch
+                            for ch in client.wallet.list_channels(active_only=False)
+                            if ch.provider_url.rstrip("/") == tertiary["base_url"].rstrip("/")
+                        ]
+                        self.assertEqual(tertiary_channels, [])
+                finally:
+                    secondary_server.shutdown()
+                    secondary_server.server_close()
+                    secondary_thread.join(timeout=2.0)
+
+    def test_h5_resumed_voucher_connection_refused_does_not_failover(self) -> None:
+        """H5: Connection refused on a retry that resumed an already-sent voucher MUST NOT fail over."""
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            buyer_sk = SigningKey()
+
+            with _start_provider(workdir, "secondary_no_resume_failover", tls_enabled=False) as secondary:
+                hits: dict[str, int] = {"quote": 0, "infer": 0}
+
+                class _First504Handler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        path = self.path.split("?", 1)[0]
+                        if path == "/v1/quote":
+                            hits["quote"] += 1
+                            payload = json.dumps(
+                                {
+                                    "chain_id": CHAIN_ID,
+                                    "contract": CONTRACT_ADDR,
+                                    "provider": secondary["provider_addr"],
+                                    "meter": secondary["meter_addr"],
+                                    "model_id": MODEL_ID,
+                                    "rates": list(RATES),
+                                }
+                            ).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                            return
+                        self.send_response(404)
+                        self.end_headers()
+
+                    def do_POST(self) -> None:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length > 0:
+                            self.rfile.read(length)
+                        hits["infer"] += 1
+                        body = b'{"error":"gateway_timeout"}'
+                        self.send_response(504)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                primary_server = ThreadingHTTPServer(("127.0.0.1", 0), _First504Handler)
+                primary_thread = threading.Thread(target=primary_server.serve_forever, daemon=True)
+                primary_thread.start()
+                p_host, p_port = primary_server.server_address[:2]
+                primary_url = f"http://{p_host}:{p_port}"
+                primary_stopped = False
+
+                try:
+                    registry = ProviderRegistry.from_entries(
+                        [
+                            ProviderEntry(
+                                provider_id="primary-dies-after-send",
+                                url=primary_url,
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=10,
+                            ),
+                            ProviderEntry(
+                                provider_id="secondary-ok",
+                                url=secondary["base_url"],
+                                models=[MODEL_ID],
+                                chain_id=CHAIN_ID,
+                                contract_address=CONTRACT_ADDR,
+                                priority=20,
+                            ),
+                        ]
+                    )
+                    cfg = TimpConfig(
+                        rpc_url="http://127.0.0.1:8545",
+                        contract_address=CONTRACT_ADDR,
+                        provider_urls=(),
+                        private_key="0x" + buyer_sk.secret.hex(),
+                        db_path=workdir / "wallet_no_resume_failover.db",
+                        reader_private_key=bytes(X25519PrivateKey.generate()),
+                        allow_insecure_http=True,
+                        allow_unverified_dev_attestation=True,
+                        auto_recover_timeout_sec=0.0,
+                        registry=registry,
+                    )
+                    with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                        _bind_auto_open(client, {secondary["base_url"]: secondary["verifier"]})
+
+                        # 1. Initial attempts transmit vouchers to primary and fail ambiguously (504).
+                        chat_idem = "idem-h5-resumed-chat"
+                        stream_idem = "idem-h5-resumed-stream"
+                        with self.assertRaises(ProviderInferenceError) as first_chat_ctx:
+                            client.chat(
+                                MODEL_ID,
+                                [{"role": "user", "content": "Resume chat after crash"}],
+                                max_tokens=16,
+                                idempotency_key=chat_idem,
+                            )
+                        self.assertTrue(first_chat_ctx.exception.ambiguous_commitment)
+
+                        with self.assertRaises(ProviderInferenceError) as first_stream_ctx:
+                            list(
+                                client.chat_stream(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": "Resume stream after crash"}],
+                                    max_tokens=16,
+                                    idempotency_key=stream_idem,
+                                )
+                            )
+                        self.assertTrue(first_stream_ctx.exception.ambiguous_commitment)
+                        self.assertEqual(hits["infer"], 2)
+
+                        # 2. Shut down primary so retries hit ConnectionRefusedError.
+                        primary_server.shutdown()
+                        primary_server.server_close()
+                        primary_thread.join(timeout=2.0)
+                        primary_stopped = True
+
+                        # 3. Retries with the same idempotency keys resume the already-sent vouchers
+                        #    and MUST NOT fail over to secondary even on ConnectionRefusedError.
+                        with self.assertRaises(ProviderInferenceError) as retry_chat_ctx:
+                            client.chat(
+                                MODEL_ID,
+                                [{"role": "user", "content": "Resume chat after crash"}],
+                                max_tokens=16,
+                                idempotency_key=chat_idem,
+                            )
+                        self.assertTrue(retry_chat_ctx.exception.ambiguous_commitment)
+                        self.assertEqual(
+                            retry_chat_ctx.exception.job_id_hex,
+                            first_chat_ctx.exception.job_id_hex,
+                        )
+
+                        with self.assertRaises(ProviderInferenceError) as retry_stream_ctx:
+                            list(
+                                client.chat_stream(
+                                    MODEL_ID,
+                                    [{"role": "user", "content": "Resume stream after crash"}],
+                                    max_tokens=16,
+                                    idempotency_key=stream_idem,
+                                )
+                            )
+                        self.assertTrue(retry_stream_ctx.exception.ambiguous_commitment)
+                        self.assertEqual(
+                            retry_stream_ctx.exception.job_id_hex,
+                            first_stream_ctx.exception.job_id_hex,
+                        )
+
+                        # Secondary provider MUST have zero channels and zero vouchers.
+                        secondary_channels = [
+                            ch
+                            for ch in client.wallet.list_channels(active_only=False)
+                            if ch.provider_url.rstrip("/") == secondary["base_url"].rstrip("/")
+                        ]
+                        self.assertEqual(secondary_channels, [])
+                finally:
+                    if not primary_stopped:
+                        primary_server.shutdown()
+                        primary_server.server_close()
+                        primary_thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

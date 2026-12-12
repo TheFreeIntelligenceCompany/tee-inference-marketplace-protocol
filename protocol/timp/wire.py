@@ -40,6 +40,7 @@ PROMPT_CONVERSATION_OVERHEAD_TOKENS = 32
 PROMPT_MESSAGE_OVERHEAD_TOKENS = 32
 PROMPT_CEILING_SAFETY_MARGIN = 32
 OUTPUT_CEILING_SAFETY_MARGIN = 8
+IMAGE_URL_CEILING_TOKENS = 1600
 
 # Delivery AAD frame prefix (B/exchange.py)
 DELIVERY_FRAME = b"InferenceDeliveryV1/"
@@ -844,6 +845,11 @@ def estimate_prompt_tokens(
         if not isinstance(msg, Mapping):
             raise TypeError("each message must be a mapping")
         total += _utf8_byte_length(msg) + PROMPT_MESSAGE_OVERHEAD_TOKENS
+        content = msg.get("content")
+        if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
+            for part in content:
+                if isinstance(part, Mapping) and part.get("type") == "image_url":
+                    total += IMAGE_URL_CEILING_TOKENS
     if tools is not None:
         for tool in tools:
             if not isinstance(tool, Mapping):

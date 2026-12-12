@@ -82,6 +82,7 @@ _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
 MAX_STREAM_RESPONSE_BYTES = 1_048_576  # 1 MiB cap for SSE streaming responses
+MAX_SSE_LINE_BYTES = 262_144  # 256 KiB per-line SSE cap (covers 32 KiB hex ciphertext + JSON framing)
 MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
 _TDX_TEE_TYPE = 0x00000081
 _ATTESTED_TDX_QUOTE_REGISTERS = frozenset({"mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3"})
@@ -809,12 +810,25 @@ class BuyerWallet:
 
         self._lock = threading.RLock()
         self._tx_lock = threading.Lock()
+        if self.db_path != ":memory:":
+            parent_dir = Path(self.db_path).parent
+            if parent_dir and not parent_dir.exists():
+                parent_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(parent_dir, 0o700)
+                except OSError:
+                    pass
         self._db = sqlite3.connect(
             self.db_path,
             timeout=30.0,
             isolation_level=None,
             check_same_thread=False,
         )
+        if self.db_path != ":memory:":
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
@@ -868,7 +882,7 @@ class BuyerWallet:
                     meter_addr      TEXT NOT NULL,
                     tls_spki_sha256 BLOB NOT NULL,
                     appraisal_mode  TEXT NOT NULL CHECK(
-                        appraisal_mode IN ('verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                        appraisal_mode IN ('verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
                     ),
                     updated_at      INTEGER NOT NULL,
                     PRIMARY KEY (provider_url, meter_addr)
@@ -996,13 +1010,13 @@ class BuyerWallet:
                     f"ALTER TABLE provider_tls_pins ADD COLUMN updated_at INTEGER NOT NULL DEFAULT {now}"
                 )
 
-            # H-2: Rebuild pre-existing provider_tls_pins table if its CHECK constraint lacks
-            # 'verified_dcap_v2'. Legacy 'verified_dcap' rows are preserved in place and
-            # automatically demoted because strict verification requires 'verified_dcap_v2'.
+            # H-2 / H4: Rebuild pre-existing provider_tls_pins table if its CHECK constraint lacks
+            # 'verified_dcap_v3'. Legacy 'verified_dcap' and 'verified_dcap_v2' rows are preserved
+            # in place and automatically demoted because strict verification requires 'verified_dcap_v3'.
             pins_ddl_row = self._db.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_tls_pins'"
             ).fetchone()
-            if pins_ddl_row is not None and "verified_dcap_v2" not in str(pins_ddl_row["sql"]):
+            if pins_ddl_row is not None and "verified_dcap_v3" not in str(pins_ddl_row["sql"]):
                 self._db.execute("ALTER TABLE provider_tls_pins RENAME TO provider_tls_pins_old")
                 self._db.execute(
                     """
@@ -1011,7 +1025,7 @@ class BuyerWallet:
                         meter_addr      TEXT NOT NULL,
                         tls_spki_sha256 BLOB NOT NULL,
                         appraisal_mode  TEXT NOT NULL CHECK(
-                            appraisal_mode IN ('verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                            appraisal_mode IN ('verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
                         ),
                         updated_at      INTEGER NOT NULL,
                         PRIMARY KEY (provider_url, meter_addr)
@@ -1429,12 +1443,13 @@ class BuyerWallet:
             else to_checksum_address(str(report["meter_address"]))
         )
         is_verified_dcap = (
-            verifier is not None
+            not allow_dev
+            and verifier is not None
             and str(report.get("mode", "")).strip() != "dev-software"
             and _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is not None
         )
-        new_appraisal_mode = "verified_dcap_v2" if is_verified_dcap else "dev_unverified"
-        if not allow_dev and new_appraisal_mode != "verified_dcap_v2":
+        new_appraisal_mode = "verified_dcap_v3" if is_verified_dcap else "dev_unverified"
+        if not allow_dev and new_appraisal_mode != "verified_dcap_v3":
             raise ValueError(
                 "cryptographic attestation_verifier verification with hardware quote is required "
                 "when allow_unverified_dev_attestation=False"
@@ -1472,7 +1487,7 @@ class BuyerWallet:
                     existing_mode = "legacy_unverified"
 
             pin_changed = existing_pin is not None and not secrets.compare_digest(existing_pin, spki)
-            if pin_changed and new_appraisal_mode != "verified_dcap_v2":
+            if pin_changed and new_appraisal_mode != "verified_dcap_v3":
                 # M-22 / H-2: Authenticated pin rotation requires cryptographic quote verification
                 # by a configured attestation_verifier for the exact same meter_address.
                 raise ValueError(
@@ -1481,8 +1496,8 @@ class BuyerWallet:
                 )
 
             effective_mode = new_appraisal_mode
-            if not pin_changed and existing_mode == "verified_dcap_v2" and new_appraisal_mode != "verified_dcap_v2":
-                effective_mode = "verified_dcap_v2"
+            if not pin_changed and existing_mode == "verified_dcap_v3" and new_appraisal_mode != "verified_dcap_v3":
+                effective_mode = "verified_dcap_v3"
 
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -1577,7 +1592,7 @@ class BuyerWallet:
         if rec is None:
             return None
         spki, mode = rec
-        if require_verified and mode != "verified_dcap_v2":
+        if require_verified and mode != "verified_dcap_v3":
             return None
         return spki
 
@@ -3878,7 +3893,7 @@ class BuyerWallet:
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v2"):
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -4196,6 +4211,10 @@ class BuyerWallet:
                     )
                 choices = chunk.get("choices")
                 if isinstance(choices, list) and choices:
+                    if len(choices) > 1:
+                        raise ValueError(
+                            f"SSE chunk contains {len(choices)} choices; only single-choice streams are supported"
+                        )
                     delta = choices[0].get("delta") if isinstance(choices[0], Mapping) else None
                     if isinstance(delta, Mapping):
                         d_content = delta.get("content")
@@ -4209,6 +4228,7 @@ class BuyerWallet:
                             _merge_tool_call_deltas(tool_calls_acc, d_tool_calls)
 
                 if "timp" in chunk and isinstance(chunk["timp"], Mapping):
+                    had_streamed_deltas = bool(content_parts or reasoning_parts or tool_calls_acc)
                     completion, actual_charge = _verify_timp_stream_chunk(
                         self,
                         selected.channel_id,
@@ -4222,6 +4242,9 @@ class BuyerWallet:
                     verified_receipt = True
                     if idem_key is not None:
                         self.record_idempotent_delivery(idem_key, completion, actual_charge)
+                    if not had_streamed_deltas:
+                        for replay_chunk in _synthesized_replay_delta_chunks(completion):
+                            yield replay_chunk
 
                 yield chunk
         finally:
@@ -4475,7 +4498,7 @@ def default_provider_infer_stream(
         total_bytes = 0
         try:
             while True:
-                raw_line = resp.readline(min(65_536, max_stream_bytes + 1))
+                raw_line = resp.readline(min(MAX_SSE_LINE_BYTES, max_stream_bytes + 1))
                 if not raw_line:
                     break
                 total_bytes += len(raw_line)
@@ -4642,16 +4665,39 @@ def _verify_timp_stream_chunk(
             raw_tc = msg.get("tool_calls")
             if isinstance(raw_tc, list):
                 verified_tool_calls = raw_tc
-    if verified_content != streamed_content:
-        raise ValueError("streamed content does not match cryptographically verified delivery payload")
-    if verified_reasoning != streamed_reasoning:
-        raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
-    if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
-        streamed_tool_calls
-    ):
-        raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
+    had_streamed_deltas = (
+        bool(streamed_content) or bool(streamed_reasoning) or bool(streamed_tool_calls)
+    )
+    if had_streamed_deltas:
+        if verified_content != streamed_content:
+            raise ValueError("streamed content does not match cryptographically verified delivery payload")
+        if verified_reasoning != streamed_reasoning:
+            raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
+        if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
+            streamed_tool_calls
+        ):
+            raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
 
     return completion, actual_charge
+
+
+def _synthesized_replay_delta_chunks(completion: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Build SSE delta chunks for a cache-miss replay that arrived only via `timp.envelope`."""
+    choices = completion.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        return []
+    msg = choices[0].get("message")
+    if not isinstance(msg, Mapping):
+        return []
+    has_payload = (
+        (isinstance(msg.get("content"), str) and bool(msg["content"]))
+        or (isinstance(msg.get("reasoning_content"), str) and bool(msg["reasoning_content"]))
+        or (isinstance(msg.get("tool_calls"), list) and bool(msg["tool_calls"]))
+    )
+    if not has_payload:
+        return []
+    chunks = _completion_to_sse_chunk_dicts(completion)
+    return chunks[:-1] if len(chunks) > 1 else []
 
 
 def _completion_to_sse_chunk_dicts(
@@ -5074,7 +5120,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         """Enforce HTTPS + SPKI attestation pinning before forwarding prompts.
 
         When `allow_unverified_dev_attestation=False` (default), refuses to trust or reuse
-        any pin whose persisted `appraisal_mode != "verified_dcap_v2"` and forces fresh full
+        any pin whose persisted `appraisal_mode != "verified_dcap_v3"` and forces fresh full
         cryptographic appraisal via `attestation_verifier` before sending any prompt.
         """
         scheme = urlsplit(channel.provider_url).scheme.lower()
@@ -5099,7 +5145,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v2"):
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
                 pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -5498,6 +5544,10 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                         return
                     choices = chunk.get("choices")
                     if isinstance(choices, list) and choices:
+                        if len(choices) > 1:
+                            raise ValueError(
+                                f"SSE chunk contains {len(choices)} choices; only single-choice streams are supported"
+                            )
                         delta = choices[0].get("delta") if isinstance(choices[0], Mapping) else None
                         if isinstance(delta, Mapping):
                             d_content = delta.get("content")
@@ -5511,6 +5561,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                                 _merge_tool_call_deltas(tool_calls_acc, d_tool_calls)
 
                     if "timp" in chunk and isinstance(chunk["timp"], Mapping):
+                        had_streamed_deltas = bool(content_parts or reasoning_parts or tool_calls_acc)
                         completion, charge = _verify_timp_stream_chunk(
                             self.server.wallet,
                             selected.channel_id,
@@ -5526,6 +5577,13 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                             self.server.wallet.record_idempotent_delivery(
                                 idempotency_key, completion, charge
                             )
+                        if not had_streamed_deltas:
+                            for replay_chunk in _synthesized_replay_delta_chunks(completion):
+                                replay_frame = (
+                                    f"data: {json.dumps(replay_chunk, separators=(',', ':'))}\n\n"
+                                ).encode("utf-8")
+                                self.wfile.write(replay_frame)
+                                self.wfile.flush()
 
                     frame = f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n".encode("utf-8")
                     self.wfile.write(frame)

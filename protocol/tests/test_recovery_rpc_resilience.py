@@ -14,8 +14,12 @@ Covers:
 
 from __future__ import annotations
 
+import io
+import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 import time
 from types import SimpleNamespace
@@ -28,8 +32,19 @@ from eth_utils import keccak
 from nacl.public import PrivateKey as X25519PrivateKey
 import requests
 
-from timp.buyer import BuyerWallet, ChannelRecord
-from timp.recovery import RecoveryError, RecoveryReader, get_logs_chunked
+from timp.buyer import (
+    MAX_SSE_LINE_BYTES,
+    BuyerWallet,
+    ChannelRecord,
+    default_provider_infer_stream,
+)
+from timp.recovery import (
+    RecoveryError,
+    RecoveryReader,
+    _is_log_range_or_size_error,
+    _is_rate_limit_error,
+    get_logs_chunked,
+)
 from timp.wire import address_from_privkey, domain_separator, encrypt_delivery
 
 CHAIN_ID = 84532
@@ -274,6 +289,47 @@ class GetLogsChunkedResilienceTests(unittest.TestCase):
         with self.assertRaises(requests.HTTPError):
             get_logs_chunked(_Always413Event(), from_block=10, to_block=20, chunk_size=4)
         self.assertEqual(seen_ranges, [(10, 13), (10, 11), (10, 10)])
+
+    def test_http_413_with_14290_in_body_halves_without_rate_limit_retry(self) -> None:
+        err_413 = _make_http_error(
+            413,
+            "Payload Too Large",
+            body="block range 14290..15030 exceeds max results",
+        )
+        self.assertFalse(_is_rate_limit_error(err_413))
+        self.assertTrue(_is_log_range_or_size_error(err_413))
+
+        # Block numbers containing 429 or 503 as substrings must not trigger rate-limit retries.
+        self.assertFalse(_is_rate_limit_error(RuntimeError("failed at block 14290 and 15030")))
+        self.assertTrue(_is_rate_limit_error(RuntimeError("HTTP 429 from upstream")))
+        self.assertTrue(_is_rate_limit_error(RuntimeError("upstream returned 503")))
+
+        seen_ranges: list[tuple[int, int]] = []
+        sleeps: list[float] = []
+
+        class _Range413Event:
+            def get_logs(
+                self,
+                *,
+                from_block: int,
+                to_block: int,
+                argument_filters: dict[str, Any] | None = None,
+            ) -> list[dict[str, Any]]:
+                seen_ranges.append((from_block, to_block))
+                if (to_block - from_block + 1) > 4:
+                    raise err_413
+                return [{"blockNumber": from_block}]
+
+        with mock.patch("timp.recovery.time.sleep", side_effect=sleeps.append):
+            logs = get_logs_chunked(
+                _Range413Event(),
+                from_block=14290,
+                to_block=14297,
+                chunk_size=8,
+            )
+        self.assertEqual(sleeps, [])
+        self.assertEqual(seen_ranges, [(14290, 14297), (14290, 14293), (14294, 14297)])
+        self.assertEqual(logs, [{"blockNumber": 14290}, {"blockNumber": 14294}])
 
 
 class RecoveryReaderBoundsTests(unittest.TestCase):
@@ -636,6 +692,117 @@ class OpenedBlockMigrationAndRecoveryTests(unittest.TestCase):
             # Reloading from disk preserves opened_block.
             with BuyerWallet(db_path, evm_sk, reader_sk, allow_insecure_http=True) as wallet2:
                 self.assertEqual(wallet2.get_channel(ch_id).opened_block, opened_block_num)
+
+
+class BuyerAuditRegressionTests(unittest.TestCase):
+    def test_dev_attestation_pin_persists_as_dev_unverified_and_is_rejected_in_strict_mode(self) -> None:
+        evm_sk = SigningKey(b"\x33" * 32)
+        reader_sk = X25519PrivateKey.generate()
+        spki = b"\x55" * 32
+        fake_report = {
+            "mode": "tdx-hardware",
+            "meter_address": METER_ADDR,
+            "tdx_quote": "0x" + "11" * 64,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "nested_wallet_dir" / "buyer.db"
+            with BuyerWallet(
+                db_path,
+                evm_sk,
+                reader_sk,
+                allow_unverified_dev_attestation=True,
+            ) as dev_wallet:
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(db_path.parent.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+
+                with mock.patch(
+                    "timp.buyer.verify_provider_tls_attestation",
+                    return_value=(spki, fake_report),
+                ):
+                    enrolled_spki, _ = dev_wallet.enroll_provider_tls_pin(
+                        "https://provider.example",
+                        expected_meter_addr=METER_ADDR,
+                        attestation_verifier=lambda *_args: None,
+                        allow_unverified_dev_attestation=True,
+                    )
+                self.assertEqual(enrolled_spki, spki)
+                self.assertEqual(
+                    dev_wallet.get_pin_appraisal_mode("https://provider.example", METER_ADDR),
+                    "dev_unverified",
+                )
+                self.assertIsNone(
+                    dev_wallet.get_pinned_spki(
+                        "https://provider.example",
+                        METER_ADDR,
+                        require_verified=True,
+                    )
+                )
+
+            # A subsequent strict wallet must refuse to reuse the dev_unverified pin.
+            with BuyerWallet(
+                db_path,
+                evm_sk,
+                reader_sk,
+                allow_unverified_dev_attestation=False,
+            ) as strict_wallet:
+                self.assertEqual(
+                    strict_wallet.get_pin_appraisal_mode("https://provider.example", METER_ADDR),
+                    "dev_unverified",
+                )
+                self.assertIsNone(
+                    strict_wallet.get_pinned_spki(
+                        "https://provider.example",
+                        METER_ADDR,
+                        require_verified=True,
+                    )
+                )
+
+    def test_sse_stream_reads_lines_above_64k_up_to_256k(self) -> None:
+        self.assertEqual(MAX_SSE_LINE_BYTES, 262_144)
+        # Simulate a legal max-size 32,768-byte ciphertext hex-encoded (~65,538 chars + JSON framing).
+        hex_ciphertext = "0x" + ("ab" * 32_768)
+        chunk_obj = {
+            "id": "chatcmpl-large",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "timp": {"envelope": {"encrypted": hex_ciphertext}},
+        }
+        sse_line = f"data: {json.dumps(chunk_obj, separators=(',', ':'))}\n\n".encode("utf-8")
+        self.assertGreater(len(sse_line), 65_536)
+        self.assertLess(len(sse_line), MAX_SSE_LINE_BYTES)
+        stream_buf = io.BytesIO(sse_line + b"data: [DONE]\n\n")
+
+        class _FakeResp:
+            status = 200
+
+            def readline(self, limit: int = -1) -> bytes:
+                return stream_buf.readline(limit)
+
+        class _FakeHTTPConn:
+            def __init__(self, host: str, port: int, timeout: float = 120.0) -> None:
+                self.closed = False
+
+            def request(self, method: str, path: str, body: bytes = b"", headers: Any = None) -> None:
+                pass
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp()
+
+            def close(self) -> None:
+                self.closed = True
+
+        with mock.patch("timp.buyer.http.client.HTTPConnection", _FakeHTTPConn):
+            chunks = list(
+                default_provider_infer_stream(
+                    "http://127.0.0.1:9999",
+                    {"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+                    allow_insecure_http=True,
+                )
+            )
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0]["timp"]["envelope"]["encrypted"], hex_ciphertext)
 
 
 if __name__ == "__main__":

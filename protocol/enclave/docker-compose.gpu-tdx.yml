@@ -5,7 +5,7 @@
 #     same H100 TDX CVM. No external inference API hop, no upstream API key,
 #     and no published port for port 8000.
 #   - `timp-provider` shares `vllm`'s network namespace (`network_mode: "service:vllm"`),
-#     talks to `vllm` over `http://127.0.0.1:8000`, terminates enclave TLS on
+#     talks to `vllm` over `http://127.0.0.1:8000/v1`, terminates enclave TLS on
 #     port `8788`, derives its deterministic secp256k1 meter key and P-256 TLS
 #     key in CVM memory from `/var/run/dstack.sock`, and enforces hardware GPU
 #     attestation via NVIDIA `nvattest` (`TIMP_REQUIRE_GPU_ATTESTATION=1` /
@@ -30,10 +30,15 @@ services:
     command:
       - --model
       - ${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}
+      # Pin the exact HuggingFace commit SHA in production (hardcode the literal
+      # 40-char SHA here) so Intel TDX RTMR3 commits to the exact model weights.
+      - --revision
+      - ${VLLM_MODEL_REVISION:-main}
       - --host
       - 127.0.0.1
       - --port
       - "8000"
+      - --disable-log-requests
       - --no-enable-prefix-caching
       - --max-model-len
       - ${VLLM_MAX_MODEL_LEN:-8192}
@@ -72,7 +77,10 @@ services:
     environment:
       TIMP_HOST: "0.0.0.0"
       TIMP_PORT: "8788"
-      TIMP_TLS_ENABLED: "${TIMP_TLS_ENABLED:-1}"
+      # Hardcoded (no env substitution) so an operator cannot disable enclave TLS,
+      # switch signer mode, bypass GPU attestation, or redirect upstream without
+      # changing Intel TDX RTMR3.
+      TIMP_TLS_ENABLED: "1"
       TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
@@ -84,7 +92,7 @@ services:
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
       TIMP_BACKEND: "openai"
-      TIMP_UPSTREAM_URL: "http://127.0.0.1:8000"
+      TIMP_UPSTREAM_URL: "http://127.0.0.1:8000/v1"
       TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"
       TIMP_MODEL_ID: "${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}"
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"

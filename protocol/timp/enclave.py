@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
+from collections.abc import Sequence
 import hashlib
 import http.client
 import json
@@ -99,6 +100,33 @@ def _parse_quote_payload(raw_quote: Any) -> bytes | None:
         return decoded if decoded else None
     except Exception:
         return None
+
+
+def _is_nras_appraisal_verified(cmd: Sequence[str], parsed: Any) -> bool:
+    """Return True iff nvattest ran `attest` with `--verifier remote` AND returned an explicit passing NRAS verdict."""
+    has_attest = "attest" in cmd
+    used_remote_verifier = False
+    for idx, arg in enumerate(cmd):
+        if arg == "--verifier" and idx + 1 < len(cmd) and str(cmd[idx + 1]).strip().lower() == "remote":
+            used_remote_verifier = True
+            break
+        if arg.startswith("--verifier=") and arg.split("=", 1)[1].strip().lower() == "remote":
+            used_remote_verifier = True
+            break
+    if not (has_attest and used_remote_verifier):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("overall_result") is True:
+        return True
+    if parsed.get("result") is True:
+        return True
+    if parsed.get("verified") is True:
+        return True
+    status = parsed.get("status")
+    if isinstance(status, str) and status.strip().upper() == "PASS":
+        return True
+    return False
 
 
 class MeterSigner(ABC):
@@ -297,6 +325,7 @@ class DstackTdxSigner(MeterSigner):
         model_id: str = "",
         enable_gpu_attestation: bool = True,
         nvattest_bin: str = "nvattest",
+        gpu_verifier: str | None = None,
         timeout: float = 15.0,
     ) -> None:
         self.socket_path = socket_path or os.environ.get("DSTACK_SOCKET", DEFAULT_DSTACK_SOCKET)
@@ -305,6 +334,11 @@ class DstackTdxSigner(MeterSigner):
         self.model_id = model_id
         self.enable_gpu_attestation = enable_gpu_attestation
         self.nvattest_bin = nvattest_bin
+        self.gpu_verifier = (
+            gpu_verifier
+            if gpu_verifier is not None
+            else (os.environ.get("TIMP_NVATTEST_VERIFIER", "").strip() or None)
+        )
         self.timeout = timeout
         self._key: SigningKey | None = None
         self._address: str | None = None
@@ -410,9 +444,36 @@ class DstackTdxSigner(MeterSigner):
                 "tool": self.nvattest_bin,
                 "reason": "nvattest binary not installed in container",
             }
+        verifier_mode = (self.gpu_verifier or "").strip().lower()
+        if verifier_mode == "remote":
+            cmd = [
+                binary,
+                "attest",
+                "--device",
+                "gpu",
+                "--verifier",
+                "remote",
+                "--nonce",
+                report_data_hex,
+                "--format",
+                "json",
+            ]
+        else:
+            cmd = [
+                binary,
+                "--format",
+                "json",
+                "collect-evidence",
+                "--device",
+                "gpu",
+                "--nonce",
+                report_data_hex,
+            ]
+            if verifier_mode:
+                cmd.extend(["--verifier", verifier_mode])
         try:
             proc = subprocess.run(
-                [binary, "--format", "json", "collect-evidence", "--device", "gpu", "--nonce", report_data_hex],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
@@ -453,10 +514,15 @@ class DstackTdxSigner(MeterSigner):
                 "tool": self.nvattest_bin,
                 "reason": "nvattest returned empty or invalid JSON evidence structure",
             }
+        verified = (
+            _is_nras_appraisal_verified(cmd, parsed)
+            if verifier_mode == "remote"
+            else False
+        )
         return {
             "available": True,
             "collected": True,
-            "verified": False,
+            "verified": verified,
             "tool": self.nvattest_bin,
             "nonce": "0x" + report_data_hex,
             "evidence": parsed,

@@ -482,7 +482,84 @@ def test_verify_measurement_allowlist_enforces_gpu_attestation() -> None:
         verify_measurement_allowlist(entry, {})
     with pytest.raises(ValueError, match="gpu_evidence"):
         verify_measurement_allowlist(entry, {"gpu_evidence": {"available": False, "collected": False}})
-    verify_measurement_allowlist(entry, {"gpu_evidence": {"available": True, "collected": True}})
+    with pytest.raises(ValueError, match="gpu_evidence"):
+        verify_measurement_allowlist(entry, {"gpu_evidence": {"available": True, "collected": True}})
+    with pytest.raises(ValueError, match="gpu_evidence"):
+        verify_measurement_allowlist(
+            entry,
+            {"gpu_evidence": {"available": True, "collected": True, "verified": False}},
+        )
+    verify_measurement_allowlist(
+        entry,
+        {"gpu_evidence": {"available": True, "collected": True, "verified": True}},
+    )
+
+
+def test_min_updated_at_rejects_rolled_back_or_missing_manifests(tmp_path: Path) -> None:
+    older = RegistryManifest(
+        version=1,
+        updated_at="2026-12-10T23:59:59Z",
+        providers=[_make_entry("p-old", "https://old.example.com")],
+    )
+    equal = RegistryManifest(
+        version=1,
+        updated_at="2026-12-11T00:00:00Z",
+        providers=[_make_entry("p-eq", "https://eq.example.com")],
+    )
+    newer = RegistryManifest(
+        version=1,
+        updated_at="2026-12-12T00:00:00Z",
+        providers=[_make_entry("p-new", "https://new.example.com")],
+    )
+    missing_ts = RegistryManifest(
+        version=1,
+        updated_at=None,
+        providers=[_make_entry("p-no-ts", "https://nots.example.com")],
+    )
+    floor = "2026-12-11T00:00:00Z"
+
+    # from_json: older, missing updated_at, and bare list are rejected
+    with pytest.raises(ValueError, match="rollback rejected"):
+        ProviderRegistry.from_json(json.dumps(older.to_dict()), min_updated_at=floor)
+    with pytest.raises(ValueError, match="missing required 'updated_at'"):
+        ProviderRegistry.from_json(json.dumps(missing_ts.to_dict()), min_updated_at=floor)
+    with pytest.raises(ValueError, match="missing required 'updated_at'"):
+        ProviderRegistry.from_json(json.dumps([_make_entry().to_dict()]), min_updated_at=floor)
+    with pytest.raises(ValueError, match="min_updated_at"):
+        ProviderRegistry.from_json(json.dumps(newer.to_dict()), min_updated_at="not-a-timestamp")
+
+    # Equal and newer succeed
+    reg_eq = ProviderRegistry.from_json(json.dumps(equal.to_dict()), min_updated_at=floor)
+    assert len(reg_eq) == 1
+    reg_new = ProviderRegistry.from_json(json.dumps(newer.to_dict()), min_updated_at=floor)
+    assert len(reg_new) == 1
+
+    # from_file enforces min_updated_at
+    old_file = tmp_path / "old.json"
+    old_file.write_text(json.dumps(older.to_dict()), encoding="utf-8")
+    with pytest.raises(ValueError, match="rollback rejected"):
+        ProviderRegistry.from_file(old_file, min_updated_at=floor)
+
+    new_file = tmp_path / "new.json"
+    new_file.write_text(json.dumps(newer.to_dict()), encoding="utf-8")
+    assert len(ProviderRegistry.from_file(new_file, min_updated_at=floor)) == 1
+
+    # from_url enforces min_updated_at
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.close()
+
+    with patch("timp.registry.urlopen", return_value=_FakeResp(json.dumps(older.to_dict()).encode("utf-8"))):
+        with pytest.raises(ValueError, match="rollback rejected"):
+            ProviderRegistry.from_url("https://registry.example.com/manifest.json", min_updated_at=floor)
+
+    with patch("timp.registry.urlopen", return_value=_FakeResp(json.dumps(newer.to_dict()).encode("utf-8"))):
+        assert len(
+            ProviderRegistry.from_url("https://registry.example.com/manifest.json", min_updated_at=floor)
+        ) == 1
 
 
 def test_from_url_rejects_https_to_http_redirect_downgrade() -> None:

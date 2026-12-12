@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import secrets
@@ -112,6 +113,22 @@ def _validate_int(
     if min_value is not None and value < min_value:
         raise ValueError(f"{field_name} must be >= {min_value}")
     return value
+
+
+def _parse_iso8601_timestamp(value: Any, *, field_name: str) -> datetime:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC `datetime`."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp string")
+    cleaned = value.strip()
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid ISO-8601 timestamp: {value!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _read_bounded(stream: Any, max_bytes: int, label: str = "manifest") -> bytes:
@@ -555,9 +572,13 @@ def verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]
 
     if entry.require_gpu_attestation:
         gpu_ev = report.get("gpu_evidence")
-        if not isinstance(gpu_ev, Mapping) or gpu_ev.get("collected") is not True:
+        if (
+            not isinstance(gpu_ev, Mapping)
+            or gpu_ev.get("collected") is not True
+            or gpu_ev.get("verified") is not True
+        ):
             raise ValueError(
-                f"attestation report missing collected gpu_evidence for provider {entry.provider_id!r}"
+                f"attestation report missing verified gpu_evidence for provider {entry.provider_id!r}"
             )
 
 
@@ -612,8 +633,14 @@ class ProviderRegistry:
         expected_signer: Optional[str] = None,
         *,
         clock: Optional[Callable[[], float]] = None,
+        min_updated_at: Optional[str] = None,
     ) -> ProviderRegistry:
-        """Load a registry from JSON text/bytes, optionally verifying an EIP-191 signature."""
+        """Load a registry from JSON text/bytes, optionally verifying EIP-191 signature and freshness."""
+        min_dt: Optional[datetime] = (
+            _parse_iso8601_timestamp(min_updated_at, field_name="min_updated_at")
+            if min_updated_at is not None
+            else None
+        )
         if isinstance(raw, (bytes, bytearray)):
             try:
                 text = bytes(raw).decode("utf-8")
@@ -633,6 +660,10 @@ class ProviderRegistry:
             if expected_signer is not None:
                 raise ValueError(
                     "signed registry manifest must be a JSON object with a 'signature' field"
+                )
+            if min_dt is not None:
+                raise ValueError(
+                    "registry manifest missing required 'updated_at' timestamp for rollback check"
                 )
             entries = [ProviderEntry.from_dict(item) for item in data]
             return cls(entries, clock=clock)
@@ -662,6 +693,19 @@ class ProviderRegistry:
                 )
 
         manifest = RegistryManifest.from_dict(data)
+        if min_dt is not None:
+            if not manifest.updated_at or not manifest.updated_at.strip():
+                raise ValueError(
+                    "registry manifest missing required 'updated_at' timestamp for rollback check"
+                )
+            manifest_dt = _parse_iso8601_timestamp(
+                manifest.updated_at, field_name="manifest.updated_at"
+            )
+            if manifest_dt < min_dt:
+                raise ValueError(
+                    f"registry manifest rollback rejected: updated_at {manifest.updated_at!r} "
+                    f"is older than min_updated_at {min_updated_at!r}"
+                )
         return cls(manifest.providers, manifest=manifest, clock=clock)
 
     @classmethod
@@ -671,12 +715,18 @@ class ProviderRegistry:
         expected_signer: Optional[str] = None,
         *,
         clock: Optional[Callable[[], float]] = None,
+        min_updated_at: Optional[str] = None,
     ) -> ProviderRegistry:
         """Load a registry manifest from a local JSON file."""
         file_path = Path(path).expanduser()
         with file_path.open("rb") as fh:
             raw = _read_bounded(fh, _MAX_MANIFEST_BYTES, label=f"manifest file {file_path}")
-        return cls.from_json(raw, expected_signer=expected_signer, clock=clock)
+        return cls.from_json(
+            raw,
+            expected_signer=expected_signer,
+            clock=clock,
+            min_updated_at=min_updated_at,
+        )
 
     @classmethod
     def from_url(
@@ -686,6 +736,7 @@ class ProviderRegistry:
         timeout_s: float = 10.0,
         *,
         clock: Optional[Callable[[], float]] = None,
+        min_updated_at: Optional[str] = None,
     ) -> ProviderRegistry:
         """Fetch a registry manifest over HTTPS (HTTP permitted only for localhost/127.0.0.1)."""
         cleaned, is_localhost_http = _validate_registry_url(url, allow_localhost_http=True)
@@ -713,7 +764,12 @@ class ProviderRegistry:
                 f"registry manifest connection error for {cleaned}: {exc.reason}"
             ) from exc
 
-        return cls.from_json(raw, expected_signer=expected_signer, clock=clock)
+        return cls.from_json(
+            raw,
+            expected_signer=expected_signer,
+            clock=clock,
+            min_updated_at=min_updated_at,
+        )
 
     def select_providers(
         self,

@@ -54,6 +54,7 @@ from timp.buyer import (
     default_provider_infer,
     extract_cert_spki_sha256,
     verify_dcap_tdx_attestation,
+    verify_provider_tls_attestation,
 )
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
@@ -79,7 +80,7 @@ _LOG = logging.getLogger(__name__)
 _MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
 _EXPIRING_SOON_SEC = 600
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
-_HTTP_5XX_RE = re.compile(r"\bHTTP\s+5\d{2}\b")
+_HTTP_5XX_RE = re.compile(r"\bHTTP\s+(5\d{2})\b")
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,19 @@ class ProviderNotFoundError(TimpClientError):
 
 class ProviderInferenceError(TimpClientError):
     """Raised when provider inference fails and on-chain auto-recovery finds no delivery."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        job_id_hex: str | None = None,
+        channel_id_hex: str | None = None,
+        ambiguous_commitment: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.job_id_hex = job_id_hex
+        self.channel_id_hex = channel_id_hex
+        self.ambiguous_commitment = ambiguous_commitment
 
 
 # ---------------------------------------------------------------------------
@@ -301,15 +315,23 @@ class ReclaimResult:
 
 
 def _is_failover_error(exc: BaseException) -> bool:
-    """Return True if `exc` represents a transport or HTTP 5xx failure eligible for failover."""
+    """Return True if `exc` represents a pre-voucher transport or HTTP 5xx failure eligible for failover.
+
+    Failover is ONLY permitted before any voucher is created/persisted in
+    `BuyerWallet` (e.g., `/v1/quote`, `/v1/attestation`, TLS handshake, or
+    channel-open transport/5xx failures). `ProviderInferenceError` is never
+    failover-eligible because it is raised after voucher persistence/transmission.
+    """
     if isinstance(
         exc,
         (
+            ProviderInferenceError,
             TLSPinMismatchError,
             ValueError,
             IdempotencyConflictError,
             InsufficientBudgetError,
             InsufficientBalanceError,
+            InsufficientChannelCapacityError,
             ProviderNotFoundError,
         ),
     ):
@@ -320,11 +342,12 @@ def _is_failover_error(exc: BaseException) -> bool:
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if isinstance(cur, HTTPError):
-            return 500 <= int(cur.code) <= 599
+            code = int(cur.code)
+            return 500 <= code <= 599
         if isinstance(cur, (URLError, OSError, TimeoutError, http.client.HTTPException)):
             return True
         msg = str(cur)
-        if _HTTP_5XX_RE.search(msg):
+        if _HTTP_5XX_RE.search(msg) is not None:
             return True
         lower = msg.lower()
         if (
@@ -493,7 +516,7 @@ class TimpClient:
             pin_rec = self._wallet.get_pinned_spki_record(ch.provider_url, ch.meter_addr)
             if pin_rec is not None:
                 pin, appraisal_mode = pin_rec
-                if self.config.allow_unverified_dev_attestation or appraisal_mode == "verified_dcap_v2":
+                if self.config.allow_unverified_dev_attestation or appraisal_mode == "verified_dcap_v3":
                     return pin
             elif ch.tls_spki_sha256 is not None and self.config.allow_unverified_dev_attestation:
                 return ch.tls_spki_sha256
@@ -504,7 +527,11 @@ class TimpClient:
             return None
         normalized = provider_url.rstrip("/")
         for entry in self._registry.entries:
-            if entry.url.rstrip("/") == normalized and entry.chain_id == self.chain_id:
+            if (
+                entry.url.rstrip("/") == normalized
+                and entry.chain_id == self.chain_id
+                and entry.contract_address == self.config.contract_address
+            ):
                 return entry
         return None
 
@@ -545,11 +572,13 @@ class TimpClient:
         entry: ProviderEntry | None,
     ) -> AttestationVerifier | None:
         base_verifier = self.config.attestation_verifier
+        # Never mask a missing cryptographic DCAP verifier with an allowlist-only
+        # wrapper (doing so would cause BuyerWallet to persist appraisal_mode as
+        # "verified_dcap_v3" in dev mode when no cryptographic appraisal ran).
+        if base_verifier is None:
+            return None
         if entry is None or not self._entry_has_allowlist(entry):
             return base_verifier
-        # Never mask a missing cryptographic DCAP verifier when dev attestation is disallowed.
-        if base_verifier is None and not self.config.allow_unverified_dev_attestation:
-            return None
 
         def _entry_verifier(
             report: dict[str, Any],
@@ -557,11 +586,47 @@ class TimpClient:
             meter_address: str,
             peer_spki_hex: str,
         ) -> None:
-            if base_verifier is not None:
-                base_verifier(report, nonce, meter_address, peer_spki_hex)
+            base_verifier(report, nonce, meter_address, peer_spki_hex)
             verify_measurement_allowlist(entry, report)
 
         return _entry_verifier
+
+    def _enroll_pin_for_entry(
+        self,
+        provider_url: str,
+        *,
+        expected_meter_addr: str | None,
+        timeout: float,
+        entry: ProviderEntry | None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Enroll a provider TLS pin while enforcing registry allowlists and dev-mode provenance."""
+        allow_dev = self.config.allow_unverified_dev_attestation
+        eff_verifier = self._attestation_verifier_for_entry(entry)
+        has_allowlist = entry is not None and self._entry_has_allowlist(entry)
+        if eff_verifier is None and allow_dev and has_allowlist:
+            assert entry is not None
+            # Enforce the registry entry's allowlist before persisting any pin,
+            # while still passing attestation_verifier=None and
+            # allow_unverified_dev_attestation=True to enroll_provider_tls_pin
+            # so BuyerWallet records appraisal_mode="dev_unverified".
+            verify_provider_tls_attestation(
+                provider_url,
+                expected_meter_addr=expected_meter_addr,
+                timeout=timeout,
+                attestation_verifier=lambda r, _n, _m, _s: verify_measurement_allowlist(entry, r),
+                allow_unverified_dev_attestation=True,
+            )
+        pin, report = self._wallet.enroll_provider_tls_pin(
+            provider_url,
+            expected_meter_addr=expected_meter_addr,
+            timeout=timeout,
+            attestation_verifier=eff_verifier,
+            allow_unverified_dev_attestation=allow_dev,
+        )
+        if eff_verifier is None and has_allowlist:
+            assert entry is not None
+            verify_measurement_allowlist(entry, report)
+        return pin, report
 
     def _verify_entry_allowlist(self, entry: ProviderEntry) -> None:
         """Enforce `entry`'s TEE measurement and pin allowlist against `/v1/attestation`."""
@@ -576,12 +641,11 @@ class TimpClient:
         scheme = urlsplit(base).scheme.lower()
         timeout = min(self.config.provider_timeout_sec, 15.0)
         if scheme == "https":
-            self._wallet.enroll_provider_tls_pin(
+            self._enroll_pin_for_entry(
                 base,
                 expected_meter_addr=entry.expected_meter_address,
                 timeout=timeout,
-                attestation_verifier=self._attestation_verifier_for_entry(entry),
-                allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
+                entry=entry,
             )
         elif scheme == "http":
             if not self.config.allow_insecure_http:
@@ -1084,7 +1148,6 @@ class TimpClient:
             return None
         if scheme == "https":
             allow_dev = self.config.allow_unverified_dev_attestation
-            eff_verifier = self._attestation_verifier_for_entry(resolved_entry)
             pin_record = self._wallet.get_pinned_spki_record(
                 channel.provider_url, channel.meter_addr
             )
@@ -1096,13 +1159,12 @@ class TimpClient:
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v2"):
-                pin, _ = self._wallet.enroll_provider_tls_pin(
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
+                pin, _ = self._enroll_pin_for_entry(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
                     timeout=self.config.provider_timeout_sec,
-                    attestation_verifier=eff_verifier,
-                    allow_unverified_dev_attestation=allow_dev,
+                    entry=resolved_entry,
                 )
             return pin
         raise RuntimeError(f"unsupported provider URL scheme: {scheme!r}")
@@ -1134,11 +1196,12 @@ class TimpClient:
             )
             if not is_paid:
                 return None
+            from_block = max(0, channel.opened_block) if channel.opened_block is not None else 0
             return reader.recover(
                 channel.channel_id,
                 job_id,
                 self._wallet.reader_sk,
-                from_block=max(0, channel.opened_block),
+                from_block=from_block,
             )
         except Exception as exc:
             _LOG.debug(
@@ -1315,8 +1378,8 @@ class TimpClient:
             reg_candidates = self._select_registry_candidates(model)
             if reg_candidates:
                 try:
-                    self._find_provider_quote(model)
-                    return [(None, None)]
+                    quote = self._find_provider_quote(model)
+                    return [(quote.provider_url, self._entry_for_url(quote.provider_url))]
                 except ProviderNotFoundError:
                     return [(entry.url, entry) for entry in reg_candidates]
 
@@ -1364,18 +1427,17 @@ class TimpClient:
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
     ) -> ChatResult:
-        if cand_entry is not None:
-            self._verify_entry_allowlist(cand_entry)
-
         channel: ChannelRecord | None = None
         request_salt: bytes | None = None
         voucher: JobVoucher | None = None
         voucher_sig: bytes | None = None
         pinned_spki: bytes | None = None
+        resumed_existing_voucher = False
 
-        # 1. Check logical-request idempotency BEFORE issuing any new voucher.
+        # 1. Check logical-request idempotency BEFORE any network call or new voucher.
         existing = self._wallet.get_idempotency_record(idem_key)
         if existing is not None:
+            resumed_existing_voucher = True
             if existing.request_fingerprint != request_fingerprint:
                 raise IdempotencyConflictError(
                     "Idempotency-Key reused with different request parameters"
@@ -1426,6 +1488,8 @@ class TimpClient:
 
         # 2. Estimate worst-case ceiling, ensure funded channel, and reserve voucher.
         if voucher is None:
+            if cand_entry is not None:
+                self._verify_entry_allowlist(cand_entry)
             rates = self._rates_for_candidate(
                 model, cand_url=cand_url, cand_entry=cand_entry
             )
@@ -1474,6 +1538,7 @@ class TimpClient:
                 job_id=bound_job_id,
             )
             if not created:
+                resumed_existing_voucher = True
                 channel = self._wallet.get_channel(idem_rec.channel_id)
                 if idem_rec.status == "delivered" and idem_rec.response_json is not None:
                     cached_completion = json.loads(idem_rec.response_json)
@@ -1498,10 +1563,33 @@ class TimpClient:
 
         assert channel is not None and request_salt is not None and voucher is not None and voucher_sig is not None
 
+        resolved_entry = (
+            cand_entry
+            if (
+                cand_entry is not None
+                and cand_entry.url.rstrip("/") == channel.provider_url.rstrip("/")
+            )
+            else self._entry_for_url(channel.provider_url)
+        )
         if pinned_spki is None:
-            pinned_spki = self._ensure_provider_transport_pinned(channel, entry=cand_entry)
+            try:
+                pinned_spki = self._ensure_provider_transport_pinned(channel, entry=resolved_entry)
+            except (TLSPinMismatchError, ValueError):
+                raise
+            except Exception as exc:
+                if resumed_existing_voucher:
+                    job_id_hex = "0x" + voucher.job.hex()
+                    channel_id_hex = "0x" + channel.channel_id.hex()
+                    raise ProviderInferenceError(
+                        f"provider transport pinning failed while resuming job {job_id_hex} "
+                        f"(channel {channel_id_hex}): {exc}",
+                        job_id_hex=job_id_hex,
+                        channel_id_hex=channel_id_hex,
+                        ambiguous_commitment=True,
+                    ) from exc
+                raise
 
-        eff_verifier = self._attestation_verifier_for_entry(cand_entry)
+        eff_verifier = self._attestation_verifier_for_entry(resolved_entry)
 
         # 3. POST to provider /v1/infer over SPKI-pinned HTTPS.
         infer_payload: dict[str, Any] = {
@@ -1537,13 +1625,19 @@ class TimpClient:
                     allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
                 )
             except TLSPinMismatchError:
-                if self.config.attestation_verifier is None or eff_verifier is None:
+                rot_entry = (
+                    resolved_entry
+                    if resolved_entry is not None
+                    else self._entry_for_url(channel.provider_url)
+                )
+                rot_verifier = self._attestation_verifier_for_entry(rot_entry)
+                if self.config.attestation_verifier is None or rot_verifier is None:
                     raise
                 rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
                     timeout=self.config.provider_timeout_sec,
-                    attestation_verifier=eff_verifier,
+                    attestation_verifier=rot_verifier,
                     allow_unverified_dev_attestation=False,
                 )
                 provider_resp = default_provider_infer(
@@ -1553,7 +1647,7 @@ class TimpClient:
                     expected_spki_sha256=rotated_pin,
                     expected_meter_addr=channel.meter_addr,
                     allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=eff_verifier,
+                    attestation_verifier=rot_verifier,
                     allow_unverified_dev_attestation=False,
                 )
         except TLSPinMismatchError:
@@ -1582,9 +1676,18 @@ class TimpClient:
                     actual_charge_micro_usdc=res.charge_micro_usdc,
                 )
                 return res
+            job_id_hex = "0x" + voucher.job.hex()
+            channel_id_hex = "0x" + channel.channel_id.hex()
+            # Voucher has already been persisted and POST /v1/infer attempted;
+            # never mark post-voucher failures (including HTTP 500/502/503/504)
+            # as failover-eligible, or a secondary provider could double-charge.
             raise ProviderInferenceError(
-                f"provider inference failed and no on-chain settlement was found within "
-                f"{self.config.auto_recover_timeout_sec}s: {exc}"
+                f"provider inference failed for job {job_id_hex} (channel {channel_id_hex}) "
+                f"and no on-chain settlement was found within "
+                f"{self.config.auto_recover_timeout_sec}s: {exc}",
+                job_id_hex=job_id_hex,
+                channel_id_hex=channel_id_hex,
+                ambiguous_commitment=True,
             ) from exc
 
         # 4. Verify ClaimEnvelope off-chain (ZERO chain writes!) and decrypt.
@@ -1681,13 +1784,26 @@ class TimpClient:
             parallel_tool_calls=parallel_tool_calls,
         )
 
-        candidates = self._resolve_candidates(model, provider_url=provider_url)
+        existing_caller_idem = (
+            self._wallet.get_idempotency_record(caller_idem)
+            if caller_idem is not None
+            else None
+        )
+        resumed_existing_voucher = existing_caller_idem is not None
+        if existing_caller_idem is not None:
+            existing_ch = self._wallet.get_channel(existing_caller_idem.channel_id)
+            candidates: list[tuple[str | None, ProviderEntry | None]] = [
+                (existing_ch.provider_url, self._entry_for_url(existing_ch.provider_url))
+            ]
+        else:
+            candidates = self._resolve_candidates(model, provider_url=provider_url)
         for idx, (cand_url, cand_entry) in enumerate(candidates):
             is_last = idx == len(candidates) - 1
-            if caller_idem is not None:
-                attempt_idem = caller_idem if idx == 0 else f"{caller_idem}::failover-{idx}"
-            else:
-                attempt_idem = f"timp-{uuid.uuid4().hex}"
+            # Failover ONLY occurs before any voucher is persisted in BuyerWallet,
+            # so pass the caller's exact idempotency_key to every candidate attempt.
+            attempt_idem = (
+                caller_idem if caller_idem is not None else f"timp-{uuid.uuid4().hex}"
+            )
             try:
                 result = self._chat_single(
                     model=model,
@@ -1704,8 +1820,13 @@ class TimpClient:
                     parallel_tool_calls=parallel_tool_calls,
                 )
             except Exception as exc:
+                voucher_persisted = (
+                    self._wallet.get_idempotency_record(attempt_idem) is not None
+                )
                 if (
-                    cand_entry is not None
+                    not resumed_existing_voucher
+                    and not voucher_persisted
+                    and cand_entry is not None
                     and self._registry is not None
                     and _is_failover_error(exc)
                 ):
@@ -1713,7 +1834,7 @@ class TimpClient:
                     self._clear_verified_entry(cand_entry.url)
                     if not is_last:
                         _LOG.warning(
-                            "Registry provider %s failed (%s); failing over to next candidate",
+                            "Registry provider %s failed before voucher creation (%s); failing over to next candidate",
                             cand_entry.url,
                             exc,
                         )
@@ -1770,37 +1891,66 @@ class TimpClient:
             if isinstance(idempotency_key, str) and idempotency_key.strip()
             else None
         )
-        candidates = self._resolve_candidates(model, provider_url=provider_url)
+        existing_caller_idem = (
+            self._wallet.get_idempotency_record(caller_idem)
+            if caller_idem is not None
+            else None
+        )
+        resumed_existing_voucher = existing_caller_idem is not None
+        if existing_caller_idem is not None:
+            existing_ch = self._wallet.get_channel(existing_caller_idem.channel_id)
+            candidates: list[tuple[str | None, ProviderEntry | None]] = [
+                (existing_ch.provider_url, self._entry_for_url(existing_ch.provider_url))
+            ]
+        else:
+            candidates = self._resolve_candidates(model, provider_url=provider_url)
 
         for idx, (cand_url, cand_entry) in enumerate(candidates):
             is_last = idx == len(candidates) - 1
             yielded_any = False
+            stream_started = False
+            channel: ChannelRecord | None = None
+            # Failover ONLY occurs before any voucher is persisted in BuyerWallet,
+            # so pass the caller's exact idempotency_key to every candidate attempt.
             attempt_idem = (
-                (caller_idem if idx == 0 else f"{caller_idem}::failover-{idx}")
+                caller_idem
                 if caller_idem is not None
-                else None
+                else f"timp-stream-{uuid.uuid4().hex}"
             )
             try:
-                if cand_entry is not None:
-                    self._verify_entry_allowlist(cand_entry)
+                if existing_caller_idem is not None:
+                    channel = self._wallet.get_channel(existing_caller_idem.channel_id)
+                    ceiling = int(existing_caller_idem.voucher.ceiling)
+                    resolved_entry = self._entry_for_url(channel.provider_url)
+                    if existing_caller_idem.status != "delivered":
+                        self._ensure_provider_transport_pinned(channel, entry=resolved_entry)
+                else:
+                    if cand_entry is not None:
+                        self._verify_entry_allowlist(cand_entry)
 
-                rates = self._rates_for_candidate(
-                    model, cand_url=cand_url, cand_entry=cand_entry
-                )
-                ceiling = compute_worst_case_ceiling(messages, max_tokens, rates, tools=normalized_tools)
-                channel = self.ensure_channel(
-                    model, ceiling, provider_url=cand_url, entry=cand_entry
-                )
-
-                ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates, tools=normalized_tools)
-                if self._wallet.channel_capacity(channel.channel_id) < ceiling:
+                    rates = self._rates_for_candidate(
+                        model, cand_url=cand_url, cand_entry=cand_entry
+                    )
+                    ceiling = compute_worst_case_ceiling(messages, max_tokens, rates, tools=normalized_tools)
                     channel = self.ensure_channel(
                         model, ceiling, provider_url=cand_url, entry=cand_entry
                     )
 
-                self._ensure_provider_transport_pinned(channel, entry=cand_entry)
-                eff_verifier = self._attestation_verifier_for_entry(cand_entry)
+                    ceiling = compute_worst_case_ceiling(messages, max_tokens, channel.rates, tools=normalized_tools)
+                    if self._wallet.channel_capacity(channel.channel_id) < ceiling:
+                        channel = self.ensure_channel(
+                            model, ceiling, provider_url=cand_url, entry=cand_entry
+                        )
 
+                    resolved_entry = (
+                        cand_entry
+                        if cand_entry is not None
+                        else self._entry_for_url(channel.provider_url)
+                    )
+                    self._ensure_provider_transport_pinned(channel, entry=resolved_entry)
+                eff_verifier = self._attestation_verifier_for_entry(resolved_entry)
+
+                stream_started = True
                 stream_iter = self._wallet.chat_completions_stream(
                     model=model,
                     messages=messages,
@@ -1867,16 +2017,26 @@ class TimpClient:
                     self._registry.mark_healthy(cand_entry.url)
                 return
             except Exception as exc:
-                if (
-                    cand_entry is not None
-                    and self._registry is not None
+                voucher_persisted = (
+                    self._wallet.get_idempotency_record(attempt_idem) is not None
+                )
+                can_failover = (
+                    not resumed_existing_voucher
+                    and not stream_started
+                    and not voucher_persisted
+                    and not yielded_any
                     and _is_failover_error(exc)
+                )
+                if (
+                    can_failover
+                    and cand_entry is not None
+                    and self._registry is not None
                 ):
                     self._registry.mark_unhealthy(cand_entry.url)
                     self._clear_verified_entry(cand_entry.url)
-                    if not yielded_any and not is_last:
+                    if not is_last:
                         _LOG.warning(
-                            "Registry provider %s stream failed (%s); failing over to next candidate",
+                            "Registry provider %s stream failed before voucher creation (%s); failing over to next candidate",
                             cand_entry.url,
                             exc,
                         )
@@ -1895,8 +2055,23 @@ class TimpClient:
                     ),
                 ):
                     raise
+                job_id_hex: str | None = None
+                channel_id_hex: str | None = (
+                    "0x" + channel.channel_id.hex() if channel is not None else None
+                )
+                if stream_started or resumed_existing_voucher or voucher_persisted:
+                    idem_rec = self._wallet.get_idempotency_record(attempt_idem)
+                    if idem_rec is not None:
+                        job_id_hex = "0x" + idem_rec.job_id.hex()
+                        channel_id_hex = "0x" + idem_rec.channel_id.hex()
+                job_suffix = f" for job {job_id_hex}" if job_id_hex else ""
                 raise ProviderInferenceError(
-                    f"provider streaming inference failed: {exc}"
+                    f"provider streaming inference failed{job_suffix}: {exc}",
+                    job_id_hex=job_id_hex,
+                    channel_id_hex=channel_id_hex,
+                    ambiguous_commitment=(
+                        stream_started or resumed_existing_voucher or voucher_persisted
+                    ),
                 ) from exc
 
     # ------------------------------------------------------------------
@@ -1949,6 +2124,56 @@ class TimpClient:
             pending_vouchers=pending_vouchers,
         )
 
+    def _channel_spend_breakdown(
+        self,
+        channel_id: bytes,
+        deposit: int,
+        remaining: int,
+    ) -> tuple[int, int]:
+        """Return `(spent_micro_usdc, reserved_micro_usdc)` for `channel_id`.
+
+        - `spent_micro_usdc`: verified/settled actual charges for completed
+          (`delivered` / `settled`) vouchers.
+        - `reserved_micro_usdc`: pending voucher ceilings (and unreleased ceiling
+          headroom on off-chain `delivered` vouchers awaiting on-chain settlement).
+        """
+        db = getattr(self._wallet, "_db", None)
+        lock = getattr(self._wallet, "_lock", None)
+        if db is None or lock is None:
+            committed = max(0, deposit - remaining)
+            outstanding_fn = getattr(self._wallet, "outstanding_ceiling", None)
+            if callable(outstanding_fn):
+                reserved = min(committed, int(outstanding_fn(channel_id)))
+                return max(0, committed - reserved), reserved
+            return committed, 0
+
+        with lock:
+            rows = db.execute(
+                """
+                SELECT status, ceiling, actual_charge
+                FROM vouchers
+                WHERE channel_id = ? AND status IN ('pending', 'delivered', 'settled_pending_amount', 'settled')
+                """,
+                (channel_id,),
+            ).fetchall()
+
+        spent = 0
+        reserved = 0
+        for row in rows:
+            status = str(row["status"])
+            ceiling = int(row["ceiling"])
+            raw_charge = row["actual_charge"]
+            if status in ("delivered", "settled") and raw_charge is not None:
+                charge = int(raw_charge)
+                spent += charge
+                if status == "delivered":
+                    reserved += max(0, ceiling - charge)
+            elif status == "settled":
+                spent += ceiling
+            else:
+                reserved += ceiling
+        return spent, reserved
+
     def proof_snapshot(self) -> dict[str, Any]:
         """Return a secret-free JSON-serializable cryptographic proof snapshot.
 
@@ -1960,13 +2185,19 @@ class TimpClient:
         now = int(time.time())
         active_channels = self._wallet.list_channels(active_only=True, now=now)
         channels_out: list[dict[str, Any]] = []
+        total_deposit = 0
+        total_reserved = 0
         total_spent = 0
+        total_remaining = 0
 
         for ch in active_channels:
             remaining = int(self._wallet.channel_capacity(ch.channel_id))
             deposit = int(ch.deposit)
-            spent = max(0, deposit - remaining)
+            spent, reserved = self._channel_spend_breakdown(ch.channel_id, deposit, remaining)
+            total_deposit += deposit
+            total_reserved += reserved
             total_spent += spent
+            total_remaining += remaining
             channels_out.append(
                 {
                     "channel_id": "0x" + ch.channel_id.hex(),
@@ -1975,6 +2206,7 @@ class TimpClient:
                     "provider_url": ch.provider_url,
                     "model": ch.model,
                     "deposit_micro_usdc": deposit,
+                    "reserved_micro_usdc": reserved,
                     "spent_micro_usdc": spent,
                     "remaining_micro_usdc": remaining,
                     "deadline": int(ch.deadline),
@@ -2044,7 +2276,10 @@ class TimpClient:
             "chain_id": self.chain_id,
             "contract_address": self.config.contract_address,
             "budget_micro_usdc": int(self.config.budget_micro_usdc),
+            "deposit_micro_usdc": total_deposit,
+            "reserved_micro_usdc": total_reserved,
             "spent_micro_usdc": total_spent,
+            "remaining_micro_usdc": total_remaining,
             "channels": channels_out,
             "pinned_providers": pinned_out,
             "last_receipt": last_receipt,

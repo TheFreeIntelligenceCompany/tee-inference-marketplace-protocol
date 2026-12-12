@@ -26,17 +26,23 @@ services:
     environment:
       TIMP_HOST: "0.0.0.0"
       TIMP_PORT: "8788"
-      TIMP_TLS_ENABLED: "${TIMP_TLS_ENABLED:-1}"
+      # Hardcoded (no env substitution) so an operator cannot disable enclave TLS
+      # or switch away from dstack signer mode without changing Intel TDX RTMR3.
+      TIMP_TLS_ENABLED: "1"
       # In dstack mode, the P-256 TLS key is derived in CVM memory from
       # /var/run/dstack.sock via DstackTdxSigner.derive_tls_key_pem() and never
       # written to disk.
       TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
-      TIMP_SIGNER_MODE: "${TIMP_SIGNER_MODE:-dstack}"
+      TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
       TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
       TIMP_ENABLE_GPU_ATTESTATION: "${TIMP_ENABLE_GPU_ATTESTATION:-0}"
       TIMP_BACKEND: "${TIMP_BACKEND:-openai}"
+      # SECURITY (RTMR3): Production CPU-TDX deployments should hardcode the
+      # literal upstream URL here (removing env substitution) so Intel TDX RTMR3
+      # commits to the exact inference backend, or use docker-compose.gpu-tdx.yml
+      # with local loopback (127.0.0.1:8000).
       TIMP_UPSTREAM_URL: "${TIMP_UPSTREAM_URL:?Set TIMP_UPSTREAM_URL}"
       TIMP_UPSTREAM_API_KEY: "${TIMP_UPSTREAM_API_KEY:-}"
       TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"

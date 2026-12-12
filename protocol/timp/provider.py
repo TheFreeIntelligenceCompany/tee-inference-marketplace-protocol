@@ -70,6 +70,7 @@ from timp.wire import (
     domain_separator,
     encrypt_delivery,
     envelope_to_dict,
+    estimate_prompt_tokens as wire_estimate_prompt_tokens,
     receipt_digest,
     terms_to_dict,
     verify_voucher,
@@ -85,8 +86,9 @@ DEFAULT_MAX_HEADER_COUNT = 64
 # Exact delivery encryption overhead: AAD(116) + SealedBox(48) + XChaCha20-Poly1305(24+16) = 204 bytes
 _DELIVERY_ENCRYPTION_OVERHEAD_BYTES = 204
 _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES = 256
-# Conservative worst-case UTF-8 + JSON-escape expansion per generated output token
-_MAX_BYTES_PER_OUTPUT_TOKEN = 32
+# Conservative UTF-8 + JSON-escape budget per generated output token (~4,000 usable output
+# tokens within the 32 KB MAX_PACKAGE hard limit; post-encryption MAX_PACKAGE check still enforces the bound)
+_MAX_BYTES_PER_OUTPUT_TOKEN = 8
 # Max bind variables per SQL IN (...) clause to stay well below SQLite's bind limit (R3-M2)
 _SQL_IN_CHUNK_SIZE = 50
 # Maximum Retry-After delay honored on transient RPC responses (L-2)
@@ -1481,21 +1483,13 @@ class InferenceBackend(ABC):
         *,
         tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> int:
-        """Conservative upper-ish pre-flight prompt token estimate for ceiling checks."""
-        total = 2  # chat template priming tokens
-        for msg in messages:
-            role = str(msg.get("role", ""))
-            content = msg.get("content", "")
-            text = content if isinstance(content, str) else json.dumps(content, separators=(",", ":"))
-            words = len((role + " " + text).split())
-            byte_est = (len(text.encode("utf-8")) + 2) // 3
-            total += max(1, words, byte_est) + 4  # per-message framing overhead
-        if tools is not None:
-            for tool in tools:
-                tool_json = json.dumps(tool, separators=(",", ":"))
-                byte_est = (len(tool_json.encode("utf-8")) + 2) // 3
-                total += max(1, byte_est) + 4
-        return max(1, total)
+        """Conservative UTF-8 byte-bounded pre-flight prompt token estimate for ceiling checks.
+
+        Delegates to `timp.wire.estimate_prompt_tokens` so all message fields (including
+        prior assistant `tool_calls`, `reasoning_content`, multimodal content, and dense
+        UTF-8) plus OpenAI `tools` schemas are priced identically to buyer ceiling bounds.
+        """
+        return wire_estimate_prompt_tokens(messages, tools=tools)
 
     @abstractmethod
     def generate(self, request: InferenceRequest) -> InferenceResult:
@@ -2731,6 +2725,7 @@ class ProviderConfig:
     max_expiry_elapsed_sec: float = 0.5
     prefix_caching_enabled: bool = False
     reasoning_enabled: bool = False
+    require_gpu_attestation: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_address", to_checksum_address(self.provider_address))
@@ -2817,6 +2812,8 @@ class ProviderService:
         ] = OrderedDict()
         if verify_domain_on_init:
             self.verify_chain_and_domain()
+        if config.require_gpu_attestation:
+            self.verify_gpu_attestation()
 
     @property
     def tls_pubkey_sha256(self) -> bytes | None:
@@ -2837,6 +2834,32 @@ class ProviderService:
             self.config.contract_address,
             self.separator,
         )
+
+    def verify_gpu_attestation(self) -> None:
+        """Fail closed at startup if verified GPU attestation evidence is unavailable."""
+        if isinstance(self.signer, DstackTdxSigner) and not self.signer.enable_gpu_attestation:
+            raise RuntimeError(
+                "TIMP_REQUIRE_GPU_ATTESTATION=1 requires DstackTdxSigner(enable_gpu_attestation=True)"
+            )
+        report = self.signer.attestation_report(
+            secrets.token_bytes(32),
+            tls_pubkey_sha256=self._tls_pubkey_sha256,
+        )
+        gpu_ev = report.get("gpu_evidence") if isinstance(report, Mapping) else None
+        if (
+            not isinstance(gpu_ev, Mapping)
+            or gpu_ev.get("collected") is not True
+            or gpu_ev.get("verified") is not True
+        ):
+            if not isinstance(gpu_ev, Mapping):
+                reason = "signer did not return gpu_evidence"
+            elif gpu_ev.get("collected") is not True:
+                reason = gpu_ev.get("reason") or gpu_ev.get("stderr") or "gpu_evidence not collected"
+            else:
+                reason = gpu_ev.get("reason") or "gpu_evidence collected but not verified"
+            raise RuntimeError(
+                f"TIMP_REQUIRE_GPU_ATTESTATION=1 failed closed: GPU attestation evidence unavailable ({reason})"
+            )
 
     def _derive_effective_cache_salt(
         self,
@@ -3714,6 +3737,164 @@ class ProviderService:
 
         def _live_generator() -> Iterator[dict[str, Any]]:
             committed = False
+            partial_commit_attempted = False
+            margin_stopped = False
+            emitted_any_delta = False
+            emitted_content_chunks: int = 0
+            emitted_reasoning_chunks: int = 0
+            emitted_content_parts: list[str] = []
+            emitted_reasoning_parts: list[str] = []
+            emitted_tool_calls_acc: dict[int, dict[str, Any]] = {}
+            result: InferenceResult | None = None
+
+            def _margin_breached() -> bool:
+                now_ts = self.clock()
+                remaining_window = voucher.valid_until - now_ts
+                channel_remaining = state.terms.deadline - now_ts
+                return min(remaining_window, channel_remaining) <= self.config.min_margin_seconds
+
+            def _commit_emitted_partial() -> dict[str, Any] | None:
+                """Commit a collectible ClaimEnvelope for already-emitted deltas on disconnect/timeout."""
+                try:
+                    chain_now = self.verifier.current_timestamp()
+                    effective_now = max(self.clock(), chain_now)
+                    if effective_now >= voucher.valid_until or effective_now >= state.terms.deadline:
+                        return None
+
+                    if result is not None:
+                        raw_counts = result.counts
+                        partial_content = result.content
+                        partial_reasoning = result.reasoning_content
+                        partial_tool_calls = result.tool_calls
+                        partial_finish_reason = result.finish_reason
+                        partial_model = (
+                            result.model
+                            if isinstance(result.model, str) and result.model.strip()
+                            else model
+                        )
+                    else:
+                        partial_content = "".join(emitted_content_parts)
+                        partial_reasoning = "".join(emitted_reasoning_parts) or None
+                        partial_tool_calls = _finalize_merged_tool_calls(emitted_tool_calls_acc)
+                        partial_finish_reason = "length"
+                        partial_model = model
+                        prompt_lower = max(
+                            1,
+                            sum(
+                                len(str(m.get("content") or "").encode("utf-8"))
+                                for m in inf_req.messages
+                            )
+                            // 4,
+                        )
+                        if self.config.rates[1] <= self.config.rates[0]:
+                            uncached_lower = 0
+                            cached_lower = prompt_lower
+                        else:
+                            uncached_lower = prompt_lower
+                            cached_lower = 0
+                        visible_lower = (
+                            min(
+                                emitted_content_chunks,
+                                max(1, len(partial_content.encode("utf-8")) // 4),
+                            )
+                            if emitted_content_chunks > 0
+                            else 0
+                        )
+                        reasoning_lower = (
+                            min(
+                                emitted_reasoning_chunks,
+                                max(1, len((partial_reasoning or "").encode("utf-8")) // 4),
+                            )
+                            if emitted_reasoning_chunks > 0
+                            else 0
+                        )
+                        raw_counts = MeterCounts(
+                            uncached=uncached_lower,
+                            cached=cached_lower,
+                            visible=min(effective_max_tokens, visible_lower),
+                            reasoning=min(effective_max_tokens, reasoning_lower),
+                        )
+
+                    p_counts, p_charge = self._cap_counts_to_ceiling(
+                        raw_counts, self.config.rates, voucher.ceiling
+                    )
+                    if p_charge <= 0 or p_charge > voucher.ceiling:
+                        return None
+
+                    p_payload: dict[str, Any] = {
+                        "model": partial_model,
+                        "content": partial_content,
+                        "finish_reason": partial_finish_reason,
+                        "usage": {
+                            "uncached": p_counts.uncached,
+                            "cached": p_counts.cached,
+                            "visible": p_counts.visible,
+                            "reasoning": p_counts.reasoning,
+                        },
+                    }
+                    if partial_reasoning is not None:
+                        p_payload["reasoning_content"] = partial_reasoning
+                    if partial_tool_calls is not None:
+                        p_payload["tool_calls"] = partial_tool_calls
+                    p_plaintext = json.dumps(
+                        p_payload,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    p_encrypted, p_release_key = encrypt_delivery(
+                        channel, voucher.job, reader_pk, p_plaintext
+                    )
+                    p_receipt = FinalReceipt(
+                        job=voucher.job,
+                        counters=p_counts,
+                        package_hash=keccak(p_encrypted),
+                        release_hash=keccak(p_release_key),
+                    )
+                    p_digest = receipt_digest(self.separator, channel, p_receipt)
+                    p_witness_sig = self.signer.sign_digest(p_digest)
+                    p_envelope = ClaimEnvelope(
+                        channel=channel,
+                        ceiling=voucher.ceiling,
+                        valid_until=voucher.valid_until,
+                        voucher_sig=voucher_sig,
+                        receipt=p_receipt,
+                        witness_sig=p_witness_sig,
+                        encrypted=p_encrypted,
+                        release_key=p_release_key,
+                    )
+                    self.journal.commit_envelope(
+                        envelope=p_envelope,
+                        buyer=state.buyer,
+                        actual_charge=p_charge,
+                        now=effective_now,
+                    )
+                    env_dict = envelope_to_dict(p_envelope)
+                    openai_usage = self._counts_to_openai_usage(p_counts)
+                    return {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": partial_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": partial_finish_reason,
+                            }
+                        ],
+                        "usage": openai_usage,
+                        "timp": {
+                            "channel_id": channel_hex,
+                            "job_id": job_hex,
+                            "actual_charge": p_charge,
+                            "receipt": env_dict["receipt"],
+                            "witness_sig": env_dict["witness_sig"],
+                            "envelope": env_dict,
+                        },
+                    }
+                except Exception:
+                    return None
+
             try:
                 yield {
                     "id": comp_id,
@@ -3723,11 +3904,16 @@ class ProviderService:
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                 }
 
-                result: InferenceResult | None = None
                 backend_stream = self.backend.generate_stream(inf_req)
                 try:
                     for chunk in backend_stream:
                         if chunk.delta_reasoning_content:
+                            if _margin_breached():
+                                margin_stopped = True
+                                break
+                            emitted_reasoning_parts.append(chunk.delta_reasoning_content)
+                            emitted_reasoning_chunks += 1
+                            emitted_any_delta = True
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -3742,6 +3928,12 @@ class ProviderService:
                                 ],
                             }
                         if chunk.delta_content:
+                            if _margin_breached():
+                                margin_stopped = True
+                                break
+                            emitted_content_parts.append(chunk.delta_content)
+                            emitted_content_chunks += 1
+                            emitted_any_delta = True
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -3756,6 +3948,12 @@ class ProviderService:
                                 ],
                             }
                         if chunk.delta_tool_calls:
+                            if _margin_breached():
+                                margin_stopped = True
+                                break
+                            _merge_tool_call_deltas(emitted_tool_calls_acc, chunk.delta_tool_calls)
+                            emitted_content_chunks += 1
+                            emitted_any_delta = True
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -3775,6 +3973,15 @@ class ProviderService:
                     close_backend = getattr(backend_stream, "close", None)
                     if callable(close_backend):
                         close_backend()
+
+                if margin_stopped:
+                    partial_commit_attempted = True
+                    if emitted_any_delta and self.clock() < min(voucher.valid_until, state.terms.deadline):
+                        terminal_chunk = _commit_emitted_partial()
+                        if terminal_chunk is not None:
+                            committed = True
+                            yield terminal_chunk
+                    return
 
                 if result is None:
                     raise ProviderError(
@@ -3924,10 +4131,36 @@ class ProviderService:
                     },
                 }
             finally:
+                if not committed and not partial_commit_attempted and emitted_any_delta:
+                    partial_commit_attempted = True
+                    committed = _commit_emitted_partial() is not None
                 if not committed:
                     self.journal.release_reservation(channel, voucher.job, now=self.clock())
 
-        return _live_generator()
+        live_gen = _live_generator()
+
+        class _GuardedStreamIterator(Iterator[dict[str, Any]]):
+            def __init__(self) -> None:
+                self._started = False
+                self._closed = False
+
+            def __iter__(self) -> Iterator[dict[str, Any]]:
+                return self
+
+            def __next__(self) -> dict[str, Any]:
+                self._started = True
+                return next(live_gen)
+
+            def close(self) -> None:
+                if self._closed:
+                    return
+                self._closed = True
+                live_gen.close()
+                if not self._started:
+                    self_ref.journal.release_reservation(channel, voucher.job, now=self_ref.clock())
+
+        self_ref = self
+        return _GuardedStreamIterator()
 
     def reconcile_provisional(self, *, max_items: int | None = None) -> dict[str, int]:
         """Promote confirmed provisional settlements to settled and requeue orphaned ones."""
@@ -5005,13 +5238,13 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        self.close_connection = True
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
         try:
+            self.close_connection = True
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
             for chunk in stream_iter:
                 frame = f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n".encode("utf-8")
                 self.wfile.write(frame)
@@ -5087,8 +5320,12 @@ def _parse_confirmations_env(raw: str | None) -> int | None:
 def _build_service_from_env() -> ProviderService:
     model_id = os.environ.get("TIMP_MODEL_ID", "dev-deterministic-v1")
     signer_mode = os.environ.get("TIMP_SIGNER_MODE", "dev").lower()
+    require_gpu_attestation = os.environ.get("TIMP_REQUIRE_GPU_ATTESTATION", "0") == "1"
     if signer_mode == "dstack":
-        enable_gpu_attestation = os.environ.get("TIMP_ENABLE_GPU_ATTESTATION", "0") == "1"
+        enable_gpu_attestation = (
+            os.environ.get("TIMP_ENABLE_GPU_ATTESTATION", "0") == "1"
+            or require_gpu_attestation
+        )
         nvattest_bin = os.environ.get("TIMP_NVATTEST_BIN", "nvattest")
         if enable_gpu_attestation and shutil.which(nvattest_bin) is None:
             raise RuntimeError(
@@ -5146,6 +5383,7 @@ def _build_service_from_env() -> ProviderService:
         max_attestations_per_minute=int(os.environ.get("TIMP_MAX_ATTESTATIONS_PER_MINUTE", "60")),
         prefix_caching_enabled=prefix_caching_enabled,
         reasoning_enabled=reasoning_enabled,
+        require_gpu_attestation=require_gpu_attestation,
     )
 
     journal_path = os.environ.get("TIMP_JOURNAL_PATH", "/data/provider.db")

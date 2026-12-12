@@ -1042,7 +1042,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 fx = _make_provider_stack(td, backend=backend)
                 try:
-                    payload, _ = _make_bound_infer_payload(fx, ceiling=200)
+                    payload, _ = _make_bound_infer_payload(fx, ceiling=1000)
                     with self.assertRaises(ProviderError) as ctx:
                         fx["service"].handle_infer(payload)
                     self.assertEqual(ctx.exception.code, "upstream_model_mismatch")

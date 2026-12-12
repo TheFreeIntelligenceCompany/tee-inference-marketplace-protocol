@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import time
 from typing import Any
@@ -323,21 +324,20 @@ _TRANSIENT_HTTP_STATUSES = frozenset({429, 503})
 _RANGE_HTTP_STATUSES = frozenset({413, 414})
 _FATAL_HTTP_STATUSES = frozenset({401, 403, 404, 405})
 
+_RATE_LIMIT_STATUS_RE = re.compile(r"(?<![0-9])(429|503)(?![0-9])")
+_RANGE_STATUS_RE = re.compile(r"(?<![0-9])(413|414)(?![0-9])")
+
 _RATE_LIMIT_SUBSTRINGS = (
-    "429",
     "too many requests",
     "rate limit",
     "ratelimit",
     "throughput",
     "compute units per second",
-    "503",
     "service unavailable",
     "temporarily unavailable",
 )
 
 _LOG_RANGE_OR_SIZE_SUBSTRINGS = (
-    "413",
-    "414",
     "payload too large",
     "request entity too large",
     "content too large",
@@ -473,20 +473,24 @@ def _extract_retry_after_seconds(exc: Exception, *, max_delay: float = 10.0) -> 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
     http_status, rpc_code, msg = _extract_error_details(exc)
-    if http_status in _FATAL_HTTP_STATUSES or http_status == 400:
+    if http_status in _FATAL_HTTP_STATUSES or http_status == 400 or http_status in _RANGE_HTTP_STATUSES:
         return False
     if http_status in _TRANSIENT_HTTP_STATUSES or rpc_code in _TRANSIENT_HTTP_STATUSES:
+        return True
+    if _RATE_LIMIT_STATUS_RE.search(msg):
         return True
     return any(tok in msg for tok in _RATE_LIMIT_SUBSTRINGS)
 
 
 def _is_log_range_or_size_error(exc: Exception) -> bool:
     http_status, rpc_code, msg = _extract_error_details(exc)
+    if http_status in _RANGE_HTTP_STATUSES:
+        return True
     if http_status in _FATAL_HTTP_STATUSES:
         return False
     if http_status in _TRANSIENT_HTTP_STATUSES or rpc_code in _TRANSIENT_HTTP_STATUSES:
         return False
-    if http_status in _RANGE_HTTP_STATUSES:
+    if _RANGE_STATUS_RE.search(msg):
         return True
     if any(tok in msg for tok in _LOG_RANGE_OR_SIZE_SUBSTRINGS):
         return True
@@ -543,6 +547,14 @@ def _get_logs_chunked(
                 argument_filters=filters,
             )
         except Exception as exc:
+            http_status, _, _ = _extract_error_details(exc)
+            if http_status in _RANGE_HTTP_STATUSES:
+                if actual_span > 1:
+                    current_chunk = max(1, actual_span // 2)
+                    rate_limit_retries = 0
+                    consecutive_successes = 0
+                    continue
+                raise
             if _is_rate_limit_error(exc):
                 if rate_limit_retries < max_429_retries:
                     retry_after = _extract_retry_after_seconds(exc, max_delay=max_429_delay)

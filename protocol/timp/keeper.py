@@ -67,6 +67,7 @@ DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE = 12_000_000
 DEFAULT_MAX_FEE_BUMPS = 3
 DEFAULT_FEE_BUMP_FACTOR = 1.25
 DEFAULT_TX_RECEIPT_TIMEOUT_SEC = 120.0
+DEFAULT_UNCONFIRMED_INTENT_GRACE_SEC = 15.0
 DEFAULT_FALLBACK_PRIORITY_FEE_WEI = 1_000_000_000  # 1 gwei
 DEFAULT_MAX_FEE_PER_GAS_WEI = 50_000_000_000  # 50 gwei
 DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI = 5_000_000_000  # 5 gwei
@@ -91,6 +92,8 @@ DEFAULT_MIN_BATCH_SIZE = 1
 DEFAULT_MAX_BATCH_WAIT_SECONDS = 0.0
 DEFAULT_DEADLINE_URGENCY_SECONDS = 300.0
 DEFAULT_MIN_BATCH_VALUE_MICRO_USDC = 0
+DEFAULT_MAX_BATCH_BYTES = 110_000
+DEFAULT_L1_CALLDATA_GAS_PER_BYTE = 16
 
 logger = logging.getLogger(__name__)
 
@@ -954,6 +957,8 @@ class PendingTxIntent:
     max_fee: int = 0
     max_priority_fee: int = 0
     bump_count: int = 0
+    broadcast_confirmed: bool = False
+    created_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -965,6 +970,8 @@ class PendingTxIntent:
             "max_fee": int(self.max_fee),
             "max_priority_fee": int(self.max_priority_fee),
             "bump_count": int(self.bump_count),
+            "broadcast_confirmed": bool(self.broadcast_confirmed),
+            "created_at": float(self.created_at),
         }
 
     @classmethod
@@ -972,6 +979,8 @@ class PendingTxIntent:
         raw_hashes = data.get("tx_hashes", [])
         if not isinstance(raw_hashes, list):
             raise ValueError("tx_hashes must be a list")
+        raw_created_at = data.get("created_at")
+        created_at = float(raw_created_at) if raw_created_at is not None else 0.0
         return cls(
             chain_id=int(data["chain_id"]),
             sender=str(data["sender"]),
@@ -981,6 +990,9 @@ class PendingTxIntent:
             max_fee=int(data.get("max_fee", 0)),
             max_priority_fee=int(data.get("max_priority_fee", 0)),
             bump_count=int(data.get("bump_count", 0)),
+            # Default True when loading legacy WAL files lacking this field so recovery stays fail-safe.
+            broadcast_confirmed=bool(data.get("broadcast_confirmed", True)),
+            created_at=created_at,
         )
 
     def __getitem__(self, index: int) -> Any:
@@ -1007,6 +1019,8 @@ class KeeperConfig:
     min_batch_value_micro_usdc: int = DEFAULT_MIN_BATCH_VALUE_MICRO_USDC
     eth_usd_price: float | None = None
     max_gas_to_value_ratio: float | None = None
+    max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES
+    l1_data_fee_per_byte_wei: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -1061,6 +1075,18 @@ class KeeperConfig:
             ):
                 raise ValueError("max_gas_to_value_ratio must be None or a positive finite number")
             object.__setattr__(self, "max_gas_to_value_ratio", float(self.max_gas_to_value_ratio))
+        if (
+            isinstance(self.max_batch_bytes, bool)
+            or not isinstance(self.max_batch_bytes, int)
+            or self.max_batch_bytes <= 0
+        ):
+            raise ValueError("max_batch_bytes must be a positive integer")
+        if self.l1_data_fee_per_byte_wei is not None and (
+            isinstance(self.l1_data_fee_per_byte_wei, bool)
+            or not isinstance(self.l1_data_fee_per_byte_wei, int)
+            or self.l1_data_fee_per_byte_wei < 0
+        ):
+            raise ValueError("l1_data_fee_per_byte_wei must be None or a non-negative integer")
 
 
 @dataclass
@@ -1133,6 +1159,7 @@ class KeeperService:
         quarantine_ttl_sec: float = DEFAULT_QUARANTINE_TTL_SEC,
         max_fee_bumps: int = DEFAULT_MAX_FEE_BUMPS,
         tx_receipt_timeout_sec: float = DEFAULT_TX_RECEIPT_TIMEOUT_SEC,
+        unconfirmed_intent_grace_sec: float = DEFAULT_UNCONFIRMED_INTENT_GRACE_SEC,
         max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
         max_priority_fee_per_gas_wei: int = DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
         expected_chain_id: int | None = None,
@@ -1145,6 +1172,8 @@ class KeeperService:
         min_batch_value_micro_usdc: int | None = None,
         eth_usd_price: float | None = None,
         max_gas_to_value_ratio: float | None = None,
+        max_batch_bytes: int | None = None,
+        l1_data_fee_per_byte_wei: int | None = None,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -1162,6 +1191,8 @@ class KeeperService:
             raise ValueError("max_fee_bumps must be non-negative")
         if tx_receipt_timeout_sec <= 0:
             raise ValueError("tx_receipt_timeout_sec must be positive")
+        if unconfirmed_intent_grace_sec < 0:
+            raise ValueError("unconfirmed_intent_grace_sec must be non-negative")
         if isinstance(max_fee_per_gas_wei, bool) or max_fee_per_gas_wei <= 0:
             raise ValueError("max_fee_per_gas_wei must be a positive integer")
         if isinstance(max_priority_fee_per_gas_wei, bool) or max_priority_fee_per_gas_wei <= 0:
@@ -1224,9 +1255,28 @@ class KeeperService:
                 if max_gas_to_value_ratio is None
                 else max_gas_to_value_ratio
             ),
+            max_batch_bytes=(
+                base_cfg.max_batch_bytes if max_batch_bytes is None else max_batch_bytes
+            ),
+            l1_data_fee_per_byte_wei=(
+                base_cfg.l1_data_fee_per_byte_wei
+                if l1_data_fee_per_byte_wei is None
+                else l1_data_fee_per_byte_wei
+            ),
         )
         if self.config.min_batch_size > max_batch:
             raise ValueError("min_batch_size must not exceed max_batch")
+        has_deferral_guard = (
+            self.config.min_batch_size > 1
+            or self.config.min_batch_value_micro_usdc > 0
+            or self.config.max_gas_cost_wei is not None
+            or self.config.max_gas_to_value_ratio is not None
+        )
+        if has_deferral_guard and self.config.deadline_urgency_seconds <= deadline_margin_sec:
+            raise ValueError(
+                "deadline_urgency_seconds must be strictly greater than deadline_margin_sec "
+                "when batch deferral or profitability guards are enabled"
+            )
         self.min_batch_size = self.config.min_batch_size
         self.max_batch_wait_seconds = self.config.max_batch_wait_seconds
         self.deadline_urgency_seconds = self.config.deadline_urgency_seconds
@@ -1234,6 +1284,8 @@ class KeeperService:
         self.min_batch_value_micro_usdc = self.config.min_batch_value_micro_usdc
         self.eth_usd_price = self.config.eth_usd_price
         self.max_gas_to_value_ratio = self.config.max_gas_to_value_ratio
+        self.max_batch_bytes = self.config.max_batch_bytes
+        self.l1_data_fee_per_byte_wei = self.config.l1_data_fee_per_byte_wei
 
         self.w3 = w3
         self.contract = contract
@@ -1298,6 +1350,7 @@ class KeeperService:
         self.quarantine_ttl_sec = float(quarantine_ttl_sec)
         self.max_fee_bumps = int(max_fee_bumps)
         self.tx_receipt_timeout_sec = float(tx_receipt_timeout_sec)
+        self.unconfirmed_intent_grace_sec = float(unconfirmed_intent_grace_sec)
         self.max_fee_per_gas_wei = int(max_fee_per_gas_wei)
         self.max_priority_fee_per_gas_wei = int(max_priority_fee_per_gas_wei)
         self.transient_cooldown_sec = DEFAULT_TRANSIENT_COOLDOWN_SEC
@@ -2397,6 +2450,24 @@ class KeeperService:
         except (TransactionNotFound, Exception):
             return None
 
+    def _try_get_transaction(self, tx_hash: bytes) -> tuple[bool, Any | None]:
+        """Best-effort transaction lookup returning `(lookup_succeeded, tx_or_none)`.
+
+        Returns `(True, None)` when the node confirms the transaction is unknown
+        (`None` or `TransactionNotFound`), `(True, tx)` when found in mempool/chain,
+        and `(False, None)` when lookup is unavailable or encounters a transport error.
+        """
+        get_tx = getattr(self.w3.eth, "get_transaction", None)
+        if get_tx is None:
+            return False, None
+        try:
+            tx = get_tx(tx_hash)
+        except TransactionNotFound:
+            return True, None
+        except Exception:
+            return False, None
+        return True, tx
+
     def _try_get_nonce(self, block_identifier: str) -> int | None:
         """Best-effort nonce lookup; returns None on minimal test stubs lacking `get_transaction_count`."""
         get_nonce = getattr(self.w3.eth, "get_transaction_count", None)
@@ -2663,6 +2734,42 @@ class KeeperService:
                 )
             )
 
+    _DEFINITE_PRE_ACCEPTANCE_REJECTION_PATTERNS: tuple[str, ...] = (
+        "insufficient funds",
+        "nonce too low",
+        "replacement transaction underpriced",
+        "intrinsic gas too low",
+        "max fee per gas less than block base fee",
+        "fee cap less than block base fee",
+        "execution reverted",
+        "gas required exceeds allowance",
+        "exceeds block gas limit",
+        "oversized data",
+        "txpool is full",
+        "transaction pool is full",
+        "transaction underpriced",
+        "max priority fee per gas higher than max fee per gas",
+        "invalid sender",
+        "invalid chain id",
+        "chain id mismatch",
+    )
+
+    @classmethod
+    def _is_definite_pre_acceptance_rejection(cls, exc: BaseException) -> bool:
+        """Return True only when `exc` is a definite pre-acceptance RPC rejection.
+
+        Timeouts, connection resets, transport/OS errors, and ambiguous messages
+        (including "already known", which indicates mempool acceptance) return False.
+        """
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return False
+        msg = str(exc).lower()
+        if not msg:
+            return False
+        if "already known" in msg or "known transaction" in msg:
+            return False
+        return any(pattern in msg for pattern in cls._DEFINITE_PRE_ACCEPTANCE_REJECTION_PATTERNS)
+
     def _broadcast_tx(self, fn: Any, gas: int) -> Any:
         """Broadcast `fn` with EIP-1559 fees, durable same-calldata intent tracking, and bounded bumps.
 
@@ -2670,7 +2777,8 @@ class KeeperService:
         pending in the mempool:
         - Checks receipts for ALL candidate tx hashes and `get_transaction_count(sender, "latest")`.
         - If still pending with DIFFERENT calldata, refuses to replace it and raises
-          `PendingTxConflictError`.
+          `PendingTxConflictError` (unless `broadcast_confirmed` is False and the node confirms
+          the tx is absent and both confirmed and pending nonces still equal `intent.nonce`).
         - If still pending with the SAME calldata, enforces the lifetime per-nonce `max_fee_bumps`
           limit and absolute fee caps (`max_fee_per_gas_wei`, `max_priority_fee_per_gas_wei`),
           raising `KeeperTxPausedError` without broadcasting if either ceiling is reached.
@@ -2682,6 +2790,9 @@ class KeeperService:
             max_fee_bumps = int(getattr(self, "max_fee_bumps", DEFAULT_MAX_FEE_BUMPS))
             receipt_timeout = float(
                 getattr(self, "tx_receipt_timeout_sec", DEFAULT_TX_RECEIPT_TIMEOUT_SEC)
+            )
+            unconfirmed_grace_sec = float(
+                getattr(self, "unconfirmed_intent_grace_sec", DEFAULT_UNCONFIRMED_INTENT_GRACE_SEC)
             )
             max_fee_cap = int(getattr(self, "max_fee_per_gas_wei", DEFAULT_MAX_FEE_PER_GAS_WEI))
             max_prio_cap = int(
@@ -2702,6 +2813,7 @@ class KeeperService:
                     max_fee=int(inflight[2]),
                     max_priority_fee=int(inflight[3]),
                     bump_count=0,
+                    broadcast_confirmed=True,
                 )
 
             reuse_nonce: int | None = None
@@ -2709,6 +2821,7 @@ class KeeperService:
             cur_bump_count = 0
             min_max_fee = 0
             min_priority_fee = 0
+            prior_broadcast_confirmed = False
 
             if inflight is not None:
                 # Check receipts for ALL candidate hashes first.
@@ -2726,11 +2839,47 @@ class KeeperService:
                         inflight = None
                         break
 
+                confirmed_nonce: int | None = None
                 if inflight is not None:
                     confirmed_nonce = self._try_get_nonce("latest")
                     if confirmed_nonce is not None and confirmed_nonce > inflight.nonce:
                         self._set_inflight_tx(None)
                         inflight = None
+
+                if (
+                    inflight is not None
+                    and not inflight.broadcast_confirmed
+                    and inflight.chain_id == chain_id
+                    and inflight.sender.lower() == self.sender.lower()
+                    and inflight.tx_hashes
+                    and confirmed_nonce is not None
+                    and confirmed_nonce == inflight.nonce
+                    and abs(time.time() - inflight.created_at) >= unconfirmed_grace_sec
+                ):
+                    # H3 / New #2: Before entering the conflict OR same-calldata fee-bump
+                    # branch, check whether a retained unconfirmed intent
+                    # (`broadcast_confirmed=False`) genuinely never entered the mempool.
+                    # Require the grace period to have elapsed, confirmed absence of all
+                    # candidate tx hashes (no RPC error), AND
+                    # `pending_nonce == inflight.nonce == confirmed_nonce`.
+                    pending_nonce = self._try_get_nonce("pending")
+                    if pending_nonce is not None and pending_nonce == inflight.nonce:
+                        all_absent = True
+                        for cand_hex in inflight.tx_hashes:
+                            lookup_ok, tx_obj = self._try_get_transaction(
+                                _tx_hash_to_bytes(cand_hex)
+                            )
+                            if not lookup_ok or tx_obj is not None:
+                                all_absent = False
+                                break
+                        if all_absent:
+                            logger.warning(
+                                "Clearing stale unsent tx intent at nonce=%d "
+                                "(broadcast_confirmed=False, tx absent from mempool)",
+                                inflight.nonce,
+                            )
+                            self._set_inflight_tx(None)
+                            inflight = None
 
                 if inflight is not None:
                     if (
@@ -2753,6 +2902,7 @@ class KeeperService:
                     cur_bump_count = inflight.bump_count + 1
                     min_max_fee = self._bump_fee(inflight.max_fee)
                     min_priority_fee = self._bump_fee(inflight.max_priority_fee)
+                    prior_broadcast_confirmed = bool(inflight.broadcast_confirmed)
 
             if reuse_nonce is not None:
                 nonce: int | None = reuse_nonce
@@ -2822,6 +2972,7 @@ class KeeperService:
                             max_fee=cur_max_fee,
                             max_priority_fee=cur_priority_fee,
                             bump_count=cur_bump_count,
+                            broadcast_confirmed=prior_broadcast_confirmed,
                         )
                     )
 
@@ -2830,7 +2981,7 @@ class KeeperService:
                         tx_hash = bytes(self.w3.eth.send_raw_transaction(pre_signed_raw))
                     else:
                         tx_hash = self._send_once(fn, tx_params)
-                except Exception:
+                except Exception as exc:
                     # If a prior attempt for this same nonce mined just before our replacement
                     # landed (e.g. "nonce too low"), return its receipt cleanly.
                     for prev_hex in reversed(sent_hashes):
@@ -2842,24 +2993,54 @@ class KeeperService:
                         confirmed_nonce = self._try_get_nonce("latest")
                         if confirmed_nonce is not None and confirmed_nonce > nonce:
                             self._set_inflight_tx(None)
+                        elif (
+                            not prior_broadcast_confirmed
+                            and len(sent_hashes) == 1
+                            and confirmed_nonce is not None
+                            and confirmed_nonce <= nonce
+                            and self._is_definite_pre_acceptance_rejection(exc)
+                        ):
+                            # Only attempt immediate cleanup on a definite pre-acceptance RPC
+                            # rejection, and ONLY when BOTH:
+                            #   a) pending nonce lookup succeeded AND pending_nonce == nonce, AND
+                            #   b) get_transaction succeeded for every candidate hash AND returned None.
+                            pending_nonce = self._try_get_nonce("pending")
+                            if (
+                                sent_hashes
+                                and pending_nonce is not None
+                                and pending_nonce == nonce
+                            ):
+                                all_absent = True
+                                for cand_hex in sent_hashes:
+                                    lookup_ok, tx_obj = self._try_get_transaction(
+                                        _tx_hash_to_bytes(cand_hex)
+                                    )
+                                    if not lookup_ok or tx_obj is not None:
+                                        all_absent = False
+                                        break
+                                if all_absent:
+                                    self._set_inflight_tx(None)
                     raise
 
                 tx_hash_hex = _tx_hash_to_hex(tx_hash)
-                if tx_hash_hex not in sent_hashes:
+                hash_added = tx_hash_hex not in sent_hashes
+                if hash_added:
                     sent_hashes.append(tx_hash_hex)
-                    if nonce is not None:
-                        self._set_inflight_tx(
-                            PendingTxIntent(
-                                chain_id=chain_id,
-                                sender=self.sender,
-                                nonce=nonce,
-                                calldata_hash=calldata_hash,
-                                tx_hashes=list(sent_hashes),
-                                max_fee=cur_max_fee,
-                                max_priority_fee=cur_priority_fee,
-                                bump_count=cur_bump_count,
-                            )
+                if nonce is not None and (hash_added or not prior_broadcast_confirmed):
+                    self._set_inflight_tx(
+                        PendingTxIntent(
+                            chain_id=chain_id,
+                            sender=self.sender,
+                            nonce=nonce,
+                            calldata_hash=calldata_hash,
+                            tx_hashes=list(sent_hashes),
+                            max_fee=cur_max_fee,
+                            max_priority_fee=cur_priority_fee,
+                            bump_count=cur_bump_count,
+                            broadcast_confirmed=True,
                         )
+                    )
+                prior_broadcast_confirmed = True
 
                 try:
                     receipt = self.w3.eth.wait_for_transaction_receipt(
@@ -2951,6 +3132,8 @@ class KeeperService:
             ),
             eth_usd_price=getattr(self, "eth_usd_price", None),
             max_gas_to_value_ratio=getattr(self, "max_gas_to_value_ratio", None),
+            max_batch_bytes=getattr(self, "max_batch_bytes", DEFAULT_MAX_BATCH_BYTES),
+            l1_data_fee_per_byte_wei=getattr(self, "l1_data_fee_per_byte_wei", None),
         )
 
     def _record_claim_first_seen(
@@ -3042,12 +3225,21 @@ class KeeperService:
         *,
         use_single_claim: bool,
     ) -> int:
-        """Estimate total transaction gas cost in wei for `live_batch`."""
+        """Estimate total transaction gas cost in wei for `live_batch`, including L1 calldata fee allowance."""
         gas_units = self._estimate_batch_gas_units(
             live_batch, use_single_claim=use_single_claim
         )
         gas_price_wei = self._estimate_gas_price_wei()
-        return gas_units * gas_price_wei
+        calldata_bytes = sum(
+            len(env.encrypted) + len(env.voucher_sig) + len(env.witness_sig)
+            for env, _ in live_batch
+        )
+        cfg = self._get_economics_config()
+        if cfg.l1_data_fee_per_byte_wei is not None:
+            l1_data_cost_wei = calldata_bytes * cfg.l1_data_fee_per_byte_wei
+        else:
+            l1_data_cost_wei = calldata_bytes * DEFAULT_L1_CALLDATA_GAS_PER_BYTE * gas_price_wei
+        return gas_units * gas_price_wei + l1_data_cost_wei
 
     def _evaluate_batch_economics(
         self,
@@ -3136,21 +3328,30 @@ class KeeperService:
         self,
         eligible: Sequence[tuple[ClaimEnvelope, str | None]],
     ) -> list[list[tuple[ClaimEnvelope, str | None]]]:
-        """Pack eligible envelopes into gas-bounded batches respecting `max_batch` and `gas_limit`."""
+        """Pack eligible envelopes into gas- and calldata-bounded batches respecting `max_batch`, `gas_limit`, and `max_batch_bytes`."""
         gas_budget = max(300_000, int(self.gas_limit * 0.9))
+        byte_budget = int(getattr(self, "max_batch_bytes", DEFAULT_MAX_BATCH_BYTES))
         batches: list[list[tuple[ClaimEnvelope, str | None]]] = []
         current: list[tuple[ClaimEnvelope, str | None]] = []
         current_gas = 50_000  # base tx + settleMany overhead
+        current_bytes = 0
 
         for entry in eligible:
             env = entry[0]
             est = _estimate_entry_gas(env)
-            if current and (len(current) >= self.max_batch or current_gas + est > gas_budget):
+            entry_bytes = len(env.encrypted)
+            if current and (
+                len(current) >= self.max_batch
+                or current_gas + est > gas_budget
+                or current_bytes + entry_bytes > byte_budget
+            ):
                 batches.append(current)
                 current = []
                 current_gas = 50_000
+                current_bytes = 0
             current.append(entry)
             current_gas += est
+            current_bytes += entry_bytes
 
         if current:
             batches.append(current)
@@ -3965,7 +4166,39 @@ class KeeperService:
                 )
             )
             return False
-        except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
+        except TimeoutError as exc:
+            # New #2: Halt the cycle on send TimeoutError; do not proceed to further batches.
+            report.errors.append(str(exc))
+            self._mark_tx_halted(report, "tx_timeout_pending")
+            report.skipped.append(
+                SkippedJob(
+                    channel=env.channel,
+                    job=env.receipt.job,
+                    reason="tx_timeout_pending",
+                    index=index,
+                    provider_url=url,
+                )
+            )
+            return False
+        except (ContractLogicError, Web3Exception, ValueError, OSError) as exc:
+            wal_path = getattr(self, "_tx_state_path", None)
+            has_unconfirmed_intent = (
+                getattr(self, "_inflight_tx", None) is not None
+                or (wal_path is not None and wal_path.exists())
+            )
+            if has_unconfirmed_intent:
+                report.errors.append(str(exc))
+                self._mark_tx_halted(report, "tx_broadcast_ambiguous")
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="tx_broadcast_ambiguous",
+                        index=index,
+                        provider_url=url,
+                    )
+                )
+                return False
             # M-13: Never permanently quarantine on transient RPC/broadcast errors.
             report.skipped.append(
                 SkippedJob(
@@ -4170,7 +4403,26 @@ class KeeperService:
                 self._mark_tx_halted(report, "tx_wal_error")
                 self._skip_halted_batch(batch, report)
                 return
-            except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError):
+            except TimeoutError as exc:
+                # New #2: NEVER split/bisect a batch on send TimeoutError; an unconfirmed
+                # intent may still be in flight at the RPC node. Halt the cycle and wait.
+                report.errors.append(str(exc))
+                self._mark_tx_halted(report, "tx_timeout_pending")
+                self._skip_halted_batch(batch, report)
+                return
+            except (ContractLogicError, Web3Exception, ValueError, OSError) as exc:
+                wal_path = getattr(self, "_tx_state_path", None)
+                has_unconfirmed_intent = (
+                    getattr(self, "_inflight_tx", None) is not None
+                    or (wal_path is not None and wal_path.exists())
+                )
+                if has_unconfirmed_intent:
+                    # New #2: Ambiguous broadcast error left an unconfirmed intent retained;
+                    # do NOT split and recursively re-submit in the same cycle.
+                    report.errors.append(str(exc))
+                    self._mark_tx_halted(report, "tx_broadcast_ambiguous")
+                    self._skip_halted_batch(batch, report)
+                    return
                 if len(batch) > 1:
                     mid = len(batch) // 2
                     self._submit_batch(
@@ -4829,6 +5081,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Defer non-urgent batch if estimated USD gas cost / batch USD value exceeds this ratio.",
     )
     parser.add_argument(
+        "--max-batch-bytes",
+        type=int,
+        default=DEFAULT_MAX_BATCH_BYTES,
+        help=(
+            "Maximum total encrypted package bytes per settleMany batch "
+            f"(default: {DEFAULT_MAX_BATCH_BYTES})."
+        ),
+    )
+    parser.add_argument(
+        "--l1-data-fee-per-byte-wei",
+        type=int,
+        default=None,
+        help="Optional L1 calldata fee in wei per byte used for batch profitability checks.",
+    )
+    parser.add_argument(
         "--max-fee-gwei",
         type=float,
         default=50.0,
@@ -4929,6 +5196,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_batch_value_micro_usdc=args.min_batch_value_micro_usdc,
             eth_usd_price=args.eth_usd_price,
             max_gas_to_value_ratio=args.max_gas_to_value_ratio,
+            max_batch_bytes=args.max_batch_bytes,
+            l1_data_fee_per_byte_wei=args.l1_data_fee_per_byte_wei,
         )
     except ValueError as exc:
         parser.error(str(exc))

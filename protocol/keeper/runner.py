@@ -15,6 +15,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -50,6 +51,19 @@ def _env_opt_int(name: str) -> int | None:
     return int(raw) if raw is not None and raw.strip() else None
 
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+_HEX_SECRET_RE = re.compile(r"(?:0x)?[0-9a-fA-F]{32,}")
+
+
+def _redact_error(text: str, *, max_len: int = 200) -> str:
+    """Redact URLs, bearer tokens, and long hex secrets before storing or exposing errors."""
+    redacted = _URL_RE.sub("[REDACTED_URL]", text)
+    redacted = _BEARER_RE.sub("Bearer [REDACTED]", redacted)
+    redacted = _HEX_SECRET_RE.sub("[REDACTED_HEX]", redacted)
+    return redacted[:max_len]
+
+
 class _KeeperTelemetry:
     def __init__(self, *, chain_id: int, contract_address: str, keeper_address: str, provider_urls: list[str], registry_url: str | None) -> None:
         self._lock = threading.Lock()
@@ -66,6 +80,7 @@ class _KeeperTelemetry:
         self.total_deferred = 0
         self.last_cycle_at: int | None = None
         self.last_error: str | None = None
+        self.consecutive_errors = 0
         self.recent_settlements: deque[dict[str, Any]] = deque(maxlen=25)
 
     def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
@@ -79,6 +94,12 @@ class _KeeperTelemetry:
         deferred = int(getattr(report, "deferred_count", 0) or 0)
         charge = sum(int(getattr(j, "amount", 0) or 0) for j in delivered_jobs)
         errors = list(getattr(report, "errors", []) or [])
+        raw_provider_errors = getattr(report, "provider_errors", None) or {}
+        if isinstance(raw_provider_errors, dict):
+            provider_error_msgs = [f"{url}: {err}" for url, err in raw_provider_errors.items()]
+        else:
+            provider_error_msgs = [str(err) for err in raw_provider_errors]
+        all_errors = errors + provider_error_msgs
 
         settlement_entries: list[dict[str, Any]] = []
         for tx_hash in tx_hashes:
@@ -104,7 +125,12 @@ class _KeeperTelemetry:
             self.jobs_settled += delivered
             self.total_charge_micro_usdc += charge
             self.total_deferred += deferred
-            self.last_error = str(errors[-1])[:200] if errors else None
+            if all_errors:
+                self.last_error = _redact_error(str(all_errors[-1]))
+                self.consecutive_errors += 1
+            else:
+                self.last_error = None
+                self.consecutive_errors = 0
             for entry in settlement_entries:
                 self.recent_settlements.appendleft(entry)
 
@@ -112,7 +138,8 @@ class _KeeperTelemetry:
         with self._lock:
             self.cycles_total += 1
             self.last_cycle_at = int(time.time())
-            self.last_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+            self.last_error = _redact_error(f"{type(exc).__name__}: {exc}")
+            self.consecutive_errors += 1
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -142,6 +169,7 @@ class _KeeperTelemetry:
                     "avg_gas_per_job": avg_gas_per_job,
                     "last_cycle_at": self.last_cycle_at,
                     "last_error": self.last_error,
+                    "consecutive_errors": self.consecutive_errors,
                 },
                 "recent_settlements": recent,
             }
@@ -174,7 +202,20 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
             path = urlparse(self.path).path
             if path in ("/", "/healthz"):
                 snap = telemetry.snapshot()
-                self._send_json(200, {"status": snap["status"], "uptime_seconds": snap["uptime_seconds"]})
+                metrics = snap["metrics"]
+                unhealthy = (
+                    metrics["last_error"] is not None
+                    and metrics["consecutive_errors"] >= 3
+                )
+                status_code = 503 if unhealthy else 200
+                self._send_json(
+                    status_code,
+                    {
+                        "status": "unhealthy" if unhealthy else snap["status"],
+                        "uptime_seconds": snap["uptime_seconds"],
+                        "consecutive_errors": metrics["consecutive_errors"],
+                    },
+                )
                 return
             if path == "/api/status":
                 self._send_json(200, telemetry.snapshot())
@@ -199,6 +240,7 @@ def main() -> int:
     os.makedirs(state_dir, exist_ok=True)
     web3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
     chain_id = int(web3.eth.chain_id)
+    expected_chain_id = _env_opt_int("TIMP_EXPECTED_CHAIN_ID")
     keeper_addr = Account.from_key(keeper_private_key).address
     contract = web3.eth.contract(
         address=Web3.to_checksum_address(contract_address),
@@ -235,7 +277,7 @@ def main() -> int:
         allow_any_origin_identity=(allowed_identities is None),
         quarantine_path=Path(state_dir) / "quarantine.json",
         tx_state_path=Path(state_dir) / "tx_state.json",
-        expected_chain_id=chain_id,
+        expected_chain_id=expected_chain_id,
         config=config,
     )
 
@@ -267,7 +309,11 @@ def main() -> int:
                 telemetry.record_cycle(report, web3=web3)
             except Exception as exc:
                 telemetry.record_error(exc)
-                print(f"[timp-keeper] cycle error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                print(
+                    f"[timp-keeper] cycle error: {_redact_error(f'{type(exc).__name__}: {exc}', max_len=500)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             stop_event.wait(timeout=max(1.0, poll_interval_s))
     finally:
         server.shutdown()
