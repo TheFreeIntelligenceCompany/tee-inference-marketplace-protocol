@@ -75,7 +75,10 @@ class DownloadValidationTests(unittest.TestCase):
     def test_redirect_must_be_https_and_trusted_host(self) -> None:
         handler = qwen_stage._TrustedRedirectHandler()
         request = qwen_stage.urllib.request.Request("https://huggingface.co/x")
-        for target in ("http://huggingface.co/x", "https://attacker.invalid/x", "https://huggingface.co.evil/x"):
+        approved = "https://us.aws.cdn.hf.co/x"
+        self.assertEqual(handler.redirect_request(request, mock.Mock(), 302, "Found", {}, approved).full_url, approved)
+        for target in ("http://huggingface.co/x", "https://attacker.invalid/x",
+                       "https://huggingface.co.evil/x", "https://us.aws.cdn.hf.co.invalid/x"):
             with self.subTest(target=target), self.assertRaises(qwen_stage.StageError):
                 handler.redirect_request(request, mock.Mock(), 302, "Found", {}, target)
 

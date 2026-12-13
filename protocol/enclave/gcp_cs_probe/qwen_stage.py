@@ -39,6 +39,7 @@ DOWNLOAD_WORKERS = 4
 MAX_REDIRECTS = 5
 TRUSTED_DOWNLOAD_HOSTS = frozenset({
     "huggingface.co",
+    "us.aws.cdn.hf.co",
     "cdn-lfs.huggingface.co",
     "cdn-lfs-us-1.huggingface.co",
     "cdn-lfs-us-1.hf.co",
@@ -153,8 +154,10 @@ def _download_file(url: str, destination: Path, descriptor: dict[str, Any]) -> N
             return
         except StageError as exc:
             failure = exc
-        except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-            failure = StageError("download request failed")
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+            # Never log the signed redirect URL, request headers, or response body.
+            status = exc.code if isinstance(exc, urllib.error.HTTPError) else 0
+            failure = StageError(f"download failed {type(exc).__name__} {status}")
         finally:
             if partial is not None:
                 try:
@@ -169,6 +172,7 @@ def _download_file(url: str, destination: Path, descriptor: dict[str, Any]) -> N
             "downloaded artifact digest mismatch",
         }:
             break
+    print("stage: artifact_failed", descriptor["role"], str(failure), flush=True)
     raise StageError("unable to fetch approved model artifact") from None
 
 
