@@ -16,7 +16,7 @@ from web3 import Web3
 
 from private_attestation import appraise_private, bound_settings, run_private_negative_controls
 from private_engine import profile, validate_chat
-from private_isolation import SOCKET_FAILURES
+from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
 from private_transport import client_context, decode, decrypt_delta, receive, send
 from qwen_buyer import MODEL, seal
@@ -73,7 +73,7 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False):
     approved = profile(limit)
     send(peer, {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit})
     bundle = receive(peer)
-    if "failure" in bundle and bundle["failure"] in SOCKET_FAILURES | {
+    if "failure" in bundle and bundle["failure"] in MAPPING_FAILURES | SOCKET_FAILURES | {
         "inherited_socket", "writable_file", "writable_device", "standard_streams",
         "before_warmup", "init_local_rank", "release_cpu_groups", "startup", "warmup", "sampling_params", "validate_sampling", "guarded",
         "model_directory", "generate_chat", "from_pretrained", "isolate",

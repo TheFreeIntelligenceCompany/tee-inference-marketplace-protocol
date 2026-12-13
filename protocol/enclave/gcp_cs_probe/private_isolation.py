@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import fcntl
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -263,12 +264,49 @@ def _audit_inherited_fds() -> tuple[int, int, int] | None:
     return listener
 
 
+MAPPING_FAILURES = frozenset({
+    "mapping_anonymous_mismatch", "mapping_shm", "mapping_shm_deleted",
+    "mapping_device", "mapping_cache", "mapping_file", "mapping_deleted",
+})
+
+
+def _mapping_denial(path: str) -> str:
+    if path == "/dev/zero (deleted)":
+        return "mapping_anonymous_mismatch"
+    if path.startswith("/dev/shm/"):
+        return "mapping_shm_deleted" if path.endswith(" (deleted)") else "mapping_shm"
+    if path.startswith("/dev/"):
+        return "mapping_device"
+    if path.startswith("/tmp/"):
+        return "mapping_cache"
+    return "mapping_deleted" if path.endswith(" (deleted)") else "mapping_file"
+
+
+def _anonymous_shmem_device() -> str:
+    # Identify the kernel's internal shmem mount using a fresh anonymous
+    # reference page. A writable filesystem path with a similar name is not
+    # an anonymous mapping. Never rely on a fixed kernel device number.
+    with mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_ANONYMOUS | mmap.MAP_SHARED) as page:
+        address = ctypes.addressof(ctypes.c_char.from_buffer(page))
+        for line in Path("/proc/self/maps").read_text(encoding="utf-8").splitlines():
+            parts = line.split(maxsplit=5)
+            low, high = (int(value, 16) for value in parts[0].split("-"))
+            if low <= address < high:
+                if (len(parts) == 6 and parts[5] == "/dev/zero (deleted)"
+                        and parts[1] == "rw-s" and parts[3].startswith("00:")
+                        and int(parts[4]) > 0):
+                    return parts[3]
+                break
+    raise IsolationError("mapping_anonymous_mismatch")
+
+
 def _audit_shared_file_mappings() -> None:
     """Reject already-open writable shared file mappings before TSYNC."""
     try:
         lines = Path("/proc/self/maps").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         raise IsolationError("cannot inspect inherited memory mappings") from None
+    anonymous_device = None
     for line in lines:
         fields = line.split(maxsplit=5)
         if len(fields) < 5 or "w" not in fields[1] or not fields[1].endswith("s"):
@@ -278,7 +316,12 @@ def _audit_shared_file_mappings() -> None:
             continue
         if pathname.startswith(("/dev/nvidia", "/memfd:")) or pathname == "/dev/null":
             continue
-        raise IsolationError("inference child inherited a writable shared file mapping")
+        if pathname == "/dev/zero (deleted)" and fields[1] == "rw-s" and int(fields[4]) > 0:
+            if anonymous_device is None:
+                anonymous_device = _anonymous_shmem_device()
+            if fields[3] == anonymous_device:
+                continue
+        raise IsolationError(_mapping_denial(pathname))
 
 
 def _load_libseccomp() -> Any:

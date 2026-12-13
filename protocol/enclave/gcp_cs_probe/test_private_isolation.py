@@ -140,6 +140,26 @@ class PrivateIsolationTests(unittest.TestCase):
         self.assertEqual(status, 0, result)
         self.assertEqual(result, {"stacked": True})
 
+    def test_anonymous_shared_page_is_distinct_from_a_writable_file(self):
+        def run():
+            import mmap
+            import tempfile
+            _use_studio_arm64_test_backend()
+            private_isolation.before_warmup()
+            with mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS) as page:
+                with tempfile.TemporaryFile(dir="/tmp") as target:
+                    target.truncate(mmap.PAGESIZE)
+                    with mmap.mmap(target.fileno(), mmap.PAGESIZE, flags=mmap.MAP_SHARED):
+                        with self.assertRaises(private_isolation.IsolationError):
+                            private_isolation._audit_shared_file_mappings()
+                private_isolation.install()
+                page[:2] = b"ok"
+                return {"anonymous": page[:2] == b"ok"}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result, {"anonymous": True})
+
     def test_temporary_helper_must_exit_before_admission(self):
         def run():
             _use_studio_arm64_test_backend()

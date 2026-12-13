@@ -54,7 +54,7 @@ def keys():
 def run_child(source, sink, path):
     from private_attestation import bound_settings
     from private_engine import PrivateEngine, profile
-    from private_isolation import before_warmup, install, SOCKET_FAILURES
+    from private_isolation import before_warmup, install, MAPPING_FAILURES, SOCKET_FAILURES
     from private_receipt import Session
     from qwen_stage import MODEL_ID
 
@@ -97,6 +97,8 @@ def run_child(source, sink, path):
             trace = trace.tb_next
         # Classify fixed, pre-key policy denials only. Never emit a file
         # name, descriptor number, exception text or process state.
+        if stage == "audit_shared_file_mappings" and str(exc) in MAPPING_FAILURES:
+            stage = str(exc)
         if stage == "audit_inherited_fds":
             stage = {
                 "inference child inherited a socket descriptor": "inherited_socket",
