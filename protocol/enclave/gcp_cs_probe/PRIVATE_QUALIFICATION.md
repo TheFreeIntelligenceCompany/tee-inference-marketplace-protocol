@@ -4,7 +4,7 @@
 
 Nine private Qwen purchases settled on Base Sepolia across four trials, each using one confidential H100. Each buyer verified the approved model, runtime, settings, signed execution statement and encrypted delivery. The [live results](#live-private-purchases-on-december-13-2026) include the Typo client and recovery after the seller went offline. The [second trial](#live-single-and-paired-purchases-on-december-13-2026) tested two batch sizes. The [third paid trial](#paid-purchase-with-verified-cleanup) added encrypted padding, a stricter monitoring policy and a mandatory scratch comparison. The [fourth paid trial](#paid-tool-call-after-a-measured-crash-and-restart-test) required a crash and overlapping encrypted streams before accepting orders. The [older public demo](QWEN_DEMO.md) used different software.
 
-**Qualification remains incomplete.** Of [49 cases](private-acceptance.json), 35 have passing hardware evidence, 11 have software evidence only, one has a live test-chain simulation and two are blocked. The hardware checker also reports different revisions and profiles. This is evidence for a specific configuration with synthetic prompts. It does not establish complete provider privacy or production readiness.
+**Qualification remains incomplete.** Of [49 cases](private-acceptance.json), 35 have passing hardware evidence, 10 have software evidence only, two have test-chain evidence without a fresh hardware test and two are blocked. The hardware checker also reports different revisions and profiles. This is evidence for a specific configuration with synthetic prompts. It does not establish complete provider privacy or production readiness.
 
 ## Live private purchases on December 13, 2026
 
@@ -39,7 +39,7 @@ After the seven channels in the first trial expired, the buyers withdrew 69,299 
 
 * The [Qwen2.5-7B-Instruct snapshot](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28) has TIMP manifest `sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7`.
 * The AMD64 runtime image was `sha256:e621c2469167c844b5ec4d99815e1172c7e26240d45bc68ec3e9edeee8a079cc`. Its 970-file TIMP layer was `sha256:811b766b212bc77e5892411efca7038f0b88ed1206df3df90cc11e30a7366fbb`. The [offline image reconstruction](STAGE_PRIVATE_LAYER.md#reconstruct-the-measured-h100-image-digest) matched that manifest from the worker revision, locked artifacts and raw vLLM base descriptors. The deployed worker stayed fixed while the client and keeper changed.
-* The [hardware checker](../../conformance/qualification/check_acceptance.py) returns incomplete. The matrix records the revision responsible for each observation. It does not combine different client revisions or profiles into a single qualifying run. The 11 software-only cases and the test-chain simulation require direct qualification under an agreed hardware procedure or a documented change in the qualification standard. P01 and P11 need wider observation of seller-accessible systems, including monitoring. An independent operator review and distinct administrative domains are also outstanding.
+* The [hardware checker](../../conformance/qualification/check_acceptance.py) returns incomplete. The matrix records the revision responsible for each observation. It does not combine different client revisions or profiles into a single qualifying run. The 10 software-only cases, the duplicate-claim simulation and historical v1 recovery require direct qualification under an agreed hardware procedure or a documented change in the qualification standard. P01 and P11 need wider observation of seller-accessible systems, including monitoring. An independent operator review and distinct administrative domains are also outstanding.
 
 ## Live single and paired purchases on December 13, 2026
 
@@ -135,6 +135,10 @@ The buyer supplies a trusted container digest, a pinned Qwen manifest and an exa
 The execution statement commits to the job, model manifest, runtime, settings, policy, generation, proof reference and signed result. An untrusted keeper can relay the encrypted package. The buyer checks the billed token counts, exact public settlement and private statement on recovery. The existing contract checks the voucher, price, encrypted delivery commitments and meter signature. It cannot inspect the answer for quality or prove the GPU's arithmetic.
 
 Legacy recovery preserves the original delivery format. The SDK's `RecoveredDelivery.assurance` property says `v1_delivery_only_execution_unverified`. A decrypted v1 answer alone is insufficient evidence of model identity or private execution. The new property does not change the on-chain contract or add fields to historical responses.
+
+### Legacy Typo recovery
+
+The SDK at `e42bace` recovered the [earlier Typo delivery](QWEN_DEMO.md#typo-order-on-13-december-2026-utc) from [Base Sepolia block 71007961](https://sepolia.basescan.org/tx/0xa7a26f36b2ec0f0dbe2164e90d77fb0802abdfe048de215a1b2efa12025c8ce9) with the original test reader. It checked the signature domain and canonical event pair against a finalized chain anchor. The recovered charge was 56 micro-units of test USDC. The stripped UTF-8 answer matched the SHA-256 digest in the earlier report. The reader labeled this `v1_delivery_only_execution_unverified`. This S13 check involved no new inference, hardware appraisal or payment. The separate [plain v1 fixture](../../tests/test_legacy_recovery_assurance.py) covers a payload without an execution statement.
 
 ## Participant responsibilities
 

@@ -420,11 +420,11 @@
     {
       "id": "S13",
       "result": "pass",
-      "observed": "The v1 reader recovered an unchanged synthetic legacy delivery and amount. Its fixed read-only label distinguishes delivery from private execution verification. The recovery and Anvil subset passed 25 tests.",
-      "revision": "1d0eb1e4513ccbcce948eda11265bcc4066bd252",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "artifact": "../../tests/test_legacy_recovery_assurance.py"
+      "observed": "The SDK recovered the earlier Typo H100 delivery from canonical Base Sepolia logs at block 71007961. The answer hash matched the published value and the charge was 56 micro-units. The reader reported v1_delivery_only_execution_unverified. No fresh hardware appraisal occurred.",
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Historical Typo H100 delivery, v1 recovery reader on Base Sepolia",
+      "evidence": "live-chain-recovery",
+      "artifact": "PRIVATE_QUALIFICATION.md#legacy-typo-recovery"
     },
     {
       "id": "S14",
