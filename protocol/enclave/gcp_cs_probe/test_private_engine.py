@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import subprocess
+from importlib.util import find_spec
 import signal
 import unittest
 from enum import Enum
@@ -138,7 +140,8 @@ def fake_modules(*, outputs=(), add_error=False, cuda=True, count=1):
     vllm.SamplingParams = FakeSamplingParams
     sampling_params = ModuleType("vllm.sampling_params")
     sampling_params.RequestOutputKind = SimpleNamespace(DELTA=OutputKind.DELTA)
-    return {"torch": torch, "vllm.distributed": distributed, "transformers": transformers, "vllm": vllm,
+    progress = SimpleNamespace(tqdm=SimpleNamespace(set_lock=lambda lock: None))
+    return {"tqdm": progress, "torch": torch, "vllm.distributed": distributed, "transformers": transformers, "vllm": vllm,
             "vllm.sampling_params": sampling_params}
 
 
@@ -153,6 +156,20 @@ def request_output(request_id, text, token_ids, *, finished=False, reason=None):
 
 
 class PrivateEngineContractTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and find_spec("tqdm") is not None,
+                         "requires Linux and the model loader's tqdm dependency")
+    def test_disabled_loader_progress_does_not_create_shared_mapping(self):
+        # Start fresh so another test cannot have set the process-wide lock.
+        subprocess.run([sys.executable, "-B", "-c", """
+import private_engine
+from private_isolation import _audit_shared_file_mappings
+private_engine._offline_environment()
+_audit_shared_file_mappings()
+from tqdm.auto import tqdm
+assert list(tqdm([1], disable=True)) == [1]
+_audit_shared_file_mappings()
+"""], cwd=Path(__file__).parent, check=True)
+
     def test_split_private_markers_are_bounded_and_never_streamed(self):
         deltas = []
         streamer = _VisibleStreamer(deltas.append)

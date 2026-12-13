@@ -240,6 +240,11 @@ def _offline_environment() -> None:
     }.items():
         os.environ[key] = value
     logging.getLogger("vllm").disabled = True
+    # Even disabled safetensors progress bars otherwise initialize a
+    # multiprocessing semaphore. Each child loads its own model in one
+    # process. Set the base class lock before any engine imports.
+    from tqdm import tqdm
+    tqdm.set_lock(threading.RLock())
 
 
 def _model_directory(path: str) -> Path:
