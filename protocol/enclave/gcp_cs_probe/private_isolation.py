@@ -35,6 +35,8 @@ SCMP_CMP_EQ = 4
 SCMP_CMP_MASKED_EQ = 7
 PR_SET_NO_NEW_PRIVS = 38
 PR_GET_NO_NEW_PRIVS = 39
+PR_GET_DUMPABLE = 3
+PR_SET_DUMPABLE = 4
 CLONE_THREAD = 0x00010000
 CLONE_PARENT = 0x00008000
 PR_SET_CHILD_SUBREAPER = 36
@@ -75,6 +77,7 @@ _WRITE_OPEN_FLAGS = tuple(
     ) if flag
 )
 _SOCKET_DEVICE_RE = re.compile(r"^/dev/nvidia(?:[0-9]+|ctl|-uvm(?:-tools)?)$")
+_SWAP_HEADER = ("Filename", "Type", "Size", "Used", "Priority")
 
 
 class IsolationError(RuntimeError):
@@ -129,6 +132,32 @@ def _require_child_identity() -> None:
         raise IsolationError("inference child core dumps are not disabled")
     if _proc_status().get("NoNewPrivs") != "1":
         raise IsolationError("inference child no_new_privs is not set")
+
+
+def _require_no_swap() -> None:
+    """Require a readable, well-formed /proc/swaps table with no active rows."""
+    try:
+        lines = Path("/proc/swaps").read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        raise IsolationError("cannot verify inference child swap status") from None
+    if not lines or tuple(lines[0].split()) != _SWAP_HEADER or len(lines) != 1:
+        raise IsolationError("inference child requires swap to be disabled")
+
+
+def _dumpable_state() -> int:
+    libc = ctypes.CDLL(None, use_errno=True)
+    value = libc.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)
+    if value not in (0, 1):
+        raise IsolationError("cannot verify inference child dumpability")
+    return value
+
+
+def _disable_dumpable() -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise IsolationError("cannot disable inference child dumpability")
+    if _dumpable_state() != 0:
+        raise IsolationError("inference child remains dumpable")
 
 
 def _fd_target(fd: int) -> str:
@@ -395,6 +424,7 @@ def _build_filter(library: Any, context: Any) -> None:
     # clone3 gets ENOSYS so runtimes fall back to clone, which is constrained below.
     _add_rule(library, context, "clone", (_masked_eq(0, CLONE_THREAD, 0),))
     _add_rule(library, context, "clone3", action=SCMP_ACT_ERRNO | errno.ENOSYS)
+    _add_rule(library, context, "prctl", (_masked_eq(0, 0xFFFFFFFF, PR_SET_DUMPABLE),))
 
 
 def _deny_accept(library: Any, context: Any) -> None:
@@ -482,10 +512,14 @@ def install() -> None:
     A failure is fatal: this function never falls back to partial isolation.
     """
     _require_amd64()
+    _require_no_swap()
     _require_child_identity()
+    _disable_dumpable()
     listener = _audit_inherited_fds()
     _audit_shared_file_mappings()
     _install_filter()
+    if _dumpable_state() != 0:
+        raise IsolationError("inference child became dumpable during confinement")
     if _early_pid is not None:
         _require_no_helpers()
     # A racing thread may have opened a descriptor immediately before TSYNC.

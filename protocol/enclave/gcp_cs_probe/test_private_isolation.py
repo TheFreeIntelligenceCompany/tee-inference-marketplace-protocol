@@ -13,6 +13,7 @@ import sys
 import threading
 import unittest
 import uuid
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import private_isolation
@@ -84,6 +85,35 @@ class DeviceNameTests(unittest.TestCase):
     "requires the dedicated restricted Linux ARM64 test container",
 )
 class PrivateIsolationTests(unittest.TestCase):
+    def test_swap_status_requires_valid_empty_proc_table(self):
+        valid = "Filename Type Size Used Priority\n"
+        with mock.patch.object(Path, "read_text", return_value=valid):
+            private_isolation._require_no_swap()
+
+        for invalid in (
+            "",
+            "wrong header\n",
+            valid + "/dev/sda1 partition 1024 0 -2\n",
+            valid + "malformed row\n",
+        ):
+            with self.subTest(invalid=invalid), mock.patch.object(
+                Path, "read_text", return_value=invalid
+            ), self.assertRaisesRegex(private_isolation.IsolationError, "swap"):
+                private_isolation._require_no_swap()
+
+        with mock.patch.object(Path, "read_text", side_effect=OSError("synthetic")):
+            with self.assertRaisesRegex(private_isolation.IsolationError, "swap"):
+                private_isolation._require_no_swap()
+
+    def test_dumpability_readback_mismatch_fails_closed(self):
+        class IncorrectPrctl:
+            def prctl(self, option, *_args):
+                return 1 if option == private_isolation.PR_GET_DUMPABLE else 0
+
+        with mock.patch.object(private_isolation.ctypes, "CDLL", return_value=IncorrectPrctl()):
+            with self.assertRaisesRegex(private_isolation.IsolationError, "dumpable"):
+                private_isolation._disable_dumpable()
+
     def test_docker_seccomp_control_allows_socket_creation_without_connecting(self):
         def run():
             probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -284,6 +314,11 @@ class PrivateIsolationTests(unittest.TestCase):
                 thread.start()
             ready.wait()
             private_isolation.install()
+            libc = ctypes.CDLL(None, use_errno=True)
+            dumpable = libc.prctl(private_isolation.PR_GET_DUMPABLE, 0, 0, 0, 0)
+            ctypes.set_errno(0)
+            set_dumpable = libc.prctl(private_isolation.PR_SET_DUMPABLE, 1, 0, 0, 0)
+            dumpable_reenable_blocked = set_dumpable == -1 and ctypes.get_errno() == errno.EPERM
             sentinel.set()
 
             network_blocked = True
@@ -363,6 +398,7 @@ class PrivateIsolationTests(unittest.TestCase):
                 "all_threads_filtered": bool(statuses) and all(
                     item.get("Seccomp") == "2" and item.get("NoNewPrivs") == "1" for item in statuses
                 ),
+                "dumpable_disabled": dumpable == 0 and dumpable_reenable_blocked,
             }
 
         status, result = _fork_report(run)
@@ -380,6 +416,7 @@ class PrivateIsolationTests(unittest.TestCase):
                 "pipe_works": True,
                 "threads_blocked": True,
                 "all_threads_filtered": True,
+                "dumpable_disabled": True,
             },
         )
 
