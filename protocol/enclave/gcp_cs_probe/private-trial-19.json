@@ -1,0 +1,130 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "One synthetic 128-token profile purchase, Qwen2.5-7B-Instruct BF16, Google Confidential Space TDX, one H100. Operator observations are not a portable attestation or a release certificate.",
+  "source_revision": "7e41506d60c8d09dab4c2975542c598dfb48e609",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "runtime": "sha256:6985d9107955e8548dc33ac0a9a718b42e7331c41c9fbc8a1895d1b3d70b4d4e",
+  "layer_sha256": "0019c6db701ad9769b5faa507eb182b29517c194f35a3ba3be3ddc4c915625fc",
+  "transport": "padded-v1",
+  "proof_only": {
+    "attestation_ref": "494d8e584e2a4fa6ee03255c663655b9d99b02fae8ea516a01c5fe2f784f7cc0",
+    "close_roundtrip_ms": 12055,
+    "closed": true
+  },
+  "purchase": {
+    "attestation_ref": "b904a2c760770986c7ab318ad55f8d1b9e4cee03676beeab073f00a0b80b7cd4",
+    "approved_before_funding": true,
+    "stream_matches_signed_result": true,
+    "wrong_reader_rejected": true,
+    "usage": {
+      "uncached": 63,
+      "cached": 0,
+      "visible": 30,
+      "reasoning": 0
+    },
+    "recovered_after_vm_deletion": true,
+    "memory_monitoring_enabled": false,
+    "commitments_recomputed_from_archived_approval": {
+      "settings_id": "77282877bdf7e3ce21e2309780e6ee6499aa8d8c427a028ab9d0df200928cafc",
+      "policy_id": "690d97f365143f76322e366cd75aedeb14c91e3fb8b124f22ce681f7edff5d4f",
+      "job": "98224d180e2b163c9a74ee98cb7ca5ab51f4c5af48f0da00a0a83be898850073"
+    },
+    "runtime_disallowed_for_new_work_in_recovery_test": true
+  },
+  "settlement": {
+    "network": "Base Sepolia",
+    "chain_id": 84532,
+    "channel": "5fb2f5a8d2da1d958df7b9f1a6ea5d198c1dfc8329953e2d63c79d6185dfe09e",
+    "job": "98224d180e2b163c9a74ee98cb7ca5ab51f4c5af48f0da00a0a83be898850073",
+    "funding_tx": "0xef3d41373041b88e7a58cb69f352be554d793ef8d0f902fbac124179ff3267ae",
+    "claim_tx": "0xc3c5766560e19fbc82e444a1ce2542d90b2cb6271f06da229f5c0c873d982674",
+    "claim_block": 71293133,
+    "deposit_micro_test_usdc": 10000,
+    "settled_micro_test_usdc": 123,
+    "funding_block": 71293028,
+    "funding_utc": "2026-12-13T16:47:54Z",
+    "claim_utc": "2026-12-13T16:48:15Z",
+    "deadline_utc": "2026-12-13T17:02:52Z",
+    "close_tx": "0xea657efa87e0bf9725a8978d7bec7de1a3b8d0da7fa1929dfa7d5d6730ec33d6",
+    "close_block": 71297610,
+    "withdraw_tx": "0x08a40f77423aab049eed422116f3316be20734d27775ffa5f7027a4451ca47f7",
+    "withdraw_block": 71297620,
+    "returned_micro_test_usdc": 9877
+  },
+  "lifecycle": {
+    "evidence": "Inferred from approved code required to publish the final envelope. No raw disk or GPU memory inspection.",
+    "child_exit_success": true,
+    "working_directory_unchanged_at_comparison": true,
+    "working_directory_removed": true
+  },
+  "observer": {
+    "files_checked": 3,
+    "receipt_events": 2,
+    "serial_bytes_before_shutdown": 77268,
+    "serial_lines_before_shutdown": 1070,
+    "project_log_sinks": 2,
+    "custom_project_log_sinks": 0,
+    "logged_firewall_rules": 0,
+    "packet_mirroring_policies": 0,
+    "subnet_flow_logging_enabled": false,
+    "marker_matches_on_checked_surfaces": 0,
+    "serial_marker_fingerprints": 4,
+    "firewall_rules": 4,
+    "project_log_sink_exclusions": 0,
+    "retained": {
+      "start_utc": "2026-12-13T16:37:00Z",
+      "end_utc": "2026-12-13T16:57:00Z",
+      "log_entries": 144,
+      "launcher_entries": 121,
+      "activity_entries": 15,
+      "integrity_entries": 7,
+      "unclassified_entries": 1,
+      "active_instance_metric_types": 44,
+      "observed_types": 38,
+      "series": 70,
+      "points": 534,
+      "mirroring_samples": 36,
+      "nonzero_mirroring_samples": 0,
+      "interception_samples": 54,
+      "nonzero_interception_samples": 0,
+      "connection_count_samples": 11,
+      "nonzero_connection_count_samples": 11,
+      "marker_fingerprints": 4,
+      "matches": 0,
+      "latest_launcher_event_floor_utc": "2026-12-13T16:47:41Z",
+      "latest_launcher_receipt_floor_utc": "2026-12-13T16:47:50Z",
+      "event_or_receipt_since_funding_block_time": {
+        "launcher": 0,
+        "activity": 4,
+        "integrity": 0,
+        "unclassified": 0
+      },
+      "launcher_event_or_receipt_since_five_seconds_before_funding": 4
+    }
+  },
+  "limitations": [
+    "No inspection of discarded or downstream telemetry, transient memory, deleted intermediate files or physical access.",
+    "Operator readings do not prove that all labels or free-text launcher messages contain only approved metadata.",
+    "Timing, token counts and encrypted package length remain visible."
+  ],
+  "post_refund_buyer_review": {
+    "revision": "f47df2bf21622a70a99b38068adff5351d72ddaa",
+    "scope": "Local verification of copies of the recovered statement. No altered claim submitted.",
+    "amount": 123,
+    "block": 71293133,
+    "claim": "0xc3c5766560e19fbc82e444a1ce2542d90b2cb6271f06da229f5c0c873d982674",
+    "delivery_controls": {
+      "execution_rejections": [
+        "S08",
+        "S09"
+      ],
+      "original_claim_unchanged": true,
+      "outer_claim_amount": 123
+    },
+    "delivery_verified": true,
+    "expired_now": false,
+    "historical_evidence_verified": true,
+    "revoked_now": true,
+    "stale_for_new_work": true
+  }
+}

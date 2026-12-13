@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Four live canaries were absent from collector files, keeper status, claim inputs, receipt logs, 199 returned project log entries and 70 monitoring series. The original trial lacks full serial and temporary storage observations."
+      "observed": "Trial 19 found no marker in collector and keeper outputs, public settlement, 1,070 serial lines before shutdown, 144 retained log entries or 70 monitoring series. The scratch comparison passed. Terminal serial output, transient files and the full retention boundary remain unobserved."
     },
     {
       "id": "P02",
@@ -220,7 +220,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "A synthetic engine emitted two encrypted signed deltas. The buyer checked their sequence and match to the final result. These observations do not cover real provider diagnostics.",
+      "observed": "The fixture confirmed signed delta ordering and final content. Trial 19 also checked the encrypted live stream against the recovered result. Coverage of all intermediate state remains incomplete.",
       "artifact": "test_private_flow.py"
     },
     {
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Four markers were absent from 199 returned project log entries and 1,131 monitoring points. Metrics passed the bounded descriptor checks. Review of launcher messages, network metadata and other seller-visible outputs remains incomplete."
+      "observed": "Trial 19 checked 144 log entries and 534 metric samples against four fingerprints. The metric schema passed, but the content of every launcher event and network label has not been approved."
     },
     {
       "id": "P12",
