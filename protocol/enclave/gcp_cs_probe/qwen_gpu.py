@@ -25,7 +25,9 @@ from timp import gpu_verification
 
 
 NVATTEST_PATH = "/opt/nvat/bin/nvattest"
-H100_HWMODEL = "NVIDIA H100 80GB HBM3"
+# NVAT identifies the measured boot ROM. Google separately authenticates
+# the H100 SKU. Both attestations must name the same device.
+H100_HWMODEL = "GH100 A01 GSP BROM"
 _NONCE_SIZE = 32
 _MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
 _COLLECT_TIMEOUT_SECONDS = 120

@@ -56,6 +56,8 @@ def appraise(bundle, challenge, runtime, jwks, verify_nvidia):
     claims = verify.verify_google_token(proof["token"], jwks=jwks)
     gpu = claims["submods"]["nvidia_gpu"]["gpus"][0]
     local = verify_nvidia(evidence, gpu_nonce(h))
+    if local.get("verified") is not True:
+        raise ValueError("NVIDIA appraisal failed")
     for field in ("ueid", "driver_version", "vbios_version"):
         if not local[field] or local[field] != gpu.get(field):
             raise ValueError("GPU evidence disagreement on " + field)

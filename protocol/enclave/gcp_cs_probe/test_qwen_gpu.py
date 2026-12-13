@@ -44,7 +44,7 @@ def _claims(nonce: bytes = NONCE) -> dict:
         "measres": "success",
         "eat_nonce": nonce.hex(),
         "ueid": "GPU-0123456789abcdef",
-        "hwmodel": qwen_gpu.H100_HWMODEL,
+        "hwmodel": "GH100 A01 GSP BROM",
         "x-nvidia-gpu-driver-version": "580.196.07",
         "x-nvidia-gpu-vbios-version": "96.00.9F.00.01",
         "x-nvidia-gpu-attestation-warning": False,
