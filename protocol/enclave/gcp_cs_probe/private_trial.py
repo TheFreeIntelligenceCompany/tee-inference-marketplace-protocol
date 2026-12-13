@@ -13,7 +13,7 @@ from coincurve import PrivateKey
 from nacl.public import PrivateKey as Reader
 from nacl.exceptions import CryptoError
 
-from private_client import StartupError, connect, prove, purchase, recover, restore
+from private_client import SettledButUnverified, StartupError, connect, prove, purchase, recover, restore
 from private_engine import validate_chat
 from private_receipt import SELLER
 from private_transport import receive, send
@@ -113,7 +113,11 @@ def accounts(root, expected):
 
 
 def verify_paid(chain, runtime, limit, reader, root, case, observed=None):
-    result, env, public = recover(chain, runtime, limit, reader, root, keeper=KEEPER)
+    try:
+        result, env, public = recover(chain, runtime, limit, reader, root, keeper=KEEPER)
+    except SettledButUnverified as exc:
+        report(**exc.settlement, settled=True, verified=False)
+        raise
     if observed is not None and observed != (result, env):
         raise ValueError("chain package differs from streamed delivery")
     auth = restore(root, reader)

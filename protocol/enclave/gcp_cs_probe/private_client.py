@@ -178,6 +178,14 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     return finish(peer, execution, payload, reader)
 
 
+class SettledButUnverified(ValueError):
+    """Public settlement and successful private verification are separate facts."""
+
+    def __init__(self, settlement):
+        super().__init__("settled delivery failed buyer verification")
+        self.settlement = settlement
+
+
 def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeout=120):
     """Historical authorization is anchored by the buyer voucher and job.
 
@@ -207,11 +215,15 @@ def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeou
                 raise RuntimeError("no unique settled delivery")
             time.sleep(3)
     env = chain.recover(tx_hash, voucher.channel, voucher.job)
-    if chain.w3.eth.get_transaction(tx_hash)["from"] != keeper:
-        raise ValueError("unexpected keeper")
-    if execution.check(payload, env, allow_expired=True) != chain.amount or chain.amount <= 0:
-        raise ValueError("settled amount mismatch")
-    result = execution.recover(payload, env, reader)
-    return result, env, dict(tx=tx_hash, amount=chain.amount, block=chain.block,
-                             channel=voucher.channel.hex(), job=voucher.job.hex(),
-                             model=MODEL, runtime=runtime, attestation_ref=execution.attestation_ref.hex())
+    settlement = dict(tx=tx_hash, amount=chain.amount, block=chain.block,
+                      channel=voucher.channel.hex(), job=voucher.job.hex())
+    try:
+        if chain.w3.eth.get_transaction(tx_hash)["from"] != keeper:
+            raise ValueError("unexpected keeper")
+        if execution.check(payload, env, allow_expired=True) != chain.amount or chain.amount <= 0:
+            raise ValueError("settled amount mismatch")
+        result = execution.recover(payload, env, reader)
+    except Exception:
+        raise SettledButUnverified(settlement) from None
+    return result, env, dict(settlement, model=MODEL, runtime=runtime,
+                             attestation_ref=execution.attestation_ref.hex())
