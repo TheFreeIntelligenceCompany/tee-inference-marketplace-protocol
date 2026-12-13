@@ -1,0 +1,213 @@
+"""Strict buyer for the isolated Base Sepolia qualification route.
+
+Proof, channel and request stay on one connection. An independent collector
+and keeper can settle without this client or access to its encrypted archive.
+"""
+import contextlib
+import os
+from pathlib import Path
+import secrets
+import socket
+import stat
+import time
+
+from nacl.public import SealedBox
+from web3 import Web3
+
+from private_attestation import appraise_private, bound_settings, run_private_negative_controls
+from private_engine import profile, validate_chat
+from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
+from private_transport import client_context, decode, decrypt_delta, receive, send
+from qwen_buyer import MODEL, seal
+from qwen_gpu import verify as verify_nvidia
+from qwen_link import check_policy, digest, encode, session
+from timp.wire import (ChannelTerms, JobVoucher, address_from_privkey, channel_id,
+                       domain_separator, envelope_from_dict, sign_voucher,
+                       terms_to_dict, voucher_from_dict, voucher_to_dict)
+import verify
+
+
+@contextlib.contextmanager
+def connect():
+    with socket.create_connection(("127.0.0.1", 23491), timeout=15) as sock:
+        with client_context().wrap_socket(sock) as peer:
+            peer.settimeout(480)
+            yield peer
+
+
+def _directory(root: Path):
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("unsafe buyer directory")
+
+
+def archive(root, auth, reader):
+    _directory(root)
+    sealed = SealedBox(reader.public_key).encrypt(encode(auth))
+    fd = os.open(root/"approval.sealed", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(sealed)
+        f.flush()
+        os.fsync(f.fileno())
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def restore(root, reader):
+    _directory(root)
+    with os.fdopen(os.open(root/"approval.sealed", os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+        return decode(SealedBox(reader).decrypt(f.read(4 * 1024 * 1024)))
+
+
+class StartupError(RuntimeError):
+    """Fixed pre-key failure category."""
+
+
+def prove(peer, runtime, limit, *, revoked=(), controls=False):
+    challenge = secrets.token_bytes(32)
+    tls = peer.getpeercert(binary_form=True)
+    approved = profile(limit)
+    send(peer, {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit})
+    bundle = receive(peer)
+    if "failure" in bundle and bundle["failure"] in {
+        "startup", "warmup", "sampling_params", "validate_sampling", "guarded",
+        "model_directory", "generate_chat", "from_pretrained", "isolate",
+        "require_child_identity", "audit_inherited_fds", "audit_shared_file_mappings",
+        "install_filter", "load_libseccomp", "resolve_syscall", "add_rule", "check_restrictions", "keys"
+    }:
+        raise StartupError(bundle["failure"])
+    if "rejected" in bundle:
+        stage = bundle["rejected"]
+        if stage in ("launch", "isolate", "attest"):
+            raise RuntimeError("worker rejected " + stage)
+        raise ValueError("no proof")
+    jwks = verify.fetch_google_jwks()
+    local = {}
+
+    def appraise_nvidia(evidence, nonce):
+        local.update(verify_nvidia(evidence, nonce))
+        return local
+
+    execution = appraise_private(bundle, challenge, runtime, approved, tls, jwks,
+                                 appraise_nvidia, revoked=revoked)
+    rejected = []
+    if controls:
+        rejected = run_private_negative_controls(bundle, challenge, runtime, approved, tls,
+                                                 jwks, local, revoked=revoked)
+    return execution, dict(proof=bundle, challenge=challenge.hex(), tls=tls.hex(),
+                           checked_at=int(time.time()), google_public_keys=jwks,
+                           gpu_appraisal=local, rejected=rejected)
+
+
+def authorize(execution, chat, buyer, reader):
+    salt, channel_salt = secrets.token_bytes(32), secrets.token_bytes(32)
+    terms = ChannelTerms(SELLER, execution.meter, bytes(reader.public_key),
+                         int(time.time()) + 900, RATES)
+    address = address_from_privkey(buyer)
+    channel = channel_id(CHAIN_ID, CONTRACT, address, channel_salt, terms, DEPOSIT)
+    voucher = JobVoucher(channel, execution.job(chat, salt), DEPOSIT, terms.deadline-60)
+    sig = sign_voucher(buyer, domain_separator(CHAIN_ID, CONTRACT), voucher)
+    payload = dict(chat=chat, salt=salt.hex(), terms=terms_to_dict(terms),
+                   voucher=voucher_to_dict(voucher), voucher_sig=sig.hex(), settings=execution.settings,
+                   buyer=address, channel_salt=channel_salt.hex(), deposit=DEPOSIT)
+    execution._preflight(payload)
+    return payload, terms, channel_salt
+
+
+def finish(peer, execution, payload, reader):
+    voucher = voucher_from_dict(payload["voucher"])
+    parts = []
+    while True:
+        frame = receive(peer)
+        if set(frame) == {"envelope"}:
+            env = envelope_from_dict(frame["envelope"])
+            if not 0 < execution.check(payload, env) <= voucher.ceiling:
+                raise ValueError("charge outside buyer approval")
+            result = execution.recover(payload, env, reader)
+            if "".join(parts) != result["content"]:
+                raise ValueError("stream differs from signed result")
+            return result, env
+        if len(parts) >= 512:
+            raise ValueError("stream exceeded frame budget")
+        parts.append(decrypt_delta(frame, voucher.job, len(parts), reader, execution.signer))
+
+
+def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete"):
+    if action not in ("complete", "disconnect", "cancel"):
+        raise ValueError("unsupported order action")
+    execution, auth = approved
+    normalized = validate_chat(chat, execution.max_tokens)
+    if encode(chat) != encode(normalized):
+        raise ValueError("request required normalization before approval")
+    if chain.buyer != address_from_privkey(buyer) or chain.provider != SELLER:
+        raise ValueError("unexpected participant")
+    payload, terms, salt = authorize(execution, chat, buyer, reader)
+    h = auth["proof"]["identity"]
+    remote = peer.getpeercert(binary_form=True)
+    if remote.hex() != auth["tls"] or digest(b"proof", auth["proof"]) != execution.attestation_ref:
+        raise ValueError("connection or approval changed")
+    request = seal(payload, h["box"])
+    if len(encode(request)) > 65536:
+        raise ValueError("order too large")
+    auth = dict(auth, payload=payload, start_block=chain.w3.eth.block_number)
+    archive(root, auth, reader)
+    voucher = voucher_from_dict(payload["voucher"])
+    if chain.open(terms, salt, deposit=DEPOSIT) != voucher.channel:
+        raise ValueError("channel mismatch")
+    # Recheck expiry after waiting for the funding transactions.
+    verify.verify_google_token(auth["proof"]["google"]["token"], jwks=auth["google_public_keys"])
+    if not 0 <= time.time() - auth["checked_at"] < 210:
+        raise ValueError("approval expired while funding")
+    send(peer, request)
+    if action == "disconnect":
+        return None
+    if action == "cancel":
+        send(peer, {"cancel": True})
+        try:
+            receive(peer)
+        except EOFError:
+            return None
+        raise ValueError("cancellation was not acknowledged by close")
+    return finish(peer, execution, payload, reader)
+
+
+def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeout=120):
+    """Historical authorization is anchored by the buyer voucher and job.
+
+    Do not use the stored key snapshot to accept fresh work. Recompute the
+    whole approval from trusted local policy, then verify the original
+    signatures and delivery package against a canonical transaction.
+    """
+    auth = restore(root, reader)
+    payload, bundle = auth["payload"], auth["proof"]
+    h = bundle["identity"]
+    settings = bound_settings(profile(limit), bytes.fromhex(auth["tls"]), h["settings"]["generation"])
+    check_policy(h, bytes.fromhex(auth["challenge"]), runtime, MODEL, settings)
+    execution = session(bundle, session_factory=Session)
+    voucher = voucher_from_dict(payload["voucher"])
+    if chain.buyer != payload["buyer"] or chain.provider != SELLER:
+        raise ValueError("recovery account mismatch")
+    if not tx_hash:
+        end = time.monotonic() + timeout
+        while True:
+            logs = chain.contract.events.Delivered().get_logs(
+                from_block=auth["start_block"], to_block="latest",
+                argument_filters={"channel": voucher.channel, "job": voucher.job})
+            if len(logs) == 1:
+                tx_hash = Web3.to_hex(logs[0]["transactionHash"])
+                break
+            if logs or time.monotonic() >= end:
+                raise RuntimeError("no unique settled delivery")
+            time.sleep(3)
+    env = chain.recover(tx_hash, voucher.channel, voucher.job)
+    if chain.w3.eth.get_transaction(tx_hash)["from"] != keeper:
+        raise ValueError("unexpected keeper")
+    if execution.check(payload, env, allow_expired=True) != chain.amount or chain.amount <= 0:
+        raise ValueError("settled amount mismatch")
+    result = execution.recover(payload, env, reader)
+    return result, env, dict(tx=tx_hash, amount=chain.amount, block=chain.block,
+                             channel=voucher.channel.hex(), job=voucher.job.hex(),
+                             model=MODEL, runtime=runtime, attestation_ref=execution.attestation_ref.hex())

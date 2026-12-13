@@ -1,0 +1,307 @@
+"""Install irreversible syscall restrictions in the warmed inference child.
+
+The caller must isolate the child process before secrets are loaded. This
+policy blocks new sockets, process execution, asynchronous I/O bypasses, and
+filesystem mutation syscalls. It leaves ordinary reads, writes to inherited
+pipes, and GPU ``ioctl`` calls available. It is defense in depth; the measured
+container and host network policy remain part of the trust boundary.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import fcntl
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import stat
+from typing import Any
+
+
+LIBSECCOMP_PATH = "/opt/timp/libseccomp.so.2"
+INFERENCE_UID = 10001
+INFERENCE_GID = 10001
+SCMP_ACT_ALLOW = 0x7FFF0000
+SCMP_ACT_ERRNO = 0x00050000
+SCMP_FLTATR_CTL_NNP = 3
+SCMP_FLTATR_CTL_TSYNC = 4
+SCMP_CMP_EQ = 4
+SCMP_CMP_MASKED_EQ = 7
+PR_SET_NO_NEW_PRIVS = 38
+PR_GET_NO_NEW_PRIVS = 39
+CLONE_THREAD = 0x00010000
+
+_DENIED_SYSCALLS = (
+    # No socket creation, connection, or outbound datagram/message APIs.
+    "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
+    "sendto", "sendmsg", "sendmmsg",
+    # No child process, replacement image, or alternate asynchronous syscall path.
+    "execve", "execveat", "fork", "vfork",
+    "io_uring_setup", "io_uring_enter", "io_uring_register",
+    # No process inspection or kernel interfaces used for debugging/evasion.
+    "ptrace", "process_vm_readv", "process_vm_writev", "process_madvise",
+    "pidfd_getfd", "perf_event_open", "bpf", "userfaultfd",
+    # No write-capable opens that cannot be classified from a path string safely.
+    "creat", "openat2", "open_by_handle_at",
+    # File, directory, mount, metadata, and anonymous-file mutation.
+    "unlink", "unlinkat", "rename", "renameat", "renameat2",
+    "mkdir", "mkdirat", "rmdir", "link", "linkat", "symlink", "symlinkat",
+    "mknod", "mknodat", "truncate", "ftruncate", "fallocate",
+    "chmod", "fchmod", "fchmodat", "fchmodat2",
+    "chown", "fchown", "lchown", "fchownat",
+    "utime", "utimes", "futimesat", "utimensat",
+    "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr",
+    "mount", "umount2", "pivot_root", "chroot", "open_tree", "move_mount",
+    "fsopen", "fsconfig", "fsmount", "mount_setattr", "memfd_create",
+)
+
+_OPEN_FLAG_SYSCALLS = (("open", 1), ("openat", 2))
+_WRITE_OPEN_FLAGS = tuple(
+    flag for flag in (
+        os.O_CREAT,
+        os.O_TRUNC,
+        os.O_APPEND,
+        getattr(os, "O_TMPFILE", 0),
+    ) if flag
+)
+_SOCKET_DEVICE_RE = re.compile(r"^/dev/nvidia(?:[0-9]+|ctl|uvm(?:-tools)?)$")
+
+
+class IsolationError(RuntimeError):
+    """A fixed-message fail-closed isolation error."""
+
+
+class _ScmpArgCmp(ctypes.Structure):
+    _fields_ = [
+        ("arg", ctypes.c_uint),
+        ("op", ctypes.c_int),
+        ("datum_a", ctypes.c_uint64),
+        ("datum_b", ctypes.c_uint64),
+    ]
+
+
+def _require_amd64() -> None:
+    if os.name != "posix" or platform.system() != "Linux" or platform.machine() not in {"x86_64", "amd64"}:
+        raise IsolationError("inference isolation requires Linux AMD64")
+
+
+def _proc_status() -> dict[str, str]:
+    try:
+        values: dict[str, str] = {}
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith(("NoNewPrivs:", "Seccomp:")):
+                key, value = line.split(":", 1)
+                values[key] = value.strip()
+        return values
+    except (OSError, UnicodeError):
+        raise IsolationError("cannot inspect process security state") from None
+
+
+def _require_child_identity() -> None:
+    if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (
+        INFERENCE_UID, INFERENCE_UID, INFERENCE_GID, INFERENCE_GID
+    ):
+        raise IsolationError("inference child identity is not permanently dropped")
+    try:
+        groups = set(os.getgroups())
+        allowed_groups = {INFERENCE_GID}
+        try:
+            import grp
+            allowed_groups.add(grp.getgrnam("video").gr_gid)
+        except (ImportError, KeyError):
+            pass
+        if not groups <= allowed_groups:
+            raise IsolationError("inference child retains unapproved supplementary groups")
+        soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    except (OSError, ValueError):
+        raise IsolationError("cannot verify inference child limits") from None
+    if soft != 0 or hard != 0:
+        raise IsolationError("inference child core dumps are not disabled")
+    if _proc_status().get("NoNewPrivs") != "1":
+        raise IsolationError("inference child no_new_privs is not set")
+
+
+def _fd_target(fd: int) -> str:
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        raise IsolationError("cannot inspect inherited file descriptors") from None
+
+
+def _audit_inherited_fds() -> None:
+    """Reject network sockets and writable persistent descriptors before filtering."""
+    if any(_fd_target(fd) != "/dev/null" for fd in (0, 1, 2)):
+        raise IsolationError("inference child standard descriptors must use /dev/null")
+    try:
+        descriptors = sorted(int(name) for name in os.listdir("/proc/self/fd") if name.isdecimal())
+    except OSError:
+        raise IsolationError("cannot enumerate inherited file descriptors") from None
+    for fd in descriptors:
+        try:
+            mode = os.fstat(fd).st_mode
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                continue
+            raise IsolationError("cannot inspect inherited file descriptors") from None
+        if stat.S_ISSOCK(mode):
+            raise IsolationError("inference child inherited a socket descriptor")
+        target = _fd_target(fd)
+        if target.startswith("/dev/net/"):
+            raise IsolationError("inference child inherited a network tunnel descriptor")
+        access = flags & os.O_ACCMODE
+        if stat.S_ISREG(mode) and access != os.O_RDONLY and not target.startswith(("/memfd:", "memfd:")):
+            raise IsolationError("inference child inherited a writable regular file")
+        if stat.S_ISBLK(mode):
+            raise IsolationError("inference child inherited a block device descriptor")
+        if stat.S_ISCHR(mode) and access != os.O_RDONLY:
+            if target != "/dev/null" and not _SOCKET_DEVICE_RE.fullmatch(target):
+                raise IsolationError("inference child inherited a writable non-GPU device")
+
+
+def _audit_shared_file_mappings() -> None:
+    """Reject already-open writable shared file mappings before TSYNC."""
+    try:
+        lines = Path("/proc/self/maps").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        raise IsolationError("cannot inspect inherited memory mappings") from None
+    for line in lines:
+        fields = line.split(maxsplit=5)
+        if len(fields) < 5 or "w" not in fields[1] or not fields[1].endswith("s"):
+            continue
+        pathname = fields[5] if len(fields) == 6 else ""
+        if not pathname.startswith("/"):
+            continue
+        if pathname.startswith(("/dev/nvidia", "/memfd:")) or pathname == "/dev/null":
+            continue
+        raise IsolationError("inference child inherited a writable shared file mapping")
+
+
+def _load_libseccomp() -> Any:
+    try:
+        library = ctypes.CDLL(LIBSECCOMP_PATH, use_errno=True)
+    except OSError:
+        raise IsolationError("pinned libseccomp runtime is unavailable") from None
+    library.seccomp_init.argtypes = [ctypes.c_uint32]
+    library.seccomp_init.restype = ctypes.c_void_p
+    library.seccomp_release.argtypes = [ctypes.c_void_p]
+    library.seccomp_release.restype = None
+    library.seccomp_attr_set.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint32]
+    library.seccomp_attr_set.restype = ctypes.c_int
+    library.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    library.seccomp_syscall_resolve_name.restype = ctypes.c_int
+    library.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
+    ]
+    library.seccomp_rule_add_array.restype = ctypes.c_int
+    library.seccomp_load.argtypes = [ctypes.c_void_p]
+    library.seccomp_load.restype = ctypes.c_int
+    return library
+
+
+def _resolve_syscall(library: Any, name: str) -> int:
+    number = library.seccomp_syscall_resolve_name(name.encode("ascii"))
+    if number < 0:
+        # ARM64 has no fork/vfork syscalls; the constrained clone rule is the
+        # process-creation barrier there. AMD64 resolves these aliases directly.
+        if name in {"fork", "vfork"}:
+            return -1
+        raise IsolationError(f"pinned libseccomp cannot resolve required syscall {name}")
+    return number
+
+
+def _add_rule(library: Any, context: Any, name: str, comparisons: tuple[_ScmpArgCmp, ...] = (),
+              action: int | None = None) -> None:
+    syscall = _resolve_syscall(library, name)
+    if syscall < 0:
+        return
+    comparison_array = (_ScmpArgCmp * len(comparisons))(*comparisons) if comparisons else None
+    result = library.seccomp_rule_add_array(
+        context,
+        SCMP_ACT_ERRNO | errno.EPERM if action is None else action,
+        syscall,
+        len(comparisons),
+        comparison_array,
+    )
+    if result < 0:
+        raise IsolationError("pinned libseccomp rejected the isolation policy")
+
+
+def _masked_eq(argument: int, mask: int, value: int) -> _ScmpArgCmp:
+    return _ScmpArgCmp(argument, SCMP_CMP_MASKED_EQ, mask, value)
+
+
+def _build_filter(library: Any, context: Any) -> None:
+    for name in _DENIED_SYSCALLS:
+        _add_rule(library, context, name, action=SCMP_ACT_ERRNO | errno.EPERM)
+
+    # open/openat remain available for Python imports and read-only model files.
+    # Deny write access modes and every creation/truncation flag by argument.
+    for name, flag_argument in _OPEN_FLAG_SYSCALLS:
+        for access_mode in (os.O_WRONLY, os.O_RDWR):
+            _add_rule(library, context, name, (_masked_eq(flag_argument, os.O_ACCMODE, access_mode),))
+        for flag in _WRITE_OPEN_FLAGS:
+            _add_rule(library, context, name, (_masked_eq(flag_argument, flag, flag),))
+
+    # openat2 cannot be safely classified without dereferencing userspace memory.
+    # clone3 gets ENOSYS so runtimes fall back to clone, which is constrained below.
+    _add_rule(library, context, "clone", (_masked_eq(0, CLONE_THREAD, 0),))
+    _add_rule(library, context, "clone3", action=SCMP_ACT_ERRNO | errno.ENOSYS)
+
+def _install_filter() -> None:
+    library = _load_libseccomp()
+    context = library.seccomp_init(SCMP_ACT_ALLOW)
+    if not context:
+        raise IsolationError("pinned libseccomp could not create a filter")
+    loaded = False
+    try:
+        if library.seccomp_attr_set(context, SCMP_FLTATR_CTL_TSYNC, 1) < 0:
+            raise IsolationError("pinned libseccomp lacks thread synchronization")
+        if library.seccomp_attr_set(context, SCMP_FLTATR_CTL_NNP, 0) < 0:
+            raise IsolationError("pinned libseccomp cannot preserve no_new_privs")
+        _build_filter(library, context)
+        if library.seccomp_load(context) < 0:
+            raise IsolationError("kernel rejected the synchronized isolation filter")
+        loaded = True
+    finally:
+        library.seccomp_release(context)
+    if not loaded or _proc_status().get("Seccomp") != "2":
+        raise IsolationError("synchronized isolation filter is not active")
+    try:
+        task_ids = tuple(Path("/proc/self/task").iterdir())
+        for task in task_ids:
+            values = {}
+            for line in (task / "status").read_text(encoding="ascii").splitlines():
+                if line.startswith("Seccomp:"):
+                    key, value = line.split(":", 1)
+                    values[key] = value.strip()
+            if values.get("Seccomp") != "2":
+                raise IsolationError("isolation filter did not reach every inference thread")
+    except (OSError, UnicodeError):
+        raise IsolationError("cannot verify thread filter synchronization") from None
+
+
+def install() -> None:
+    """Install a process-wide, thread-synchronized isolation filter.
+
+    Call after vLLM warmup and before loading any buyer or workload secrets.
+    A failure is fatal: this function never falls back to partial isolation.
+    """
+    _require_amd64()
+    _require_child_identity()
+    _audit_inherited_fds()
+    _audit_shared_file_mappings()
+    _install_filter()
+    # A racing thread may have opened a descriptor immediately before TSYNC.
+    # Re-audit after the filter is active; failure leaves the filter in place.
+    _audit_inherited_fds()
+    _audit_shared_file_mappings()
+
+
+__all__ = ["IsolationError", "install"]

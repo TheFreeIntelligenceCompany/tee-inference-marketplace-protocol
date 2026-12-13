@@ -1,0 +1,313 @@
+"""Mocked contract tests for private incremental Qwen engine behavior."""
+
+from __future__ import annotations
+
+import sys
+import signal
+import unittest
+from enum import Enum
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+from private_engine import PrivateEngine, _VisibleStreamer, _parse_output, profile, validate_chat
+
+
+class OutputKind(Enum):
+    DELTA = 1
+
+
+class FakeSamplingParams:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+        self.output_kind = SimpleNamespace(name="DELTA")
+        self._real_n = None
+        self._all_stop_token_ids = {151643, 151645}
+        self._bad_words_token_ids = None
+        self.output_text_buffer_length = 0
+
+
+class FakeScheduler:
+    def __init__(self):
+        self.admitted = []
+
+    def add_seq_group(self, group):
+        self.admitted.append(group)
+
+
+class FakeSequence:
+    eos_token_id = 151645
+
+
+class FakeGroup:
+    def __init__(self, params):
+        self.sampling_params = params
+        self.seqs = [FakeSequence()]
+
+
+class FakeTokenizer:
+    chat_template = "pinned Qwen template"
+
+    def __init__(self):
+        self.last_messages = None
+        self.last_tools = None
+
+    def apply_chat_template(self, messages, *, tools, tokenize, add_generation_prompt):
+        self.last_messages = messages
+        self.last_tools = tools
+        assert tokenize is True and add_generation_prompt is True
+        return [100, 101, 102]
+
+
+class FakeLLMEngine:
+    outputs = []
+    add_error = None
+    aborted = []
+
+    def __init__(self):
+        self.scheduler = [FakeScheduler()]
+        self.steps = list(type(self).outputs)
+        self.add_count = 0
+        self.active = False
+        type(self).aborted = []
+
+    def add_request(self, request_id, prompt, params):
+        self.add_count += 1
+        self.request_id = request_id
+        self.active = True
+        self.prompt = prompt
+        self.params = params
+        if type(self).add_error and self.add_count > 1:
+            self.params.max_tokens = 31
+        self.scheduler[0].add_seq_group(FakeGroup(params))
+
+    def has_unfinished_requests(self):
+        return self.active
+
+    def step(self):
+        outputs = self.steps.pop(0)
+        for output in outputs:
+            output.request_id = self.request_id
+            if output.finished:
+                self.active = False
+        return outputs
+
+    def abort_request(self, request_id):
+        type(self).aborted.append(request_id)
+        self.active = False
+        self.steps.clear()
+
+
+class FakeLLM:
+    constructor_args = None
+
+    def __init__(self, **kwargs):
+        type(self).constructor_args = kwargs
+        self.llm_engine = FakeLLMEngine()
+
+
+class FakeAutoTokenizer:
+    instance = None
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        cls.instance = FakeTokenizer()
+        return cls.instance
+
+
+def fake_modules(*, outputs=(), add_error=False, cuda=True, count=1):
+    FakeLLMEngine.outputs = list(outputs)
+    FakeLLMEngine.add_error = add_error
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: cuda, device_count=lambda: count)
+    transformers = ModuleType("transformers")
+    transformers.AutoTokenizer = FakeAutoTokenizer
+    vllm = ModuleType("vllm")
+    vllm.__version__ = "0.8.5"
+    vllm.LLM = FakeLLM
+    vllm.SamplingParams = FakeSamplingParams
+    sampling_params = ModuleType("vllm.sampling_params")
+    sampling_params.RequestOutputKind = SimpleNamespace(DELTA=OutputKind.DELTA)
+    return {"torch": torch, "transformers": transformers, "vllm": vllm,
+            "vllm.sampling_params": sampling_params}
+
+
+def request_output(request_id, text, token_ids, *, finished=False, reason=None):
+    completion = SimpleNamespace(
+        index=0,
+        text=text,
+        token_ids=token_ids,
+        finish_reason=reason,
+    )
+    return [SimpleNamespace(request_id=request_id, outputs=[completion], finished=finished)]
+
+
+class PrivateEngineContractTests(unittest.TestCase):
+    def test_split_private_markers_are_bounded_and_never_streamed(self):
+        deltas = []
+        streamer = _VisibleStreamer(deltas.append)
+        previous_handler = signal.getsignal(signal.SIGALRM)
+
+        def timeout(_signum, _frame):
+            raise TimeoutError("streamer blocked on a partial markup token")
+
+        signal.signal(signal.SIGALRM, timeout)
+        signal.setitimer(signal.ITIMER_REAL, 1.0)
+        try:
+            for chunk in ("before<", "thi", "nk>private</thi", "nk>after<tool_", "call>private json"):
+                streamer.feed(chunk)
+            streamer.finish()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
+        self.assertEqual("".join(deltas), "beforeafter")
+        self.assertFalse(any("<" in delta for delta in deltas))
+
+    def test_profile_allows_only_negotiated_caps(self):
+        self.assertEqual(profile(32)["sampling"]["max_tokens"], 32)
+        self.assertEqual(profile(128)["sampling"]["max_tokens"], 128)
+        self.assertEqual(profile(32)["runtime"]["gpu_memory_utilization"], 0.40)
+        for value in (0, 33, 64, True, "32"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                profile(value)
+
+    def test_chat_normalizes_messages_and_private_function_schemas(self):
+        chat = {
+            "messages": [
+                {"role": "system", "content": "private system"},
+                {"role": "user", "content": "private question"},
+                {"role": "assistant", "content": "checking"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {
+                        "name": "lookup", "arguments": {"key": "x"},
+                    }},
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "private result"},
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "lookup",
+                "description": "look up a key",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"key": {"type": "string"}},
+                    "required": ["key"],
+                    "additionalProperties": False,
+                },
+            }}],
+        }
+        normalized = validate_chat(chat, 128)
+        self.assertEqual(set(normalized), {"messages", "tools"})
+        self.assertEqual(normalized["messages"], chat["messages"])
+        self.assertEqual(normalized["tools"], chat["tools"])
+        self.assertEqual(chat["messages"][0]["content"], "private system")
+
+    def test_chat_rejects_unknown_fields_bad_roles_and_bad_tool_schemas(self):
+        base = {"messages": [{"role": "user", "content": "hi"}], "tools": []}
+        for altered in (
+            {**base, "private_override": True},
+            {"messages": [{"role": "developer", "content": "x"}], "tools": []},
+            {"messages": [{"role": "user", "content": "x", "log": True}], "tools": []},
+            {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "shell"}]},
+            {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "bad name", "parameters": {"type": "object"}}}]},
+            {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "fn", "parameters": {"type": "object", "$ref": "#"}}}]},
+        ):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                validate_chat(altered, 32)
+
+    def test_tool_parser_rejects_parallel_calls_and_duplicate_json_keys(self):
+        chat = {"messages": [{"role": "user", "content": "private"}], "tools": [{
+            "type": "function", "function": {"name": "lookup", "parameters": {
+                "type": "object", "properties": {"key": {"type": "string"}},
+                "required": ["key"], "additionalProperties": False,
+            }},
+        }]}
+        one = '<tool_call>{"name":"lookup","arguments":{"key":"a"}}</tool_call>'
+        with self.assertRaises(ValueError):
+            _parse_output(one + one, chat)
+        duplicate = '<tool_call>{"name":"lookup","arguments":{"key":"a","key":"b"}}</tool_call>'
+        with self.assertRaises(ValueError):
+            _parse_output(duplicate, chat)
+
+    def _engine(self, outputs, *, add_error=False):
+        directory = TemporaryDirectory()
+        model_dir = Path(directory.name)
+        for name in ("config.json", "tokenizer_config.json", "generation_config.json"):
+            (model_dir / name).write_text("{}", encoding="utf-8")
+        warmup = request_output("warmup", "OK", [1], finished=True, reason="stop")
+        modules = fake_modules(outputs=[warmup, *outputs], add_error=add_error)
+        patcher = patch.dict(sys.modules, modules)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        engine = PrivateEngine(str(model_dir))
+        self.addCleanup(directory.cleanup)
+        return engine
+
+    def test_streams_content_in_incremental_deltas_with_exact_usage(self):
+        outputs = [
+            request_output("job-1", "Hello", [301, 302]),
+            request_output("job-1", " world", [303], finished=True, reason="stop"),
+        ]
+        engine = self._engine(outputs)
+        deltas = []
+        result = engine.generate_chat(
+            {"messages": [{"role": "user", "content": "private"}], "tools": []},
+            32,
+            deltas.append,
+            lambda: False,
+        )
+        self.assertEqual(deltas, ["Hello", " world"])
+        self.assertEqual(result, {
+            "content": "Hello world",
+            "finish_reason": "stop",
+            "tool_calls": None,
+            "usage": {"uncached": 3, "cached": 0, "visible": 3, "reasoning": 0},
+        })
+
+    def test_tool_arguments_are_buffered_validated_and_never_streamed(self):
+        text1 = "<tool_call>\n{\"name\":\"lookup\",\"arguments\":{\"key\":\"secret\"}}\n</tool_call>"
+        outputs = [request_output("job-1", text1, [401, 402], finished=True, reason="stop")]
+        engine = self._engine(outputs)
+        deltas = []
+        result = engine.generate_chat({
+            "messages": [{"role": "user", "content": "private"}],
+            "tools": [{"type": "function", "function": {
+                "name": "lookup", "parameters": {"type": "object", "properties": {
+                    "key": {"type": "string"}}, "required": ["key"], "additionalProperties": False,
+                },
+            }}],
+        }, 32, deltas.append, lambda: False)
+        self.assertEqual(deltas, [])
+        self.assertEqual(result["content"], "")
+        self.assertEqual(result["tool_calls"][0]["function"]["arguments"], {"key": "secret"})
+        self.assertEqual(result["usage"]["visible"], 2)
+
+    def test_cancel_aborts_the_vllm_request_and_returns_no_partial_result(self):
+        outputs = [request_output("job-1", "safe", [501])]
+        engine = self._engine(outputs)
+        checks = iter((False, False, True))
+        deltas = []
+        with self.assertRaises(InterruptedError):
+            engine.generate_chat(
+                {"messages": [{"role": "user", "content": "private"}], "tools": []},
+                32,
+                deltas.append,
+                lambda: next(checks),
+            )
+        self.assertEqual(deltas, ["safe"])
+        self.assertEqual(len(FakeLLMEngine.aborted), 1)
+
+    def test_scheduler_rejects_altered_params_before_addition(self):
+        engine = self._engine([], add_error=True)
+        with self.assertRaises(ValueError):
+            engine.generate_chat(
+                {"messages": [{"role": "user", "content": "private"}], "tools": []},
+                128,
+                lambda delta: None,
+                lambda: False,
+            )
+        self.assertEqual(len(engine.llm.llm_engine.scheduler[0].admitted), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

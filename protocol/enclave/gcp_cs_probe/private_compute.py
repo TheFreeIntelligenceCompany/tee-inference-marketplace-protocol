@@ -1,13 +1,16 @@
 """One isolated vLLM lifetime per order. No TLS, RPC or cloud credentials here."""
 import base64
+import errno
 import os
 import secrets
 import select
+import socket
 import sys
 import time
 
 if __name__ == "__main__":
     sys.path.insert(0, "/opt/timp")
+    # Preserve vLLM’s pinned dependencies. Only add missing wire libraries.
     sys.path.append("/opt/timp/libs")
 
 from coincurve import PrivateKey
@@ -19,9 +22,28 @@ from timp.wire import (address_from_privkey, envelope_to_dict, terms_from_dict,
                        terms_to_dict, voucher_from_dict)
 
 
+def check_restrictions():
+    """Require kernel refusals, without creating files or sending any packets."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+            raise RuntimeError("socket allowed")
+    except PermissionError as exc:
+        if exc.errno != errno.EPERM:
+            raise
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+    except PermissionError as exc:
+        if exc.errno != errno.EPERM:
+            raise
+    else:
+        os.close(fd)
+        raise RuntimeError("writable open allowed")
+
+
 def admit(install, create):
     # No fallback, even for a public test prompt.
     install()
+    check_restrictions()
     return create()
 
 
@@ -38,9 +60,36 @@ def run_child(source, sink, path):
 
     start = receive(source, 8192)
     limit = start["max_tokens"]
-    engine = PrivateEngine(path)
+    # Only pre-key setup can report a failure category. No exception text,
+    # tracebacks or model data leave this process.
+    try:
+        engine = PrivateEngine(path)
+    except Exception as exc:
+        stage = "startup"
+        trace = exc.__traceback__
+        while trace:
+            name = trace.tb_frame.f_code.co_name
+            if name in {"_warmup", "_sampling_params", "_validate_sampling", "guarded",
+                        "_model_directory", "generate_chat", "from_pretrained"}:
+                stage = name.strip("_")
+            trace = trace.tb_next
+        send(sink, {"failure": stage})
+        raise
     send(sink, {"stage": "warm"})
-    box, meter, signer = admit(install, keys)
+    try:
+        box, meter, signer = admit(install, keys)
+    except Exception as exc:
+        stage = "isolate"
+        trace = exc.__traceback__
+        while trace:
+            name = trace.tb_frame.f_code.co_name
+            if name in {"_require_child_identity", "_audit_inherited_fds", "_audit_shared_file_mappings",
+                        "_install_filter", "_load_libseccomp", "_resolve_syscall", "_add_rule",
+                        "check_restrictions", "keys"}:
+                stage = name.strip("_")
+            trace = trace.tb_next
+        send(sink, {"failure": stage})
+        raise
     settings = bound_settings(profile(limit), bytes.fromhex(start["der"]), secrets.token_hex(32))
     h = identity(bytes.fromhex(start["challenge"]), start["runtime"], MODEL_ID, settings,
                  bytes(box.public_key).hex(), address_from_privkey(meter), address_from_privkey(signer))

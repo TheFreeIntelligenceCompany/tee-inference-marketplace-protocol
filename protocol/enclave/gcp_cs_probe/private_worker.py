@@ -15,7 +15,7 @@ import time
 
 if __name__ == "__main__":
     sys.path.insert(0, "/opt/timp")
-    sys.path.append("/opt/timp/libs")
+    sys.path.insert(1, "/opt/timp/libs")
 
 from eth_abi import encode as abi
 from eth_utils import keccak
@@ -28,6 +28,7 @@ from timp.wire import envelope_from_dict, envelope_to_dict, terms_from_dict
 HEX = re.compile("[0-9a-f]{64}")
 SLOTS = threading.BoundedSemaphore(2)
 ATTEST = threading.Lock()
+WARMUP = threading.Lock()
 
 
 def validate_hello(req):
@@ -199,12 +200,23 @@ def order(server, peer, hello):
         raise RuntimeError("capacity")
     stage = "launch"
     try:
-        with child(server.model_path) as (src, dst):
-            send(dst, dict(hello, der=server.der.hex()))
-            if waiting(src, 300) != {"stage": "warm"}:
-                raise ValueError("engine not ready")
-            stage = "isolate"
-            h = waiting(src, 30)["identity"]
+        with contextlib.ExitStack() as scope:
+            # Avoid overlapping the two independent vLLM memory profilers.
+            with WARMUP:
+                src, dst = scope.enter_context(child(server.model_path))
+                send(dst, dict(hello, der=server.der.hex()))
+                first = waiting(src, 300)
+                if "failure" in first:
+                    send(peer, first)
+                    return
+                if first != {"stage": "warm"}:
+                    raise ValueError("engine not ready")
+                stage = "isolate"
+                second = waiting(src, 30)
+                if "failure" in second:
+                    send(peer, second)
+                    return
+                h = second["identity"]
             stage = "attest"
             with ATTEST:
                 evidence = collect(gpu_nonce(h))
@@ -257,6 +269,7 @@ def main():
         for fd in (0, 1, 2):
             os.dup2(sink.fileno(), fd)
     from qwen_stage import stage_model
+    from private_model_controls import run as check_artifacts
 
     if sys.argv[1:] or os.geteuid() != 0:
         raise ValueError("invalid launch")
@@ -265,6 +278,8 @@ def main():
         server.model_path = stage_model()
         if os.getresuid() != (10001,) * 3:
             raise PermissionError
+        if check_artifacts(server.model_path) != ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]:
+            raise ValueError("missing boot controls")
         server.context, server.der = server_context()
         server.deliveries = DeliveryQueue()
         server.server_activate()

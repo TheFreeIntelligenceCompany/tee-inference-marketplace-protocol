@@ -1,0 +1,231 @@
+"""Kernel-level smoke tests for the measured inference child isolation."""
+
+from __future__ import annotations
+
+import errno
+import ctypes
+import json
+import os
+from pathlib import Path
+import socket
+import platform
+import sys
+import threading
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import private_isolation
+
+
+def _use_studio_arm64_test_backend():
+    """Use the native test image library; production remains AMD64-only."""
+    private_isolation.LIBSECCOMP_PATH = "/usr/lib/aarch64-linux-gnu/libseccomp.so.2"
+    private_isolation._require_amd64 = lambda: None
+    # ARM64 omits a few x86-64 syscall aliases (for example creat/fork).
+    # A negative result means the native kernel has no such entry point.
+    private_isolation._resolve_syscall = lambda library, name: library.seccomp_syscall_resolve_name(name.encode("ascii"))
+
+
+def _fork_report(action):
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        try:
+            null_fd = os.open(os.devnull, os.O_RDWR)
+            for standard_fd in (0, 1, 2):
+                os.dup2(null_fd, standard_fd)
+            if null_fd > 2:
+                os.close(null_fd)
+            result = action()
+            payload = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+            os.write(write_fd, payload)
+            os._exit(0)
+        except BaseException as exc:
+            payload = json.dumps({"error": type(exc).__name__, "reason": str(exc)}).encode()
+            os.write(write_fd, payload)
+            os._exit(1)
+    os.close(write_fd)
+    chunks = []
+    while block := os.read(read_fd, 4096):
+        chunks.append(block)
+    os.close(read_fd)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status), json.loads(b"".join(chunks))
+
+
+@unittest.skipUnless(
+    sys.platform == "linux" and platform.machine() == "aarch64" and os.geteuid() == 10001
+    and Path("/usr/lib/aarch64-linux-gnu/libseccomp.so.2").is_file(),
+    "requires the dedicated restricted Linux ARM64 test container",
+)
+class PrivateIsolationTests(unittest.TestCase):
+    def test_docker_seccomp_control_allows_socket_creation_without_connecting(self):
+        def run():
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.close()
+            return {"control_socket_created": True}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0)
+        self.assertEqual(result, {"control_socket_created": True})
+
+    def test_rejects_inherited_network_socket_before_installing_filter(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            inherited = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                private_isolation.install()
+            except private_isolation.IsolationError:
+                return {"rejected": True}
+            finally:
+                inherited.close()
+            return {"rejected": False}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0)
+        self.assertEqual(result, {"rejected": True})
+
+    def test_real_crypto_works_after_confinement(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            from private_compute import admit, keys
+            from private_transport import encrypt_delta, decrypt_delta
+            from nacl.public import PrivateKey, SealedBox
+            from timp.wire import address_from_privkey
+            box, meter, signer = admit(private_isolation.install, keys)
+            reader = PrivateKey.generate()
+            frame = encrypt_delta(bytes(32), 0, "protected", bytes(reader.public_key), signer)
+            plaintext = decrypt_delta(frame, bytes(32), 0, reader, address_from_privkey(signer))
+            sealed = SealedBox(box.public_key).encrypt(b"test")
+            return {"ok": plaintext == "protected" and SealedBox(box).decrypt(sealed) == b"test"}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result, {"ok": True})
+
+    def test_tsync_blocks_network_exec_and_file_mutation_on_existing_threads(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            sentinel = threading.Event()
+            ready = threading.Barrier(4)
+            observations = []
+
+            def worker():
+                ready.wait()
+                sentinel.wait(3)
+                try:
+                    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                except OSError as exc:
+                    observations.append(exc.errno == errno.EPERM)
+                else:
+                    observations.append(False)
+
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            ready.wait()
+            private_isolation.install()
+            sentinel.set()
+
+            network_blocked = True
+            try:
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            except OSError as exc:
+                network_blocked = exc.errno == errno.EPERM
+            else:
+                network_blocked = False
+
+            library = private_isolation._load_libseccomp()
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            sendto_number = library.seccomp_syscall_resolve_name(b"sendto")
+            ctypes.set_errno(0)
+            sendto_result = libc.syscall(sendto_number, -1, 0, 0, 0, 0, 0)
+            udp_send_blocked = sendto_result == -1 and ctypes.get_errno() == errno.EPERM
+
+            file_path = f"/tmp/timp-private-isolation-{uuid.uuid4().hex}"
+            try:
+                os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except OSError as exc:
+                file_write_blocked = exc.errno == errno.EPERM
+            else:
+                file_write_blocked = False
+                os.unlink(file_path)
+            try:
+                os.unlink(file_path)
+            except OSError as exc:
+                file_mutation_blocked = exc.errno == errno.EPERM
+            else:
+                file_mutation_blocked = False
+
+            with open(__file__, "rb") as source:
+                readonly_import = bool(source.read(1))
+            __import__("fractions")
+
+            exec_blocked = True
+            try:
+                os.execve("/bin/true", ["true"], {})
+            except OSError as exc:
+                exec_blocked = exc.errno == errno.EPERM
+
+            socketpair_blocked = True
+            try:
+                socket.socketpair()
+            except OSError as exc:
+                socketpair_blocked = exc.errno == errno.EPERM
+            else:
+                socketpair_blocked = False
+
+            pipe_read, pipe_write = os.pipe()
+            os.write(pipe_write, b"p")
+            pipe_works = os.read(pipe_read, 1) == b"p"
+            os.close(pipe_read)
+            os.close(pipe_write)
+            for thread in threads:
+                thread.join(3)
+            statuses = []
+            for task in Path("/proc/self/task").iterdir():
+                values = {}
+                for line in (task / "status").read_text(encoding="ascii").splitlines():
+                    if line.startswith(("Seccomp:", "NoNewPrivs:")):
+                        key, value = line.split(":", 1)
+                        values[key] = value.strip()
+                statuses.append(values)
+            return {
+                "network_blocked": network_blocked,
+                "udp_send_blocked": udp_send_blocked,
+                "file_write_blocked": file_write_blocked,
+                "file_mutation_blocked": file_mutation_blocked,
+                "readonly_import": readonly_import,
+                "exec_blocked": exec_blocked,
+                "socketpair_blocked": socketpair_blocked,
+                "pipe_works": pipe_works,
+                "threads_blocked": observations == [True, True, True],
+                "all_threads_filtered": bool(statuses) and all(
+                    item.get("Seccomp") == "2" and item.get("NoNewPrivs") == "1" for item in statuses
+                ),
+            }
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(
+            result,
+            {
+                "network_blocked": True,
+                "udp_send_blocked": True,
+                "file_write_blocked": True,
+                "file_mutation_blocked": True,
+                "readonly_import": True,
+                "exec_blocked": True,
+                "socketpair_blocked": True,
+                "pipe_works": True,
+                "threads_blocked": True,
+                "all_threads_filtered": True,
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

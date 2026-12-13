@@ -1,5 +1,5 @@
 """Offline controls for the measured controller and the one-use child."""
-import io
+import errno
 import time
 
 from eth_abi import encode as abi
@@ -7,7 +7,7 @@ from coincurve import PrivateKey
 import pytest
 
 from private_worker import (DeliveryQueue, check_funding, validate_hello, child_env)
-from private_compute import admit
+from private_compute import admit, check_restrictions
 from timp.wire import ChannelTerms, address_from_privkey, terms_to_dict
 
 BUYER = address_from_privkey(PrivateKey())
@@ -62,3 +62,18 @@ def test_public_queue_replay_until_expiry():
     with pytest.raises(ValueError):
         queue.put(dict(record, chat={}))
     assert queue.next([], timeout=0, now=int(time.time())+31) is None
+
+
+def test_require_effective_denial_before_key_creation(monkeypatch):
+    def blocked(*args):
+        raise PermissionError(errno.EPERM, "isolated")
+    def other(*args):
+        raise FileNotFoundError
+    with pytest.raises(RuntimeError):
+        check_restrictions()
+    monkeypatch.setattr("private_compute.socket.socket", blocked)
+    monkeypatch.setattr("private_compute.os.open", other)
+    with pytest.raises(FileNotFoundError):
+        check_restrictions()
+    monkeypatch.setattr("private_compute.os.open", blocked)
+    check_restrictions()
