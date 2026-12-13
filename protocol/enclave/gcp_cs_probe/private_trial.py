@@ -29,6 +29,10 @@ def report(**observations):
 
 
 def synthetic(case):
+    if case in ("single", "paired"):
+        return validate_chat({"messages": [{"role": "user",
+                                             "content": "Reply with the first five prime numbers."}],
+                              "tools": []}, 32)
     if case not in ("one", "two", "leave", "cancel", "tool"):
         raise ValueError("unknown synthetic case")
     marker = secrets.token_hex(16)
@@ -43,6 +47,14 @@ def synthetic(case):
             "parameters": {"type": "object", "properties": {"code": {"type": "string"}},
                            "required": ["code"], "additionalProperties": False}}})
     return validate_chat(chat, 128)
+
+
+def batch_size_for_case(case):
+    return 2 if case == "paired" else 1
+
+
+def limit_for_case(case):
+    return 32 if case in ("typo", "single", "paired") else 128
 
 
 def flags(root, markers):
@@ -144,9 +156,10 @@ def accounts(root, expected):
     return buyer, reader
 
 
-def verify_paid(chain, runtime, limit, reader, root, case, observed=None):
+def verify_paid(chain, runtime, limit, reader, root, case, observed=None, *, batch_size=1):
     try:
-        result, env, public = recover(chain, runtime, limit, reader, root, keeper=KEEPER)
+        result, env, public = recover(chain, runtime, limit, reader, root, keeper=KEEPER,
+                                      batch_size=batch_size)
     except SettledButUnverified as exc:
         report(**exc.settlement, settled=True, verified=False)
         raise
@@ -154,7 +167,13 @@ def verify_paid(chain, runtime, limit, reader, root, case, observed=None):
         raise ValueError("chain package differs from streamed delivery")
     auth = restore(root, reader)
     chat = auth["payload"]["chat"]
-    if case != "typo":
+    if case in ("single", "paired"):
+        if encode(chat) != encode(synthetic(case)):
+            raise ValueError("archived chat differs from the fixed batch trial")
+        if (not isinstance(result.get("content"), str) or not result["content"].strip()
+                or result.get("finish_reason") not in ("stop", "length")):
+            raise ValueError("paired-profile response is incomplete or empty")
+    elif case != "typo":
         marker = chat["messages"][-1]["content"].split()[-1]
         if case == "tool":
             calls = result.get("tool_calls", [])
@@ -175,16 +194,18 @@ def verify_paid(chain, runtime, limit, reader, root, case, observed=None):
 
 def buyer_case(args):
     case = args.case
-    limit = 32 if case == "typo" else 128
+    limit = limit_for_case(case)
+    batch_size = batch_size_for_case(case)
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
     root = args.keys / case
     if args.action == "refund":
         from private_refund import refund_trial
-        report(**refund_trial(chain, args.runtime, limit, reader, root, case))
+        report(**refund_trial(chain, args.runtime, limit, reader, root, case,
+                              batch_size=batch_size))
         return
     if args.action == "recover":
-        verify_paid(chain, args.runtime, limit, reader, root, case)
+        verify_paid(chain, args.runtime, limit, reader, root, case, batch_size=batch_size)
         return
     if args.action == "scan":
         auth = restore(root, reader)
@@ -200,7 +221,8 @@ def buyer_case(args):
     if root.exists():
         raise ValueError("case already started")
     with connect() as peer:
-        approved = prove(peer, args.runtime, limit, controls=True, revoked=args.revoked)
+        approved = prove(peer, args.runtime, limit, controls=True, revoked=args.revoked,
+                         batch_size=batch_size)
         report(proof="accepted", controls=approved[1]["rejected"])
         root.mkdir(mode=0o700)
         def place(chat):
@@ -209,7 +231,8 @@ def buyer_case(args):
                                 action=action, revoked=args.revoked)
             report(funding=chain.open_tx, action=action)
             if received is not None:
-                return verify_paid(chain, args.runtime, limit, reader, root, case, received)
+                return verify_paid(chain, args.runtime, limit, reader, root, case, received,
+                                   batch_size=batch_size)
         if case == "typo":
             from private_typo import exercise
             exercise(args.typo, place)
@@ -228,7 +251,7 @@ def main():
     p.add_argument("--typo", type=Path)
     p.add_argument("--outbox", type=Path)
     p.add_argument("--count", type=int, default=1)
-    p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool"))
+    p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool", "single", "paired"))
     p.add_argument("--revoked", action="append", default=[], metavar="IDENTIFIER",
                    help="deny an exact local attestation identifier (repeatable)")
     args = p.parse_args()
@@ -245,9 +268,13 @@ def main():
                 raise ValueError("not ready")
             report(ready=True)
     elif args.action == "prove":
+        if args.case not in (None, "single", "paired"):
+            p.error("prove supports only the single and paired 32-token profiles")
+        batch_size = batch_size_for_case(args.case or "single")
         with connect() as peer:
             try:
-                execution, auth = prove(peer, args.runtime, 32, controls=True, revoked=args.revoked)
+                execution, auth = prove(peer, args.runtime, 32, controls=True,
+                                        revoked=args.revoked, batch_size=batch_size)
             except StartupError as exc:
                 report(stage=str(exc))
                 raise

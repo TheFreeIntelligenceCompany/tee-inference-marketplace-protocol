@@ -20,6 +20,7 @@ from eth_utils import to_checksum_address
 from web3 import Web3
 
 from private_events import read_logs
+from private_engine import profile
 
 from private_client import SettledButUnverified, recover as recover_private_claim
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER
@@ -206,9 +207,13 @@ def _restore_approval(root: Path, reader: Any) -> dict[str, Any]:
     return auth
 
 
-def _validate(chain: Any, auth: dict[str, Any], reader: Any, case: str) -> tuple[dict[str, Any], Any, Any, bytes, bytes, int]:
-    if case not in ("typo", "one", "two", "leave", "cancel", "tool"):
+def _validate(chain: Any, auth: dict[str, Any], reader: Any, case: str, *,
+              batch_size: int = 1) -> tuple[dict[str, Any], Any, Any, bytes, bytes, int]:
+    if case not in ("typo", "one", "two", "leave", "cancel", "tool", "single", "paired"):
         raise ValueError("unknown synthetic trial case")
+    expected_batch = 2 if case == "paired" else 1
+    if batch_size != expected_batch:
+        raise ValueError("selected case has a different batch profile")
     if int(chain.w3.eth.chain_id) != CHAIN_ID:
         raise ValueError("unexpected refund chain")
     if (_checksum(chain.contract_address) != _checksum(DELIVERY_CHANNEL_ADDRESS)
@@ -222,6 +227,19 @@ def _validate(chain: Any, auth: dict[str, Any], reader: Any, case: str) -> tuple
                 "buyer", "channel_salt", "deposit"}
     if set(payload) != required:
         raise ValueError("unexpected sealed approval fields")
+    if case in ("single", "paired"):
+        from private_trial import synthetic
+        approved_profile = profile(32, batch_size=batch_size)
+        fixed_chat = synthetic(case)
+        try:
+            signed_profile = auth["proof"]["identity"]["settings"]["profile"]
+            payload_profile = payload["settings"]["profile"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("approval is missing its signed batch profile") from exc
+        if signed_profile != approved_profile or payload_profile != approved_profile:
+            raise ValueError("approval batch profile does not match the selected case")
+        if payload["chat"] != fixed_chat:
+            raise ValueError("approval chat differs from the fixed batch trial")
     if _checksum(payload["buyer"]) != chain.buyer or type(payload["deposit"]) is not int or payload["deposit"] != DEPOSIT:
         raise ValueError("refund buyer or deposit mismatch")
     terms = terms_from_dict(payload["terms"])
@@ -307,7 +325,8 @@ def _verify_unverified_settlement(chain: Any, settlement: Any, *, start_block: i
 
 
 def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_root: Path,
-                 case: str, *, recovery: Callable[..., Any] | None = None) -> dict[str, Any]:
+                 case: str, *, recovery: Callable[..., Any] | None = None,
+                 batch_size: int = 1) -> dict[str, Any]:
     """Close and withdraw one expired synthetic trial's unused buyer deposit.
 
     ``chain`` must be an already-authorized buyer ``qwen_chain.Chain``. No
@@ -319,7 +338,8 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
     root = Path(approval_root)
     path = _state_path(root)
     auth = _restore_approval(root, reader)
-    payload, terms, voucher, channel, job, start_block = _validate(chain, auth, reader, case)
+    payload, terms, voucher, channel, job, start_block = _validate(
+        chain, auth, reader, case, batch_size=batch_size)
 
     state = chain.contract.functions.state(channel).call()
     terms_raw, buyer, deposited, spent, closed = state
@@ -344,8 +364,13 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
         recover_fn = recovery or recover_private_claim
         tx_hash, event_block, event_amount = _find_delivery(chain, start_block, channel, job)
         try:
-            recovered = recover_fn(chain, runtime, limit, reader, root,
-                                   keeper=KEEPER, tx_hash=tx_hash)
+            if batch_size == 1:
+                recovered = recover_fn(chain, runtime, limit, reader, root,
+                                       keeper=KEEPER, tx_hash=tx_hash)
+            else:
+                recovered = recover_fn(chain, runtime, limit, reader, root,
+                                       keeper=KEEPER, tx_hash=tx_hash,
+                                       batch_size=batch_size)
         except SettledButUnverified as exc:
             amount = _verify_unverified_settlement(
                 chain, exc.settlement, start_block=start_block,

@@ -69,11 +69,14 @@ class StartupError(RuntimeError):
     """Fixed pre-key failure category."""
 
 
-def prove(peer, runtime, limit, *, revoked=(), controls=False):
+def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1):
     challenge = secrets.token_bytes(32)
     tls = peer.getpeercert(binary_form=True)
-    approved = profile(limit)
-    send(peer, {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit})
+    approved = profile(limit, batch_size=batch_size)
+    hello = {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit}
+    if batch_size == 2:
+        hello["batch_size"] = 2
+    send(peer, hello)
     bundle = receive(peer)
     if "failure" in bundle and bundle["failure"] in MAPPING_FAILURES | SOCKET_FAILURES | {
         "inherited_socket", "writable_file", "writable_device", "standard_streams",
@@ -219,7 +222,8 @@ class SettledButUnverified(ValueError):
         self.settlement = settlement
 
 
-def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeout=120):
+def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeout=120,
+            batch_size=1):
     """Historical authorization is anchored by the buyer voucher and job.
 
     Do not use the stored key snapshot to accept fresh work. Recompute the
@@ -227,14 +231,17 @@ def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeou
     signatures and delivery package against a canonical transaction.
     """
     return _recover_approved(chain, runtime, limit, reader, restore(root, reader),
-                             keeper=keeper, tx_hash=tx_hash, timeout=timeout)
+                             keeper=keeper, tx_hash=tx_hash, timeout=timeout,
+                             batch_size=batch_size)
 
 
-def _recover_approved(chain, runtime, limit, reader, auth, *, keeper, tx_hash, timeout=120):
+def _recover_approved(chain, runtime, limit, reader, auth, *, keeper, tx_hash, timeout=120,
+                      batch_size=1):
     """Recover against one in-memory snapshot, including during a historical audit."""
     payload, bundle = auth["payload"], auth["proof"]
     h = bundle["identity"]
-    settings = bound_settings(profile(limit), bytes.fromhex(auth["tls"]), h["settings"]["generation"])
+    settings = bound_settings(profile(limit, batch_size=batch_size), bytes.fromhex(auth["tls"]),
+                              h["settings"]["generation"])
     check_policy(h, bytes.fromhex(auth["challenge"]), runtime, MODEL, settings)
     execution = session(bundle, session_factory=Session)
     voucher = voucher_from_dict(payload["voucher"])

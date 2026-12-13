@@ -109,6 +109,35 @@ def test_revoked_at_order_rejected(sale):
     assert not sale.calls
 
 
+def test_paired_recovery_rejects_archived_single_profile_before_appraisal(sale):
+    with pytest.raises(ValueError, match="unapproved execution profile"):
+        sale.audit(batch_size=2)
+    assert not sale.calls
+
+
+def test_history_cli_selects_paired_batch_profile(tmp_path, monkeypatch, capsys):
+    import sys
+    chain = object()
+    monkeypatch.setattr(history, "read_key", lambda *_a: b"r" * 32)
+    monkeypatch.setattr(history, "restore", lambda *_a: {
+        "proof": {},
+        "payload": {"chat": {"messages": [{"role": "user",
+                                            "content": "Reply with the first five prime numbers."}],
+                               "tools": []}},
+    })
+    monkeypatch.setattr(history, "DeliveryReader", lambda *_a: chain)
+    calls = []
+    monkeypatch.setattr(history, "audit", lambda *args, **kwargs: calls.append((args, kwargs)) or {"ok": True})
+    monkeypatch.setattr(sys, "argv", ["history", "--keys", str(tmp_path), "--case", "paired",
+                                      "--buyer", "buyer", "--runtime", RUNTIME,
+                                      "--funding", FUNDING, "--claim", CLAIM])
+    history.main()
+    assert calls[0][0][0] is chain
+    assert calls[0][0][4] == 32
+    assert calls[0][1]["batch_size"] == 2
+    assert capsys.readouterr().out.strip() == '{"ok": true}'
+
+
 @pytest.mark.parametrize("error", ["wrong-channel", "other-tx", "reorg", "later", "failed", "wrong-buyer", "too-late"])
 def test_funding_must_be_canonical_and_bound_to_order(sale, error):
     if error == "wrong-channel":

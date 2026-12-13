@@ -21,7 +21,7 @@ from private_attestation import (
 from private_client import _recover_approved, restore
 from private_engine import profile
 from private_receipt import CONTRACT, DEPOSIT, SELLER
-from private_trial import read_key
+from private_trial import read_key, synthetic, batch_size_for_case, limit_for_case
 from qwen_buyer import IMAGE, PROJECT
 from qwen_chain import DeliveryReader
 from qwen_gpu import verify as verify_nvidia
@@ -51,7 +51,8 @@ def _funding_time(chain, tx_hash, channel, claim_block):
     return int(block["timestamp"])
 
 
-def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revoked=(), revoked=()):
+def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revoked=(), revoked=(),
+          batch_size=1):
     """Verify actual seller credit evidence and reappraise the historical hardware.
 
     The caller supplies trusted policy inputs, including any restrictions in
@@ -66,14 +67,15 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
     # First authenticate the job (including its exact proof digest), buyer
     # voucher, keeper transaction and signed, encrypted delivery.
     _, envelope, public = _recover_approved(
-        chain, runtime, limit, reader, auth, keeper=KEEPER, tx_hash=claim)
+        chain, runtime, limit, reader, auth, keeper=KEEPER, tx_hash=claim,
+        batch_size=batch_size)
     at = _funding_time(chain, funding, envelope.channel, public["block"])
     if at > envelope.valid_until or at > int(time.time()) + verify.CLOCK_SKEW_SECONDS:
         raise ValueError("invalid funding time")
     bundle = auth["proof"]
     h, evidence = bundle["identity"], bundle["gpu"]
     _, generation = _validate_identity(h, bytes.fromhex(auth["challenge"]), runtime,
-                                       profile(limit), bytes.fromhex(auth["tls"]))
+                                       profile(limit, batch_size=batch_size), bytes.fromhex(auth["tls"]))
     keys = verify.fetch_google_jwks()
     claims = _verified_claims(bundle, keys, now=at)
     verify.verify_proof(bundle["google"], challenge=bound_challenge(h, evidence),
@@ -110,7 +112,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keys", type=Path, required=True)
-    parser.add_argument("--case", choices=("typo", "one", "two", "tool", "leave"), required=True)
+    parser.add_argument("--case", choices=("typo", "one", "two", "tool", "leave", "single", "paired"), required=True)
     for field in ("buyer", "runtime", "funding", "claim"):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--original-revoked", action="append", default=[])
@@ -119,10 +121,15 @@ def main():
     try:
         reader = Reader(read_key(args.keys, "reader"))
         auth = restore(args.keys / args.case, reader)
+        if args.case in ("single", "paired"):
+            if auth.get("payload", {}).get("chat") != synthetic(args.case):
+                raise ValueError("approval chat differs from the fixed batch trial")
         chain = DeliveryReader(args.buyer, SELLER)
-        result = audit(chain, auth, reader, args.runtime, 32 if args.case == "typo" else 128,
-                       args.funding, args.claim, original_revoked=args.original_revoked,
-                       revoked=args.revoked)
+        limit = limit_for_case(args.case)
+        batch_size = batch_size_for_case(args.case)
+        result = audit(chain, auth, reader, args.runtime, limit, args.funding, args.claim,
+                       original_revoked=args.original_revoked, revoked=args.revoked,
+                       batch_size=batch_size)
         print(json.dumps(result, sort_keys=True))
     except Exception as exc:
         # A failed reappraisal cannot undo an existing settlement.

@@ -194,6 +194,18 @@ def test_refuses_unrelated_existing_buyer_credit(setup):
     assert not chain.calls
 
 
+def test_paired_refund_rejects_approval_bound_to_single_batch_before_transactions(setup, monkeypatch):
+    from private_engine import profile
+    chain, root, reader = setup
+    auth = approval()
+    auth["proof"] = {"identity": {"settings": {"profile": profile(32, batch_size=1)}}}
+    auth["payload"]["settings"] = {"profile": profile(32, batch_size=1)}
+    monkeypatch.setattr(private_refund, "_restore_approval", lambda *_a: auth)
+    with pytest.raises(ValueError, match="batch profile"):
+        private_refund.refund_trial(chain, "runtime", 32, reader, root, "paired", batch_size=2)
+    assert not chain.calls
+
+
 def test_already_withdrawn_refund_is_idempotently_recovered(setup):
     chain, root, reader = setup
     chain.closed = True

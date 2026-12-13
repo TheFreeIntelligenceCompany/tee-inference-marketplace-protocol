@@ -45,6 +45,75 @@ def test_no_disclosure_when_proof_fails(monkeypatch):
     assert peer.outs.read() == b""
 
 
+def test_prove_selects_paired_profile_and_only_adds_batch_size_for_double(monkeypatch):
+    from private_engine import profile
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    seen = {}
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+
+    def appraise(bundle, challenge, runtime, selected, tls, jwks, verify_nvidia, **kwargs):
+        seen["profile"] = selected
+        return execution
+
+    monkeypatch.setattr(client, "appraise_private", appraise)
+    client.prove(peer, "sha256:" + "01" * 32, 32, batch_size=2)
+    peer.outs.seek(0)
+    hello = receive(peer.outs)
+    assert hello["batch_size"] == 2
+    assert seen["profile"] == profile(32, batch_size=2)
+
+
+def test_prove_rejects_server_profile_for_wrong_batch(monkeypatch):
+    from private_engine import profile
+    expected = profile(32, batch_size=2)
+    wrong = profile(32, batch_size=1)
+    peer = Peer({"settings_profile": wrong})
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+
+    def appraise(bundle, challenge, runtime, selected, tls, jwks, verify_nvidia, **kwargs):
+        if bundle["settings_profile"] != selected:
+            raise ValueError("profile mismatch")
+
+    monkeypatch.setattr(client, "appraise_private", appraise)
+    with pytest.raises(ValueError, match="profile mismatch"):
+        client.prove(peer, "sha256:" + "01" * 32, 32, batch_size=2)
+    peer.outs.seek(0)
+    assert receive(peer.outs)["batch_size"] == 2
+
+
+def test_prove_default_hello_has_no_batch_field(monkeypatch):
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
+    client.prove(peer, "sha256:" + "01" * 32, 32)
+    peer.outs.seek(0)
+    assert set(receive(peer.outs)) == {"challenge", "runtime", "max_tokens"}
+
+
+def test_recovery_rejects_approval_bound_to_single_profile_when_pair_was_selected(monkeypatch):
+    from private_engine import profile
+    auth = {
+        "payload": {"voucher": {"channel": "00" * 32, "job": "11" * 32}},
+        "proof": {"identity": {"settings": {
+            "generation": "ab" * 32,
+            "profile": profile(32, batch_size=1),
+        }}},
+        "challenge": "22" * 32,
+        "tls": b"actual peer".hex(),
+    }
+
+    def check_policy(identity, challenge, runtime, model, settings):
+        if identity["settings"]["profile"] != settings["profile"]:
+            raise ValueError("batch profile mismatch")
+
+    monkeypatch.setattr(client, "check_policy", check_policy)
+    with pytest.raises(ValueError, match="batch profile mismatch"):
+        client._recover_approved(None, "sha256:" + "01" * 32, 32, Reader.generate(), auth,
+                                 keeper="keeper", tx_hash="claim", batch_size=2)
+
+
 def test_sealed_authorization_only_reader_can_resume(tmp_path):
     tmp_path.chmod(0o700)
     reader = Reader.generate()

@@ -19,6 +19,72 @@ def test_tools_are_private_and_never_executed():
         synthetic("user")
 
 
+def test_single_and_paired_use_the_same_fixed_prime_chat():
+    single = synthetic("single")
+    paired = synthetic("paired")
+    assert single == paired
+    assert single == {"messages": [{"role": "user",
+                                     "content": "Reply with the first five prime numbers."}],
+                      "tools": []}
+
+
+def test_paired_buy_uses_32_tokens_and_explicit_batch_two(tmp_path, monkeypatch):
+    import private_trial
+    from contextlib import contextmanager
+
+    buyer, reader, chain, peer = object(), object(), SimpleNamespace(open_tx="0xtx"), object()
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: (buyer, reader))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_a: chain)
+
+    @contextmanager
+    def connect():
+        yield peer
+
+    monkeypatch.setattr(private_trial, "connect", connect)
+    seen = {}
+
+    def prove(_peer, runtime, limit, **kwargs):
+        seen["prove"] = (runtime, limit, kwargs)
+        return (object(), {"rejected": []})
+
+    def purchase(_peer, approved, chat, _chain, _buyer, _reader, root, **kwargs):
+        seen["purchase"] = (chat, root.name, kwargs)
+        return None
+
+    monkeypatch.setattr(private_trial, "prove", prove)
+    monkeypatch.setattr(private_trial, "purchase", purchase)
+    args = SimpleNamespace(action="buy", case="paired", keys=tmp_path, buyer="buyer",
+                           runtime="sha256:" + "01" * 32, revoked=(), outbox=None)
+    private_trial.buyer_case(args)
+    assert seen["prove"] == (args.runtime, 32, {"controls": True, "revoked": (), "batch_size": 2})
+    chat, root_name, purchase_kwargs = seen["purchase"]
+    assert chat == synthetic("paired")
+    assert root_name == "paired"
+    assert purchase_kwargs == {"action": "complete", "revoked": ()}
+
+
+def test_paired_recovery_accepts_any_valid_nonempty_signed_response(tmp_path, monkeypatch, capsys):
+    import private_trial
+    import timp.wire
+    result = {"content": "2, 3, 5, 7, 11", "finish_reason": "stop",
+              "usage": {"visible": 10}}
+    env = SimpleNamespace(receipt=SimpleNamespace(counters=SimpleNamespace(as_tuple=lambda: (10, 0, 0, 0)), job=b"j"*32),
+                          encrypted=b"test", release_key=b"r"*32, channel=b"c"*32)
+    calls = []
+    monkeypatch.setattr(private_trial, "recover", lambda *args, **kwargs: (
+        calls.append(kwargs) or (result, env, {"model": "model", "runtime": "runtime",
+                                                "attestation_ref": "ref"})
+    ))
+    monkeypatch.setattr(private_trial, "restore", lambda *_a: {"payload": {"chat": synthetic("paired")}})
+    monkeypatch.setattr(timp.wire, "decrypt_delivery", lambda *_a: (_ for _ in ()).throw(
+        private_trial.CryptoError("wrong reader"),
+    ))
+    assert private_trial.verify_paid(None, "runtime", 32, object(), tmp_path, "paired",
+                                     batch_size=2) == result
+    assert calls == [{"keeper": private_trial.KEEPER, "batch_size": 2}]
+    assert "verified" in capsys.readouterr().out
+
+
 def test_outbox_handoff_rejects_additional_data(tmp_path):
     execution, payload, reader, meter, signer = _setup()
     payload, _, _ = authorize(execution, payload["chat"], PrivateKey(), reader)
@@ -45,7 +111,8 @@ def test_refund_cli_selects_only_archived_case(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(private_trial, "accounts", lambda *_: (None, reader))
     monkeypatch.setattr(private_trial, "Chain", lambda *_: chain)
     calls = []
-    def refund(*args):
+    def refund(*args, batch_size):
+        assert batch_size == 1
         calls.append(args)
         return {"amount": 10000}
     monkeypatch.setattr(private_refund, "refund_trial", refund)
@@ -54,6 +121,23 @@ def test_refund_cli_selects_only_archived_case(tmp_path, monkeypatch, capsys):
     private_trial.main()
     assert calls == [(chain, "runtime", 128, reader, tmp_path / "cancel", "cancel")]
     assert capsys.readouterr().out.strip() == '{"amount": 10000}'
+
+
+def test_paired_refund_cli_selects_batch_two(tmp_path, monkeypatch):
+    import private_trial
+    import private_refund
+    import sys
+    chain, reader = object(), object()
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: (None, reader))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_a: chain)
+    calls = []
+    monkeypatch.setattr(private_refund, "refund_trial",
+                        lambda *args, **kwargs: calls.append((args, kwargs)) or {"amount": 10000})
+    monkeypatch.setattr(sys, "argv", ["trial", "refund", "--case", "paired", "--runtime",
+                                      "runtime", "--keys", str(tmp_path), "--buyer", "buyer"])
+    private_trial.main()
+    assert calls[0][0] == (chain, "runtime", 32, reader, tmp_path / "paired", "paired")
+    assert calls[0][1]["batch_size"] == 2
 
 
 def test_collector_does_not_count_idempotent_existing_claim(tmp_path, monkeypatch):
@@ -118,6 +202,30 @@ def test_cli_revocations_are_repeatable_and_validated(tmp_path, monkeypatch):
         private_trial.main()
     assert exc.value.code == 2
     assert calls == [("runtime:sha256:" + "01" * 32, "ueid:0x" + "17" * 20)]
+
+
+def test_cli_prove_can_select_paired_profile_without_buyer_keys(monkeypatch, capsys):
+    import private_trial
+    import sys
+    from contextlib import contextmanager
+    peer = object()
+    @contextmanager
+    def connect():
+        yield peer
+    monkeypatch.setattr(private_trial, "connect", connect)
+    seen = {}
+    execution = SimpleNamespace(attestation_ref=b"r" * 32)
+    def prove(_peer, runtime, limit, **kwargs):
+        seen.update(runtime=runtime, limit=limit, kwargs=kwargs)
+        return execution, {"rejected": []}
+    monkeypatch.setattr(private_trial, "prove", prove)
+    monkeypatch.setattr(sys, "argv", ["trial", "prove", "--runtime", "sha256:" + "01" * 32,
+                                      "--case", "paired"])
+    private_trial.main()
+    assert seen == {"runtime": "sha256:" + "01" * 32, "limit": 32,
+                    "kwargs": {"controls": True, "revoked": (), "batch_size": 2}}
+    assert capsys.readouterr().out == '{"controls": [], "proof": "accepted", "ref": "' + (b"r" * 32).hex() + '"}\n'
+
 
 
 @pytest.mark.parametrize("surface", ["clean", "calldata", "topic", "event", "status", "empty"])
