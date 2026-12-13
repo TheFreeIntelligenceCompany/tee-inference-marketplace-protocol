@@ -356,27 +356,39 @@ class Server(socketserver.ThreadingTCPServer):
         pass
 
 
+def start(server):
+    from qwen_stage import stage_model
+    from private_model_controls import run as check_artifacts
+
+    server.model_path = stage_model()
+    if os.getresuid() != (10001,) * 3:
+        raise PermissionError
+    if check_artifacts(server.model_path) != ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]:
+        raise ValueError("missing boot controls")
+    # Keep synthetic authorizations and test keys out of the serving process.
+    # The bound socket is neither listening nor inherited by the rehearsal.
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-u", "/opt/timp/private_boot.py", server.model_path],
+        close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=540, check=True)
+    if result.stdout != b"passed\n":
+        raise RuntimeError("missing lifecycle confirmation")
+    server.context, server.der = server_context()
+    server.deliveries = DeliveryQueue()
+    server.server_activate()
+    server.serve_forever()
+
+
 def main():
     os.umask(0o077)
     with open(os.devnull, "r+b") as sink:
         for fd in (0, 1, 2):
             os.dup2(sink.fileno(), fd)
-    from qwen_stage import stage_model
-    from private_model_controls import run as check_artifacts
-
     if sys.argv[1:] or os.geteuid() != 0:
         raise ValueError("invalid launch")
     with Server(("", 22), Handler, bind_and_activate=False) as server:
         server.server_bind()
-        server.model_path = stage_model()
-        if os.getresuid() != (10001,) * 3:
-            raise PermissionError
-        if check_artifacts(server.model_path) != ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]:
-            raise ValueError("missing boot controls")
-        server.context, server.der = server_context()
-        server.deliveries = DeliveryQueue()
-        server.server_activate()
-        server.serve_forever()
+        start(server)
 
 
 if __name__ == "__main__":

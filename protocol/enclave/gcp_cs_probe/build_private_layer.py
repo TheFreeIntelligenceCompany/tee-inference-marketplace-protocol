@@ -101,6 +101,8 @@ def _source_map() -> dict[str, str]:
         "private_engine",
         "private_receipt",
         "private_model_controls",
+        "private_boot",
+        "private_lifecycle_controls",
     )
     for name in (*qwen_modules, *private_modules):
         path = f"protocol/enclave/gcp_cs_probe/{name}.py"
