@@ -13,7 +13,8 @@ def test_digest_is_stable_and_covers_names_contents_modes_and_empty_dirs(tmp_pat
     second = tmp_path / "second"
     for root, names in ((first, ("a", "b")), (second, ("b", "a"))):
         root.mkdir(mode=0o700)
-        (root / "empty").mkdir(mode=0o710)
+        (root / "empty").mkdir()
+        (root / "empty").chmod(0o710)
         (root / "nested").mkdir(mode=0o700)
         for name in names:
             path = root / "nested" / name
@@ -27,7 +28,8 @@ def test_digest_is_stable_and_covers_names_contents_modes_and_empty_dirs(tmp_pat
     (first / "empty").rmdir()
     without_empty_dir = private_scratch.scratch_digest(first)
     assert without_empty_dir != original
-    (first / "empty").mkdir(mode=0o711)
+    (first / "empty").mkdir()
+    (first / "empty").chmod(0o711)
     changed_mode = private_scratch.scratch_digest(first)
     assert changed_mode != original
     (first / "empty").chmod(0o710)
