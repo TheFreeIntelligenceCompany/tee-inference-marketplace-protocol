@@ -118,3 +118,31 @@ def test_cli_revocations_are_repeatable_and_validated(tmp_path, monkeypatch):
         private_trial.main()
     assert exc.value.code == 2
     assert calls == [("runtime:sha256:" + "01" * 32, "ueid:0x" + "17" * 20)]
+
+
+@pytest.mark.parametrize("surface", ["clean", "calldata", "topic", "event", "status", "empty"])
+def test_public_observations_cover_claim_and_events_without_printing_marker(monkeypatch, surface):
+    import private_trial
+    import private_relay
+
+    marker = "19ca" * 8
+    tx = "0x" + "11" * 32
+    def status(path, *, channel, job):
+        assert channel == b"a" * 32 and job == b"b" * 32
+        return {"state": "settled", "tx": tx, "label": marker if surface == "status" else "ok"}
+    monkeypatch.setattr(private_relay, "status", status)
+    def data(field):
+        return marker.encode() if surface == field else b"opaque"
+    logs = [{"topics": [data("topic")], "data": data("event")}]
+    eth = SimpleNamespace(
+        get_transaction=lambda key: {"hash": bytes.fromhex(key[2:]), "input": data("calldata")},
+        get_transaction_receipt=lambda key: {"transactionHash": bytes.fromhex(key[2:]),
+                                             "status": 1, "logs": [] if surface == "empty" else logs})
+    chain = SimpleNamespace(w3=SimpleNamespace(eth=eth))
+    args = (chain, "outbox", SimpleNamespace(channel=b"a"*32, job=b"b"*32), marker)
+    if surface == "clean":
+        assert private_trial.scan_claim(*args) == 1
+    else:
+        with pytest.raises(ValueError) as failure:
+            private_trial.scan_claim(*args)
+        assert marker not in str(failure.value)

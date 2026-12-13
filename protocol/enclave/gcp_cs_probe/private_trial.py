@@ -63,6 +63,30 @@ def flags(root, markers):
     return {"files_checked": checked, "markers": 0}
 
 
+def scan_claim(chain, outbox, voucher, marker):
+    """Compare a local synthetic marker against the canonical keeper submission."""
+    from private_relay import status
+    # status verifies the persisted claim against both contract events and
+    # the transaction. The marker never enters any lookup argument.
+    public = status(outbox, channel=voucher.channel, job=voucher.job)
+    if public["state"] != "settled":
+        raise ValueError("unconfirmed public observation")
+    txid = public["tx"]
+    tx = chain.w3.eth.get_transaction(txid)
+    receipt = chain.w3.eth.get_transaction_receipt(txid)
+    if (not receipt["logs"] or receipt["status"] != 1 or not tx["input"]
+            or bytes(tx["hash"]) != bytes.fromhex(txid[2:])
+            or bytes(receipt["transactionHash"]) != bytes(tx["hash"])):
+        raise ValueError("incomplete public observation")
+    fields = [encode(public), bytes(tx["input"])]
+    for event in receipt["logs"]:
+        fields.append(bytes(event["data"]))
+        fields.extend(bytes(topic) for topic in event["topics"])
+    if any(marker.encode() in field or bytes.fromhex(marker) in field for field in fields):
+        raise ValueError("private marker observed")
+    return len(receipt["logs"])
+
+
 def accept_record(path, record):
     from private_relay import store
     if set(record) != {"envelope", "meter", "buyer"}:
@@ -168,8 +192,10 @@ def buyer_case(args):
         marker = auth["payload"]["chat"]["messages"][-1]["content"].split()[-1]
         if not re.fullmatch("[0-9a-f]{32}", marker):
             raise ValueError("expected synthetic marker")
-        report(**flags(args.outbox.parent, [marker]), paid=int(
-            chain.contract.functions.paidJob(voucher.channel, voucher.job).call()))
+        paid = int(chain.contract.functions.paidJob(voucher.channel, voucher.job).call())
+        events = scan_claim(chain, args.outbox, voucher, marker) if paid else 0
+        report(**flags(args.outbox.parent, [marker, marker.encode().hex()]),
+               paid=paid, claim_events_checked=events)
         return
     if root.exists():
         raise ValueError("case already started")
