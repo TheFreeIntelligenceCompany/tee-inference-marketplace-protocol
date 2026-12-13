@@ -1,6 +1,7 @@
 import base64
 import copy
 import hashlib
+import json
 import re
 
 import pytest
@@ -78,6 +79,95 @@ def test_google_tdx_and_container_claims_fail_closed(case):
     change(claims)
     with pytest.raises(ValueError):
         check(claims)
+
+
+def _launch_policy_claims():
+    claims = _claims()
+    instance_name = "gpu-job-19"
+    claims["submods"]["gce"]["instance_name"] = instance_name
+    container = claims["submods"]["container"]
+    container.pop("cmd_override", None)
+    container.pop("env_override", None)
+    container.update({
+        "env": {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOSTNAME": instance_name},
+        "restart_policy": "Never",
+    })
+    return claims
+
+
+def _use_synthetic_launch_policy(monkeypatch):
+    base_environment = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+    encoded = json.dumps(base_environment, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False, allow_nan=False).encode("utf-8")
+    monkeypatch.setattr(private, "_LIVE_BASE_ENV_COUNT", len(base_environment))
+    monkeypatch.setattr(private, "_LIVE_BASE_ENV_SHA256", hashlib.sha256(encoded).hexdigest())
+
+
+@pytest.mark.parametrize("overrides", [
+    {},
+    {"cmd_override": [], "env_override": {}},
+    {"cmd_override": []},
+    {"env_override": {}},
+])
+def test_live_launch_claims_accept_exact_pinned_environment(monkeypatch, overrides):
+    _use_synthetic_launch_policy(monkeypatch)
+    claims = _launch_policy_claims()
+    claims["submods"]["container"].update(overrides)
+    import verify
+    monkeypatch.setattr(verify, "verify_google_token", lambda *args, **kwargs: claims)
+
+    assert private._verified_claims(
+        _bundle(private.bound_settings(PROFILE, b"cert", "d" * 64)), {"keys": []}, now=None,
+    ) == claims
+
+
+def test_live_launch_claims_reject_non_object_claims():
+    with pytest.raises(ValueError, match="claims are missing"):
+        private._check_live_launch_claims([])
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda c: c["submods"]["container"].pop("env"),
+    lambda c: c["submods"]["gce"].__setitem__("instance_name", "Bad_Instance"),
+    lambda c: c["submods"]["container"]["env"].__setitem__("HOSTNAME", "other-vm"),
+    lambda c: c["submods"]["container"]["env"].__setitem__("PATH", "/unexpected"),
+    lambda c: c["submods"]["container"]["env"].__setitem__("UNAPPROVED", "value"),
+    lambda c: c["submods"]["container"].__setitem__("env", ["PATH=/usr/bin:/bin"]),
+    lambda c: c["submods"]["container"]["env"].__setitem__("PATH", 7),
+    lambda c: c["submods"]["container"].__setitem__("restart_policy", "Always"),
+    lambda c: c["submods"]["container"].__setitem__("cmd_override", {}),
+    lambda c: c["submods"]["container"].__setitem__("cmd_override", ["/bin/sh"]),
+    lambda c: c["submods"]["container"].__setitem__("cmd_override", None),
+    lambda c: c["submods"]["container"].__setitem__("env_override", []),
+    lambda c: c["submods"]["container"].__setitem__("env_override", {"PATH": "/tmp"}),
+    lambda c: c["submods"]["container"].__setitem__("env_override", None),
+    lambda c: c["submods"]["container"].pop("restart_policy"),
+])
+def test_live_launch_claims_reject_unpinned_environment_and_overrides(monkeypatch, mutate):
+    _use_synthetic_launch_policy(monkeypatch)
+    claims = _launch_policy_claims()
+    mutate(claims)
+
+    with pytest.raises(ValueError):
+        private._check_live_launch_claims(claims)
+
+
+def test_google_token_parser_rejects_duplicate_environment_keys():
+    import verify
+
+    with pytest.raises(verify.VerificationError, match="malformed_json"):
+        verify._parse_json('{"env":{"PATH":"/bin","PATH":"/tmp"}}')
+
+
+def test_historical_claim_verification_skips_live_launch_environment(monkeypatch):
+    import verify
+    claims = _claims()
+    monkeypatch.setattr(verify, "verify_google_token", lambda *args, **kwargs: claims)
+    monkeypatch.setattr(private, "_check_live_launch_claims",
+                        lambda *_args: pytest.fail("historical approval ran the live launch check"))
+
+    assert private._verified_claims(_bundle(private.bound_settings(PROFILE, b"cert", "e" * 64)),
+                                    {"keys": []}, now=123) == claims
 
 
 @pytest.mark.parametrize("monitoring", [

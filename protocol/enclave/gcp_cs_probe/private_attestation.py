@@ -35,6 +35,12 @@ _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}\Z")
 _HARDWARE_MODEL = "GH100 A01 GSP BROM"
 _PRIVATE_WORKER_ARGS = ["python3", "-I", "-B", "-u", "/opt/timp/private_worker.py"]
 _HARDWARE_CASES = ("H02", "H03", "H04", "H05", "H06", "H07", "H08", "H10", "H11")
+# Derived from the public vllm/vllm-openai:v0.8.5 image configuration
+# manifest sha256:6cf9808ca8810fc6c3fd0451c2e7784fb224590d81f7db338e7eaf3c02a33d33
+# (config blob sha256:d1a544bfefdcd51fb42a9cc64d29df092127a7f1706f7a284aac26e5c48c468d).
+# Hash the image config's 41 Env entries as a key-sorted, compact, unescaped UTF-8 JSON object.
+_LIVE_BASE_ENV_COUNT = 41
+_LIVE_BASE_ENV_SHA256 = "41f084b4a23d7ec5abe6b369d9684855118ef25827d9e66bef2c6f9395611ce0"
 
 
 def _canonical_clone(value: Any, label: str) -> Any:
@@ -154,6 +160,8 @@ def _verified_claims(bundle: Mapping[str, Any], jwks: Mapping[str, Any], *, now:
     claims = verify.verify_google_token(proof.get("token"), jwks=jwks, now=now)
     _check_tdx_claim(claims)
     _check_private_container_claim(claims)
+    if now is None:
+        _check_live_launch_claims(claims)
     return claims
 
 
@@ -190,6 +198,54 @@ def _check_private_container_claim(claims: Mapping[str, Any]) -> None:
     if (not isinstance(monitoring, Mapping) or set(monitoring) != {"memory"}
             or monitoring["memory"] is not False):
         raise ValueError("private workload monitoring must be explicitly disabled")
+
+
+def _check_live_launch_claims(claims: Mapping[str, Any]) -> None:
+    """Require the launch environment pinned for fresh live approvals."""
+    if not isinstance(claims, Mapping):
+        raise ValueError("signed launch claims are missing")
+    submods = claims.get("submods")
+    gce = submods.get("gce") if isinstance(submods, Mapping) else None
+    container = submods.get("container") if isinstance(submods, Mapping) else None
+    if not isinstance(gce, Mapping) or not isinstance(container, Mapping):
+        raise ValueError("signed launch claims are missing")
+
+    instance_name = gce.get("instance_name")
+    if (not isinstance(instance_name, str)
+            or not re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", instance_name)):
+        raise ValueError("signed GCE instance name is invalid")
+
+    environment = container.get("env")
+    if (not isinstance(environment, Mapping)
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   for key, value in environment.items())):
+        raise ValueError("signed container environment is invalid")
+    if len(environment) != _LIVE_BASE_ENV_COUNT + 1 or environment.get("HOSTNAME") != instance_name:
+        raise ValueError("signed container environment differs from the approved launch")
+
+    base_environment = {key: value for key, value in environment.items() if key != "HOSTNAME"}
+    if len(base_environment) != _LIVE_BASE_ENV_COUNT:
+        raise ValueError("signed container environment has the wrong base variable count")
+    try:
+        encoded = json.dumps(
+            base_environment, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("signed container environment is invalid") from exc
+    if hashlib.sha256(encoded).hexdigest() != _LIVE_BASE_ENV_SHA256:
+        raise ValueError("signed container environment differs from the approved base image")
+
+    if "cmd_override" in container:
+        override = container["cmd_override"]
+        if type(override) is not list or override:
+            raise ValueError("signed container command override is not a typed empty array")
+    if "env_override" in container:
+        override = container["env_override"]
+        if type(override) is not dict or override:
+            raise ValueError("signed container environment override is not a typed empty object")
+    if container.get("restart_policy") != "Never":
+        raise ValueError("signed container restart policy is not Never")
 
 
 def _gpu_claim(claims: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -407,4 +463,4 @@ def _private_receipt_session():
 
 
 __all__ = ["ISOLATION", "PRIVACY", "appraise_private", "bound_settings",
-           "run_private_negative_controls"]
+           "run_private_negative_controls", "_check_live_launch_claims"]
