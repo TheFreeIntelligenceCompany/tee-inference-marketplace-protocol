@@ -1,6 +1,9 @@
 """Synthetic-only driver for the IAP testbed. No production traffic or mainnet."""
 import argparse
+import base64
+import binascii
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -8,6 +11,7 @@ import secrets
 import stat
 import sys
 import time
+from collections.abc import Mapping
 
 from coincurve import PrivateKey
 from nacl.public import PrivateKey as Reader
@@ -23,6 +27,22 @@ from qwen_chain import Chain
 from qwen_keeper import KEEPER
 from qwen_link import digest, encode
 from timp.wire import address_from_privkey, envelope_from_dict, envelope_to_dict, voucher_from_dict
+
+
+MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+MAX_ARTIFACT_FILES = 4096
+MAX_TREE_BYTES = 32 * 1024 * 1024
+MAX_MARKERS = 16
+MAX_MARKER_BYTES = 1024
+MAX_JSON_DEPTH = 64
+MAX_JSON_NODES = 100_000
+MAX_JSON_TEXT_BYTES = 16 * 1024 * 1024
+MAX_BASE64_STRING_BYTES = 4 * 1024 * 1024
+MAX_BASE64_DECODED_BYTES = 8 * 1024 * 1024
+MAX_CLAIM_FIELDS = 4096
+MAX_CLAIM_BYTES = 32 * 1024 * 1024
+_HEX_TEXT = re.compile(rb"[0-9a-fA-F]+\Z")
+_BASE64_TEXT = re.compile(rb"[A-Za-z0-9+/_-]*={0,2}\Z")
 
 
 def report(**observations):
@@ -58,20 +78,218 @@ def limit_for_case(case):
     return 32 if case in ("typo", "single", "paired") else 128
 
 
-def flags(root, markers):
-    """Run locally as a test observer, never send a search term to the seller."""
-    required = [m.encode() for m in markers if m]
-    if not required or not root.is_dir() or root.is_symlink():
+def _marker_patterns(markers):
+    """Build byte patterns for the supported synthetic marker encodings."""
+    if (not isinstance(markers, (list, tuple)) or not 0 < len(markers) <= MAX_MARKERS
+            or any(not isinstance(marker, str) or not marker for marker in markers)):
         raise ValueError("missing observation inputs")
-    checked = 0
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
-            raise ValueError("unsafe observation path")
-        raw = path.read_bytes()
-        if any(marker in raw for marker in required):
+    patterns = set()
+    for marker in markers:
+        try:
+            raw = marker.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("invalid observation input") from None
+        if not raw or len(raw) > MAX_MARKER_BYTES:
+            raise ValueError("invalid observation input")
+        forms = {raw, raw.upper(), raw.hex().encode("ascii"), raw.hex().upper().encode("ascii")}
+        decoded = None
+        if len(raw) % 2 == 0 and _HEX_TEXT.fullmatch(raw):
+            try:
+                decoded = bytes.fromhex(marker)
+            except ValueError:
+                decoded = None
+        if decoded:
+            forms.update((decoded, decoded.hex().encode("ascii"), decoded.hex().upper().encode("ascii")))
+        # Trial markers may be represented as text or as the bytes decoded
+        # from their hexadecimal form. Include all canonical base64 spellings.
+        for source in (raw, raw.upper(), decoded):
+            if source is None:
+                continue
+            for encoded in (base64.b64encode(source), base64.urlsafe_b64encode(source)):
+                forms.add(encoded)
+                forms.add(encoded.rstrip(b"="))
+        patterns.update(form for form in forms if form)
+    if not patterns or len(patterns) > MAX_MARKERS * 16:
+        raise ValueError("invalid observation input")
+    return tuple(sorted(patterns, key=len, reverse=True))
+
+
+def _duplicate_json_field(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("invalid observation artifact")
+        result[key] = value
+    return result
+
+
+def _finite_json_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("invalid observation artifact")
+    return value
+
+
+def _reject_json_constant(_raw):
+    raise ValueError("invalid observation artifact")
+
+
+class _ArtifactMarkerScanner:
+    def __init__(self, patterns):
+        self.patterns = patterns
+        self.nodes = 0
+        self.text_bytes = 0
+        self.decoded_bytes = 0
+
+    def contains(self, raw):
+        if not isinstance(raw, bytes):
+            raise ValueError("invalid observation artifact")
+        return any(pattern in raw for pattern in self.patterns)
+
+    def _base64_decoded(self, raw):
+        if len(raw) < 16 or _BASE64_TEXT.fullmatch(raw) is None:
+            return None
+        if len(raw) % 4 == 1:
+            return None
+        if len(raw) > MAX_BASE64_STRING_BYTES:
+            raise ValueError("observation scan work exceeded")
+        padded = raw + b"=" * ((-len(raw)) % 4)
+        try:
+            decoded = base64.b64decode(padded, validate=True)
+        except (binascii.Error, ValueError):
+            try:
+                decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
+            except (binascii.Error, ValueError):
+                return None
+        standard = base64.b64encode(decoded)
+        urlsafe = base64.urlsafe_b64encode(decoded)
+        allowed = {standard, standard.rstrip(b"="), urlsafe, urlsafe.rstrip(b"=")}
+        if raw not in allowed:
+            return None
+        self.decoded_bytes += len(decoded)
+        if self.decoded_bytes > MAX_BASE64_DECODED_BYTES:
+            raise ValueError("observation scan work exceeded")
+        return decoded
+
+    def _value(self, value, depth=0):
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError("observation scan work exceeded")
+        self.nodes += 1
+        if self.nodes > MAX_JSON_NODES:
+            raise ValueError("observation scan work exceeded")
+        if isinstance(value, str):
+            try:
+                raw = value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("invalid observation artifact") from None
+            self.text_bytes += len(raw)
+            if self.text_bytes > MAX_JSON_TEXT_BYTES:
+                raise ValueError("observation scan work exceeded")
+            if self.contains(raw):
+                return True
+            decoded = self._base64_decoded(raw)
+            return decoded is not None and self.contains(decoded)
+        if isinstance(value, dict):
+            found = False
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise ValueError("invalid observation artifact")
+                found = self._value(key, depth + 1) or found
+                found = self._value(child, depth + 1) or found
+            return found
+        if isinstance(value, list):
+            if len(value) > MAX_JSON_NODES - self.nodes:
+                raise ValueError("observation scan work exceeded")
+            return any(self._value(child, depth + 1) for child in value)
+        if value is None or isinstance(value, (bool, int)):
+            return False
+        if isinstance(value, float) and math.isfinite(value):
+            return False
+        raise ValueError("invalid observation artifact")
+
+    def artifact(self, raw):
+        if self.contains(raw):
+            return True
+        stripped = raw.lstrip()
+        if not stripped.startswith((b"{", b"[")):
+            return False
+        try:
+            value = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_duplicate_json_field,
+                parse_float=_finite_json_float,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+            raise ValueError("invalid observation artifact") from None
+        return self._value(value)
+
+
+def _scan_artifact_fields(fields, patterns):
+    scanner = _ArtifactMarkerScanner(patterns)
+    total = 0
+    if not isinstance(fields, (list, tuple)) or not 0 < len(fields) <= MAX_CLAIM_FIELDS:
+        raise ValueError("incomplete public observation")
+    for index, field in enumerate(fields):
+        if not isinstance(field, bytes) or len(field) > MAX_ARTIFACT_BYTES:
+            raise ValueError("incomplete public observation")
+        total += len(field)
+        if total > MAX_CLAIM_BYTES:
+            raise ValueError("incomplete public observation")
+        matched = scanner.artifact(field) if index == 0 else scanner.contains(field)
+        if matched:
             raise ValueError("private marker observed")
-        checked += 1
-    if not checked:
+
+
+def flags(root, markers):
+    """Scan local seller artifacts and return counts without exposing contents."""
+    patterns = _marker_patterns(markers)
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError("missing observation inputs")
+    scanner = _ArtifactMarkerScanner(patterns)
+    checked = 0
+    evidence_checked = 0
+    total = 0
+    try:
+        for path in root.iterdir():
+            if path.is_symlink():
+                raise ValueError("unsafe observation path")
+            if path.is_dir():
+                raise ValueError("unsafe observation path")
+            if checked >= MAX_ARTIFACT_FILES:
+                raise ValueError("observation scan work exceeded")
+            link_info = path.lstat()
+            if not stat.S_ISREG(link_info.st_mode):
+                raise ValueError("unsafe observation path")
+            try:
+                filename = os.fsencode(path.name)
+            except UnicodeEncodeError:
+                raise ValueError("unsafe observation path") from None
+            if scanner.contains(filename):
+                raise ValueError("private marker observed")
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(descriptor, "rb") as artifact:
+                info = os.fstat(artifact.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("unsafe observation path")
+                if info.st_size == 0 and path.name.endswith(".json.lock"):
+                    checked += 1
+                    continue
+                if info.st_size <= 0 or info.st_size > MAX_ARTIFACT_BYTES:
+                    raise ValueError("unsafe observation path")
+                total += info.st_size
+                if total > MAX_TREE_BYTES:
+                    raise ValueError("observation scan work exceeded")
+                raw = artifact.read(MAX_ARTIFACT_BYTES + 1)
+                if len(raw) != info.st_size or not raw:
+                    raise ValueError("unsafe observation path")
+            if scanner.artifact(raw):
+                raise ValueError("private marker observed")
+            checked += 1
+            evidence_checked += 1
+    except OSError:
+        raise ValueError("unsafe observation path") from None
+    if not evidence_checked:
         raise ValueError("no observable files")
     return {"files_checked": checked, "markers": 0}
 
@@ -81,22 +299,44 @@ def scan_claim(chain, outbox, voucher, marker):
     from private_relay import status
     # status verifies the persisted claim against both contract events and
     # the transaction. The marker never enters any lookup argument.
+    patterns = _marker_patterns([marker])
     public = status(outbox, channel=voucher.channel, job=voucher.job)
-    if public["state"] != "settled":
+    if not isinstance(public, Mapping) or public.get("state") != "settled":
         raise ValueError("unconfirmed public observation")
-    txid = public["tx"]
+    txid = public.get("tx")
+    if not isinstance(txid, str) or re.fullmatch(r"0x[0-9a-fA-F]{64}", txid) is None:
+        raise ValueError("incomplete public observation")
     tx = chain.w3.eth.get_transaction(txid)
     receipt = chain.w3.eth.get_transaction_receipt(txid)
-    if (not receipt["logs"] or receipt["status"] != 1 or not tx["input"]
-            or bytes(tx["hash"]) != bytes.fromhex(txid[2:])
-            or bytes(receipt["transactionHash"]) != bytes(tx["hash"])):
+    if not isinstance(tx, Mapping) or not isinstance(receipt, Mapping):
         raise ValueError("incomplete public observation")
-    fields = [encode(public), bytes(tx["input"])]
-    for event in receipt["logs"]:
-        fields.append(bytes(event["data"]))
-        fields.extend(bytes(topic) for topic in event["topics"])
-    if any(marker.encode() in field or bytes.fromhex(marker) in field for field in fields):
-        raise ValueError("private marker observed")
+    logs = receipt.get("logs")
+    tx_hash = tx.get("hash")
+    receipt_hash = receipt.get("transactionHash")
+    status_code, calldata = receipt.get("status"), tx.get("input")
+    if (not isinstance(tx_hash, bytes) or not isinstance(receipt_hash, bytes)
+            or not isinstance(logs, list) or not logs or len(logs) > MAX_CLAIM_FIELDS
+            or type(status_code) is not int or status_code != 1
+            or not isinstance(calldata, bytes) or not calldata
+            or tx_hash != bytes.fromhex(txid[2:]) or receipt_hash != tx_hash):
+        raise ValueError("incomplete public observation")
+    try:
+        fields = [encode(public), calldata]
+        if len(fields) > MAX_CLAIM_FIELDS:
+            raise ValueError("incomplete public observation")
+        for event in logs:
+            if not isinstance(event, Mapping) or not isinstance(event.get("topics"), (list, tuple)):
+                raise ValueError("incomplete public observation")
+            data, topics = event.get("data"), event["topics"]
+            if not isinstance(data, bytes) or any(not isinstance(topic, bytes) for topic in topics):
+                raise ValueError("incomplete public observation")
+            if len(fields) + 1 + len(topics) > MAX_CLAIM_FIELDS:
+                raise ValueError("incomplete public observation")
+            fields.append(data)
+            fields.extend(topics)
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("incomplete public observation") from None
+    _scan_artifact_fields(fields, patterns)
     return len(receipt["logs"])
 
 
