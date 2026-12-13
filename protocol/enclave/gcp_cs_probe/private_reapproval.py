@@ -4,7 +4,7 @@ import json
 import secrets
 
 import verify
-from private_transport import send, receive
+from private_transport import PRIVATE_TRANSPORT_VERSION, send, receive
 from qwen_buyer import IMAGE, PROJECT
 from qwen_link import bound_challenge
 
@@ -27,7 +27,7 @@ def unsupported_sampling(runtime):
     # Send only public negotiation fields. A generic failure is inconclusive.
     with connect() as peer:
         send(peer, {"challenge": secrets.token_hex(32), "runtime": runtime,
-                    "max_tokens": 32, "temperature": 0.7})
+                    "max_tokens": 32, "temperature": 0.7, "transport": PRIVATE_TRANSPORT_VERSION})
         if receive(peer) != {"rejected": "unsupported_profile"}:
             raise ValueError("unsupported sampling not explicitly refused")
 

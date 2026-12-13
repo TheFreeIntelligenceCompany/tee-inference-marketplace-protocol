@@ -1,5 +1,6 @@
 """Framing and per-job stream integrity tests. No cloud or chain access."""
 import io
+import base64
 import json
 import os
 import socket
@@ -49,6 +50,90 @@ def test_only_bound_reader_can_check_delta():
                  (job, 3, Reader.generate(), signer), (job, 3, reader, address_from_privkey(PrivateKey()))]:
         with pytest.raises((ValueError, CryptoError)):
             decrypt_delta(frame, *args)
+
+
+def test_private_order_uses_fixed_padded_sealed_frame_and_rejects_bad_frames():
+    from nacl.public import SealedBox
+    from private_transport import (PRIVATE_ORDER_PLAINTEXT_BYTES, open_private_order,
+                                   seal_private_order, validate_private_ciphertext)
+    from qwen_link import encode
+
+    reader = Reader.generate()
+    payload = {"chat": {"messages": [{"role": "user", "content": "synthetic"}], "tools": []},
+               "salt": "ab" * 32}
+    frame = seal_private_order(payload, bytes(reader.public_key).hex())
+    ciphertext = validate_private_ciphertext(frame, "sealed")
+    assert len(ciphertext) == PRIVATE_ORDER_PLAINTEXT_BYTES + 48
+    assert len(encode(frame)) == 65533
+    assert open_private_order(frame, reader) == payload
+
+    padded = SealedBox(reader).decrypt(ciphertext)
+    assert len(padded) == PRIVATE_ORDER_PLAINTEXT_BYTES
+    plain = encode(payload)
+    assert padded.startswith(plain) and padded[len(plain):] == b"\x00" * (len(padded) - len(plain))
+    assert b"\x00" not in plain and plain.endswith(b"}")
+    from qwen_buyer import seal as legacy_seal
+    with pytest.raises(ValueError):
+        open_private_order(legacy_seal(payload, bytes(reader.public_key).hex()), reader)
+
+    altered = bytearray(ciphertext)
+    altered[100] ^= 1
+    bad_auth = {"sealed": base64.b64encode(altered).decode("ascii")}
+    with pytest.raises(CryptoError):
+        open_private_order(bad_auth, reader)
+    for bad in ({"sealed": frame["sealed"][:-4]}, {"sealed": "!" * len(frame["sealed"])},
+                {"sealed": frame["sealed"], "extra": True}):
+        with pytest.raises(ValueError):
+            validate_private_ciphertext(bad, "sealed")
+    malformed = plain + b"\x00X" + b"\x00" * (PRIVATE_ORDER_PLAINTEXT_BYTES - len(plain) - 2)
+    malformed_frame = {"sealed": base64.b64encode(SealedBox(reader.public_key).encrypt(malformed)).decode("ascii")}
+    with pytest.raises(ValueError):
+        open_private_order(malformed_frame, reader)
+    too_large = {"prompt": "x" * PRIVATE_ORDER_PLAINTEXT_BYTES}
+    with pytest.raises(ValueError):
+        seal_private_order(too_large, bytes(reader.public_key).hex())
+
+
+def test_delta_padding_unicode_boundaries_and_splitting():
+    from nacl.public import SealedBox
+    from private_transport import (PRIVATE_DELTA_PLAINTEXT_BYTES, encrypt_delta,
+                                   split_delta_text, validate_private_ciphertext)
+
+    key, reader = PrivateKey(), Reader.generate()
+    job = bytes(range(32))
+    signer = address_from_privkey(key)
+    from qwen_link import encode
+    overhead = len(encode({"job": job.hex(), "index": 0, "text": ""}))
+    boundary = "x" * (PRIVATE_DELTA_PLAINTEXT_BYTES - 65 - overhead)
+    one = encrypt_delta(job, 0, boundary, bytes(reader.public_key), key)
+    ciphertext = validate_private_ciphertext(one, "delta")
+    padded = SealedBox(reader).decrypt(ciphertext)
+    assert len(padded) == PRIVATE_DELTA_PLAINTEXT_BYTES
+    assert decrypt_delta(one, job, 0, reader, signer) == boundary
+    assert len(split_delta_text(boundary, job, 0)) == 1
+    assert len(split_delta_text(boundary + "x", job, 0)) == 2
+
+    unicode_text = "é🧪\u0000" * 1000
+    chunks = split_delta_text(unicode_text, job, 7)
+    assert len(chunks) > 1
+    frames = [encrypt_delta(job, 7 + i, part, bytes(reader.public_key), key)
+              for i, part in enumerate(chunks)]
+    assert all(len(validate_private_ciphertext(frame, "delta")) == PRIVATE_DELTA_PLAINTEXT_BYTES + 48
+               for frame in frames)
+    assert "".join(decrypt_delta(frame, job, 7 + i, reader, signer)
+                   for i, frame in enumerate(frames)) == unicode_text
+    from qwen_link import digest
+    from timp.wire import sign_digest
+    message = {"job": job.hex(), "index": 0, "text": "bad-padding"}
+    signature = sign_digest(key, digest(b"private-delta", message))
+    raw = signature + encode(message) + b"\x00X"
+    padded = raw + b"\x00" * (PRIVATE_DELTA_PLAINTEXT_BYTES - len(raw))
+    malformed = {"delta": base64.b64encode(
+        SealedBox(reader.public_key).encrypt(padded)).decode("ascii")}
+    with pytest.raises(ValueError, match="padding"):
+        decrypt_delta(malformed, job, 0, reader, signer)
+    with pytest.raises(ValueError):
+        split_delta_text("🙂" * 100_000, job, 0, max_frames=1)
 
 
 @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="Linux ephemeral TLS key")

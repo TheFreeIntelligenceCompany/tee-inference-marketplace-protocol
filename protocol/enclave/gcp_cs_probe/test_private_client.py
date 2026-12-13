@@ -41,7 +41,9 @@ def test_no_disclosure_when_proof_fails(monkeypatch):
     with pytest.raises(ValueError, match="untrusted"):
         client.prove(peer, "sha256:"+"01"*32, 32)
     peer.outs.seek(0)
-    assert set(receive(peer.outs)) == {"challenge", "runtime", "max_tokens"}
+    hello = receive(peer.outs)
+    assert set(hello) == {"challenge", "runtime", "max_tokens", "transport"}
+    assert hello["transport"] == "padded-v1"
     assert peer.outs.read() == b""
 
 
@@ -89,7 +91,9 @@ def test_prove_default_hello_has_no_batch_field(monkeypatch):
     monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
     client.prove(peer, "sha256:" + "01" * 32, 32)
     peer.outs.seek(0)
-    assert set(receive(peer.outs)) == {"challenge", "runtime", "max_tokens"}
+    hello = receive(peer.outs)
+    assert set(hello) == {"challenge", "runtime", "max_tokens", "transport"}
+    assert hello["transport"] == "padded-v1"
 
 
 def test_recovery_rejects_approval_bound_to_single_profile_when_pair_was_selected(monkeypatch):
@@ -298,7 +302,7 @@ def _purchase_fixture(tmp_path, monkeypatch):
 
     chain.open = open_channel
     monkeypatch.setattr(client, "authorize", lambda *_args: (payload, object(), bytes(32)))
-    monkeypatch.setattr(client, "seal", lambda *_args: {"sealed": "synthetic"})
+    monkeypatch.setattr(client, "seal_private_order", lambda *_args: {"sealed": "synthetic"})
     monkeypatch.setattr(client, "voucher_from_dict", lambda _raw: SimpleNamespace(
         channel=bytes.fromhex(payload["voucher"]["channel"]),
     ))

@@ -1,5 +1,4 @@
 """One isolated vLLM lifetime per order. No TLS, RPC or cloud credentials here."""
-import base64
 import errno
 import os
 import secrets
@@ -14,9 +13,10 @@ if __name__ == "__main__":
     sys.path.append("/opt/timp/libs")
 
 from coincurve import PrivateKey
-from nacl.public import PrivateKey as BoxKey, SealedBox
+from nacl.public import PrivateKey as BoxKey
 
-from private_transport import decode, encrypt_delta, receive, send
+from private_transport import (PRIVATE_TRANSPORT_VERSION, encrypt_delta, open_private_order,
+                               receive, send, split_delta_text)
 from qwen_link import identity, session
 from timp.wire import (address_from_privkey, envelope_to_dict, terms_from_dict,
                        terms_to_dict, voucher_from_dict)
@@ -59,6 +59,8 @@ def run_child(source, sink, path):
     from qwen_stage import MODEL_ID
 
     start = receive(source, 8192)
+    if not isinstance(start, dict) or start.get("transport") != PRIVATE_TRANSPORT_VERSION:
+        raise ValueError("unsupported private transport version")
     limit = start["max_tokens"]
     batch_size = start.get("batch_size", 1)
     approved = profile(limit, batch_size=batch_size)
@@ -124,7 +126,7 @@ def run_child(source, sink, path):
     request = receive(source, 65536)
     if time.monotonic() - started > 240 or set(request) != {"sealed"}:
         raise ValueError("stale request")
-    payload = decode(SealedBox(box).decrypt(base64.b64decode(request["sealed"], validate=True)))
+    payload = open_private_order(request, box)
     terms = terms_from_dict(payload["terms"])
     voucher = voucher_from_dict(payload["voucher"])
 
@@ -143,8 +145,12 @@ def run_child(source, sink, path):
             nonlocal index
             if cancelled():
                 raise InterruptedError
-            send(sink, encrypt_delta(voucher.job, index, text, terms.reader, signer))
-            index += 1
+            fragments = split_delta_text(text, voucher.job, index)
+            for fragment in fragments:
+                if cancelled():
+                    raise InterruptedError
+                send(sink, encrypt_delta(voucher.job, index, fragment, terms.reader, signer))
+                index += 1
 
         result = engine.generate_chat(chat, limit, emit, cancelled)
         if cancelled():

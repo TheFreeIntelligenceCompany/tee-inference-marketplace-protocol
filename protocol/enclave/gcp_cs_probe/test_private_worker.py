@@ -37,12 +37,24 @@ def test_only_exact_funding():
 
 
 def test_hello_has_no_private_fields():
-    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=32)
+    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, transport="padded-v1", max_tokens=32)
     validate_hello(hello)
     for bad in (dict(prompt="sent too early"), dict(max_tokens=1), dict(max_tokens=32.0),
                 dict(runtime="default"), dict(challenge="")):
         with pytest.raises(ValueError):
             validate_hello({**hello, **bad})
+
+
+@pytest.mark.parametrize("transport", [None, "legacy", "padded-v2", True])
+def test_unapproved_transport_is_rejected_before_setup(monkeypatch, transport):
+    import private_worker
+    frames = []
+    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=32)
+    if transport is not None:
+        hello["transport"] = transport
+    monkeypatch.setattr(private_worker, "send", lambda _, frame: frames.append(frame))
+    private_worker.order(None, None, hello)
+    assert frames == [{"rejected": "unsupported_profile"}]
 
 
 def test_no_inherited_proxy_or_cache(tmp_path, monkeypatch):
@@ -118,6 +130,23 @@ def test_unsupported_sampling_rejected_before_worker_start(monkeypatch):
     import private_worker
     frames = []
     monkeypatch.setattr(private_worker, "send", lambda _, frame: frames.append(frame))
-    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=32, temperature=0.7)
+    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, transport="padded-v1", max_tokens=32, temperature=0.7)
     private_worker.order(None, None, hello)
     assert frames == [{"rejected": "unsupported_profile"}]
+
+
+def test_no_unsealed_stream_data_forwarded(monkeypatch):
+    import io
+    import private_worker as worker
+    class Peer(io.BytesIO):
+        def pending(self):
+            return False
+
+    peer, src, dst = Peer(), io.BytesIO(), io.BytesIO()
+    queue = DeliveryQueue()
+    worker.send(src, {"delta": "synthetic-private-canary"})
+    src.seek(0)
+    monkeypatch.setattr(worker.select, "select", lambda *_: ([src], [], []))
+    with pytest.raises(ValueError):
+        worker.relay(peer, src, dst, queue, TERMS.meter, BUYER)
+    assert not peer.getvalue() and queue.next([], timeout=0) is None

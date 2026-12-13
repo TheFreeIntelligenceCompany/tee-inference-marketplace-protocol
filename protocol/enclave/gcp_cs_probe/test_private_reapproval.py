@@ -79,7 +79,8 @@ def test_unsupported_sampling_requires_explicit_refusal(monkeypatch):
     monkeypatch.setattr(trial, "send", lambda peer, req: sent.append(req))
     monkeypatch.setattr(trial, "receive", lambda peer: {"rejected": "unsupported_profile"})
     trial.unsupported_sampling("sha256:" + "ab"*32)
-    assert set(sent[0]) == {"runtime", "challenge", "max_tokens", "temperature"}
+    assert set(sent[0]) == {"runtime", "challenge", "max_tokens", "temperature", "transport"}
+    assert sent[0]["transport"] == "padded-v1"
     monkeypatch.setattr(trial, "receive", lambda peer: {"rejected": "launch"})
     with pytest.raises(ValueError):
         trial.unsupported_sampling("sha256:" + "ab"*32)

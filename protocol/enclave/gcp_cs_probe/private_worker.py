@@ -20,7 +20,8 @@ if __name__ == "__main__":
 from eth_abi import encode as abi
 from eth_utils import keccak
 
-from private_transport import receive, send, server_context
+from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
+                               validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
 from qwen_receipt import CONTRACT
 from timp.wire import envelope_from_dict, envelope_to_dict, terms_from_dict
@@ -32,8 +33,9 @@ WARMUP = threading.Lock()
 
 
 def validate_hello(req):
-    fields = {"challenge", "runtime", "max_tokens"}
+    fields = {"challenge", "runtime", "max_tokens", "transport"}
     if (set(req) not in (fields, fields | {"batch_size"})
+            or req["transport"] != PRIVATE_TRANSPORT_VERSION
             or ("batch_size" in req and (type(req["batch_size"]) is not int
                 or req["batch_size"] != 2 or req["max_tokens"] != 32))
             or not HEX.fullmatch(req["challenge"])
@@ -184,8 +186,8 @@ def relay(peer, src, dst, deliveries, meter, buyer):
                 raise ValueError("noncanonical public claim")
             deliveries.put(canonical)
             frame = {"envelope": canonical["envelope"]}
-        elif set(frame) != {"delta"}:
-            raise ValueError("unexpected child reply")
+        else:
+            validate_private_ciphertext(frame, "delta")
         if connected:
             try:
                 send(peer, frame)
@@ -248,8 +250,7 @@ def order(server, peer, hello):
             send(peer, bundle)
             stage = "order"
             request = receive(peer, 65536)
-            if set(request) != {"sealed"}:
-                raise ValueError("expected sealed request")
+            validate_private_ciphertext(request, "sealed")
             send(dst, request)
             funding = waiting(src, 30)
             stage = "funding"

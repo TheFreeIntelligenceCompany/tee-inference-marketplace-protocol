@@ -15,8 +15,7 @@ import private_engine
 import private_isolation
 from private_client import authorize
 from private_receipt import Session
-from private_transport import receive, send
-from qwen_buyer import seal
+from private_transport import PRIVATE_TRANSPORT_VERSION, receive, seal_private_order, send
 from qwen_link import session
 
 
@@ -62,6 +61,7 @@ def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
                 "challenge": f"{warmups:02x}" * 32,
                 "runtime": "sha256:" + "cd" * 32,
                 "max_tokens": 32,
+                "transport": PRIVATE_TRANSPORT_VERSION,
             })
             assert receive(self.parent_receive) == {"stage": "warm"}
             self.identity = receive(self.parent_receive)["identity"]
@@ -90,7 +90,7 @@ def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
         execution1 = session(proof1, session_factory=Session)
         chat = {"messages": [{"role": "user", "content": "synthetic restart check"}], "tools": []}
         stale_payload, _, _ = authorize(execution1, chat, buyer, reader)
-        stale_request = seal(stale_payload, h1["box"])
+        stale_request = seal_private_order(stale_payload, h1["box"])
 
         # A changed model claim cannot pass the child's exact live identity check.
         changed_model = {**h1, "model": "sha256:" + "ef" * 32}

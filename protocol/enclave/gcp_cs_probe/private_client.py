@@ -20,8 +20,10 @@ from private_attestation import appraise_private, bound_settings, run_private_ne
 from private_engine import profile, validate_chat
 from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
-from private_transport import client_context, decode, decrypt_delta, receive, send
-from qwen_buyer import MODEL, seal
+from private_transport import (PRIVATE_DELTA_MAX_FRAGMENTS, PRIVATE_TRANSPORT_VERSION,
+                               client_context, decode,
+                               decrypt_delta, receive, seal_private_order, send)
+from qwen_buyer import MODEL
 from qwen_gpu import verify as verify_nvidia
 from qwen_link import check_policy, digest, encode, session
 from timp.wire import (ChannelTerms, JobVoucher, address_from_privkey, channel_id,
@@ -73,7 +75,8 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1):
     challenge = secrets.token_bytes(32)
     tls = peer.getpeercert(binary_form=True)
     approved = profile(limit, batch_size=batch_size)
-    hello = {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit}
+    hello = {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit,
+             "transport": PRIVATE_TRANSPORT_VERSION}
     if batch_size == 2:
         hello["batch_size"] = 2
     send(peer, hello)
@@ -140,7 +143,7 @@ def finish(peer, execution, payload, reader):
             if "".join(parts) != result["content"]:
                 raise ValueError("stream differs from signed result")
             return result, env
-        if len(parts) >= 512:
+        if len(parts) >= PRIVATE_DELTA_MAX_FRAGMENTS:
             raise ValueError("stream exceeded frame budget")
         parts.append(decrypt_delta(frame, voucher.job, len(parts), reader, execution.signer))
 
@@ -150,11 +153,11 @@ def cancel(peer, execution=None, payload=None, reader=None):
     # Authenticated fragments may already be in flight. Discard their
     # contents and require the controller's explicit post-exit acknowledgment.
     # A final result or a close still requires chain reconciliation.
-    for index in range(513):
+    for index in range(PRIVATE_DELTA_MAX_FRAGMENTS + 1):
         frame = receive(peer)
         if encode(frame) == encode({"cancelled": True}):
             return
-        if index == 512 or execution is None or set(frame) != {"delta"}:
+        if index == PRIVATE_DELTA_MAX_FRAGMENTS or execution is None or set(frame) != {"delta"}:
             raise ValueError("cancellation unconfirmed")
         job = voucher_from_dict(payload["voucher"]).job
         decrypt_delta(frame, job, index, reader, execution.signer)
@@ -193,7 +196,7 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     _check_live_approval(peer, execution, auth, revoked)
     payload, terms, salt = authorize(execution, chat, buyer, reader)
     h = auth["proof"]["identity"]
-    request = seal(payload, h["box"])
+    request = seal_private_order(payload, h["box"])
     if len(encode(request)) > 65536:
         raise ValueError("order too large")
     auth = dict(auth, payload=payload, start_block=chain.w3.eth.block_number)

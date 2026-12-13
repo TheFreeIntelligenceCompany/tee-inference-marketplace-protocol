@@ -14,8 +14,7 @@ import private_engine
 import private_isolation
 from private_client import authorize, finish
 from private_receipt import Session
-from private_transport import receive, send
-from qwen_buyer import seal
+from private_transport import PRIVATE_TRANSPORT_VERSION, receive, seal_private_order, send
 from qwen_link import encode, session
 
 
@@ -61,7 +60,8 @@ def test_private_handoff(monkeypatch, limit, width):
             with outgoing:
                 private_compute.run_child(incoming, outgoing, "/fake")
         worker = executor.submit(run)
-        hello = dict(der="01", challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=limit)
+        hello = dict(der="01", challenge="ab"*32, runtime="sha256:"+"cd"*32,
+                     max_tokens=limit, transport=PRIVATE_TRANSPORT_VERSION)
         if width == 2:
             hello["batch_size"] = width
         send(dst, hello)
@@ -85,7 +85,7 @@ def test_private_handoff(monkeypatch, limit, width):
         execution = session(proof, session_factory=Session)
         chat = {"messages": [{"role": "user", "content": canary}], "tools": []}
         payload, _, _ = authorize(execution, chat, PrivateKey(), reader)
-        request = seal(payload, h["box"])
+        request = seal_private_order(payload, h["box"])
         assert canary.encode() not in encode(request)
         send(dst, request)
         try:

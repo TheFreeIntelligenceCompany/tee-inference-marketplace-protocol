@@ -14,7 +14,7 @@ CHAT = {"messages": [{"role": "user", "content": "Reply with the first five prim
 
 
 def test_batch_policy_is_explicit_and_requires_strict_width():
-    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=32)
+    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, transport="padded-v1", max_tokens=32)
     validate_hello(dict(hello, batch_size=2))
     assert profile(32) == profile(32, batch_size=1)
     paired = profile(32, batch_size=2)

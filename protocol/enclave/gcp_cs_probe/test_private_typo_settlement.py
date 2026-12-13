@@ -7,7 +7,6 @@ real RPC endpoint. The only chain is a fresh local Anvil process on loopback.
 
 from __future__ import annotations
 
-import base64
 from contextlib import closing, contextmanager
 import json
 import os
@@ -22,7 +21,7 @@ from types import SimpleNamespace
 
 from coincurve import PrivateKey
 from eth_utils import keccak, to_checksum_address
-from nacl.public import PrivateKey as BoxPrivateKey, SealedBox
+from nacl.public import PrivateKey as BoxPrivateKey
 import pytest
 import requests
 from web3 import Web3
@@ -38,7 +37,7 @@ import qwen_chain
 import qwen_link
 from private_attestation import bound_settings
 from private_receipt import Session
-from private_transport import decode, encrypt_delta, receive, send
+from private_transport import PRIVATE_TRANSPORT_VERSION, encrypt_delta, open_private_order, receive, send
 from timp.wire import address_from_privkey, envelope_from_dict, envelope_to_dict
 
 
@@ -234,10 +233,11 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                 raw, _ = listener.accept()
                 with server_context.wrap_socket(raw, server_side=True) as peer:
                     request = receive(peer, 65536)
-                    if set(request) != {"challenge", "runtime", "max_tokens"}:
+                    if set(request) != {"challenge", "runtime", "max_tokens", "transport"}:
                         raise ValueError("unexpected buyer proof request")
                     if (request["runtime"] != runtime or request["max_tokens"] != 32
-                            or len(request["challenge"]) != 64):
+                            or len(request["challenge"]) != 64
+                            or request["transport"] != PRIVATE_TRANSPORT_VERSION):
                         raise ValueError("buyer proof request differs from the synthetic profile")
                     live_challenge = bytes.fromhex(request["challenge"])
                     proof["identity"] = qwen_link.identity(
@@ -248,10 +248,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                     request = receive(peer, 65536)
                     if set(request) != {"sealed"}:
                         raise ValueError("unexpected buyer request envelope")
-                    plaintext = SealedBox(server_box).decrypt(
-                        base64.b64decode(request["sealed"], validate=True)
-                    )
-                    payload = decode(plaintext)
+                    payload = open_private_order(request, server_box)
                     terms = private_receipt.terms_from_dict(payload["terms"])
                     voucher = private_receipt.voucher_from_dict(payload["voucher"])
                     if buyer_disconnects:
