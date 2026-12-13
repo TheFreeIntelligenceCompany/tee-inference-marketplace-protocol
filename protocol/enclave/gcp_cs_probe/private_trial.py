@@ -20,7 +20,7 @@ from nacl.public import PrivateKey as Reader
 from nacl.exceptions import CryptoError
 
 from private_client import SettledButUnverified, StartupError, connect, prove, purchase, recover, restore
-from private_attestation import _revoked_values
+from private_attestation import _revoked_values, _validate_expected_ueid
 from private_engine import validate_chat
 from private_receipt import SELLER
 from private_frame_scan import PrivateFrameScanner
@@ -488,6 +488,7 @@ def buyer_case(args):
     case = args.case
     limit = limit_for_case(case)
     batch_size = batch_size_for_case(case)
+    expected_ueid = getattr(args, "expected_ueid", None)
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
     root = trial_archive_path(args.keys, case, getattr(args, "trial_id", None))
@@ -513,8 +514,11 @@ def buyer_case(args):
     if root.exists():
         raise ValueError("case already started")
     with connect() as peer:
-        approved = prove(peer, args.runtime, limit, controls=True, revoked=args.revoked,
-                         batch_size=batch_size)
+        proof_options = {"controls": True, "revoked": args.revoked,
+                         "batch_size": batch_size}
+        if expected_ueid is not None:
+            proof_options["expected_ueid"] = expected_ueid
+        approved = prove(peer, args.runtime, limit, **proof_options)
         report(proof="accepted", controls=approved[1]["rejected"])
         if getattr(args, "wait_for_observer", False):
             private_start = _wait_for_observer()
@@ -529,6 +533,8 @@ def buyer_case(args):
                     raise ValueError("invalid synthetic observation input")
                 frame_observer = PrivateFrameScanner(marker)
             purchase_options = {"action": action, "revoked": args.revoked}
+            if expected_ueid is not None:
+                purchase_options["expected_ueid"] = expected_ueid
             if frame_observer is not None:
                 purchase_options["frame_observer"] = frame_observer
             received = purchase(peer, approved, chat, chain, buyer, reader, root,
@@ -564,7 +570,16 @@ def main():
     p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool", "single", "paired"))
     p.add_argument("--revoked", action="append", default=[], metavar="IDENTIFIER",
                    help="deny an exact local attestation identifier (repeatable)")
+    p.add_argument("--expected-ueid",
+                   help="pin the independently approved nonzero H100 UEID (0x followed by 40 hex digits)")
     args = p.parse_args()
+    if args.expected_ueid is not None:
+        if args.action not in ("buy", "prove"):
+            p.error("--expected-ueid supports only buyer buy and prove actions")
+        try:
+            args.expected_ueid = _validate_expected_ueid(args.expected_ueid)
+        except ValueError:
+            p.error("--expected-ueid must be a nonzero 0x-prefixed 20-byte hexadecimal identifier")
     if (args.wait_for_observer
             and (args.action != "buy" or args.case not in ("one", "two", "tool"))):
         p.error("--wait-for-observer supports only buy cases one, two and tool")
@@ -596,7 +611,9 @@ def main():
         with connect() as peer:
             try:
                 execution, auth = prove(peer, args.runtime, 32, controls=True,
-                                        revoked=args.revoked, batch_size=batch_size)
+                                        revoked=args.revoked, batch_size=batch_size,
+                                        **({"expected_ueid": args.expected_ueid}
+                                           if args.expected_ueid is not None else {}))
             except StartupError as exc:
                 report(stage=str(exc))
                 raise

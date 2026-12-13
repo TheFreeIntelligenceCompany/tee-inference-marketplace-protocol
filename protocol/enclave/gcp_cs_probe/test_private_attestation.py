@@ -12,6 +12,71 @@ from private_engine import profile
 PROFILE = profile(32)
 
 
+@pytest.mark.parametrize("expected", [
+    "17" * 20,
+    "0x" + "0" * 40,
+    "0x" + "1" * 39,
+    "0X" + "1" * 40,
+    "0x" + "g" * 40,
+    17,
+])
+def test_expected_gpu_ueid_is_strictly_validated_without_echo(expected):
+    with pytest.raises(ValueError) as exc:
+        private._validate_expected_ueid(expected)
+    assert str(expected) not in str(exc.value)
+
+
+def test_expected_gpu_ueid_is_normalized_and_checked_against_local_decimal_id():
+    normalized = private._validate_expected_ueid("0x" + "0" * 39 + "A")
+    assert normalized == "0x" + "0" * 39 + "a"
+    private._require_expected_ueid({"ueid": "10"}, normalized)
+    with pytest.raises(ValueError, match="UEID") as exc:
+        private._require_expected_ueid({"ueid": "10"}, "0x" + "0" * 39 + "2")
+    assert "0x" not in str(exc.value)
+
+
+def test_appraise_private_checks_buyer_ueid_before_returning_session(monkeypatch):
+    der = b"synthetic DER certificate"
+    bundle = _bundle(private.bound_settings(PROFILE, der, "b" * 64))
+    claims = _claims()
+    monkeypatch.setattr(private, "_verified_claims", lambda *_args, **_kwargs: claims)
+    monkeypatch.setattr(private, "_private_receipt_session", lambda: object)
+
+    def appraise(received, _challenge, _runtime, _jwks, verify_nvidia, **_kwargs):
+        from qwen_link import gpu_nonce
+        verify_nvidia(received["gpu"], gpu_nonce(received["identity"]))
+        return object()
+
+    monkeypatch.setattr("qwen_buyer.appraise", appraise)
+    expected = "0x" + "0" * 39 + "2"
+    local = _local_for(bundle)
+
+    with pytest.raises(ValueError, match="UEID") as exc:
+        private.appraise_private(
+            bundle, b"c" * 32, "sha256:" + "d" * 64, PROFILE, der,
+            {"keys": []}, lambda *_args: local, expected_ueid=expected,
+        )
+    assert expected not in str(exc.value)
+
+
+def test_appraise_private_accepts_normalized_buyer_ueid(monkeypatch):
+    der = b"synthetic DER certificate"
+    bundle = _bundle(private.bound_settings(PROFILE, der, "c" * 64))
+    monkeypatch.setattr(private, "_verified_claims", lambda *_args, **_kwargs: _claims())
+    monkeypatch.setattr(private, "_private_receipt_session", lambda: object)
+
+    def appraise(received, _challenge, _runtime, _jwks, verify_nvidia, **_kwargs):
+        from qwen_link import gpu_nonce
+        verify_nvidia(received["gpu"], gpu_nonce(received["identity"]))
+        return "approved"
+
+    monkeypatch.setattr("qwen_buyer.appraise", appraise)
+    assert private.appraise_private(
+        bundle, b"c" * 32, "sha256:" + "d" * 64, PROFILE, der, {"keys": []},
+        lambda *_args: _local_for(bundle), expected_ueid="0x" + "0" * 39 + "1",
+    ) == "approved"
+
+
 def test_bound_settings_pins_tls_and_requires_random_generation():
     der = b"synthetic DER certificate"
     generation = "a" * 64

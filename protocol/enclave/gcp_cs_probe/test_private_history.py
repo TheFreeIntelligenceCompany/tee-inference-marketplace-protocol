@@ -95,6 +95,27 @@ def test_genuine_signatures_rechecked_only_at_funding(sale):
     assert sale.proof["google"]["token"].encode() not in encode(result)
 
 
+def test_historical_appraisal_accepts_normalized_buyer_ueid_pin(sale):
+    result = sale.audit(expected_ueid="0x" + "0" * 39 + "1")
+    assert result["historical_evidence_verified"]
+    assert len(sale.calls) == 1
+
+
+def test_historical_appraisal_rejects_wrong_buyer_ueid_without_echo(sale):
+    expected = "0x" + "18" * 20
+    with pytest.raises(ValueError, match="UEID") as exc:
+        sale.audit(expected_ueid=expected)
+    assert expected not in str(exc.value)
+    assert len(sale.calls) == 1
+
+
+def test_historical_buyer_ueid_pin_does_not_override_revocation(sale):
+    with pytest.raises(ValueError, match="revoked"):
+        sale.audit(expected_ueid="0x" + "0" * 39 + "1",
+                   original_revoked=("ueid:0x" + "0" * 39 + "1",))
+    assert not sale.calls
+
+
 def test_optional_delivery_controls_preserve_original_settlement(sale):
     result = sale.audit(delivery_controls=True)
     assert result["delivery_controls"] == {
@@ -160,6 +181,36 @@ def test_history_cli_selects_paired_batch_profile(tmp_path, monkeypatch, capsys)
     assert calls[0][0][4] == 32
     assert calls[0][1]["batch_size"] == 2
     assert capsys.readouterr().out.strip() == '{"ok": true}'
+
+
+def test_history_cli_passes_only_explicit_buyer_ueid_to_appraisal(tmp_path, monkeypatch, capsys):
+    import sys
+    monkeypatch.setattr(history, "read_key", lambda *_a: b"r" * 32)
+    monkeypatch.setattr(history, "restore", lambda *_a: {"proof": {}, "payload": {}})
+    monkeypatch.setattr(history, "DeliveryReader", lambda *_a: object())
+    calls = []
+    monkeypatch.setattr(history, "audit", lambda *args, **kwargs: calls.append(kwargs) or {"ok": True})
+    expected = "0x" + "17" * 20
+    monkeypatch.setattr(sys, "argv", ["history", "--keys", str(tmp_path), "--case", "one",
+                                      "--buyer", "buyer", "--runtime", RUNTIME,
+                                      "--funding", FUNDING, "--claim", CLAIM,
+                                      "--expected-ueid", expected])
+    history.main()
+    assert calls[0]["expected_ueid"] == expected
+    assert capsys.readouterr().out.strip() == '{"ok": true}'
+
+
+def test_history_cli_rejects_malformed_buyer_ueid_without_echo(tmp_path, monkeypatch, capsys):
+    import sys
+    expected = "0x" + "0" * 40
+    monkeypatch.setattr(sys, "argv", ["history", "--keys", str(tmp_path), "--case", "one",
+                                      "--buyer", "buyer", "--runtime", RUNTIME,
+                                      "--funding", FUNDING, "--claim", CLAIM,
+                                      "--expected-ueid", expected])
+    with pytest.raises(SystemExit) as exc:
+        history.main()
+    assert exc.value.code == 2
+    assert expected not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("error", ["wrong-channel", "other-tx", "reorg", "later", "failed", "wrong-buyer", "too-late"])

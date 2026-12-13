@@ -96,6 +96,33 @@ def test_prove_default_hello_has_no_batch_field(monkeypatch):
     assert hello["transport"] == "padded-v1"
 
 
+def test_prove_validates_and_passes_buyer_ueid_before_prompt(monkeypatch):
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    seen = {}
+
+    def appraise(*_args, **kwargs):
+        seen.update(kwargs)
+        return execution
+
+    monkeypatch.setattr(client, "appraise_private", appraise)
+    expected = "0x" + "0" * 39 + "A"
+    approved = client.prove(peer, "sha256:" + "01" * 32, 32, expected_ueid=expected)
+    assert seen["expected_ueid"] == "0x" + "0" * 39 + "a"
+    assert execution._expected_gpu_ueid == "0x" + "0" * 39 + "a"
+    assert "expected_ueid" not in approved[1]
+
+
+def test_prove_rejects_invalid_buyer_ueid_before_sending_prompt(monkeypatch):
+    peer = Peer({"synthetic": "proof"})
+    with pytest.raises(ValueError):
+        client.prove(peer, "sha256:" + "01" * 32, 32,
+                     expected_ueid="0x" + "0" * 40)
+    peer.outs.seek(0)
+    assert peer.outs.read() == b""
+
+
 def test_recovery_rejects_approval_bound_to_single_profile_when_pair_was_selected(monkeypatch):
     from private_engine import profile
     auth = {
@@ -262,6 +289,50 @@ def test_purchase_rechecks_staleness_after_funding(tmp_path, monkeypatch):
         client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
                         action="disconnect")
     assert chain.opens == 1
+
+
+@pytest.mark.parametrize("provided", [None, "0x" + "18" * 20])
+def test_purchase_cannot_drop_or_change_proof_ueid_pin_before_funding_or_disclosure(
+        tmp_path, monkeypatch, provided):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    execution, auth = approved
+    expected = "0x" + "17" * 20
+    execution._expected_gpu_ueid = expected
+    auth["gpu_appraisal"] = {"ueid": str(int("17" * 20, 16))}
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+
+    with pytest.raises(ValueError, match="UEID"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect", expected_ueid=provided)
+
+    assert chain.opens == 0
+    assert sent == []
+
+
+def test_purchase_rechecks_pinned_device_before_order_disclosure(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    execution, auth = approved
+    expected = "0x" + "17" * 20
+    execution._expected_gpu_ueid = expected
+    auth["gpu_appraisal"] = {"ueid": str(int("17" * 20, 16))}
+    opened = chain.open
+
+    def open_then_change_appraisal(*args, **kwargs):
+        result = opened(*args, **kwargs)
+        auth["gpu_appraisal"]["ueid"] = str(int("18" * 20, 16))
+        return result
+
+    monkeypatch.setattr(chain, "open", open_then_change_appraisal)
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+
+    with pytest.raises(ValueError, match="UEID"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect", expected_ueid=expected)
+
+    assert chain.opens == 1
+    assert sent == []
 
 
 def _purchase_fixture(tmp_path, monkeypatch):

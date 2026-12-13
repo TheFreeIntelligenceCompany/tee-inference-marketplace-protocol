@@ -54,13 +54,32 @@ def test_paired_buy_uses_32_tokens_and_explicit_batch_two(tmp_path, monkeypatch)
     monkeypatch.setattr(private_trial, "prove", prove)
     monkeypatch.setattr(private_trial, "purchase", purchase)
     args = SimpleNamespace(action="buy", case="paired", keys=tmp_path, buyer="buyer",
-                           runtime="sha256:" + "01" * 32, revoked=(), outbox=None)
+                           runtime="sha256:" + "01" * 32, revoked=(), outbox=None,
+                           expected_ueid="0x" + "17" * 20)
     private_trial.buyer_case(args)
-    assert seen["prove"] == (args.runtime, 32, {"controls": True, "revoked": (), "batch_size": 2})
+    assert seen["prove"] == (args.runtime, 32, {
+        "controls": True, "revoked": (), "batch_size": 2,
+        "expected_ueid": args.expected_ueid,
+    })
     chat, root_name, purchase_kwargs = seen["purchase"]
     assert chat == synthetic("paired")
     assert root_name == "paired"
-    assert purchase_kwargs == {"action": "complete", "revoked": ()}
+    assert purchase_kwargs == {"action": "complete", "revoked": (),
+                               "expected_ueid": args.expected_ueid}
+
+
+def test_expected_ueid_flag_is_rejected_on_unsupported_trial_actions(monkeypatch, capsys):
+    import private_trial
+    import sys
+
+    expected = "0x" + "17" * 20
+    monkeypatch.setattr(sys, "argv", ["trial", "health", "--expected-ueid", expected])
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+    assert exc.value.code == 2
+    output = capsys.readouterr().err
+    assert expected not in output
+    assert "buy" in output or "prove" in output
 
 
 def test_paired_recovery_accepts_any_valid_nonempty_signed_response(tmp_path, monkeypatch, capsys):
@@ -226,8 +245,9 @@ def test_cli_prove_requires_confirmed_teardown_before_reporting_success(monkeypa
     sent = []
     monkeypatch.setattr(private_trial, "send", lambda _peer, frame: sent.append(frame))
     monkeypatch.setattr(private_trial, "receive", lambda *_: response)
+    expected_ueid = "0x" + "17" * 20
     monkeypatch.setattr(sys, "argv", ["trial", "prove", "--runtime", "sha256:" + "01" * 32,
-                                      "--case", "paired"])
+                                      "--case", "paired", "--expected-ueid", expected_ueid])
     if response != {"probe": "closed"}:
         with pytest.raises(ValueError):
             private_trial.main()
@@ -238,7 +258,8 @@ def test_cli_prove_requires_confirmed_teardown_before_reporting_success(monkeypa
     private_trial.main()
     assert sent == [{"probe": "finish"}]
     assert seen == {"runtime": "sha256:" + "01" * 32, "limit": 32,
-                    "kwargs": {"controls": True, "revoked": (), "batch_size": 2}}
+                    "kwargs": {"controls": True, "revoked": (), "batch_size": 2,
+                               "expected_ueid": expected_ueid}}
     result = private_trial.json.loads(capsys.readouterr().out)
     assert result.pop("probe_close_roundtrip_ms") >= 0
     assert result == {"controls": [], "proof": "accepted", "ref": (b"r" * 32).hex()}

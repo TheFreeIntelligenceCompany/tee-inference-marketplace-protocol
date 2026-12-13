@@ -32,6 +32,7 @@ PRIVACY = {
 _HEX_32 = re.compile(r"[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}\Z")
+_UEID = re.compile(r"0x[0-9a-fA-F]{40}\Z")
 _HARDWARE_MODEL = "GH100 A01 GSP BROM"
 _PRIVATE_WORKER_ARGS = ["python3", "-I", "-B", "-u", "/opt/timp/private_worker.py"]
 _HARDWARE_CASES = ("H02", "H03", "H04", "H05", "H06", "H07", "H08", "H10", "H11")
@@ -56,6 +57,33 @@ def _canonical_bytes(value: Any, label: str) -> bytes:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{label} must be finite JSON data") from exc
+
+
+def _validate_expected_ueid(value: Any) -> str | None:
+    """Normalize an explicit buyer pin without echoing it in failures."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or _UEID.fullmatch(value) is None:
+        raise ValueError("expected GPU UEID must be a nonzero 20-byte hexadecimal identifier")
+    normalized = value.lower()
+    if int(normalized[2:], 16) == 0:
+        raise ValueError("expected GPU UEID must be a nonzero 20-byte hexadecimal identifier")
+    return normalized
+
+
+def _require_expected_ueid(appraisal: Mapping[str, Any], expected: str | None) -> None:
+    if expected is None:
+        return
+    expected = _validate_expected_ueid(expected)
+    actual = appraisal.get("ueid") if isinstance(appraisal, Mapping) else None
+    matches = False
+    if isinstance(actual, str):
+        if re.fullmatch(r"[1-9][0-9]{0,48}", actual):
+            matches = int(actual, 10) == int(expected[2:], 16)
+        elif _UEID.fullmatch(actual) is not None:
+            matches = int(actual[2:], 16) == int(expected[2:], 16)
+    if not matches:
+        raise ValueError("buyer GPU UEID does not match the expected device")
 
 
 def _approved_profile(profile: Any) -> dict[str, Any]:
@@ -312,8 +340,9 @@ def _check_local_gpu(local: Mapping[str, Any], gpu: Mapping[str, Any], evidence:
 
 
 def appraise_private(bundle: dict, challenge: bytes, runtime: str, profile: dict, tls_der: bytes,
-                     jwks: dict, verify_nvidia, *, revoked=()):
+                     jwks: dict, verify_nvidia, *, revoked=(), expected_ueid=None):
     """Validate a live private-profile proof and return its private receipt session."""
+    expected_ueid = _validate_expected_ueid(expected_ueid)
     identity, evidence, proof = _bundle_parts(bundle)
     settings, generation = _validate_identity(identity, challenge, runtime, profile, tls_der)
     _require_private_evidence(identity, evidence, proof)
@@ -328,6 +357,7 @@ def appraise_private(bundle: dict, challenge: bytes, runtime: str, profile: dict
         if not isinstance(result, Mapping):
             raise ValueError("buyer-local NVIDIA verifier returned malformed claims")
         _check_local_gpu(result, gpu, evidence, nonce)
+        _require_expected_ueid(result, expected_ueid)
         return dict(result)
 
     session_factory = _private_receipt_session()

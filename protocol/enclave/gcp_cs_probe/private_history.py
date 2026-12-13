@@ -16,7 +16,7 @@ from web3.logs import DISCARD
 import verify
 from private_attestation import (
     _check_revocations, _gpu_claim, _revoked_values, _validate_identity, _verified_claims,
-    _check_local_gpu,
+    _check_local_gpu, _require_expected_ueid, _validate_expected_ueid,
 )
 from private_client import _recover_approved, restore
 from private_engine import profile
@@ -53,13 +53,14 @@ def _funding_time(chain, tx_hash, channel, claim_block):
 
 
 def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revoked=(), revoked=(),
-          batch_size=1, delivery_controls=False):
+          batch_size=1, delivery_controls=False, expected_ueid=None):
     """Verify actual seller credit evidence and reappraise the historical hardware.
 
     The caller supplies trusted policy inputs, including any restrictions in
     effect at purchase. Current restrictions are reported separately. Never
     honor an archive's own timestamp, signing keys or cached NVIDIA appraisal.
     """
+    expected_ueid = _validate_expected_ueid(expected_ueid)
     for tx in (funding, claim):
         if not re.fullmatch("0x[0-9a-f]{64}", tx):
             raise ValueError("invalid transaction reference")
@@ -87,6 +88,7 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
     nonce = gpu_nonce(h)
     local = verify_nvidia(evidence, nonce)
     _check_local_gpu(local, gpu, evidence, nonce)
+    _require_expected_ueid(local, expected_ueid)
 
     denied = False
     try:
@@ -132,9 +134,15 @@ def main():
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--original-revoked", action="append", default=[])
     parser.add_argument("--revoked", action="append", default=[])
+    parser.add_argument("--expected-ueid",
+                        help="pin historical appraisal to an independently approved H100 UEID")
     parser.add_argument("--delivery-controls", action="store_true",
                         help="Check altered results and wrong approval on local copies only")
     args = parser.parse_args()
+    try:
+        args.expected_ueid = _validate_expected_ueid(args.expected_ueid)
+    except ValueError:
+        parser.error("--expected-ueid must be a nonzero 0x-prefixed 20-byte hexadecimal identifier")
     try:
         args.trial_id = validate_trial_id(args.trial_id)
         approval_root = trial_archive_path(args.keys, args.case, args.trial_id)
@@ -149,9 +157,12 @@ def main():
         chain = DeliveryReader(args.buyer, SELLER)
         limit = limit_for_case(args.case)
         batch_size = batch_size_for_case(args.case)
+        audit_options = dict(original_revoked=args.original_revoked, revoked=args.revoked,
+                             batch_size=batch_size, delivery_controls=args.delivery_controls)
+        if args.expected_ueid is not None:
+            audit_options["expected_ueid"] = args.expected_ueid
         result = audit(chain, auth, reader, args.runtime, limit, args.funding, args.claim,
-                       original_revoked=args.original_revoked, revoked=args.revoked,
-                       batch_size=batch_size, delivery_controls=args.delivery_controls)
+                       **audit_options)
         print(json.dumps(result, sort_keys=True))
         if result.get("delivery_controls", {}).get("failed"):
             raise SystemExit(1)
