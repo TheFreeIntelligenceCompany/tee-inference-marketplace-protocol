@@ -56,6 +56,11 @@ with os.fdopen(int(sys.argv[1]), "rb", buffering=0) as source, \
 
 
 def _fixture_popen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    if sys.platform != "linux":
+        # Only this synthetic subprocess fixture runs outside Linux. The
+        # production checkpoint must reject hosts without the kernel watcher.
+        from test_private_lifecycle import _SyntheticMutationGuard
+        monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
     real_popen = private_worker.subprocess.Popen
     project = Path(__file__).resolve().parents[3]
     script_dirs = (
