@@ -380,6 +380,65 @@ def test_keeper_malformed_and_duplicate_public_identifiers_fail_closed(tmp_path:
         status(path, channel=CHANNEL, job=JOB)
 
 
+def test_status_rejects_private_canary_in_unknown_envelope_field_before_rpc(tmp_path: Path, monkeypatch):
+    path = tmp_path / "outbox.json"
+    store(path, claim(), buyer=BUYER, meter=METER)
+    data = json.loads(path.read_text())
+    canary = "PRIVATE_CANARY_prompt_never_echo"
+    data["orders"][0]["envelope"]["private_prompt"] = canary
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+    poisoned_bytes = path.read_bytes()
+    rpc_calls = []
+    monkeypatch.setattr(private_relay, "_connect", lambda **_kwargs: rpc_calls.append(True))
+
+    with pytest.raises(RelayError) as error:
+        status(path, channel=CHANNEL, job=JOB)
+
+    assert canary not in str(error.value)
+    assert rpc_calls == []
+    with pytest.raises(RelayError):
+        store(path, claim(), buyer=BUYER, meter=METER)
+    assert path.read_bytes() == poisoned_bytes
+
+
+@pytest.mark.parametrize("value", [True, 1.0, "1"])
+def test_reject_status_with_coerced_signed_counter(tmp_path, value):
+    path = tmp_path / "outbox.json"
+    store(path, claim(), buyer=BUYER, meter=METER)
+    data = json.loads(path.read_text())
+    data["orders"][0]["envelope"]["receipt"]["counters"]["visible"] = value
+    path.write_text(json.dumps(data))
+    with pytest.raises(RelayError, match="outbox_malformed"):
+        status(path, channel=CHANNEL, job=JOB)
+
+
+def test_status_rejects_freeform_state_before_projection(tmp_path: Path):
+    path = tmp_path / "outbox.json"
+    store(path, claim(), buyer=BUYER, meter=METER)
+    data = json.loads(path.read_text())
+    canary = "PRIVATE_CANARY_state"
+    data["orders"][0]["state"] = canary
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+
+    with pytest.raises(RelayError) as error:
+        status(path, channel=CHANNEL, job=JOB)
+
+    assert canary not in str(error.value)
+
+
+def test_outbox_accepts_valid_legacy_pending_order_without_reconciliation_floor(tmp_path: Path):
+    path = tmp_path / "outbox.json"
+    store(path, claim(), buyer=BUYER, meter=METER)
+    data = json.loads(path.read_text())
+    data["orders"][0].pop("reconciliation_floor")
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+
+    assert status(path, channel=CHANNEL, job=JOB)["state"] == "pending"
+
+
 def test_cli_has_independent_keeper_and_status_modes():
     parser = private_relay._parser()
     keeper = parser.parse_args(["keeper", "--outbox", "outbox.json", "--expected-keeper", KEEPER])

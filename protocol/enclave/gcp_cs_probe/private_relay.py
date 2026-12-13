@@ -139,22 +139,9 @@ def _read_db(path: Path) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_pairs)
     except Exception as exc:
         raise RelayError("outbox_unreadable") from exc
-    if not isinstance(data, dict) or set(data) != {"version", "orders"}:
-        raise RelayError("outbox_malformed")
-    if data["version"] != _DB_VERSION or not isinstance(data["orders"], list):
-        raise RelayError("outbox_malformed")
-    if len(data["orders"]) > MAX_ORDERS:
-        raise RelayError("outbox_order_limit_exceeded")
+    _validate_outbox(data)
     for order in data["orders"]:
-        base_fields = {
-            "channel", "job", "buyer", "meter", "envelope", "state", "tx", "block",
-            "block_hash", "amount"
-        }
-        if not isinstance(order, dict) or set(order) not in (base_fields, base_fields | {"reconciliation_floor"}):
-            raise RelayError("outbox_malformed")
-        floor = order.setdefault("reconciliation_floor", None)
-        if floor is not None and (type(floor) is not int or floor < 0):
-            raise RelayError("outbox_malformed")
+        order.setdefault("reconciliation_floor", None)
     return data
 
 
@@ -167,7 +154,95 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _validate_outbox(data: Any) -> None:
+    """Validate every persisted field before exposing or rewriting order metadata."""
+    if (not isinstance(data, dict) or set(data) != {"version", "orders"}
+            or type(data.get("version")) is not int or data["version"] != _DB_VERSION
+            or not isinstance(data.get("orders"), list)):
+        raise RelayError("outbox_malformed")
+    if len(data["orders"]) > MAX_ORDERS:
+        raise RelayError("outbox_order_limit_exceeded")
+
+    base_fields = {
+        "channel", "job", "buyer", "meter", "envelope", "state", "tx", "block",
+        "block_hash", "amount",
+    }
+    seen: set[tuple[str, str]] = set()
+    for order in data["orders"]:
+        if (not isinstance(order, dict)
+                or set(order) not in (base_fields, base_fields | {"reconciliation_floor"})):
+            raise RelayError("outbox_malformed")
+        channel = _stored_hex32(order["channel"])
+        job = _stored_hex32(order["job"])
+        identity = (order["channel"], order["job"])
+        if identity in seen:
+            raise RelayError("duplicate_order_conflict")
+        seen.add(identity)
+
+        buyer = _stored_address(order["buyer"])
+        meter = _stored_address(order["meter"])
+        envelope_data = order["envelope"]
+        if not isinstance(envelope_data, dict):
+            raise RelayError("outbox_malformed")
+        try:
+            envelope = envelope_from_dict(envelope_data)
+            # Compare the serialized values. Python equality conflates 1, True and 1.0.
+            if _canonical_json(envelope_to_dict(envelope)) != _canonical_json(envelope_data):
+                raise RelayError("outbox_malformed")
+            _validate_envelope(envelope, buyer, meter)
+        except RelayError:
+            raise
+        except Exception as exc:
+            raise RelayError("outbox_malformed") from exc
+        if envelope.channel != channel or envelope.receipt.job != job:
+            raise RelayError("outbox_identity_mismatch")
+
+        state = order["state"]
+        if type(state) is not str or state not in {"pending", "settled"}:
+            raise RelayError("outbox_malformed")
+        floor = order.get("reconciliation_floor")
+        if floor is not None and (type(floor) is not int or floor < 0):
+            raise RelayError("outbox_malformed")
+
+        if state == "pending":
+            if any(order[field] is not None for field in ("tx", "block", "block_hash", "amount")):
+                raise RelayError("outbox_malformed")
+            continue
+
+        _stored_hex32(order["tx"])
+        _stored_hex32(order["block_hash"])
+        block = order["block"]
+        amount = order["amount"]
+        expected_amount = compute_charge(envelope.receipt.counters, RATES)
+        if (type(block) is not int or block < 0
+                or type(amount) is not int or amount != expected_amount
+                or amount <= 0 or amount > DEPOSIT):
+            raise RelayError("outbox_malformed")
+
+
+def _stored_hex32(value: Any) -> bytes:
+    if type(value) is not str or len(value) != 66 or not value.startswith("0x"):
+        raise RelayError("outbox_malformed")
+    try:
+        raw = bytes.fromhex(value[2:])
+    except ValueError as exc:
+        raise RelayError("outbox_malformed") from exc
+    if value != "0x" + raw.hex() or raw == bytes(32):
+        raise RelayError("outbox_malformed")
+    return raw
+
+
+def _stored_address(value: Any) -> str:
+    if type(value) is not str:
+        raise RelayError("outbox_malformed")
+    canonical = _checksum(value, "outbox_identity")
+    if value != canonical:
+        raise RelayError("outbox_malformed")
+    return canonical
+
+
 def _write_db(path: Path, data: dict[str, Any]) -> None:
+    _validate_outbox(data)
     encoded = _canonical_json(data)
     if len(encoded) > MAX_OUTBOX_BYTES:
         raise RelayError("outbox_size_limit_exceeded")
