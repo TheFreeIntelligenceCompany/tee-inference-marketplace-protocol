@@ -22,6 +22,19 @@ class FakeEngine:
         return "fixture-answer", 41, 2
 
 
+def test_buyer_rejects_replaced_or_inconsistent_archived_proof():
+    from qwen_buyer import check_archive
+    from qwen_link import digest
+    bundle = {"identity": {"meter": "test"}, "gpu": {"fixture": True}, "google": {}}
+    auth = {"identity": bundle["identity"], "ref": digest(b"proof", bundle).hex(),
+            "proof": bundle}
+    check_archive(auth)
+    with pytest.raises(ValueError, match="archived"):
+        check_archive(dict(auth, identity={"meter": "different"}))
+    with pytest.raises(ValueError, match="archived"):
+        check_archive(dict(auth, proof=dict(bundle, gpu={})))
+
+
 def test_independent_execution_without_shared_job_cache():
     reader, buyer, meter, signer, box = Reader.generate(), PrivateKey(), PrivateKey(), PrivateKey(), Reader.generate()
     h = identity(secrets.token_bytes(32), "sha256:" + "d"*64, MODEL, SETTINGS,

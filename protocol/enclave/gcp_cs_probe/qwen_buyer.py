@@ -102,18 +102,30 @@ def verified_charge(execution, payload, envelope, reader):
     return charge
 
 
+def check_archive(auth):
+    """Check integrity against the reference the execution signature must cover."""
+    proof = auth.get("proof")
+    if (not isinstance(proof, dict) or encode(proof.get("identity")) != encode(auth["identity"])
+            or digest(b"proof", proof).hex() != auth["ref"]):
+        raise ValueError("archived proof mismatch")
+
+
 def run(runtime, pay, chain, buyer, reader):
     from qwen_gpu import verify as verify_nvidia
     challenge = secrets.token_bytes(32)
     bundle = post("/prove", dict(challenge=challenge.hex(), runtime=runtime))
-    execution = appraise(bundle, challenge, runtime, verify.fetch_google_jwks(), verify_nvidia)
+    jwks = verify.fetch_google_jwks()
+    execution = appraise(bundle, challenge, runtime, jwks, verify_nvidia)
     print("Google workload, NVIDIA report, GPU identity and negative controls passed", flush=True)
     if not pay:
         return
     h = bundle["identity"]
     payload, terms, channel_salt = order(execution, buyer, reader)
     voucher = voucher_from_dict(payload["voucher"])
-    save("authorization.json", dict(payload=payload, identity=h, ref=digest(b"proof", bundle).hex()))
+    # Buyer-private evidence, never part of the settlement or exported report.
+    # The key snapshot is an audit aid, never a replacement for trusted keys.
+    save("authorization.json", dict(payload=payload, identity=h, ref=digest(b"proof", bundle).hex(),
+                                    proof=bundle, google_public_keys=jwks, checked_at=int(time.time())))
     if chain.open(terms, channel_salt) != voucher.channel:
         raise RuntimeError("funded channel mismatch")
     print("channel opened", chain.open_tx, flush=True)
@@ -130,6 +142,7 @@ def run(runtime, pay, chain, buyer, reader):
 
 def recover(runtime, chain, reader):
     auth = json.loads((ROOT / "authorization.json").read_bytes())
+    check_archive(auth)
     settlement = json.loads((ROOT / "settlement.json").read_bytes())
     h, payload = auth["identity"], auth["payload"]
     check_policy(h, bytes.fromhex(h["challenge"]), runtime, MODEL, SETTINGS)
