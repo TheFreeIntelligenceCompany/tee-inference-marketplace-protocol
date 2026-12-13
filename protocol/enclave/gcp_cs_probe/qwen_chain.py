@@ -125,7 +125,7 @@ class Chain:
         return Web3.to_hex(tx_hash), receipt
 
     def open(self, terms: ChannelTerms, channel_salt: bytes) -> bytes:
-        """Approve exactly 1000 test USDC and open one short-lived demo channel."""
+        """Approve exactly 1,000 micro test USDC and open one short-lived demo channel."""
         if len(channel_salt) != 32 or not any(channel_salt):
             raise ValueError("channel_salt must be nonzero bytes32")
         if terms.provider != self.provider or terms.rates != RATES or terms.auth_mode != AUTH_EOA_ONLY:
@@ -159,7 +159,7 @@ class Chain:
         return channel
 
     def settle(self, envelope: ClaimEnvelope) -> str:
-        """Act as an independent keeper and submit one verified paid claim."""
+        """Use the demo buyer as the keeper to submit one verified paid claim."""
         channel = bytes(envelope.channel)
         receipt = envelope.receipt
         state = self.contract.functions.state(channel).call()

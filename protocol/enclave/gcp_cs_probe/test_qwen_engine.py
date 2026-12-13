@@ -35,7 +35,7 @@ def sampling(**changes):
         "min_tokens": 0,
         "seed": None,
         "stop": [],
-        "stop_token_ids": [],
+        "stop_token_ids": [151643],
         "include_stop_str_in_output": False,
         "ignore_eos": False,
         "logprobs": None,
@@ -51,7 +51,7 @@ def sampling(**changes):
         "bad_words": [],
         "extra_args": None,
         "output_text_buffer_length": 0,
-        "_all_stop_token_ids": set(),
+        "_all_stop_token_ids": {151643, 151645},
         "_bad_words_token_ids": None,
         "_real_n": None,
         "output_kind": OutputKind.FINAL_ONLY,
@@ -71,7 +71,7 @@ class Scheduler:
 class Group:
     def __init__(self, params):
         self.sampling_params = params
-        self.seqs = [object()]
+        self.seqs = [SimpleNamespace(eos_token_id=151645)]
 
 
 class FakeLLM:
@@ -90,7 +90,7 @@ class FakeLLM:
         count = 32 if len(type(self).requests) > 1 else 2
         completion = SimpleNamespace(
             text="mock completion",
-            token_ids=[1] * count,
+            token_ids=(1,) * count,
             finish_reason="length" if count == 32 else "stop",
         )
         return [SimpleNamespace(outputs=[completion])]
@@ -124,7 +124,7 @@ def runtime_modules(*, cuda_available=True, device_count=1):
             self.__dict__.update(kwargs)
             self.output_kind = SimpleNamespace(name="CUMULATIVE")
             self.output_text_buffer_length = 0
-            self._all_stop_token_ids = set()
+            self._all_stop_token_ids = {151643, 151645}
             self._bad_words_token_ids = None
             self._real_n = None
 
@@ -173,6 +173,9 @@ class QwenEngineProfileTests(unittest.TestCase):
             {"max_tokens": 31},
             {"n": 2},
             {"stop": ["secret"]},
+            {"stop_token_ids": []},
+            {"stop_token_ids": [151643, 7]},
+            {"_all_stop_token_ids": {151645}},
             {"guided_decoding": object()},
             {"logits_processors": [object()]},
             {"new_unsupported_option": True},
@@ -187,6 +190,17 @@ class QwenEngineProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scheduler.add_seq_group(group)
         self.assertEqual(scheduler.admitted, [])
+
+    def test_qwen_end_tokens_are_committed_and_checked(self):
+        self.assertEqual(SETTINGS["tokenizer"]["eos_token_id"], 151645)
+        self.assertEqual(SETTINGS["sampling"]["stop_token_ids"], [151643])
+        scheduler = Scheduler()
+        _guard_scheduler(scheduler)
+        group = Group(sampling())
+        group.seqs[0].eos_token_id = 151643
+        with self.assertRaises(ValueError):
+            scheduler.add_seq_group(group)
+        self.assertFalse(scheduler.admitted)
 
     def test_scheduler_guard_admits_exact_profile(self):
         scheduler = Scheduler()

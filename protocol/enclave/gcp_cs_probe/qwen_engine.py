@@ -11,6 +11,10 @@ MODEL_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
 VLLM_VERSION = "0.8.5"
 MAX_MODEL_LEN = 4096
 MAX_TOKENS = 32
+# The pinned tokenizer handles im_end directly. vLLM 0.8.5 also merges
+# endoftext from generation_config.json before admitting the sequence.
+EOS_TOKEN_ID = 151645
+END_OF_TEXT_ID = 151643
 
 _SAMPLING_EXPECTED = {
     "n": 1,
@@ -24,7 +28,7 @@ _SAMPLING_EXPECTED = {
     "min_p": 0.0,
     "seed": None,
     "stop": [],
-    "stop_token_ids": [],
+    "stop_token_ids": [END_OF_TEXT_ID],
     "bad_words": [],
     "include_stop_str_in_output": False,
     "ignore_eos": False,
@@ -81,6 +85,7 @@ SETTINGS: dict[str, Any] = {
         "local_files_only": True,
         "trust_remote_code": False,
         "chat_template": "local-template",
+        "eos_token_id": EOS_TOKEN_ID,
         "chat_format": "one-user-message-with-generation-prompt",
         "pass_to_engine": "prompt-token-ids",
     },
@@ -121,6 +126,8 @@ def _validate_sampling_params(params: Any) -> None:
         value = getattr(params, name, object())
         if value != expected:
             raise ValueError(f"vLLM sampling parameter {name} differs from the fixed profile")
+    if getattr(params, "_all_stop_token_ids", None) != {EOS_TOKEN_ID, END_OF_TEXT_ID}:
+        raise ValueError("vLLM effective stop token set differs from the fixed profile")
     unexpected = names - set(_SAMPLING_EXPECTED) - _DERIVED_SAMPLING_FIELDS - {"output_kind"}
     if unexpected:
         raise ValueError("vLLM supplied unsupported sampling parameters")
@@ -141,6 +148,8 @@ def _guard_scheduler(scheduler: Any) -> None:
         _validate_sampling_params(params)
         if len(getattr(seq_group, "seqs", ())) != 1:
             raise ValueError("scheduler admission must contain exactly one sequence")
+        if getattr(seq_group.seqs[0], "eos_token_id", None) != EOS_TOKEN_ID:
+            raise ValueError("vLLM sequence EOS differs from the fixed profile")
         return original_add_seq_group(seq_group)
 
     scheduler.add_seq_group = guarded_add_seq_group
@@ -269,7 +278,9 @@ class Engine:
         output_text = completion.text
         output_token_ids = completion.token_ids
         finish_reason = completion.finish_reason
-        if not isinstance(output_text, str) or not isinstance(output_token_ids, list):
+        if (not isinstance(output_text, str) or not isinstance(output_token_ids, (list, tuple))
+                or not 0 < len(output_token_ids) <= MAX_TOKENS
+                or any(type(token) is not int or token < 0 for token in output_token_ids)):
             raise RuntimeError("vLLM returned an invalid completion")
         if finish_reason not in ("stop", "length"):
             raise RuntimeError("vLLM returned an unknown completion finish reason")
