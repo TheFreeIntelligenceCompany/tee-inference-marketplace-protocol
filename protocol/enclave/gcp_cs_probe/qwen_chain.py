@@ -64,14 +64,11 @@ def _read_field(value: Any, name: str, index: int) -> Any:
     raise RecoveryError("malformed_claim_tuple")
 
 
-class Chain:
-    """Testnet-only channel funder, keeper, and independent delivery recoverer."""
+class DeliveryReader:
+    """Verify the deployment and recover direct claims without any signing key."""
 
-    def __init__(self, buyer_key: PrivateKey, provider: str):
-        if not isinstance(buyer_key, PrivateKey):
-            raise TypeError("buyer_key must be an in-memory coincurve.PrivateKey")
-        self.key = buyer_key
-        self.buyer = address_from_privkey(buyer_key)
+    def __init__(self, buyer: str, provider: str):
+        self.buyer = to_checksum_address(buyer)
         self.provider = to_checksum_address(provider)
         self.contract_address, self.token_address = _deployment()
         self.w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout": 20}))
@@ -88,9 +85,89 @@ class Chain:
         self.separator = domain_separator(CHAIN_ID, self.contract_address)
         if bytes(self.contract.functions.domainSeparator().call()) != self.separator:
             raise RuntimeError("contract_domain_mismatch")
-        self.open_tx: str | None = None
         self.amount: int | None = None
         self.block: int | None = None
+
+    def recover(self, tx_hash: str, channel: bytes, job: bytes) -> ClaimEnvelope:
+        """Rebuild the claim from one successful canonical on-chain transaction."""
+        if len(channel) != 32 or len(job) != 32 or not tx_hash.startswith("0x"):
+            raise ValueError("invalid_recovery_reference")
+        tx = self.w3.eth.get_transaction(tx_hash)
+        mined = self.w3.eth.get_transaction_receipt(tx_hash)
+        if int(mined.status) != 1 or to_checksum_address(tx.to) != self.contract_address:
+            raise RecoveryError("transaction_not_a_successful_contract_claim")
+        if (bytes(tx.hash) != bytes.fromhex(tx_hash[2:])
+                or bytes(mined.transactionHash) != bytes(tx.hash)
+                or bytes(tx.blockHash) != bytes(mined.blockHash)):
+            raise RecoveryError("transaction_reference_mismatch")
+        if int(mined.blockNumber) != int(tx.blockNumber):
+            raise RecoveryError("transaction_block_mismatch")
+        block = self.w3.eth.get_block(mined.blockNumber)
+        if bytes(block.hash) != bytes(mined.blockHash):
+            raise RecoveryError("transaction_not_canonical")
+        fn, args = self.contract.decode_function_input(tx.input)
+        if fn.fn_name != "claim":
+            raise RecoveryError("transaction_was_not_direct_claim")
+        claimed_channel = bytes(args["channel"])
+        claimed_receipt = args["receipt"]
+        claimed_job = bytes(_read_field(claimed_receipt, "job", 0))
+        if claimed_channel != channel or claimed_job != job:
+            raise RecoveryError("claim_reference_mismatch")
+        delivered = self.contract.events.Delivered().process_receipt(mined, errors=DISCARD)
+        recovered = self.contract.events.RecoveryData().process_receipt(mined, errors=DISCARD)
+        delivered = [
+            x for x in delivered
+            if to_checksum_address(x.address) == self.contract_address
+            and bytes(x.args.channel) == channel and bytes(x.args.job) == job
+        ]
+        recovered = [
+            x for x in recovered
+            if to_checksum_address(x.address) == self.contract_address
+            and bytes(x.args.channel) == channel and bytes(x.args.job) == job
+        ]
+        if len(delivered) != 1 or len(recovered) != 1:
+            raise RecoveryError("missing_or_ambiguous_delivery_events")
+        event = delivered[0]
+        recovery = recovered[0]
+        if any(bytes(item.transactionHash) != bytes(mined.transactionHash)
+               or bytes(item.blockHash) != bytes(mined.blockHash)
+               or int(item.blockNumber) != int(mined.blockNumber)
+               for item in (event, recovery)):
+            raise RecoveryError("delivery_event_transaction_mismatch")
+        encrypted = bytes(args["encrypted"])
+        release = bytes(args["release"])
+        if (bytes(recovery.args.encrypted) != encrypted or bytes(recovery.args.release) != release
+                or bytes(event.args.packageHash) != keccak(encrypted)
+                or int(event.args.amount) <= 0):
+            raise RecoveryError("claim_input_event_mismatch")
+        counters = _read_field(claimed_receipt, "counters", 1)
+        envelope = ClaimEnvelope(
+            channel=claimed_channel,
+            ceiling=int(args["ceiling"]),
+            valid_until=int(args["validUntil"]),
+            voucher_sig=bytes(args["voucher"]),
+            receipt=FinalReceipt(
+                job=claimed_job,
+                counters=MeterCounts(*[int(v) for v in counters]),
+                package_hash=bytes(_read_field(claimed_receipt, "packageHash", 2)),
+                release_hash=bytes(_read_field(claimed_receipt, "releaseHash", 3)),
+            ),
+            witness_sig=bytes(args["witness"]), encrypted=encrypted, release_key=release,
+        )
+        self.amount = int(event.args.amount)
+        self.block = int(mined.blockNumber)
+        return envelope
+
+
+class Chain(DeliveryReader):
+    """Testnet-only channel funder, keeper, and independent delivery recoverer."""
+
+    def __init__(self, buyer_key: PrivateKey, provider: str):
+        if not isinstance(buyer_key, PrivateKey):
+            raise TypeError("buyer_key must be an in-memory coincurve.PrivateKey")
+        self.key = buyer_key
+        super().__init__(address_from_privkey(buyer_key), provider)
+        self.open_tx: str | None = None
 
     def _send(self, function: Any) -> tuple[str, Any]:
         nonce = self.w3.eth.get_transaction_count(self.buyer, "pending")
@@ -224,66 +301,3 @@ class Chain:
         self.amount = amount
         self.block = int(mined.blockNumber)
         return tx_hash
-
-    def recover(self, tx_hash: str, channel: bytes, job: bytes) -> ClaimEnvelope:
-        """Rebuild the claim from one successful canonical on-chain transaction."""
-        if len(channel) != 32 or len(job) != 32 or not tx_hash.startswith("0x"):
-            raise ValueError("invalid_recovery_reference")
-        tx = self.w3.eth.get_transaction(tx_hash)
-        mined = self.w3.eth.get_transaction_receipt(tx_hash)
-        if int(mined.status) != 1 or to_checksum_address(tx.to) != self.contract_address:
-            raise RecoveryError("transaction_not_a_successful_contract_claim")
-        if int(mined.blockNumber) != int(tx.blockNumber):
-            raise RecoveryError("transaction_block_mismatch")
-        block = self.w3.eth.get_block(mined.blockNumber)
-        if bytes(block.hash) != bytes(mined.blockHash):
-            raise RecoveryError("transaction_not_canonical")
-        fn, args = self.contract.decode_function_input(tx.input)
-        if fn.fn_name != "claim":
-            raise RecoveryError("transaction_was_not_direct_claim")
-        claimed_channel = bytes(args["channel"])
-        claimed_receipt = args["receipt"]
-        claimed_job = bytes(_read_field(claimed_receipt, "job", 0))
-        if claimed_channel != channel or claimed_job != job:
-            raise RecoveryError("claim_reference_mismatch")
-        delivered = self.contract.events.Delivered().process_receipt(mined, errors=DISCARD)
-        recovered = self.contract.events.RecoveryData().process_receipt(mined, errors=DISCARD)
-        delivered = [
-            x for x in delivered
-            if to_checksum_address(x.address) == self.contract_address
-            and bytes(x.args.channel) == channel and bytes(x.args.job) == job
-        ]
-        recovered = [
-            x for x in recovered
-            if to_checksum_address(x.address) == self.contract_address
-            and bytes(x.args.channel) == channel and bytes(x.args.job) == job
-        ]
-        if len(delivered) != 1 or len(recovered) != 1:
-            raise RecoveryError("missing_or_ambiguous_delivery_events")
-        event = delivered[0]
-        recovery = recovered[0]
-        if bytes(event.transactionHash) != bytes(mined.transactionHash) or bytes(recovery.transactionHash) != bytes(mined.transactionHash):
-            raise RecoveryError("delivery_event_transaction_mismatch")
-        encrypted = bytes(args["encrypted"])
-        release = bytes(args["release"])
-        if (bytes(recovery.args.encrypted) != encrypted or bytes(recovery.args.release) != release
-                or bytes(event.args.packageHash) != keccak(encrypted)
-                or int(event.args.amount) <= 0):
-            raise RecoveryError("claim_input_event_mismatch")
-        counters = _read_field(claimed_receipt, "counters", 1)
-        envelope = ClaimEnvelope(
-            channel=claimed_channel,
-            ceiling=int(args["ceiling"]),
-            valid_until=int(args["validUntil"]),
-            voucher_sig=bytes(args["voucher"]),
-            receipt=FinalReceipt(
-                job=claimed_job,
-                counters=MeterCounts(*[int(v) for v in counters]),
-                package_hash=bytes(_read_field(claimed_receipt, "packageHash", 2)),
-                release_hash=bytes(_read_field(claimed_receipt, "releaseHash", 3)),
-            ),
-            witness_sig=bytes(args["witness"]), encrypted=encrypted, release_key=release,
-        )
-        self.amount = int(event.args.amount)
-        self.block = int(mined.blockNumber)
-        return envelope

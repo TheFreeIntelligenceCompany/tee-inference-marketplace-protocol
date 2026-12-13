@@ -226,7 +226,12 @@ def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeou
     whole approval from trusted local policy, then verify the original
     signatures and delivery package against a canonical transaction.
     """
-    auth = restore(root, reader)
+    return _recover_approved(chain, runtime, limit, reader, restore(root, reader),
+                             keeper=keeper, tx_hash=tx_hash, timeout=timeout)
+
+
+def _recover_approved(chain, runtime, limit, reader, auth, *, keeper, tx_hash, timeout=120):
+    """Recover against one in-memory snapshot, including during a historical audit."""
     payload, bundle = auth["payload"], auth["proof"]
     h = bundle["identity"]
     settings = bound_settings(profile(limit), bytes.fromhex(auth["tls"]), h["settings"]["generation"])

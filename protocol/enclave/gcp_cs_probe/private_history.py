@@ -1,0 +1,134 @@
+"""Recheck a paid private job against independently trusted evidence.
+
+The output contains no approval, decryption material or conversation. No
+historical result can become an in-memory authorization for a new purchase.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+from nacl.public import PrivateKey as Reader
+from web3.logs import DISCARD
+
+import verify
+from private_attestation import (
+    _check_revocations, _gpu_claim, _revoked_values, _validate_identity, _verified_claims,
+    _check_local_gpu,
+)
+from private_client import _recover_approved, restore
+from private_engine import profile
+from private_receipt import CONTRACT, DEPOSIT, SELLER
+from private_trial import read_key
+from qwen_buyer import IMAGE, PROJECT
+from qwen_chain import DeliveryReader
+from qwen_gpu import verify as verify_nvidia
+from qwen_keeper import KEEPER
+from qwen_link import bound_challenge, gpu_nonce
+
+
+def _funding_time(chain, tx_hash, channel, claim_block):
+    receipt = chain.w3.eth.get_transaction_receipt(tx_hash)
+    number = receipt["blockNumber"]
+    block = chain.w3.eth.get_block(number)
+    if (receipt["status"] != 1 or receipt["to"] != CONTRACT or number > claim_block
+            or bytes(receipt["transactionHash"]) != bytes.fromhex(tx_hash[2:])
+            or bytes(receipt["blockHash"]) != bytes(block["hash"])):
+        raise ValueError("funding was not canonical")
+    events = chain.contract.events.Funded().process_receipt(receipt, errors=DISCARD)
+    if len(events) != 1:
+        raise ValueError("ambiguous channel funding")
+    event = events[0]
+    args = event["args"]
+    if (event["address"] != CONTRACT or event["blockNumber"] != number
+            or bytes(event["transactionHash"]) != bytes(receipt["transactionHash"])
+            or bytes(event["blockHash"]) != bytes(block["hash"])
+            or bytes(args["channel"]) != channel or args["buyer"] != chain.buyer
+            or args["provider"] != SELLER or args["deposited"] != DEPOSIT):
+        raise ValueError("funding did not match approved channel")
+    return int(block["timestamp"])
+
+
+def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revoked=(), revoked=()):
+    """Verify actual seller credit evidence and reappraise the historical hardware.
+
+    The caller supplies trusted policy inputs, including any restrictions in
+    effect at purchase. Current restrictions are reported separately. Never
+    honor an archive's own timestamp, signing keys or cached NVIDIA appraisal.
+    """
+    for tx in (funding, claim):
+        if not re.fullmatch("0x[0-9a-f]{64}", tx):
+            raise ValueError("invalid transaction reference")
+    original_revoked = _revoked_values(original_revoked)
+    revoked = _revoked_values(revoked)
+    # First authenticate the job (including its exact proof digest), buyer
+    # voucher, keeper transaction and signed, encrypted delivery.
+    _, envelope, public = _recover_approved(
+        chain, runtime, limit, reader, auth, keeper=KEEPER, tx_hash=claim)
+    at = _funding_time(chain, funding, envelope.channel, public["block"])
+    if at > envelope.valid_until or at > int(time.time()) + verify.CLOCK_SKEW_SECONDS:
+        raise ValueError("invalid funding time")
+    bundle = auth["proof"]
+    h, evidence = bundle["identity"], bundle["gpu"]
+    _, generation = _validate_identity(h, bytes.fromhex(auth["challenge"]), runtime,
+                                       profile(limit), bytes.fromhex(auth["tls"]))
+    keys = verify.fetch_google_jwks()
+    claims = _verified_claims(bundle, keys, now=at)
+    verify.verify_proof(bundle["google"], challenge=bound_challenge(h, evidence),
+                        expected_project=PROJECT, expected_image=IMAGE+"@"+runtime,
+                        expected_digest=runtime, jwks=keys, now=at)
+    gpu = _gpu_claim(claims)
+    _check_revocations(h, evidence, gpu, generation, original_revoked)
+    nonce = gpu_nonce(h)
+    local = verify_nvidia(evidence, nonce)
+    _check_local_gpu(local, gpu, evidence, nonce)
+
+    denied = False
+    try:
+        _check_revocations(h, evidence, gpu, generation, revoked)
+    except ValueError as exc:
+        if str(exc) != "private attestation identity is revoked":
+            raise
+        denied = True
+    stale = False
+    now = int(time.time())
+    try:
+        verify.verify_google_token(bundle["google"]["token"], jwks=keys, now=now)
+    except verify.VerificationError as exc:
+        if exc.reason not in ("token_expired", "token_too_old"):
+            raise
+        stale = True
+    return {"claim": claim, "block": public["block"], "amount": public["amount"],
+            "delivery_verified": True, "historical_evidence_verified": True,
+            "revoked_now": denied, "stale_for_new_work": stale,
+            "expired_now": claims["exp"] <= now}
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--keys", type=Path, required=True)
+    parser.add_argument("--case", choices=("typo", "one", "two", "tool", "leave"), required=True)
+    for field in ("buyer", "runtime", "funding", "claim"):
+        parser.add_argument("--" + field, required=True)
+    parser.add_argument("--original-revoked", action="append", default=[])
+    parser.add_argument("--revoked", action="append", default=[])
+    args = parser.parse_args()
+    try:
+        reader = Reader(read_key(args.keys, "reader"))
+        auth = restore(args.keys / args.case, reader)
+        chain = DeliveryReader(args.buyer, SELLER)
+        result = audit(chain, auth, reader, args.runtime, 32 if args.case == "typo" else 128,
+                       args.funding, args.claim, original_revoked=args.original_revoked,
+                       revoked=args.revoked)
+        print(json.dumps(result, sort_keys=True))
+    except Exception as exc:
+        # A failed reappraisal cannot undo an existing settlement.
+        print(json.dumps({"historical_evidence_verified": False, "failed": type(exc).__name__}))
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,157 @@
+"""Historical verification uses the paid job, trusted time and independent verifier."""
+from types import SimpleNamespace
+import time
+
+from coincurve import PrivateKey
+from nacl.public import PrivateKey as Reader
+import pytest
+
+import private_history as history
+import private_client as client
+import qwen_chain
+from private_attestation import bound_settings
+from private_engine import profile
+from private_receipt import Session
+from private_transport import encode
+from qwen_buyer import MODEL
+from qwen_link import bound_challenge, identity, session
+from test_private_attestation import _claims, _local_for
+from test_verify import _nonce, AUDIENCE, ISSUER
+from timp.wire import address_from_privkey
+
+RUNTIME = "sha256:" + "d" * 64
+FUNDING = "0x" + "12" * 32
+CLAIM = "0x" + "34" * 32
+BLOCK_HASH = b"x" * 32
+KEEPER = history.KEEPER
+
+
+def test_history_reader_cannot_send():
+    for operation in ("open", "_send", "settle"):
+        assert not hasattr(qwen_chain.DeliveryReader, operation)
+
+
+@pytest.fixture
+def sale(monkeypatch):
+    import test_verify
+    signing = test_verify.VerifyProofTests
+    signing.setUpClass()
+    signer = signing()
+    at = int(time.time()) - 7200
+    reader = Reader.generate()
+    meter, execution_key, buyer = (PrivateKey() for _ in range(3))
+    settings = bound_settings(profile(32), b"tls", "ab"*32)
+    h = identity(b"c"*32, RUNTIME, MODEL, settings, "aa"*32,
+                 address_from_privkey(meter), address_from_privkey(execution_key))
+    gpu = {"result_code": 0, "evidences": [{"synthetic": True}]}
+    claims = _claims()
+    claims.update(iss=ISSUER, aud=AUDIENCE, iat=at-10, exp=at+300,
+                  eat_nonce=_nonce(bound_challenge(h, gpu), signer.public_key))
+    proof = {"identity": h, "google": signer.make_proof(claims=claims), "gpu": gpu}
+    worker = session(proof, session_factory=Session)
+    chat = {"messages": [{"role": "user", "content": "synthetic"}], "tools": []}
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "time", lambda: at)
+        payload, terms, _ = client.authorize(worker, chat, buyer, reader)
+        envelope = worker.execute(payload, meter, execution_key, lambda _: {
+            "content": "test result", "finish_reason": "stop",
+            "usage": {"uncached": 5, "cached": 0, "visible": 2, "reasoning": 0}})
+        charge = worker.check(payload, envelope)
+    # None of these three archived observations can serve as an authority.
+    auth = dict(proof=proof, challenge=h["challenge"], tls=b"tls".hex(), payload=payload,
+                checked_at=at+9999, google_public_keys={"keys": []}, gpu_appraisal={"verified": False})
+    buyer_addr = address_from_privkey(buyer)
+    receipt = dict(status=1, transactionHash=bytes.fromhex(FUNDING[2:]), blockHash=BLOCK_HASH,
+                   blockNumber=8, to=client.CONTRACT)
+    opened = dict(address=client.CONTRACT, blockHash=BLOCK_HASH, blockNumber=8,
+                  transactionHash=receipt["transactionHash"],
+                  args=dict(channel=envelope.channel, buyer=buyer_addr,
+                            provider=client.SELLER, deposited=client.DEPOSIT))
+    eth = SimpleNamespace(get_transaction=lambda _: {"from": KEEPER},
+                          get_transaction_receipt=lambda _: receipt,
+                          get_block=lambda _: {"hash": BLOCK_HASH, "timestamp": at})
+    events = SimpleNamespace(Funded=lambda: SimpleNamespace(process_receipt=lambda *a, **kw: [opened]))
+    chain = SimpleNamespace(w3=SimpleNamespace(eth=eth), buyer=buyer_addr, provider=client.SELLER,
+                            contract=SimpleNamespace(events=events), contract_address=client.CONTRACT,
+                            amount=charge, block=10, recover=lambda *_: envelope)
+    calls = []
+    def appraise(evidence, nonce):
+        calls.append(nonce)
+        assert evidence == gpu
+        return _local_for(proof)
+    monkeypatch.setattr(history, "verify_nvidia", appraise)
+    monkeypatch.setattr(history.verify, "fetch_google_jwks", lambda: signer.jwks)
+    def audit(**kwargs):
+        return history.audit(chain, auth, reader, RUNTIME, 32, FUNDING, CLAIM, **kwargs)
+    return SimpleNamespace(**locals())
+
+
+def test_genuine_signatures_rechecked_only_at_funding(sale):
+    result = sale.audit(revoked=["runtime:" + RUNTIME])
+    assert result["historical_evidence_verified"] and result["delivery_verified"]
+    assert result["revoked_now"] and result["stale_for_new_work"]
+    assert result["expired_now"] and len(sale.calls) == 1
+    assert b"test result" not in encode(result)
+    assert sale.proof["google"]["token"].encode() not in encode(result)
+
+
+def test_untrusted_archived_keys_never_replace_trusted_keys(sale, monkeypatch):
+    sale.auth["google_public_keys"] = sale.signer.jwks
+    monkeypatch.setattr(history.verify, "fetch_google_jwks", lambda: {"keys": []})
+    with pytest.raises(history.verify.VerificationError):
+        sale.audit()
+    assert not sale.calls
+
+
+def test_revoked_at_order_rejected(sale):
+    with pytest.raises(ValueError, match="revoked"):
+        sale.audit(original_revoked=["runtime:" + RUNTIME])
+    assert not sale.calls
+
+
+@pytest.mark.parametrize("error", ["wrong-channel", "other-tx", "reorg", "later", "failed", "wrong-buyer", "too-late"])
+def test_funding_must_be_canonical_and_bound_to_order(sale, error):
+    if error == "wrong-channel":
+        sale.opened["args"]["channel"] = b"w"*32
+    if error == "other-tx":
+        sale.receipt["transactionHash"] = b"?"*32
+    if error == "reorg":
+        sale.receipt["blockHash"] = b"z"*32
+    if error == "later":
+        sale.chain.block = 7
+    if error == "failed":
+        sale.receipt["status"] = 0
+    if error == "wrong-buyer":
+        sale.opened["args"]["buyer"] = client.SELLER
+    if error == "too-late":
+        sale.eth.get_block = lambda _: {"hash": BLOCK_HASH, "timestamp": sale.at+400}
+    with pytest.raises((ValueError, history.verify.VerificationError)):
+        sale.audit()
+    assert not sale.calls
+
+
+def test_gpu_appraisal_required_even_when_archive_says_verified(sale, monkeypatch):
+    sale.auth["gpu_appraisal"] = _local_for(sale.proof)
+    monkeypatch.setattr(history, "verify_nvidia", lambda *_: {"verified": True})
+    with pytest.raises(ValueError, match="NVIDIA"):
+        sale.audit()
+
+
+@pytest.mark.parametrize("mismatch", ["requested", "receipt", "block"])
+def test_reader_binds_claim_to_requested_transaction(mismatch):
+    reader = qwen_chain.DeliveryReader.__new__(qwen_chain.DeliveryReader)
+    reader.contract_address = client.CONTRACT
+    ref = bytes.fromhex(CLAIM[2:])
+    tx = SimpleNamespace(to=client.CONTRACT, hash=ref, blockNumber=11, blockHash=BLOCK_HASH)
+    mined = SimpleNamespace(status=1, transactionHash=ref, blockNumber=11, blockHash=BLOCK_HASH)
+    if mismatch == "requested":
+        tx.hash = mined.transactionHash = b"p" * 32
+    if mismatch == "receipt":
+        mined.transactionHash = b"p" * 32
+    if mismatch == "block":
+        tx.blockHash = b"p" * 32
+    reader.w3 = SimpleNamespace(eth=SimpleNamespace(
+        get_transaction=lambda _: tx, get_transaction_receipt=lambda _: mined,
+        get_block=lambda _: SimpleNamespace(hash=BLOCK_HASH)))
+    with pytest.raises(qwen_chain.RecoveryError, match="transaction_reference_mismatch"):
+        reader.recover(CLAIM, b"c" * 32, b"j" * 32)
