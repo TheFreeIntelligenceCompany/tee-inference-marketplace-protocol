@@ -60,9 +60,19 @@ def _sampling_settings(max_tokens: int) -> dict[str, Any]:
     return {**copy.deepcopy(_SAMPLING), "max_tokens": _cap(max_tokens), "output_kind": "DELTA"}
 
 
-def profile(max_tokens: int = 32) -> dict[str, Any]:
+def profile(max_tokens: int = 32, *, batch_size: int = 1) -> dict[str, Any]:
     """Return a public JSON-compatible profile without importing GPU libraries."""
     cap = _cap(max_tokens)
+    if type(batch_size) is not int or batch_size not in (1, 2) or (batch_size == 2 and cap != 32):
+        raise ValueError("unsupported private batch profile")
+    paired = {}
+    if batch_size == 2:
+        paired["batch_policy"] = {
+            "companion": "same-order-duplicate",
+            "billing": "primary-only",
+            "dispatch": "joint-prefill-and-first-decode",
+            "max_prompt_tokens": MAX_MODEL_LEN // 2,
+        }
     return {
         "model": {
             "id": MODEL_ID, "revision": MODEL_REVISION,
@@ -76,7 +86,7 @@ def profile(max_tokens: int = 32) -> dict[str, Any]:
             "engine_generation": "V0", "mode": "offline",
             "distributed_executor_backend": "uni", "tensor_parallel_size": 1,
             "pipeline_parallel_size": 1, "data_parallel_size": 1,
-            "max_num_seqs": 1, "gpu_memory_utilization": 0.40,
+            "max_num_seqs": batch_size, "gpu_memory_utilization": 0.40, **paired,
             "enforce_eager": True, "enable_prefix_caching": False,
             "generation_config": "vllm", "disable_log_stats": True,
             "progress_bar": False, "vllm_logging": False,
@@ -427,9 +437,45 @@ def _release_cpu_groups(dist, state):
     gc.collect()
 
 
+class _BatchDispatch:
+    """Observe the synchronous V0 executor, including both prefill and decode.
+
+    The second sequence is a duplicate of the same authorized job. One may
+    finish first. Only the first decode must include both sequences.
+    """
+    def __init__(self, executor):
+        original = executor.execute_model
+        self.expected = set()
+        self.steps = 0
+
+        def checked(*, execute_model_req):
+            groups = execute_model_req.seq_group_metadata_list
+            ids = {g.request_id for g in groups}
+            if (not ids or len(ids) != len(groups) or not ids <= self.expected
+                    or any(len(g.seq_data) != 1 for g in groups)
+                    or (self.steps < 2 and ids != self.expected)
+                    or any(g.is_prompt is not (self.steps == 0) for g in groups)):
+                raise RuntimeError("unexpected vLLM batch dispatch")
+            output = original(execute_model_req=execute_model_req)
+            self.steps += 1
+            return output
+
+        executor.execute_model = checked
+
+    def begin(self, ids):
+        self.expected = set(ids)
+        self.steps = 0
+
+    def finish(self):
+        if self.steps < min(2, len(self.expected)):
+            raise RuntimeError("required batch dispatch was not observed")
+
+
 class PrivateEngine:
     """One offline, single-GPU V0 engine with guarded incremental generation."""
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, *, batch_size: int = 1):
+        profile(32, batch_size=batch_size)
+        self._batch_size = batch_size
         _offline_environment()
         self.model_path = _model_directory(model_path)
         from private_isolation import note_sockets
@@ -458,7 +504,7 @@ class PrivateEngine:
             tokenizer_mode="auto", trust_remote_code=False, dtype="bfloat16",
             device="cuda", max_model_len=MAX_MODEL_LEN, tensor_parallel_size=1,
             pipeline_parallel_size=1, data_parallel_size=1,
-            distributed_executor_backend="uni", max_num_seqs=1,
+            distributed_executor_backend="uni", max_num_seqs=batch_size,
             max_num_batched_tokens=MAX_MODEL_LEN, gpu_memory_utilization=0.40,
             enforce_eager=True, enable_prefix_caching=False,
             generation_config="vllm", disable_log_stats=True,
@@ -472,6 +518,7 @@ class PrivateEngine:
             raise RuntimeError("vLLM did not initialize a single V0 scheduler")
         for scheduler in schedulers:
             _guard_scheduler(scheduler, lambda: self._admission_cap)
+        self._dispatch = _BatchDispatch(self._engine.model_executor)
         self._lock = threading.Lock()
         self._last_finish_reason: str | None = None
         self._request_number = 0
@@ -489,7 +536,8 @@ class PrivateEngine:
         return self._last_finish_reason
 
     def _warmup(self) -> None:
-        chat = {"messages": [{"role": "user", "content": "Reply with OK."}], "tools": []}
+        text = "Name the days of the week in order." if self._batch_size == 2 else "Reply with OK."
+        chat = {"messages": [{"role": "user", "content": text}], "tools": []}
         # Warmup deliberately uses the regular engine path and does not retain output.
         self.generate_chat(chat, 32, lambda _delta: None, lambda: False, _warmup=True)
 
@@ -519,9 +567,10 @@ class PrivateEngine:
                 raise RuntimeError("approved chat template did not return prompt token ids")
             if len(prompt_ids) + cap > MAX_MODEL_LEN:
                 raise ValueError("chat exceeds the 4096-token model context")
-            params = self._sampling_params(cap)
+            if self._batch_size == 2 and (cap != 32 or len(prompt_ids) > MAX_MODEL_LEN // 2):
+                raise ValueError("order exceeds the approved paired batch profile")
             request_id = f"timp-{uuid.uuid4().hex}"
-            prompt = {"prompt_token_ids": list(prompt_ids)}
+            ids = [request_id] if self._batch_size == 1 else [request_id, request_id + "-copy"]
             streamed_parts: list[str] = []
 
             def emit_delta(delta: str) -> None:
@@ -532,22 +581,25 @@ class PrivateEngine:
             raw_text = ""
             generated = 0
             finish: str | None = None
-            request_added = False
+            admitted = []
             try:
                 if cancelled():
                     raise InterruptedError("generation cancelled before admission")
                 self._admission_cap = cap
-                self._engine.add_request(request_id, prompt, params)
-                request_added = True
+                self._dispatch.begin(ids)
+                for item in ids:
+                    self._engine.add_request(item, {"prompt_token_ids": list(prompt_ids)},
+                                             self._sampling_params(cap))
+                    admitted.append(item)
                 # The V0 step API yields per-request deltas with DELTA output kind.
                 while self._engine.has_unfinished_requests():
                     if cancelled():
-                        self._engine.abort_request(request_id)
-                        request_added = False
                         raise InterruptedError("generation cancelled")
                     outputs = self._engine.step()
                     for output in outputs:
-                        if getattr(output, "request_id", None) != request_id:
+                        if getattr(output, "request_id", None) not in ids:
+                            raise RuntimeError("unexpected batch output")
+                        if output.request_id != request_id:
                             continue
                         choices = getattr(output, "outputs", ())
                         if len(choices) != 1 or getattr(choices[0], "index", 0) != 0:
@@ -564,6 +616,7 @@ class PrivateEngine:
                             finish = getattr(choice, "finish_reason", None)
                 if cancelled():
                     raise InterruptedError("generation cancelled")
+                self._dispatch.finish()
                 if finish not in {"stop", "length"}:
                     raise RuntimeError("vLLM did not return a supported final finish reason")
                 if generated > cap:
@@ -582,9 +635,9 @@ class PrivateEngine:
                               "visible": generated, "reasoning": 0},
                 }
             except BaseException:
-                if request_added:
+                for item in admitted:
                     try:
-                        self._engine.abort_request(request_id)
+                        self._engine.abort_request(item)
                     except Exception:
                         pass
                 self._last_finish_reason = None

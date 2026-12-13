@@ -60,11 +60,13 @@ def run_child(source, sink, path):
 
     start = receive(source, 8192)
     limit = start["max_tokens"]
+    batch_size = start.get("batch_size", 1)
+    approved = profile(limit, batch_size=batch_size)
     # Only pre-key setup can report a failure category. No exception text,
     # tracebacks or model data leave this process.
     try:
         before_warmup()
-        engine = PrivateEngine(path)
+        engine = PrivateEngine(path) if batch_size == 1 else PrivateEngine(path, batch_size=batch_size)
     except Exception as exc:
         stage = "startup"
         trace = exc.__traceback__
@@ -110,7 +112,7 @@ def run_child(source, sink, path):
                 stage = str(exc)
         send(sink, {"failure": stage})
         raise
-    settings = bound_settings(profile(limit), bytes.fromhex(start["der"]), secrets.token_hex(32))
+    settings = bound_settings(approved, bytes.fromhex(start["der"]), secrets.token_hex(32))
     h = identity(bytes.fromhex(start["challenge"]), start["runtime"], MODEL_ID, settings,
                  bytes(box.public_key).hex(), address_from_privkey(meter), address_from_privkey(signer))
     send(sink, {"identity": h})

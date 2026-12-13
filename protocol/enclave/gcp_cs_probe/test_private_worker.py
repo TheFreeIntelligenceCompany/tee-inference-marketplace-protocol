@@ -112,3 +112,12 @@ def test_failed_setup_stops_controller_before_next_order(monkeypatch, case):
     if case != "lost":
         peer.seek(0)
         assert worker.receive(peer) == {"failure": "isolate"}
+
+
+def test_unsupported_sampling_rejected_before_worker_start(monkeypatch):
+    import private_worker
+    frames = []
+    monkeypatch.setattr(private_worker, "send", lambda _, frame: frames.append(frame))
+    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=32, temperature=0.7)
+    private_worker.order(None, None, hello)
+    assert frames == [{"rejected": "unsupported_profile"}]

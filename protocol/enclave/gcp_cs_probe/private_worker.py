@@ -32,7 +32,10 @@ WARMUP = threading.Lock()
 
 
 def validate_hello(req):
-    if (set(req) != {"challenge", "runtime", "max_tokens"}
+    fields = {"challenge", "runtime", "max_tokens"}
+    if (set(req) not in (fields, fields | {"batch_size"})
+            or ("batch_size" in req and (type(req["batch_size"]) is not int
+                or req["batch_size"] != 2 or req["max_tokens"] != 32))
             or not HEX.fullmatch(req["challenge"])
             or not re.fullmatch("sha256:[0-9a-f]{64}", req["runtime"])
             or type(req["max_tokens"]) is not int or req["max_tokens"] not in (32, 128)):
@@ -221,7 +224,11 @@ def order(server, peer, hello):
     from qwen_gpu import collect
     from qwen_worker import google
 
-    validate_hello(hello)
+    try:
+        validate_hello(hello)
+    except (ValueError, TypeError):
+        send(peer, {"rejected": "unsupported_profile"})
+        return
     if not SLOTS.acquire(blocking=False):
         raise RuntimeError("capacity")
     stage = "launch"

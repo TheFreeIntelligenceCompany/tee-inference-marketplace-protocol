@@ -62,7 +62,10 @@ def _approved_profile(profile: Any) -> dict[str, Any]:
     cap = sampling.get("max_tokens") if isinstance(sampling, dict) else None
     if type(cap) is not int or cap not in (32, 128):
         raise ValueError("profile must request an approved 32- or 128-token cap")
-    expected = private_engine.profile(cap)
+    runtime = cloned.get("runtime")
+    if not isinstance(runtime, dict):
+        raise ValueError("profile has no runtime")
+    expected = private_engine.profile(cap, batch_size=runtime.get("max_num_seqs"))
     if _canonical_bytes(cloned, "profile") != _canonical_bytes(expected, "approved profile"):
         raise ValueError("profile differs from the approved Qwen execution profile")
     return cloned

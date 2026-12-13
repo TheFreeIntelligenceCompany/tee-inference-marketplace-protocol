@@ -279,6 +279,14 @@ class Session:
         self.max_tokens = copied_settings["profile"]["sampling"]["max_tokens"]
         model_profile = copied_settings["profile"].get("model", {})
         self.max_model_len = MAX_CONTEXT_TOKENS
+        runtime = copied_settings["profile"].get("runtime", {})
+        self._paired = isinstance(runtime, Mapping) and runtime.get("max_num_seqs") == 2
+        if self._paired:
+            policy = runtime.get("batch_policy")
+            if (self.max_tokens != 32 or not isinstance(policy, Mapping)
+                    or policy.get("max_prompt_tokens") != MAX_CONTEXT_TOKENS // 2
+                    or policy.get("billing") != "primary-only"):
+                raise ValueError("invalid paired execution policy")
         if isinstance(model_profile, Mapping):
             declared_len = model_profile.get("max_model_len")
             if declared_len is not None:
@@ -288,7 +296,12 @@ class Session:
 
     def job(self, chat: dict[str, Any], salt: bytes) -> bytes:
         """Derive the opaque job identifier without retaining private chat data."""
-        _, chat_json = _chat(chat)
+        checked, chat_json = _chat(chat)
+        if self._paired:
+            from timp.wire import estimate_prompt_tokens
+
+            if estimate_prompt_tokens(checked["messages"], tools=checked["tools"]) > MAX_CONTEXT_TOKENS // 2:
+                raise ValueError("order exceeds paired prompt bound")
         if not isinstance(salt, bytes) or len(salt) != 32:
             raise ValueError("salt must be exactly 32 bytes")
         private_job = keccak(

@@ -71,12 +71,14 @@ class FakeLLMEngine:
         self.scheduler = [FakeScheduler()]
         self.steps = list(type(self).outputs)
         self.add_count = 0
+        self.model_executor = SimpleNamespace(execute_model=lambda **kw: None)
         self.active = False
         type(self).aborted = []
 
     def add_request(self, request_id, prompt, params):
         self.add_count += 1
         self.request_id = request_id
+        self.prefill = True
         self.active = True
         self.prompt = prompt
         self.params = params
@@ -88,6 +90,9 @@ class FakeLLMEngine:
         return self.active
 
     def step(self):
+        group = SimpleNamespace(request_id=self.request_id, seq_data={0: object()}, is_prompt=self.prefill)
+        self.model_executor.execute_model(execute_model_req=SimpleNamespace(seq_group_metadata_list=[group]))
+        self.prefill = False
         outputs = self.steps.pop(0)
         for output in outputs:
             output.request_id = self.request_id
