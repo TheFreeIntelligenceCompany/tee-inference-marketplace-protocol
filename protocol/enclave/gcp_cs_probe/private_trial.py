@@ -147,6 +147,10 @@ def buyer_case(args):
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
     root = args.keys / case
+    if args.action == "refund":
+        from private_refund import refund_trial
+        report(**refund_trial(chain, args.runtime, limit, reader, root, case))
+        return
     if args.action == "recover":
         verify_paid(chain, args.runtime, limit, reader, root, case)
         return
@@ -182,7 +186,7 @@ def buyer_case(args):
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=("health", "prove", "collect", "buy", "recover", "scan"))
+    p.add_argument("action", choices=("health", "prove", "collect", "buy", "recover", "scan", "refund"))
     p.add_argument("--runtime")
     p.add_argument("--keys", type=Path)
     p.add_argument("--buyer")

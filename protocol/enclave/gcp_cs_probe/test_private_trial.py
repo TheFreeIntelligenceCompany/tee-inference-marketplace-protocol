@@ -34,3 +34,22 @@ def test_outbox_handoff_rejects_additional_data(tmp_path):
     (out.parent/"diagnostic").write_text("Private reasoning")
     with pytest.raises(ValueError, match="marker"):
         flags(out.parent, ["Private reasoning"])
+
+
+def test_refund_cli_selects_only_archived_case(tmp_path, monkeypatch, capsys):
+    import private_trial
+    import private_refund
+    import sys
+    chain, reader = object(), object()
+    monkeypatch.setattr(private_trial, "accounts", lambda *_: (None, reader))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_: chain)
+    calls = []
+    def refund(*args):
+        calls.append(args)
+        return {"amount": 10000}
+    monkeypatch.setattr(private_refund, "refund_trial", refund)
+    monkeypatch.setattr(sys, "argv", ["trial", "refund", "--case", "cancel", "--runtime",
+                                    "runtime", "--keys", str(tmp_path), "--buyer", "buyer"])
+    private_trial.main()
+    assert calls == [(chain, "runtime", 128, reader, tmp_path / "cancel", "cancel")]
+    assert capsys.readouterr().out.strip() == '{"amount": 10000}'
