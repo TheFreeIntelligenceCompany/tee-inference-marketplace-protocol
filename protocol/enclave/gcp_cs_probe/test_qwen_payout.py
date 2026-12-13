@@ -1,109 +1,60 @@
-"""Regression tests for a seller-only testnet proceeds withdrawal helper."""
+"""Seller-direct payout regressions using synthetic keys and a fake chain."""
 
 from __future__ import annotations
 
-from coincurve import PrivateKey
 import pytest
+from coincurve import PrivateKey
 
 import qwen_payout
-from qwen_payout import PayoutError, execute_payout, load_role_keys
-from timp.wire import address_from_privkey, domain_separator, withdraw_to_digest
+from qwen_payout import PayoutError, execute_payout, load_seller_key
+from timp.wire import address_from_privkey
 
 
 class _Call:
-    def __init__(self, value):
-        self.value = value
-
-    def call(self, tx=None):
-        return self.value
-
-
-class _Simulation(_Call):
-    def __init__(self, value, values):
-        super().__init__(value)
+    def __init__(self, values, result=None):
         self.values = values
+        self.result = result
 
     def call(self, tx=None):
-        self.values["simulation_sender"] = tx["from"]
-        return self.value
+        if tx is not None:
+            self.values["simulation_sender"] = tx["from"]
+        return self.result
 
 
 class _Functions:
     def __init__(self, values):
         self.values = values
-        self.signature_call = None
+        self.withdraw_calls = 0
 
     def credit(self, account):
-        return _Call(self.values["credit"])
+        return _Call(self.values, self.values["credit"])
 
-    def withdrawNonces(self, account):
-        return _Call(self.values["nonce"])
-
-    def withdrawToDigest(self, account, recipient, nonce, deadline):
-        digest = self.values["digest"](account, recipient, nonce, deadline)
-        return _Call(digest)
-
-    def withdrawToWithSig(self, account, recipient, nonce, deadline, signature):
-        self.signature_call = (account, recipient, nonce, deadline, signature)
-        return _Simulation(self.values["simulation_amount"], self.values)
-
-
-class _TokenFunctions:
-    def __init__(self, values):
-        self.values = values
-
-    def balanceOf(self, account):
-        return _Call(self.values["balance"])
-
-
-class _Event:
-    def __init__(self, values):
-        self.values = values
-
-    def process_receipt(self, receipt, errors=None):
-        return [{"address": self.values["contract_address"],
-                 "args": {"account": self.values["seller"],
-                          "recipient": self.values["seller"],
-                          "amount": self.values["expected_amount"]}}]
-
-
-class _Contract:
-    def __init__(self, values):
-        self.functions = _Functions(values)
-        self.events = type("Events", (), {
-            "WithdrawnTo": lambda _: _Event(values),
-        })()
+    def withdraw(self):
+        self.withdraw_calls += 1
+        return _Call(self.values)
 
 
 class _FakeChain:
-    def __init__(self, values, separator):
+    def __init__(self, values):
         self.values = values
-        self.contract = _Contract(values)
-        self.token = type("Token", (), {"functions": _TokenFunctions(values)})()
-        self.separator = separator
-        self.buyer = values["buyer"]
+        self.buyer = values["seller"]
         self.provider = values["seller"]
-        self.contract_address = "0x" + "11" * 20
-        self.token_address = "0x" + "22" * 20
-        eth = type("Eth", (), {
-            "get_block": lambda _, block: {"timestamp": 2_000_000_000},
-            "contract": lambda _, address, abi: self.contract,
+        self.contract = type("Contract", (), {"functions": _Functions(values)})()
+        self.token = type("Token", (), {
+            "functions": type("TokenFunctions", (), {
+                "balanceOf": lambda _, account: _Call(values, values["balance"]),
+            })(),
         })()
-        self.w3 = type("W3", (), {"eth": eth})()
         self.sent = 0
-        self.block = None
-        self.amount = None
-        self.values["contract_address"] = self.contract_address
 
-    def _send(self, fn):
+    def _send(self, function):
         self.sent += 1
         self.values["credit"] = 0
-        self.values["balance"] += self.values["expected_amount"]
-        self.values["nonce"] += 1
-        self.amount = self.values["expected_amount"]
-        self.block = 1234
+        self.values["balance"] += self.values["withdrawal_amount"]
+        self.values["withdraw_calls_at_send"] = self.contract.functions.withdraw_calls
         return "0x" + "ab" * 32, {
-            "status": 1, "blockNumber": self.block,
+            "status": self.values["receipt_status"],
+            "blockNumber": 4321,
             "transactionHash": bytes.fromhex("ab" * 32),
         }
 
@@ -111,122 +62,103 @@ class _FakeChain:
 @pytest.fixture
 def payout_case(monkeypatch):
     seller_key = PrivateKey(b"s" * 32)
-    buyer_key = PrivateKey(b"b" * 32)
     seller = address_from_privkey(seller_key)
-    buyer = address_from_privkey(buyer_key)
     monkeypatch.setattr(qwen_payout, "SELLER", seller)
-    monkeypatch.setattr(qwen_payout, "BUYER", buyer)
-    separator = domain_separator(84532, "0x" + "11" * 20)
     values = {
-        "credit": 73,
-        "nonce": 9,
-        "balance": 1200,
-        "expected_amount": 73,
-        "simulation_amount": 73,
         "seller": seller,
-        "buyer": buyer,
+        "credit": 109,
+        "balance": 1200,
+        "withdrawal_amount": 109,
+        "receipt_status": 1,
         "simulation_sender": None,
+        "withdraw_calls_at_send": 0,
     }
-    values["digest"] = lambda account, recipient, nonce, deadline: withdraw_to_digest(
-        separator, account, recipient, nonce, deadline
-    )
-    chain = _FakeChain(values, separator)
+    chain = _FakeChain(values)
     calls = []
 
     def factory(key, provider):
         calls.append((key, provider))
         return chain
 
-    return seller_key, buyer_key, seller, buyer, values, chain, calls, factory
+    return seller_key, seller, values, chain, calls, factory
 
 
-def test_withdrawal_digest_is_bound_to_seller_as_account_and_recipient(payout_case):
-    seller_key, buyer_key, seller, buyer, values, chain, calls, factory = payout_case
-    result = execute_payout(73, seller_key=seller_key, buyer_key=buyer_key, chain_factory=factory)
-    assert result == {"tx": "0x" + "ab" * 32, "block": 1234, "amount": 73}
-    account, recipient, nonce, deadline, signature = chain.contract.functions.signature_call
-    assert account == recipient == seller
-    assert nonce == 9 and deadline == 2_000_000_120
-    assert values["simulation_sender"] == buyer
-    assert qwen_payout.verify_withdraw_to_request(
-        chain.separator, seller, seller, nonce, deadline, signature
-    )
-    assert values["balance"] == 1273 and values["credit"] == 0
-    assert chain.sent == 1 and calls == [(buyer_key, seller)]
-
-
-def test_expected_amount_must_equal_existing_credit_before_signing(payout_case):
-    seller_key, buyer_key, seller, buyer, values, chain, calls, factory = payout_case
-    with pytest.raises(PayoutError, match="credit_does_not_match_expected_amount"):
-        execute_payout(72, seller_key=seller_key, buyer_key=buyer_key, chain_factory=factory)
-    assert calls == [(buyer_key, seller)]
-    assert chain.sent == 0 and chain.contract.functions.signature_call is None
-
-
-def test_onchain_digest_must_match_local_withdrawal_digest(payout_case):
-    seller_key, buyer_key, seller, buyer, values, chain, calls, factory = payout_case
-    values["digest"] = lambda account, recipient, nonce, deadline: b"\x00" * 32
-    with pytest.raises(PayoutError, match="withdrawal_digest_mismatch"):
-        execute_payout(73, seller_key=seller_key, buyer_key=buyer_key, chain_factory=factory)
-    assert chain.sent == 0 and chain.contract.functions.signature_call is None
-
-
-@pytest.mark.parametrize("role", ["seller", "buyer"])
-def test_key_ownership_must_match_pinned_role_before_chain_use(payout_case, role):
-    seller_key, buyer_key, seller, buyer, values, chain, calls, factory = payout_case
-    if role == "seller":
-        seller_key = PrivateKey(b"x" * 32)
-    else:
-        buyer_key = PrivateKey(b"x" * 32)
-    with pytest.raises(PayoutError, match="key_address_mismatch"):
-        execute_payout(73, seller_key=seller_key, buyer_key=buyer_key, chain_factory=factory)
-    assert calls == [] and chain.sent == 0
-
-
-def test_recipient_balance_delta_must_equal_credit(payout_case):
-    seller_key, buyer_key, seller, buyer, values, chain, calls, factory = payout_case
-    values["expected_amount"] = 72
-    with pytest.raises(PayoutError, match="recipient_balance_delta_mismatch"):
-        execute_payout(73, seller_key=seller_key, buyer_key=buyer_key, chain_factory=factory)
+def test_seller_direct_withdrawal_uses_only_seller_key_and_matches_credit(payout_case):
+    seller_key, seller, values, chain, calls, factory = payout_case
+    result = execute_payout(109, seller_key=seller_key, chain_factory=factory)
+    assert result == {"tx": "0x" + "ab" * 32, "block": 4321, "amount": 109}
+    assert calls == [(seller_key, seller)]
+    assert values["simulation_sender"] == seller
+    assert values["withdraw_calls_at_send"] == 1
+    assert values["credit"] == 0
+    assert values["balance"] == 1309
     assert chain.sent == 1
 
 
-def test_load_role_keys_checks_owned_private_files_and_pinned_addresses(tmp_path, monkeypatch):
-    seller_key = PrivateKey(b"s" * 32)
-    buyer_key = PrivateKey(b"b" * 32)
-    monkeypatch.setattr(qwen_payout, "SELLER", address_from_privkey(seller_key))
-    monkeypatch.setattr(qwen_payout, "BUYER", address_from_privkey(buyer_key))
-    private_dir = tmp_path / "private"
-    private_dir.mkdir(mode=0o700)
-    (private_dir / "seller").write_bytes(seller_key.secret)
-    (private_dir / "buyer").write_bytes(buyer_key.secret)
-    private_dir.chmod(0o700)
-    (private_dir / "seller").chmod(0o600)
-    (private_dir / "buyer").chmod(0o600)
-    loaded_seller, loaded_buyer = load_role_keys(private_dir)
-    assert loaded_seller.secret == seller_key.secret
-    assert loaded_buyer.secret == buyer_key.secret
+def test_wrong_amount_is_rejected_before_withdraw_or_send(payout_case):
+    seller_key, seller, values, chain, calls, factory = payout_case
+    with pytest.raises(PayoutError, match="credit_does_not_match_expected_amount"):
+        execute_payout(108, seller_key=seller_key, chain_factory=factory)
+    assert chain.contract.functions.withdraw_calls == 0
+    assert chain.sent == 0
 
 
-def test_load_role_keys_rejects_publicly_readable_key(tmp_path, monkeypatch):
-    seller_key = PrivateKey(b"s" * 32)
-    buyer_key = PrivateKey(b"b" * 32)
-    monkeypatch.setattr(qwen_payout, "SELLER", address_from_privkey(seller_key))
-    monkeypatch.setattr(qwen_payout, "BUYER", address_from_privkey(buyer_key))
-    private_dir = tmp_path / "private"
-    private_dir.mkdir(mode=0o700)
-    (private_dir / "seller").write_bytes(seller_key.secret)
-    (private_dir / "buyer").write_bytes(buyer_key.secret)
-    private_dir.chmod(0o700)
-    (private_dir / "seller").chmod(0o644)
-    (private_dir / "buyer").chmod(0o600)
-    with pytest.raises(PayoutError, match="unsafe_private_key_permissions"):
-        load_role_keys(private_dir)
-
-
-@pytest.mark.parametrize("amount", [0, -1, 2001, True])
-def test_expected_amount_must_be_within_public_cli_limit(payout_case, amount):
-    seller_key, buyer_key, seller, buyer, values, chain, calls, factory = payout_case
-    with pytest.raises(PayoutError, match="expected_amount_out_of_range"):
-        execute_payout(amount, seller_key=seller_key, buyer_key=buyer_key, chain_factory=factory)
+def test_wrong_seller_key_is_rejected_before_chain_use(payout_case):
+    _, seller, values, chain, calls, factory = payout_case
+    with pytest.raises(PayoutError, match="seller_key_address_mismatch"):
+        execute_payout(109, seller_key=PrivateKey(b"x" * 32), chain_factory=factory)
     assert calls == [] and chain.sent == 0
+
+
+def test_wrong_chain_signer_is_rejected_before_send(payout_case):
+    seller_key, seller, values, chain, calls, _ = payout_case
+
+    def factory(key, provider):
+        chain.buyer = address_from_privkey(PrivateKey(b"x" * 32))
+        return chain
+
+    with pytest.raises(PayoutError, match="chain_role_mismatch"):
+        execute_payout(109, seller_key=seller_key, chain_factory=factory)
+    assert chain.sent == 0
+
+
+def test_failed_receipt_is_rejected(payout_case):
+    seller_key, seller, values, chain, calls, factory = payout_case
+    values["receipt_status"] = 0
+    with pytest.raises(PayoutError, match="withdrawal_transaction_failed"):
+        execute_payout(109, seller_key=seller_key, chain_factory=factory)
+    assert chain.sent == 1
+
+
+def test_unexpected_balance_delta_is_reported(payout_case):
+    seller_key, seller, values, chain, calls, factory = payout_case
+    values["withdrawal_amount"] = 108
+    with pytest.raises(PayoutError, match="recipient_balance_delta_mismatch"):
+        execute_payout(109, seller_key=seller_key, chain_factory=factory)
+    assert chain.sent == 1
+
+
+def test_seller_key_requires_private_owned_mode_0600_file(tmp_path, monkeypatch):
+    seller_key = PrivateKey(b"s" * 32)
+    monkeypatch.setattr(qwen_payout, "SELLER", address_from_privkey(seller_key))
+    private_dir = tmp_path / "private"
+    private_dir.mkdir(mode=0o700)
+    key_path = private_dir / "seller"
+    key_path.write_bytes(seller_key.secret)
+    private_dir.chmod(0o700)
+    key_path.chmod(0o600)
+    assert load_seller_key(private_dir).secret == seller_key.secret
+    assert not (private_dir / "buyer").exists()
+
+
+def test_publicly_readable_seller_key_is_rejected(tmp_path, monkeypatch):
+    seller_key = PrivateKey(b"s" * 32)
+    monkeypatch.setattr(qwen_payout, "SELLER", address_from_privkey(seller_key))
+    private_dir = tmp_path / "private"
+    private_dir.mkdir(mode=0o700)
+    key_path = private_dir / "seller"
+    key_path.write_bytes(seller_key.secret)
+    private_dir.chmod(0o700)
+    key_path.chmod(0o644)
+    with pytest.raises(PayoutError, match="unsafe_private_key_permissions"):
+        load_seller_key(private_dir)
