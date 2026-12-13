@@ -20,6 +20,8 @@ The TIMP-enabled Typo binary submitted the arithmetic request through its local 
 
 The five claims added 701 micro-units to the agreed seller's contract credit, from zero at block 71247606 to 701 at block 71250523. Each channel's spent amount matched its receipt. All cached and reasoning counts were zero. Test prices were one micro-unit per input token and two per visible output token. The seller did not withdraw this credit. These are demonstration prices. They do not measure serving costs.
 
+After all seven channels expired, the buyers withdrew 69,299 of the 70,000 deposited micro-units of test USDC. The five paid channels returned 9,944, 9,887, 9,883, 9,707 and 9,878 micro-units in table order. Both cancellation channels returned the entire 10,000 micro-units each. The first cancellation's absent acknowledgment remains unresolved even though there was no charge. Together the withdrawals and seller credit account for all deposits. Test ETH network fees were separate.
+
 ### What happened during the run
 
 * The live worker at `5ca9cba` passed both isolation audits and the second synthetic warmup before key creation. The first proof reference was `c3d2ee13fc1401d34cd4fadca3c60357e339720c76a516059917ca4102907358`. The job-specific Typo proof reference was `4c620450740c73fbc84636ba4c193d97e65e4ab07c9c3c94465b3c20a8d28e56`. The [channel opening](https://sepolia.basescan.org/tx/0x40c28fe9c17890c44237da5fa1d007a4dc015e07592c5d3636c36f4f9915850b) preceded the claim. A public transaction can establish payment and encrypted delivery. Independently verifying the private statement also requires the buyer's protected approval and reader key.
