@@ -107,6 +107,9 @@ def test_boolean_disk_performance_gauge_requires_real_boolean(value):
     desc["type"] = row["metric"]["type"] = key
     desc["valueType"] = row["valueType"] = "BOOL"
     desc["unit"] = row["unit"] = "1"
+    labels = {"device_name": "disk", "storage_type": "pd-balanced", "performance_status": "Healthy"}
+    desc["labels"] = [{"key": k, "valueType": "STRING"} for k in labels]
+    row["metric"]["labels"] = labels
     row["points"][0]["value"] = {"boolValue": value}
     if type(value) is bool:
         assert review_metrics(**data)["points"] == 1

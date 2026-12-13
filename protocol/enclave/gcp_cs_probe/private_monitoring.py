@@ -104,7 +104,13 @@ def _check_row(row, desc, expected, name, seen, start, end):
              and metric["type"] in _ALLOWED, "metric")
     labels = metric.get("labels", {})
     keys = {item["key"] for item in desc.get("labels", [])}
-    _require(isinstance(labels, dict) and set(labels) == keys and keys <= _LABELS, "label keys")
+    _require(isinstance(labels, dict) and set(labels) == keys, "label keys")
+    if disk_status:
+        _require(keys == {"device_name", "storage_type", "performance_status"}
+                 and labels["performance_status"] in ("Healthy", "Degraded", "Severely Degraded"),
+                 "disk status")
+    else:
+        _require(keys <= _LABELS, "label keys")
     _require(all(isinstance(v, str) and len(v) <= 512 and v.isprintable() for v in labels.values())
              and labels.get("instance_name", name) == name, "label values")
     key = (metric["type"], tuple(sorted(labels.items())))
