@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Trial 24 checked a normal stream but its first console grew by 441 bytes. Trial 31 isolated a 441-byte increase before marker creation and saw no further change on any console or matches in 6,173 retained entries. The new observation covers a buffered tool response. Normal streaming and wider diagnostic coverage remain open."
+      "observed": "Trial 34 used a normal encrypted stream. No marker appeared in the observed files, public claim, four consoles or 6,173 project records. The consoles did not change after proof and before the end of the order. Wider diagnostic, crash and inherited routing coverage remains open."
     },
     {
       "id": "P02",
@@ -220,7 +220,7 @@
       "revision": "03d324278b07cf52624b07efa34c8ffd475ec0ca",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The scanner rejected a marker split across decoded deltas. Trial 24 checked one sealed request, 30 encrypted deltas and one final claim on the live path. The stream matched the signed result. Coverage of intermediate state remains incomplete.",
+      "observed": "A split synthetic marker was refused by the scanner. In trial 34 the observer checked a sealed request, 25 encrypted deltas and one final claim. The buyer verified the signed result matched the stream. Coverage of all intermediate state is incomplete.",
       "artifact": "test_private_frame_scan.py"
     },
     {
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 31 passed the metadata review of 68 VM time series and had no project log entry overlapping the private interval. Trial 24 rejected one remote country label. Provider-visible diagnostics outside the checked project view and the source of network traffic remain unverified."
+      "observed": "Trial 34 had no retained log event overlapping private input through settlement. Logging routes and direct IAM snapshots matched. The monitoring export failed the label check. UDP counters ended before private input. The monitoring policy remains unchanged. Parent routing and process attribution were not established."
     },
     {
       "id": "P12",
@@ -429,11 +429,11 @@
     {
       "id": "S14",
       "result": "pass",
-      "revision": "ab29d4605e172c73a87fd163f1c9b25f0afa5462",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Anvil settled two valid entries and skipped an altered duplicate of one accepted job. A new reader recovered the correct delivery and the keeper matched the canonical event and payment. This was a local contract transaction.",
-      "artifact": "test_qwen_chain.py"
+      "revision": "0566adc661ba8d7b46a539cc131fefb4079b2954",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "live-chain-simulation",
+      "observed": "Read-only settleMany calls with the canonical deliveries from trials 31 and 34 accepted only the unpaid job in both mixed orders at block 71401781. With both paid at 71401782, the batch accepted zero. The two actual claims were mined separately.",
+      "artifact": "private-trial-34.json"
     }
   ]
 }
