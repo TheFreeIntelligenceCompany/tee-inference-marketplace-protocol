@@ -41,6 +41,25 @@ REPORT_DATA_SCHEME_V0 = "timp.attest.v0"
 REPORT_DATA_SCHEME_V1 = "timp.attest.v1"
 _REPORT_DATA_PREFIX_V1 = b"timp.attest.v1\x00"
 _SECP256R1_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_GPU_POLICY_FIELDS = ("ueid", "hwmodel", "driver_version", "vbios_version")
+
+
+def _load_gpu_policy(raw_policy: str | None) -> dict[str, str] | None:
+    """Load the exact public GPU profile required by the local pinned verifier."""
+    if raw_policy is None:
+        return None
+    try:
+        parsed = json.loads(raw_policy)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict) or set(parsed) != set(_GPU_POLICY_FIELDS):
+        return None
+    if any(
+        not isinstance(parsed[field], str) or not parsed[field].strip()
+        for field in _GPU_POLICY_FIELDS
+    ):
+        return None
+    return parsed
 
 
 def _require_nonce(nonce: bytes) -> bytes:
@@ -312,8 +331,9 @@ class DstackTdxSigner(MeterSigner):
     3. Optionally collect NVIDIA Confidential Computing GPU attestation evidence
        via `nvattest` bound to the same nonce/report_data.
 
-    Note: This adapter collects hardware evidence; cryptographic appraisal of the
-    TDX quote and GPU evidence MUST be performed independently by the buyer/verifier.
+    Buyers still need to appraise the TDX quote and GPU evidence independently;
+    the optional local pinned GPU check only gates seller startup and does not
+    replace buyer verification.
     """
 
     def __init__(
@@ -338,6 +358,11 @@ class DstackTdxSigner(MeterSigner):
             gpu_verifier
             if gpu_verifier is not None
             else (os.environ.get("TIMP_NVATTEST_VERIFIER", "").strip() or None)
+        )
+        self._gpu_policy = (
+            _load_gpu_policy(os.environ.get("TIMP_GPU_POLICY_JSON"))
+            if (self.gpu_verifier or "").strip().lower() == "local-pinned"
+            else None
         )
         self.timeout = timeout
         self._key: SigningKey | None = None
@@ -469,7 +494,7 @@ class DstackTdxSigner(MeterSigner):
                 "--nonce",
                 report_data_hex,
             ]
-            if verifier_mode:
+            if verifier_mode and verifier_mode != "local-pinned":
                 cmd.extend(["--verifier", verifier_mode])
         try:
             proc = subprocess.run(
@@ -480,6 +505,14 @@ class DstackTdxSigner(MeterSigner):
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
+            if verifier_mode == "local-pinned":
+                return {
+                    "available": False,
+                    "collected": False,
+                    "verified": False,
+                    "tool": self.nvattest_bin,
+                    "reason": "nvattest collection failed",
+                }
             return {
                 "available": False,
                 "collected": False,
@@ -488,6 +521,14 @@ class DstackTdxSigner(MeterSigner):
                 "reason": f"nvattest invocation error: {exc}",
             }
         if proc.returncode != 0:
+            if verifier_mode == "local-pinned":
+                return {
+                    "available": False,
+                    "collected": False,
+                    "verified": False,
+                    "tool": self.nvattest_bin,
+                    "reason": "nvattest collection failed",
+                }
             return {
                 "available": False,
                 "collected": False,
@@ -514,11 +555,26 @@ class DstackTdxSigner(MeterSigner):
                 "tool": self.nvattest_bin,
                 "reason": "nvattest returned empty or invalid JSON evidence structure",
             }
-        verified = (
-            _is_nras_appraisal_verified(cmd, parsed)
-            if verifier_mode == "remote"
-            else False
-        )
+        verified = False
+        if verifier_mode == "remote":
+            verified = _is_nras_appraisal_verified(cmd, parsed)
+        elif verifier_mode == "local-pinned" and self._gpu_policy is not None:
+            try:
+                report_data = bytes.fromhex(report_data_hex.removeprefix("0x"))
+                if len(report_data) != 32:
+                    raise ValueError("invalid report data length")
+                from timp.gpu_verification import verify_collected_gpu_evidence
+
+                verification_result = verify_collected_gpu_evidence(
+                    parsed,
+                    report_data,
+                    self._gpu_policy,
+                    nvattest_bin=self.nvattest_bin,
+                )
+                verified = verification_result is None
+            except Exception:
+                # Verification failures are deliberately not exposed in buyer-visible reports.
+                verified = False
         return {
             "available": True,
             "collected": True,

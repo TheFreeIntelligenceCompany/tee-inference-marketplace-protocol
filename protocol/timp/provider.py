@@ -56,6 +56,18 @@ from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
+from timp.execution_evidence import (
+    SignedExecutionStatement,
+    create_job_commitment,
+    encrypted_execution_package_size,
+)
+from timp.settings import (
+    NormalizedSettings,
+    SettingsValidationError,
+    STRICT_PROFILE_MAX_TOKENS,
+    compare_settings,
+    normalize_settings,
+)
 from timp.wire import (
     AUTH_EOA_ONLY,
     MAX_PACKAGE,
@@ -75,6 +87,7 @@ from timp.wire import (
     terms_to_dict,
     verify_voucher,
 )
+from timp.synthetic_execution import SyntheticExecutionProfile
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 DELIVERED_EVENT_TOPIC0: bytes = keccak(text="Delivered(bytes32,bytes32,bytes32,uint128)")
@@ -1554,6 +1567,29 @@ class DeterministicDevBackend(InferenceBackend):
                 total += max(1, (len(tool_json.encode("utf-8")) + 2) // 3)
         return total
 
+    def preview_output(self, request: InferenceRequest) -> tuple[str, str, int, int]:
+        """Purely render the deterministic answer without changing cache or generation state."""
+        prompt_digest = hashlib.sha256(
+            json.dumps(request.messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        last_content = str(request.messages[-1].get("content", "")) if request.messages else ""
+        preview = " ".join(last_content.split()[:8])
+        full_words = [
+            f"[timp-dev:{prompt_digest}]",
+            "Deterministic",
+            "response",
+            "for:",
+            *(preview.split() or ["empty"]),
+        ]
+        max_out = max(1, int(request.max_tokens))
+        reasoning = int(max_out * self.reasoning_ratio)
+        visible_budget = max(1, max_out - reasoning)
+        emitted_words = full_words[:visible_budget]
+        content = " ".join(emitted_words)
+        visible = len(emitted_words)
+        finish_reason = "stop" if len(full_words) <= visible_budget else "length"
+        return content, finish_reason, reasoning, visible
+
     def generate(self, request: InferenceRequest) -> InferenceResult:
         prompt_tokens = self._estimate_tokens(request.messages)
         cached = 0
@@ -1574,25 +1610,7 @@ class DeterministicDevBackend(InferenceBackend):
 
         uncached = prompt_tokens - cached
 
-        prompt_digest = hashlib.sha256(
-            json.dumps(request.messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
-        last_content = str(request.messages[-1].get("content", "")) if request.messages else ""
-        preview = " ".join(last_content.split()[:8])
-        full_words = [
-            f"[timp-dev:{prompt_digest}]",
-            "Deterministic",
-            "response",
-            "for:",
-            *(preview.split() or ["empty"]),
-        ]
-        max_out = max(1, int(request.max_tokens))
-        reasoning = int(max_out * self.reasoning_ratio)
-        visible_budget = max(1, max_out - reasoning)
-        emitted_words = full_words[:visible_budget]
-        content = " ".join(emitted_words)
-        visible = len(emitted_words)
-        finish_reason = "stop" if len(full_words) <= visible_budget else "length"
+        content, finish_reason, reasoning, visible = self.preview_output(request)
 
         counts = MeterCounts(
             uncached=uncached,
@@ -2770,12 +2788,33 @@ class ProviderService:
         verify_domain_on_init: bool = True,
         require_cached_tokens: bool | None = None,
         require_reasoning_tokens: bool | None = None,
+        strict_settings: bool = False,
+        synthetic_execution: SyntheticExecutionProfile | None = None,
     ) -> None:
         self.config = config
+        # Local prototype only: this validates backend-bound settings but does
+        # not establish that an inference engine honored them.
+        self.strict_settings = bool(strict_settings)
         self.signer = signer
         self.journal = journal
         self.backend = backend
         self.verifier = verifier
+        if synthetic_execution is not None:
+            if not isinstance(synthetic_execution, SyntheticExecutionProfile):
+                raise ValueError("synthetic_execution must be a SyntheticExecutionProfile")
+            if (
+                not self.strict_settings
+                or config.chain_id != 31337
+                or type(signer) is not LocalDevSigner
+                or type(backend) is not DeterministicDevBackend
+                or signer.model_id != config.model_id
+                or backend.model_id != config.model_id
+            ):
+                raise ValueError(
+                    "synthetic execution requires strict settings, chain 31337, "
+                    "a matching LocalDevSigner, and DeterministicDevBackend"
+                )
+        self.synthetic_execution = synthetic_execution
         self.require_cached_tokens = bool(
             require_cached_tokens
             if require_cached_tokens is not None
@@ -3023,6 +3062,47 @@ class ProviderService:
 
         return tools, tool_choice, parallel_tool_calls
 
+    def _normalize_strict_settings(
+        self,
+        payload: Mapping[str, Any],
+        tools: Sequence[Mapping[str, Any]] | None,
+    ) -> NormalizedSettings | None:
+        """Normalize local strict-profile settings once for either admission path."""
+        if not self.strict_settings:
+            return None
+        try:
+            return normalize_settings(
+                payload,
+                max_token_limit=STRICT_PROFILE_MAX_TOKENS,
+                tools=tools,
+            )
+        except SettingsValidationError as exc:
+            raise ProviderError(HTTPStatus.BAD_REQUEST, "strict_settings_invalid", str(exc)) from exc
+
+    @staticmethod
+    def _assert_backend_settings(
+        authorized: NormalizedSettings,
+        request: InferenceRequest,
+    ) -> None:
+        """Ensure the request about to enter a backend matches the authorized profile."""
+        try:
+            compare_settings(
+                authorized,
+                {
+                    "max_tokens": request.max_tokens,
+                    "temperature": request.temperature,
+                    "tool_choice": request.tool_choice,
+                    "parallel_tool_calls": request.parallel_tool_calls,
+                    "tools": list(request.tools) if request.tools is not None else None,
+                },
+            )
+        except SettingsValidationError as exc:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "strict_settings_mismatch",
+                str(exc),
+            ) from exc
+
     def _estimate_prompt_tokens_safe(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -3071,11 +3151,20 @@ class ProviderService:
                 HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
-
-        # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
-        if self.config.require_request_binding:
+        normalized_settings = self._normalize_strict_settings(payload, tools)
+        if self.synthetic_execution is not None and (
+            isinstance(tool_choice, Mapping) or tool_choice == "required"
+        ):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "synthetic_execution_tool_choice_unsupported",
+                "the deterministic synthetic backend cannot honor named or required tool choices",
+            )
+        # 0. Verify the private request job. Synthetic mode then commits that
+        # job to the separately approved model, runtime, settings, and policy IDs.
+        if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
-            expected_job = canonical_request_job_id(
+            request_job = canonical_request_job_id(
                 request_salt,
                 model=model,
                 messages=messages,
@@ -3086,12 +3175,29 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            expected_job = request_job
+            if self.synthetic_execution is not None:
+                assert normalized_settings is not None
+                commitment = create_job_commitment(
+                    request_job,
+                    model_id=self.synthetic_execution.model_id,
+                    runtime_id=self.synthetic_execution.runtime_id,
+                    settings_id=bytes.fromhex(normalized_settings.digest),
+                    policy_id=self.synthetic_execution.bound_policy_id,
+                )
+                expected_job = commitment.job_id
             if expected_job != voucher.job:
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
                     "request_binding_mismatch",
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
+
+        if normalized_settings is not None:
+            max_tokens = normalized_settings.max_tokens
+            temperature = normalized_settings.temperature
+            tool_choice = normalized_settings.tool_choice
+            parallel_tool_calls = normalized_settings.parallel_tool_calls
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
@@ -3119,21 +3225,71 @@ class ProviderService:
                 )
             effective_max_tokens = min(effective_max_tokens, affordable_out)
 
-        # Cap output tokens so serialized + encrypted delivery payload cannot exceed MAX_PACKAGE (M-1)
-        available_content_bytes = (
-            MAX_PACKAGE
-            - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
-            - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
-            - len(model.encode("utf-8"))
-        )
-        package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
-        if package_max_tokens <= 0:
+        if self.synthetic_execution is None:
+            # Legacy backends retain the conservative token-to-byte estimate.
+            # Synthetic mode sizes its exact preview and signed execution record below.
+            available_content_bytes = (
+                MAX_PACKAGE
+                - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
+                - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
+                - len(model.encode("utf-8"))
+            )
+            package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
+            if package_max_tokens <= 0:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    "model metadata leaves no payload budget within MAX_PACKAGE",
+                )
+            effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
             raise ProviderError(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
-                "package_size_out_of_bounds",
-                "model metadata leaves no payload budget within MAX_PACKAGE",
+                "strict_settings_unavailable",
+                f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
             )
-        effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        if self.synthetic_execution is not None:
+            assert normalized_settings is not None
+            preview_request = InferenceRequest(
+                model=model,
+                messages=tuple(dict(message) for message in messages),
+                max_tokens=effective_max_tokens,
+            )
+            preview_content, preview_finish_reason, _reasoning, _visible = self.backend.preview_output(
+                preview_request
+            )
+            placeholder_statement = SignedExecutionStatement(
+                channel=channel,
+                job_id=voucher.job,
+                generation=self.synthetic_execution.generation,
+                model_id=self.synthetic_execution.model_id,
+                runtime_id=self.synthetic_execution.runtime_id,
+                settings_id=bytes.fromhex(normalized_settings.digest),
+                policy_id=self.synthetic_execution.bound_policy_id,
+                attestation_ref=self.synthetic_execution.attestation_ref,
+                result={
+                    "status": "complete",
+                    "model": model,
+                    "content": preview_content,
+                    "finish_reason": preview_finish_reason,
+                    "usage": {
+                        "uncached": (1 << 32) - 1,
+                        "cached": (1 << 32) - 1,
+                        "visible": (1 << 32) - 1,
+                        "reasoning": (1 << 32) - 1,
+                    },
+                },
+                signer=self.synthetic_execution.execution_signer,
+                signature=bytes(65),
+            )
+            if encrypted_execution_package_size(placeholder_statement) > MAX_PACKAGE:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    "worst-case synthetic execution delivery exceeds MAX_PACKAGE",
+                )
 
         max_possible_counts = MeterCounts(
             uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,
@@ -3246,6 +3402,8 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            if normalized_settings is not None:
+                self._assert_backend_settings(normalized_settings, inf_req)
             result = self.backend.generate(inf_req)
 
             # Verify upstream returned model matches configured model or approved aliases (M-10)
@@ -3303,11 +3461,27 @@ class ProviderService:
                 delivery_payload["reasoning_content"] = result.reasoning_content
             if result.tool_calls is not None:
                 delivery_payload["tool_calls"] = result.tool_calls
-            plaintext = json.dumps(
-                delivery_payload,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
+            if self.synthetic_execution is not None:
+                assert normalized_settings is not None
+                try:
+                    plaintext = self.synthetic_execution.encode_result(
+                        channel=channel,
+                        job_id=voucher.job,
+                        settings_id=bytes.fromhex(normalized_settings.digest),
+                        result={"status": "complete", **delivery_payload},
+                    )
+                except ValueError as exc:
+                    raise ProviderError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        "package_size_out_of_bounds",
+                        str(exc),
+                    ) from exc
+            else:
+                plaintext = json.dumps(
+                    delivery_payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
 
             try:
                 encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
@@ -3414,6 +3588,12 @@ class ProviderService:
         and SQLite WAL capacity reservation execute synchronously BEFORE this method returns,
         so callers can emit standard JSON HTTP errors before committing to HTTP 200 SSE.
         """
+        if self.synthetic_execution is not None:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "synthetic_execution_stream_unsupported",
+                "the synthetic execution profile only supports non-streaming requests",
+            )
         channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
 
         model = str(payload.get("model") or self.config.model_id)
@@ -3449,11 +3629,13 @@ class ProviderService:
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
 
+        normalized_settings = self._normalize_strict_settings(payload, tools)
+
         raw_idem = idempotency_key if idempotency_key is not None else payload.get("idempotency_key")
         idem_key = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
 
         # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
-        if self.config.require_request_binding:
+        if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
             expected_job = canonical_request_job_id(
                 request_salt,
@@ -3472,6 +3654,12 @@ class ProviderService:
                     "request_binding_mismatch",
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
+
+        if normalized_settings is not None:
+            max_tokens = normalized_settings.max_tokens
+            temperature = normalized_settings.temperature
+            tool_choice = normalized_settings.tool_choice
+            parallel_tool_calls = normalized_settings.parallel_tool_calls
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
@@ -3582,6 +3770,16 @@ class ProviderService:
                         )
                     replay_record = stored
                     break
+
+            # Apply the current-generation token cap only after checking for an
+            # authenticated replay. Existing completed work must remain replayable
+            # after provider capacity or package policy changes.
+            if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "strict_settings_unavailable",
+                    f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
+                )
 
             if state.paid_job:
                 raise ProviderError(
@@ -3733,6 +3931,12 @@ class ProviderService:
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
         )
+        if normalized_settings is not None:
+            try:
+                self._assert_backend_settings(normalized_settings, inf_req)
+            except ProviderError:
+                self.journal.release_reservation(channel, voucher.job, now=self.clock())
+                raise
         created_ts = int(self.clock())
 
         def _live_generator() -> Iterator[dict[str, Any]]:

@@ -246,6 +246,7 @@ class ProviderEntry:
     gpu_model: Optional[str] = None
     require_gpu_attestation: bool = False
     region: Optional[str] = None
+    gpu_policy: Optional[dict[str, str]] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider_id, str) or not self.provider_id.strip():
@@ -304,6 +305,21 @@ class ProviderEntry:
         if not isinstance(self.require_gpu_attestation, bool):
             raise ValueError("require_gpu_attestation must be a boolean")
 
+        if self.gpu_policy is not None:
+            if not isinstance(self.gpu_policy, Mapping):
+                raise ValueError("gpu_policy must be an object or None")
+            required_gpu_fields = {"ueid", "hwmodel", "driver_version", "vbios_version"}
+            if set(self.gpu_policy) != required_gpu_fields or any(
+                not isinstance(value, str) or not value.strip()
+                for value in self.gpu_policy.values()
+            ):
+                raise ValueError(
+                    "gpu_policy must pin exactly ueid, hwmodel, driver_version and vbios_version"
+                )
+            self.gpu_policy = {
+                key: self.gpu_policy[key].strip() for key in sorted(required_gpu_fields)
+            }
+
         if self.region is not None:
             if not isinstance(self.region, str):
                 raise ValueError("region must be a string or None")
@@ -326,7 +342,7 @@ class ProviderEntry:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this provider entry to a JSON-compatible dictionary."""
-        return {
+        out = {
             "provider_id": self.provider_id,
             "url": self.url,
             "models": list(self.models),
@@ -343,6 +359,9 @@ class ProviderEntry:
             "require_gpu_attestation": self.require_gpu_attestation,
             "region": self.region,
         }
+        if self.gpu_policy is not None:
+            out["gpu_policy"] = dict(self.gpu_policy)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ProviderEntry:
@@ -368,6 +387,7 @@ class ProviderEntry:
             priority=data.get("priority", 100),
             gpu_model=data.get("gpu_model"),
             require_gpu_attestation=data.get("require_gpu_attestation", False),
+            gpu_policy=data.get("gpu_policy"),
             region=data.get("region"),
         )
 
@@ -489,7 +509,7 @@ def verify_manifest_signature(
 # ---------------------------------------------------------------------------
 
 
-def verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]) -> None:
+def _verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]) -> None:
     """Enforce `entry`'s expected TEE measurements and pins against an attestation `report`.
 
     Raises `ValueError` if any of `expected_mrtd`, `expected_rtmr3`,
@@ -570,16 +590,19 @@ def verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]
                 f"expected {expected_meter}, got {actual_meter}"
             )
 
+
+def verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]) -> None:
+    """Verify TDX measurement pins for entries without a GPU assurance requirement.
+
+    GPU-required entries need the buyer's authenticated challenge flow and local
+    NVIDIA appraisal through ``TimpClient``. This standalone helper cannot
+    establish those conditions and therefore fails closed for them.
+    """
     if entry.require_gpu_attestation:
-        gpu_ev = report.get("gpu_evidence")
-        if (
-            not isinstance(gpu_ev, Mapping)
-            or gpu_ev.get("collected") is not True
-            or gpu_ev.get("verified") is not True
-        ):
-            raise ValueError(
-                f"attestation report missing verified gpu_evidence for provider {entry.provider_id!r}"
-            )
+        raise ValueError(
+            "require_gpu_attestation requires buyer-side GPU verification with an authenticated fresh challenge"
+        )
+    _verify_measurement_allowlist(entry, report)
 
 
 # ---------------------------------------------------------------------------
