@@ -94,3 +94,22 @@ def test_incomplete_or_unapproved_monitoring_never_passes(case, capsys):
         review_metrics(**data)
     assert "sensitive" not in str(error.value)
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("value", [True, False, 0, 1, "true", None])
+def test_boolean_disk_performance_gauge_requires_real_boolean(value):
+    data = sample()
+    key = "compute.googleapis.com/instance/disk/performance_status"
+    desc = data["descriptors"][0]
+    page = data["pages"].pop(METRIC)
+    data["pages"][key] = page
+    row = page["timeSeries"][0]
+    desc["type"] = row["metric"]["type"] = key
+    desc["valueType"] = row["valueType"] = "BOOL"
+    desc["unit"] = row["unit"] = "1"
+    row["points"][0]["value"] = {"boolValue": value}
+    if type(value) is bool:
+        assert review_metrics(**data)["points"] == 1
+    else:
+        with pytest.raises(ValueError):
+            review_metrics(**data)

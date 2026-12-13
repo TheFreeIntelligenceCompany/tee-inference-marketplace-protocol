@@ -78,7 +78,9 @@ def _check_point(point, kind, start, end):
     _require(start < stamp <= end and _time(interval.get("startTime", interval["endTime"])) <= stamp,
              "point time")
     value = point["value"]
-    if kind == "INT64":
+    if kind == "BOOL":
+        _require(set(value) == {"boolValue"} and type(value["boolValue"]) is bool, "bool")
+    elif kind == "INT64":
         n = value.get("int64Value")
         _require(set(value) == {"int64Value"} and type(n) is str
                  and re.fullmatch("-?[0-9]{1,19}", n) and -(2**63) <= int(n) < 2**63, "int64")
@@ -92,7 +94,9 @@ def _check_row(row, desc, expected, name, seen, start, end):
     _require(set(row) <= {"metric", "resource", "metricKind", "valueType", "points", "unit"}
              and row["resource"] == expected, "resource")
     kind = row["valueType"]
-    _require(kind in ("INT64", "DOUBLE") and kind == desc["valueType"]
+    disk_status = desc["type"] == "compute.googleapis.com/instance/disk/performance_status"
+    _require(((kind == "BOOL" and row["metricKind"] == "GAUGE" and desc.get("unit") == "1")
+              if disk_status else kind in ("INT64", "DOUBLE")) and kind == desc["valueType"]
              and row["metricKind"] == desc["metricKind"] in ("GAUGE", "CUMULATIVE", "DELTA")
              and row.get("unit", desc.get("unit")) == desc.get("unit"), "type or unit")
     metric = row["metric"]
