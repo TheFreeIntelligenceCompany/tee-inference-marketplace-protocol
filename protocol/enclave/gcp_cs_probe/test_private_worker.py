@@ -152,7 +152,7 @@ def test_no_unsealed_stream_data_forwarded(monkeypatch):
     assert not peer.getvalue() and queue.next([], timeout=0) is None
 
 
-@pytest.mark.parametrize("outcome", ["normal", "disconnect", "cleanup", "nonzero", "cancel"])
+@pytest.mark.parametrize("outcome", ["normal", "disconnect", "cleanup", "nonzero", "cancel", "probe", "failed_probe"])
 def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     import contextlib
     from types import SimpleNamespace
@@ -167,14 +167,14 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     server = SimpleNamespace(deliveries=DeliveryQueue(), model_path="unused", der=b"synthetic")
 
     @contextlib.contextmanager
-    def process(_):
+    def process(_, **kwargs):
         def checkpoint():
             events.append("baseline")
             return proc
         yield src, dst, checkpoint
         assert server.deliveries.next([], timeout=0) is None
         events.append("cleanup")
-        proc.returncode = 1 if outcome == "nonzero" else 0
+        proc.returncode = 1 if outcome in ("nonzero", "failed_probe") else 0
         if outcome == "cleanup":
             raise RuntimeError
 
@@ -191,7 +191,8 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     monkeypatch.setattr(qwen_gpu, "collect", lambda *_: {})
     monkeypatch.setattr(qwen_worker, "google", lambda *_: {})
     monkeypatch.setattr(worker, "send", deliver)
-    monkeypatch.setattr(worker, "receive", lambda *_: {"sealed": ""})
+    request = {"probe": "finish"} if outcome.endswith("probe") else {"sealed": ""}
+    monkeypatch.setattr(worker, "receive", lambda *_: request)
     monkeypatch.setattr(worker, "validate_private_ciphertext", lambda *_: None)
     monkeypatch.setattr(worker, "waiting", lambda *_: {"buyer": BUYER})
     monkeypatch.setattr(worker, "confirm_funding", lambda *_: None)
@@ -200,5 +201,7 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
                                     transport="padded-v1", max_tokens=32))
     paid = outcome in ("normal", "disconnect")
     expected = "envelope" if paid else ("cancelled" if outcome == "cancel" else "rejected")
+    if outcome == "probe":
+        expected = "probe"
     assert events == ["baseline", "identity", "cleanup", expected]
     assert server.deliveries.next([], timeout=0) == (record if paid else None)

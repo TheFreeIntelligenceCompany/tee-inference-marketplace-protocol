@@ -124,6 +124,8 @@ def run_child(source, sink, path):
     execution = session(bundle, session_factory=Session)
     started = time.monotonic()
     request = receive(source, 65536)
+    if request == {"probe": "finish"}:
+        return
     if time.monotonic() - started > 240 or set(request) != {"sealed"}:
         raise ValueError("stale request")
     payload = open_private_order(request, box)

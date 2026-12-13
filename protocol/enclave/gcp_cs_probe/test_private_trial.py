@@ -204,7 +204,11 @@ def test_cli_revocations_are_repeatable_and_validated(tmp_path, monkeypatch):
     assert calls == [("runtime:sha256:" + "01" * 32, "ueid:0x" + "17" * 20)]
 
 
-def test_cli_prove_can_select_paired_profile_without_buyer_keys(monkeypatch, capsys):
+@pytest.mark.parametrize("response", [
+    {"probe": "closed"}, {"probe": "changed"}, {"probe": "closed", "extra": "sensitive"},
+    {"probe": "unknown-sensitive"},
+])
+def test_cli_prove_requires_confirmed_teardown_before_reporting_success(monkeypatch, capsys, response):
     import private_trial
     import sys
     from contextlib import contextmanager
@@ -219,9 +223,20 @@ def test_cli_prove_can_select_paired_profile_without_buyer_keys(monkeypatch, cap
         seen.update(runtime=runtime, limit=limit, kwargs=kwargs)
         return execution, {"rejected": []}
     monkeypatch.setattr(private_trial, "prove", prove)
+    sent = []
+    monkeypatch.setattr(private_trial, "send", lambda _peer, frame: sent.append(frame))
+    monkeypatch.setattr(private_trial, "receive", lambda *_: response)
     monkeypatch.setattr(sys, "argv", ["trial", "prove", "--runtime", "sha256:" + "01" * 32,
                                       "--case", "paired"])
+    if response != {"probe": "closed"}:
+        with pytest.raises(ValueError):
+            private_trial.main()
+        output = capsys.readouterr().out
+        assert "sensitive" not in output and "accepted" not in output
+        assert ("changed" in output) == (response == {"probe": "changed"})
+        return
     private_trial.main()
+    assert sent == [{"probe": "finish"}]
     assert seen == {"runtime": "sha256:" + "01" * 32, "limit": 32,
                     "kwargs": {"controls": True, "revoked": (), "batch_size": 2}}
     assert capsys.readouterr().out == '{"controls": [], "proof": "accepted", "ref": "' + (b"r" * 32).hex() + '"}\n'

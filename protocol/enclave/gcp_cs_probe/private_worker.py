@@ -84,10 +84,10 @@ def child_env(root):
 
 
 @contextlib.contextmanager
-def child(path):
+def child(path, *, on_failure=None):
     """A job may be published only after the process and its scratch space are gone."""
     baseline = None
-    checked = False
+    failure = "reap"
     root = None
     try:
         with tempfile.TemporaryDirectory(prefix="compute-") as root:
@@ -104,7 +104,8 @@ def child(path):
                     yield src, dst, checkpoint
             finally:
                 if proc is not None and proc.returncode is not None and baseline is not None:
-                    checked = scratch_digest(Path(root)) == baseline
+                    failure = "rescan"
+                    failure = None if scratch_digest(Path(root)) == baseline else "changed"
     finally:
         if root is not None:
             try:
@@ -115,9 +116,13 @@ def child(path):
                 removed = False
             else:
                 removed = False
-            if not checked or not removed:
-                # Never accept another order after uncertain isolation or cleanup.
-                os._exit(1)
+            if failure or not removed:
+                # Failure details are available only to a no-order probe.
+                try:
+                    if on_failure is not None:
+                        on_failure(failure if removed else "cleanup")
+                finally:
+                    os._exit(1)
 
 
 @contextlib.contextmanager
@@ -268,11 +273,18 @@ def order(server, peer, hello):
     if not SLOTS.acquire(blocking=False):
         raise RuntimeError("capacity")
     stage = "launch"
+    probe_only = False
+
+    def probe_failure(reason):
+        if probe_only:
+            peer.settimeout(2)
+            send(peer, {"probe": reason})
+
     try:
         with contextlib.ExitStack() as scope:
             # Avoid overlapping the two independent vLLM memory profilers.
             with WARMUP:
-                src, dst, checkpoint = scope.enter_context(child(server.model_path))
+                src, dst, checkpoint = scope.enter_context(child(server.model_path, on_failure=probe_failure))
                 send(dst, dict(hello, der=server.der.hex()))
                 h = await_admission(peer, src)
                 proc = checkpoint()
@@ -285,6 +297,15 @@ def order(server, peer, hello):
             send(peer, bundle)
             stage = "order"
             request = receive(peer, 65536)
+            if request == {"probe": "finish"}:
+                # This branch is mutually exclusive with private order handling.
+                probe_only = True
+                send(dst, request)
+                scope.close()
+                if proc.returncode != 0:
+                    raise RuntimeError("probe child did not exit cleanly")
+                send(peer, {"probe": "closed"})
+                return
             validate_private_ciphertext(request, "sealed")
             send(dst, request)
             funding = waiting(src, 30)

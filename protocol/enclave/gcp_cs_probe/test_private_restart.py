@@ -117,5 +117,12 @@ def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
         # previous warmup's key cannot produce a funding frame.
         third.reject(stale_request, CryptoError)
 
-    assert events == ["warm", "confined-warmup"] * 3
+        probe = Child(executor, files)
+        send(probe.parent_send, {"identity": probe.identity, "google": {}, "gpu": {}})
+        send(probe.parent_send, {"probe": "finish"})
+        assert probe.future.result(timeout=5) is None
+        with pytest.raises(EOFError):
+            receive(probe.parent_receive)
+
+    assert events == ["warm", "confined-warmup"] * 4
     assert generations == []
