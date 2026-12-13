@@ -12,6 +12,7 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -72,6 +73,22 @@ else:
 '''
 
 
+class _SyntheticMutationGuard:
+    """Injection for process-fixture tests; Linux behavior is tested separately."""
+
+    def __init__(self, _root: Path):
+        self.closed = False
+
+    def start(self):
+        return None
+
+    def check_clean(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+
 def _fixture_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     roots: list[Path] = []
     processes: list[subprocess.Popen[bytes]] = []
@@ -102,6 +119,8 @@ def _fixture_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(private_worker.tempfile, "TemporaryDirectory", track_temp_directory)
     monkeypatch.setattr(private_worker.subprocess, "Popen", fixture_popen)
+    if not sys.platform.startswith("linux"):
+        monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
     return roots, processes, stream_policy
 
 
@@ -172,6 +191,43 @@ def test_p05_clean_crash_reaps_before_reusing_controller(monkeypatch, tmp_path):
         with pytest.raises(EOFError):
             private_worker.receive(src)
     assert processes[0].returncode == 73
+    _assert_clean(roots, tmp_path)
+
+
+def test_child_closes_guard_when_final_digest_fails(monkeypatch, tmp_path):
+    roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
+    guards = []
+
+    class TrackingGuard(_SyntheticMutationGuard):
+        def __init__(self, root):
+            super().__init__(root)
+            guards.append(self)
+
+    monkeypatch.setattr(private_worker, "ScratchMutationGuard", TrackingGuard)
+    digest_calls = 0
+
+    def digest(_root):
+        nonlocal digest_calls
+        digest_calls += 1
+        if digest_calls == 1:
+            return b"baseline"
+        raise ValueError("synthetic digest failure")
+
+    def stop(status):
+        assert all(guard.closed for guard in guards)
+        raise SystemExit(status)
+
+    monkeypatch.setattr(private_worker, "scratch_digest", digest)
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="1"):
+        with private_worker.child("cancel") as (src, dst, checkpoint):
+            _start(src, dst)
+            checkpoint()
+            private_worker.send(dst, {"cancel": True})
+
+    assert digest_calls == 2
+    assert guards and all(guard.closed for guard in guards)
+    assert processes[0].returncode == 0
     _assert_clean(roots, tmp_path)
 
 
@@ -251,6 +307,7 @@ def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_p
     proc = Process()
     monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(private_worker.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
     monkeypatch.setattr(private_worker.os, "_exit", stop)
     failures = []
     ctx = pytest.raises(SystemExit) if outcome == "unreaped" else contextlib.nullcontext()

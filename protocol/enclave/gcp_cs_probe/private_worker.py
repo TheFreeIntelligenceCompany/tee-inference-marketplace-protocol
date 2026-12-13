@@ -20,7 +20,7 @@ if __name__ == "__main__":
 from eth_abi import encode as abi
 from eth_utils import keccak
 
-from private_scratch import scratch_digest
+from private_scratch import ScratchMutationGuard, scratch_digest
 from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
                                validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
@@ -89,16 +89,25 @@ def child(path, *, on_failure=None):
     baseline = None
     failure = "reap"
     root = None
+    guard = None
     try:
         with tempfile.TemporaryDirectory(prefix="compute-") as root:
             proc = None
             try:
                 with _process(path, root) as (src, dst, proc):
                     def checkpoint():
-                        nonlocal baseline
+                        nonlocal baseline, failure, guard
                         if baseline is not None:
                             raise RuntimeError("duplicate scratch checkpoint")
+                        if guard is not None:
+                            raise RuntimeError("duplicate scratch guard")
+                        failure = "watch"
+                        guard = ScratchMutationGuard(Path(root))
+                        guard.start()
+                        guard.check_clean()
                         baseline = scratch_digest(Path(root))
+                        guard.check_clean()
+                        failure = "reap"
                         return proc
 
                     yield src, dst, checkpoint
@@ -108,7 +117,21 @@ def child(path, *, on_failure=None):
             finally:
                 if proc is not None and proc.returncode is not None and baseline is not None:
                     failure = "rescan"
-                    failure = None if scratch_digest(Path(root)) == baseline else "changed"
+                    try:
+                        if guard is None:
+                            raise ValueError("scratch mutation guard is unavailable")
+                        guard.check_clean()
+                        unchanged = scratch_digest(Path(root)) == baseline
+                        guard.check_clean()
+                        failure = None if unchanged else "changed"
+                    except BaseException:
+                        failure = "changed"
+                if guard is not None:
+                    try:
+                        guard.close()
+                    except BaseException:
+                        if failure is None:
+                            failure = "cleanup"
     finally:
         if root is not None:
             try:

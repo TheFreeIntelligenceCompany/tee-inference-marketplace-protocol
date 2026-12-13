@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 from pathlib import Path
 import stat
+import sys
 from typing import Any
 
 
@@ -13,6 +15,24 @@ MAX_DEPTH = 32
 MAX_ENTRIES = 16_384
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 READ_BLOCK = 1024 * 1024
+
+_IN_MODIFY = 0x00000002
+_IN_ATTRIB = 0x00000004
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_FROM = 0x00000040
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_DELETE = 0x00000200
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_ONLYDIR = 0x01000000
+_IN_DONT_FOLLOW = 0x02000000
+_IN_MASK_CREATE = 0x10000000
+_IN_MUTATIONS = (
+    _IN_MODIFY | _IN_ATTRIB | _IN_CLOSE_WRITE | _IN_MOVED_FROM | _IN_MOVED_TO |
+    _IN_CREATE | _IN_DELETE | _IN_DELETE_SELF | _IN_MOVE_SELF
+)
+_IN_EVENT_BUFFER = 64 * 1024
 
 
 class _Budget:
@@ -29,6 +49,141 @@ class _Budget:
         self.total_bytes += count
         if self.total_bytes > MAX_TOTAL_BYTES:
             raise ValueError("scratch tree exceeds configured limits")
+
+
+class ScratchMutationGuard:
+    """Fail-closed Linux inotify watches for one private scratch tree.
+
+    Reads are not watched. Inotify does not report mmap/msync/munmap writes;
+    the before/after digest remains necessary and cannot detect a transient
+    mmap write that restores the original bytes before the final scan.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.fd = -1
+        self.watch_descriptors: set[int] = set()
+        self.failed = False
+
+    def start(self) -> None:
+        if not sys.platform.startswith("linux"):
+            raise ValueError("scratch mutation guard is unavailable")
+        if self.fd >= 0:
+            raise ValueError("scratch mutation guard is already active")
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            init = libc.inotify_init1
+            add_watch = libc.inotify_add_watch
+            init.argtypes = [ctypes.c_int]
+            init.restype = ctypes.c_int
+            add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            add_watch.restype = ctypes.c_int
+            fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "inotify initialization failed")
+            self.fd = fd
+            self._add_watch = add_watch
+            root_status = os.stat(self.root, follow_symlinks=False)
+            if not stat.S_ISDIR(root_status.st_mode):
+                raise ValueError("unsupported scratch entry")
+            self._watch(self.root, root_status, directory=True)
+            budget = _Budget()
+            self._watch_tree(self.root, depth=0, budget=budget)
+            self.check_clean()
+        except BaseException:
+            try:
+                self.close()
+            except BaseException:
+                raise ValueError("scratch guard cleanup failed") from None
+            self.failed = True
+            raise ValueError("scratch mutation guard setup failed") from None
+
+    def _watch(self, path: Path, expected: os.stat_result, *, directory: bool) -> None:
+        if self.fd < 0:
+            raise ValueError("scratch mutation guard is unavailable")
+        flags = _IN_MUTATIONS | _IN_DONT_FOLLOW | _IN_MASK_CREATE
+        if directory:
+            flags |= _IN_ONLYDIR
+        descriptor = self._add_watch(self.fd, os.fsencode(path), flags)
+        if descriptor < 0:
+            raise OSError(ctypes.get_errno(), "inotify watch setup failed")
+        if descriptor in self.watch_descriptors:
+            raise ValueError("incomplete scratch watch set")
+        self.watch_descriptors.add(descriptor)
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError:
+            raise ValueError("scratch watch setup failed") from None
+        if _signature(current) != _signature(expected):
+            raise ValueError("scratch watch setup failed")
+
+    def _watch_tree(self, directory: Path, *, depth: int, budget: _Budget) -> None:
+        if depth > MAX_DEPTH:
+            raise ValueError("scratch tree exceeds configured limits")
+        try:
+            directory_status = os.stat(directory, follow_symlinks=False)
+            if not stat.S_ISDIR(directory_status.st_mode):
+                raise ValueError("unsupported scratch entry")
+            names = []
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    names.append(entry.name)
+                    if budget.entries + len(names) > MAX_ENTRIES:
+                        raise ValueError("scratch tree exceeds configured limits")
+            names.sort(key=os.fsencode)
+        except ValueError:
+            raise
+        except (OSError, TypeError, NotImplementedError, UnicodeError):
+            raise ValueError("scratch watch setup failed") from None
+
+        for name in names:
+            if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\x00" in name:
+                raise ValueError("unsupported scratch entry")
+            budget.add_entry()
+            path = directory / name
+            try:
+                observed = os.stat(path, follow_symlinks=False)
+            except OSError:
+                raise ValueError("scratch watch setup failed") from None
+            if stat.S_ISDIR(observed.st_mode):
+                self._watch(path, observed, directory=True)
+                self._watch_tree(path, depth=depth + 1, budget=budget)
+            elif stat.S_ISREG(observed.st_mode):
+                if observed.st_nlink != 1:
+                    raise ValueError("unsupported scratch entry")
+                budget.add_bytes(observed.st_size)
+                self._watch(path, observed, directory=False)
+            else:
+                raise ValueError("unsupported scratch entry")
+
+    def check_clean(self) -> None:
+        if self.failed or self.fd < 0:
+            raise ValueError("scratch mutation guard is unavailable")
+        try:
+            data = os.read(self.fd, _IN_EVENT_BUFFER)
+        except BlockingIOError:
+            return
+        except OSError:
+            # EAGAIN is the only clean result for this nonblocking descriptor.
+            self.failed = True
+            raise ValueError("scratch mutation guard read failed") from None
+        # Any bytes mean an event, including queue overflow, ignored watches,
+        # malformed records, or events for a path removed before this read.
+        if data:
+            self.failed = True
+            raise ValueError("scratch mutation detected")
+        self.failed = True
+        raise ValueError("scratch mutation guard read failed")
+
+    def close(self) -> None:
+        if self.fd < 0:
+            return
+        fd, self.fd = self.fd, -1
+        try:
+            os.close(fd)
+        except OSError:
+            self.failed = True
+            raise ValueError("scratch guard cleanup failed") from None
 
 
 def _signature(value: os.stat_result) -> tuple[int, ...]:

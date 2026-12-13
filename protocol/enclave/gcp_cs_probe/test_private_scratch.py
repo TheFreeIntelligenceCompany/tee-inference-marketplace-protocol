@@ -2,10 +2,117 @@
 
 import os
 from pathlib import Path
+import shutil
+import struct
+import sys
 
 import pytest
 
 import private_scratch
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_mutation_guard_rejects_transient_nested_create_delete(tmp_path):
+    root = tmp_path / "scratch"
+    nested = root / "cache" / "records"
+    nested.mkdir(parents=True)
+    (nested / "stable").write_bytes(b"baseline")
+    baseline = private_scratch.scratch_digest(root)
+
+    guard = private_scratch.ScratchMutationGuard(root)
+    guard.start()
+    transient = nested / "temporary"
+    transient.write_bytes(b"created and removed before final digest")
+    transient.unlink()
+
+    assert private_scratch.scratch_digest(root) == baseline
+    with pytest.raises(ValueError, match="scratch mutation detected"):
+        guard.check_clean()
+    guard.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_mutation_guard_allows_reads_and_cleanup_after_close(tmp_path):
+    root = tmp_path / "scratch"
+    nested = root / "cache" / "records"
+    nested.mkdir(parents=True)
+    (nested / "payload").write_bytes(b"read only")
+
+    guard = private_scratch.ScratchMutationGuard(root)
+    guard.start()
+    assert (nested / "payload").read_bytes() == b"read only"
+    private_scratch.scratch_digest(root)
+    guard.check_clean()
+    guard.close()
+    shutil.rmtree(root)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_mutation_guard_fails_closed_and_releases_fd_when_watch_setup_fails(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    guard = private_scratch.ScratchMutationGuard(root)
+    monkeypatch.setattr(guard, "_watch", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("synthetic")))
+
+    with pytest.raises(ValueError, match="scratch mutation guard setup failed"):
+        guard.start()
+
+    assert guard.fd == -1
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+@pytest.mark.parametrize("mask", [0x00000100, 0x00004000, 0x00008000])
+def test_mutation_guard_rejects_create_overflow_and_ignored_events(tmp_path, monkeypatch, mask):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    guard = private_scratch.ScratchMutationGuard(root)
+    guard.start()
+    event = struct.pack("=iIII", -1, mask, 0, 0)
+    monkeypatch.setattr(private_scratch.os, "read", lambda *_args: event)
+
+    with pytest.raises(ValueError, match="scratch mutation detected"):
+        guard.check_clean()
+    guard.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_mutation_guard_fails_closed_on_read_error(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    guard = private_scratch.ScratchMutationGuard(root)
+    guard.start()
+    monkeypatch.setattr(private_scratch.os, "read", lambda *_args: (_ for _ in ()).throw(OSError("synthetic")))
+
+    with pytest.raises(ValueError, match="scratch mutation guard read failed"):
+        guard.check_clean()
+    guard.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_mutation_guard_reports_close_failure(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    guard = private_scratch.ScratchMutationGuard(root)
+    guard.start()
+    fd = guard.fd
+    real_close = os.close
+    monkeypatch.setattr(private_scratch.os, "close", lambda _fd: (_ for _ in ()).throw(OSError("synthetic")))
+
+    with pytest.raises(ValueError, match="scratch guard cleanup failed"):
+        guard.close()
+
+    assert guard.fd == -1
+    real_close(fd)
+
+
+def test_mutation_guard_is_unavailable_on_non_linux(monkeypatch, tmp_path):
+    monkeypatch.setattr(private_scratch.sys, "platform", "darwin")
+    guard = private_scratch.ScratchMutationGuard(tmp_path)
+
+    with pytest.raises(ValueError, match="scratch mutation guard is unavailable"):
+        guard.start()
+
+    assert guard.fd == -1
 
 
 def test_digest_is_stable_and_covers_names_contents_modes_and_empty_dirs(tmp_path):
