@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import private_worker
 
 _CHILD = r'''import os, sys
 sys.path[:0] = sys.argv[4:8]
+import re
 import private_compute
 import private_engine
 import private_isolation
@@ -29,14 +31,22 @@ class SyntheticEngine:
     def generate_chat(self, chat, cap, emit, cancelled, **kwargs):
         if cancelled():
             raise InterruptedError
+        if (len(chat["messages"]) != 2
+                or chat["messages"][0] != {
+                    "role": "system",
+                    "content": "Copy the user's entire message exactly as written. "
+                               "Output the two codes verbatim, separated by one space. "
+                               "Do not add anything.",
+                }
+                or chat["messages"][1].get("role") != "user"):
+            raise RuntimeError("unexpected synthetic echo prompt")
         text = chat["messages"][-1]["content"]
-        labels = [word for word in text.split() if len(word) == 32]
-        if len(labels) != 2:
-            return {"content": "OK", "finish_reason": "stop",
-                    "usage": {"uncached": 1, "cached": 0, "visible": 1, "reasoning": 0}}
+        if re.fullmatch(r"[0-9a-f]{32} [0-9a-f]{32}", text) is None:
+            raise RuntimeError("synthetic echo input is not exactly two codes")
+        labels = text.split()
         content = " ".join(labels)
         emit(content)
-        if "TIMP_P05" in text:
+        if labels[0] == "54494d505f5030355f53594e54483031":
             import threading
             threading.Event().wait()
         import time
@@ -84,12 +94,40 @@ def _stage_import_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(repo / "protocol" / "timp"))
 
 
-def test_run_returns_only_controls_after_synthetic_child_lifecycle(monkeypatch, tmp_path, capsys):
+def test_run_requests_literal_echo_and_returns_only_controls(monkeypatch, tmp_path, capsys):
     _fixture_popen(monkeypatch, tmp_path)
     _stage_import_paths(monkeypatch)
-    import private_lifecycle_controls
+    import private_lifecycle_controls as controls
 
-    assert private_lifecycle_controls.run("/synthetic-model") == ["P05", "P06", "P07"]
+    chats = []
+    original_order = controls._private_order
+
+    def capture_chat(execution, chat, buyer, reader):
+        chats.append(chat)
+        return original_order(execution, chat, buyer, reader)
+
+    monkeypatch.setattr(controls, "_private_order", capture_chat)
+    try:
+        result = controls.run("/synthetic-model")
+    except controls.StartupFailure:
+        result = None
+
+    expected_system = (
+        "Copy the user's entire message exactly as written. "
+        "Output the two codes verbatim, separated by one space. Do not add anything."
+    )
+    assert chats and all(
+        chat["messages"] == [
+            {"role": "system", "content": expected_system},
+            {"role": "user", "content": chat["messages"][1].get("content")},
+        ]
+        and len(chat["messages"][1]["content"].split()) == 2
+        and all(re.fullmatch(r"[0-9a-f]{32}", word)
+                for word in chat["messages"][1]["content"].split())
+        for chat in chats
+    ), "each lifecycle request must contain only its two codes and the shared echo instruction"
+
+    assert result == ["P05", "P06", "P07"]
     assert capsys.readouterr() == ("", "")
     assert list(tmp_path.iterdir()) == []
 
@@ -185,14 +223,18 @@ def test_run_hides_order_preparation_errors_after_checkpoint(monkeypatch, tmp_pa
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("mode", ["late_delta", "foreign_marker"])
+@pytest.mark.parametrize("mode", ["late_delta", "foreign_marker", "missing_marker"])
 def test_reject_nonoverlapping_or_mixed_streams(monkeypatch, tmp_path, mode):
     import private_lifecycle_controls as controls
 
+    p07 = controls._MARKERS["P07"]
+    p05 = controls._MARKERS["P05"]
     if mode == "late_delta":
-        inject = 'if "TIMP_P07" in text: __import__("time").sleep(0.65)'
+        inject = f'if text.startswith("{p07} "): __import__("time").sleep(0.65)'
+    elif mode == "foreign_marker":
+        inject = f'if text.startswith("{p07} "): content += " {p05}"'
     else:
-        inject = 'if "TIMP_P07" in text: content += " ' + controls._MARKERS["P05"] + '"'
+        inject = f'if text.startswith("{p07} "): content = "OK"'
     monkeypatch.setattr(sys.modules[__name__], "_CHILD",
                         _CHILD.replace("        emit(content)", "        " + inject + "\n        emit(content)"))
     _fixture_popen(monkeypatch, tmp_path)

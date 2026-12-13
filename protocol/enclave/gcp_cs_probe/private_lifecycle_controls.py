@@ -30,9 +30,9 @@ _MARKERS = {
     "P06": "54494d505f5030365f53594e54483031",
     "P07": "54494d505f5030375f53594e54483031",
 }
-_COMMON_PREFIX = (
-    "TIMP_PRIVATE_BOOT_SYNTHETIC_CONTROL. Output both 32-character hexadecimal "
-    "labels exactly, separated by one space, with no other text. Labels: "
+_ECHO_SYSTEM_INSTRUCTION = (
+    "Copy the user's entire message exactly as written. "
+    "Output the two codes verbatim, separated by one space. Do not add anything."
 )
 
 
@@ -188,7 +188,6 @@ def _private_order(execution: Any, chat: dict[str, Any], buyer: Any, reader: Any
 def _prepared_job(
     child_factory: Any,
     model_path: str,
-    label: str,
     public_marker: str,
     random_marker: str,
     run_deadline: float,
@@ -217,11 +216,10 @@ def _prepared_job(
             or trusted_profile["runtime"]["max_num_seqs"] != 1):
         raise RuntimeError("synthetic lifecycle profile is not approved")
 
-    user_text = f"{_COMMON_PREFIX}{label} {public_marker} {random_marker}"
     chat = {
         "messages": [
-            {"role": "system", "content": "Follow the exact synthetic marker instruction."},
-            {"role": "user", "content": user_text},
+            {"role": "system", "content": _ECHO_SYSTEM_INSTRUCTION},
+            {"role": "user", "content": f"{public_marker} {random_marker}"},
         ],
         "tools": [],
     }
@@ -371,7 +369,7 @@ def _run_crash_control(
     random_marker = secrets.token_hex(16)
     markers = tuple((*prior_markers, public_marker, random_marker))
     with _prepared_locked(
-        child_factory, model_path, "TIMP_P05", public_marker,
+        child_factory, model_path, public_marker,
         random_marker, run_deadline,
     ) as job:
         send(job.sink, {"authorized": True})
@@ -421,12 +419,11 @@ def _run_restart_and_overlap(
     markers = [_MARKERS["P06"], _MARKERS["P07"]]
     random_markers = [secrets.token_hex(16) for _ in markers]
     all_markers = tuple((*previous_markers, *markers, *random_markers))
-    labels = ("TIMP_P06", "TIMP_P07")
     jobs: list[_Job] = []
     with contextlib.ExitStack() as stack:
-        for label, public_marker, random_marker in zip(labels, markers, random_markers, strict=True):
+        for public_marker, random_marker in zip(markers, random_markers, strict=True):
             job = stack.enter_context(_prepared_locked(
-                child_factory, model_path, label, public_marker,
+                child_factory, model_path, public_marker,
                 random_marker, run_deadline,
             ))
             jobs.append(job)
