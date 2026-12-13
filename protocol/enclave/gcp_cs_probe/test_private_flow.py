@@ -19,15 +19,16 @@ from qwen_buyer import seal
 from qwen_link import encode, session
 
 
-@pytest.mark.parametrize("limit", (32, 128))
-def test_private_handoff(monkeypatch, limit):
+@pytest.mark.parametrize("limit, width", [(32, 1), (128, 1), (32, 2)])
+def test_private_handoff(monkeypatch, limit, width):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]/"timp"))
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]/"enclave"))
     order = []
     canary = secrets.token_hex(15)
 
     class Engine:
-        def __init__(self, path):
+        def __init__(self, path, *, batch_size=1):
+            assert batch_size == width
             order.append("warmup")
 
         def _warmup(self):
@@ -60,7 +61,10 @@ def test_private_handoff(monkeypatch, limit):
             with outgoing:
                 private_compute.run_child(incoming, outgoing, "/fake")
         worker = executor.submit(run)
-        send(dst, dict(der="01", challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=limit))
+        hello = dict(der="01", challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=limit)
+        if width == 2:
+            hello["batch_size"] = width
+        send(dst, hello)
         try:
             assert receive(src) == {"stage": "warm"}
             h = receive(src)["identity"]
@@ -68,6 +72,14 @@ def test_private_handoff(monkeypatch, limit):
             worker.result()
             raise
         assert order == ["accept-deny", "warmup", "confined", "confined-warmup"]
+        from private_attestation import _validate_identity
+        def check(batch):
+            return _validate_identity(h, bytes.fromhex(hello["challenge"]), hello["runtime"],
+                                      private_engine.profile(limit, batch_size=batch), b"\x01")
+        check(width)
+        if limit == 32:
+            with pytest.raises(ValueError, match="settings or TLS certificate mismatch"):
+                check(3 - width)
         proof = dict(identity=h, google={}, gpu={})
         send(dst, proof)
         execution = session(proof, session_factory=Session)
