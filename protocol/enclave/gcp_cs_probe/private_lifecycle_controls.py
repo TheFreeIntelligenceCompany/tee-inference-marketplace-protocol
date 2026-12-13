@@ -34,6 +34,7 @@ _ECHO_SYSTEM_INSTRUCTION = (
     "Copy the user's entire message exactly as written. "
     "Output the two codes verbatim, separated by one space. Do not add anything."
 )
+_COPY_EXAMPLE = "54494d505f434f50595f4558414d504c455f505542 54494d505f434f50595f4558414d504c455f4652455348"
 
 
 class StartupFailure(Exception):
@@ -219,6 +220,8 @@ def _prepared_job(
     chat = {
         "messages": [
             {"role": "system", "content": _ECHO_SYSTEM_INSTRUCTION},
+            {"role": "user", "content": _COPY_EXAMPLE},
+            {"role": "assistant", "content": _COPY_EXAMPLE},
             {"role": "user", "content": f"{public_marker} {random_marker}"},
         ],
         "tools": [],

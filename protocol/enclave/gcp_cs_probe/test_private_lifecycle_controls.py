@@ -31,16 +31,25 @@ class SyntheticEngine:
     def generate_chat(self, chat, cap, emit, cancelled, **kwargs):
         if cancelled():
             raise InterruptedError
-        if (len(chat["messages"]) != 2
-                or chat["messages"][0] != {
+        messages = chat["messages"]
+        if (len(messages) not in {2, 4}
+                or messages[0] != {
                     "role": "system",
                     "content": "Copy the user's entire message exactly as written. "
                                "Output the two codes verbatim, separated by one space. "
                                "Do not add anything.",
                 }
-                or chat["messages"][1].get("role") != "user"):
+                or messages[-1].get("role") != "user"
+                or (len(messages) == 4 and messages[1:3] != [
+                    {"role": "user", "content":
+                     "54494d505f434f50595f4558414d504c455f505542 "
+                     "54494d505f434f50595f4558414d504c455f4652455348"},
+                    {"role": "assistant", "content":
+                     "54494d505f434f50595f4558414d504c455f505542 "
+                     "54494d505f434f50595f4558414d504c455f4652455348"},
+                ])):
             raise RuntimeError("unexpected synthetic echo prompt")
-        text = chat["messages"][-1]["content"]
+        text = messages[-1]["content"]
         if re.fullmatch(r"[0-9a-f]{32} [0-9a-f]{32}", text) is None:
             raise RuntimeError("synthetic echo input is not exactly two codes")
         labels = text.split()
@@ -116,16 +125,17 @@ def test_run_requests_literal_echo_and_returns_only_controls(monkeypatch, tmp_pa
         "Copy the user's entire message exactly as written. "
         "Output the two codes verbatim, separated by one space. Do not add anything."
     )
-    assert chats and all(
-        chat["messages"] == [
-            {"role": "system", "content": expected_system},
-            {"role": "user", "content": chat["messages"][1].get("content")},
-        ]
-        and len(chat["messages"][1]["content"].split()) == 2
+    import diagnose_private_copy as copy_diagnostic
+
+    assert chats and all(len(chat["messages"][-1]["content"].split()) == 2
         and all(re.fullmatch(r"[0-9a-f]{32}", word)
-                for word in chat["messages"][1]["content"].split())
+                for word in chat["messages"][-1]["content"].split())
+        and chat == copy_diagnostic._chat(
+            "D", *chat["messages"][-1]["content"].split()
+        )
+        and chat["messages"][0] == {"role": "system", "content": expected_system}
         for chat in chats
-    ), "each lifecycle request must contain only its two codes and the shared echo instruction"
+    ), "each lifecycle request must match diagnostic presentation D with its own fresh codes"
 
     assert result == ["P05", "P06", "P07"]
     assert capsys.readouterr() == ("", "")
