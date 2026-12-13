@@ -95,11 +95,11 @@
     {
       "id": "H11",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Changing the debug and confidential mode claims triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "38f24ccb01e30f8989bd5961b508b822e1179e22",
+      "profile": "Non-serving Google Confidential Space debug image on Intel TDX and one H100",
+      "evidence": "hardware",
+      "observed": "The buyer authenticated a fresh Google-signed debug proof, checked the VM, image and workload signature and required the shared strict verifier to refuse it specifically for enabled debugging. No prompt, independent NVIDIA appraisal, inference or payment.",
+      "artifact": "private-trial-36.json"
     },
     {
       "id": "M01",
@@ -378,7 +378,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The reader rejected a changed encrypted completion even with a new valid meter signature.",
+      "observed": "The reader rejected a changed encrypted completion even with a new valid meter signature. The separate trial 34 buyer also rejected a changed local copy of the signed answer on a settled H100 job. It left the original envelope untouched.",
       "artifact": "test_private_qualification.py"
     },
     {
@@ -387,7 +387,7 @@
       "revision": "f8fd142bd8bfae158c0841996db72d1077c24640",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "Recovery rejected corrupted inner signatures. A separate mock refund test verified the canonical payment while private verification failed, returned only the unused balance, and preserved both statuses.",
+      "observed": "Recovery rejected corrupted inner signatures. A separate mock refund test verified the canonical payment while private verification failed, returned only the unused balance, and preserved both statuses. In trial 34 a local copy with a different expected runtime failed. The unchanged delivery and payment of 111 micro-units still verified.",
       "artifact": "test_private_refund.py"
     },
     {

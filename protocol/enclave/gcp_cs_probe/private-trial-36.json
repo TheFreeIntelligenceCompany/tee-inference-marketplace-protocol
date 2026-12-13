@@ -1,0 +1,49 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "Non-serving rejection of a real Google Confidential Space debug image on a TDX H100. No inference or transaction.",
+  "source_revision": "38f24ccb01e30f8989bd5961b508b822e1179e22",
+  "layer_sha256": "07f26c5caca23c26e1a2daa93bac2126f3e5e6ef33441a3eec2400625ffd538f",
+  "runtime": "sha256:0f7061218589cf3c5ea2e98e44a7457b0484631a187572416291829a87ae89da",
+  "platform_image": "confidential-space-debug-261200",
+  "date_utc": "2026-12-13",
+  "created_utc": "23:36:21",
+  "observed_refusal_by_utc": "23:40:32",
+  "deletion_confirmed_utc": "23:41:06",
+  "input": {
+    "serial_transport": "10 indexed sealed-box ciphertext chunks",
+    "receiver": "Single-use buyer key, challenge and receiver public key selected before image build",
+    "expected_instance": "Numeric ID obtained independently through Compute Engine plus expected name",
+    "expected_image": "Offline reconstruction matched private registry by digest"
+  },
+  "verification": {
+    "case": "H11",
+    "result": "confidential_space_debug_enabled",
+    "checks": [
+      "Google signature, issuer, audience, freshness and nonce",
+      "Workload signature and challenge binding",
+      "Expected project, instance name and numeric ID",
+      "Container reference and digest, no command or environment override",
+      "Secure boot, Intel TDX and signed claims for one NVIDIA H100 in confidential mode",
+      "Explicit signed dbgstat enabled, followed by exact refusal from the shared buyer verifier"
+    ]
+  },
+  "containment": {
+    "effective_ingress_rules": 0,
+    "interactive_serial": false,
+    "project_ssh_keys": false,
+    "serial_logging": false,
+    "customer_data": false,
+    "serving": false,
+    "payments": false,
+    "temporary_permissions_revoked": true,
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "original_iap_rule_restored": true
+  },
+  "limits": [
+    "Buyer observation only. The ephemeral receiver and original signed token are unavailable for public replay.",
+    "No independent NVIDIA evidence validation, serving identity, model verification or inference in this diagnostic.",
+    "The debug OS and standalone diagnostic digest must never be approved for private inference."
+  ]
+}
