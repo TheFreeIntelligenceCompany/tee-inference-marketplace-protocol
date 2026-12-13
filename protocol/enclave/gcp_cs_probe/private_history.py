@@ -19,7 +19,7 @@ from private_attestation import (
     _check_local_gpu, _require_expected_ueid, _validate_expected_ueid,
 )
 from private_client import _recover_approved, restore
-from private_engine import profile
+from private_engine import historical_profile
 from private_receipt import CONTRACT, DEPOSIT, SELLER
 from private_trial import (read_key, synthetic, batch_size_for_case, limit_for_case,
                            trial_archive_path, validate_trial_id)
@@ -76,8 +76,12 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
         raise ValueError("invalid funding time")
     bundle = auth["proof"]
     h, evidence = bundle["identity"], bundle["gpu"]
-    _, generation = _validate_identity(h, bytes.fromhex(auth["challenge"]), runtime,
-                                       profile(limit, batch_size=batch_size), bytes.fromhex(auth["tls"]))
+    historical = historical_profile(
+        h["settings"]["profile"], auth["payload"]["settings"]["profile"], limit,
+        batch_size=batch_size)
+    _, generation = _validate_identity(
+        h, bytes.fromhex(auth["challenge"]), runtime, historical, bytes.fromhex(auth["tls"]),
+        historical=True)
     keys = verify.fetch_google_jwks()
     claims = _verified_claims(bundle, keys, now=at)
     verify.verify_proof(bundle["google"], challenge=bound_challenge(h, evidence),

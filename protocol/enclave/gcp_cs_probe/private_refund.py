@@ -20,7 +20,7 @@ from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
 from private_events import read_logs
-from private_engine import profile
+from private_engine import historical_profile
 
 from private_client import SettledButUnverified, recover as recover_private_claim
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER
@@ -234,15 +234,13 @@ def _validate(chain: Any, auth: dict[str, Any], reader: Any, case: str, *,
         raise ValueError("unexpected sealed approval fields")
     if case in ("single", "paired"):
         from private_trial import synthetic
-        approved_profile = profile(32, batch_size=batch_size)
-        fixed_chat = synthetic(case)
         try:
-            signed_profile = auth["proof"]["identity"]["settings"]["profile"]
-            payload_profile = payload["settings"]["profile"]
+            historical_profile(
+                auth["proof"]["identity"]["settings"]["profile"],
+                payload["settings"]["profile"], 32, batch_size=batch_size)
         except (KeyError, TypeError) as exc:
             raise ValueError("approval is missing its signed batch profile") from exc
-        if signed_profile != approved_profile or payload_profile != approved_profile:
-            raise ValueError("approval batch profile does not match the selected case")
+        fixed_chat = synthetic(case)
         if payload["chat"] != fixed_chat:
             raise ValueError("approval chat differs from the fixed batch trial")
     if _checksum(payload["buyer"]) != chain.buyer or type(payload["deposit"]) is not int or payload["deposit"] != DEPOSIT:

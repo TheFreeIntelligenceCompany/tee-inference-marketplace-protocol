@@ -1,4 +1,4 @@
-"""Synthetic tests for the opt-in fixed-length private execution package."""
+"""Synthetic tests for fixed-length delivery and frozen legacy receipt behavior."""
 
 from dataclasses import replace
 
@@ -209,7 +209,7 @@ def test_paid_delivery_controls_decode_fixed_v2_without_mutating_claim():
     assert report["original_claim_unchanged"] is True
 
 
-def test_default_profile_remains_variable_length_v1():
+def test_explicit_legacy_settings_remain_variable_length_v1():
     session, payload, reader, meter_key, signer_key = _setup()
     envelope = session.execute(payload, meter_key, signer_key, _result)
     assert len(envelope.encrypted) != FIXED_BYTES

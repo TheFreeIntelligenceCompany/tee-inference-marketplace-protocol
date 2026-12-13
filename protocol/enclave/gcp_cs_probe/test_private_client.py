@@ -126,7 +126,8 @@ def test_prove_rejects_invalid_buyer_ueid_before_sending_prompt(monkeypatch):
 def test_recovery_rejects_approval_bound_to_single_profile_when_pair_was_selected(monkeypatch):
     from private_engine import profile
     auth = {
-        "payload": {"voucher": {"channel": "00" * 32, "job": "11" * 32}},
+        "payload": {"voucher": {"channel": "00" * 32, "job": "11" * 32},
+                    "settings": {"profile": profile(32, batch_size=1)}},
         "proof": {"identity": {"settings": {
             "generation": "ab" * 32,
             "profile": profile(32, batch_size=1),
@@ -140,7 +141,7 @@ def test_recovery_rejects_approval_bound_to_single_profile_when_pair_was_selecte
             raise ValueError("batch profile mismatch")
 
     monkeypatch.setattr(client, "check_policy", check_policy)
-    with pytest.raises(ValueError, match="batch profile mismatch"):
+    with pytest.raises(ValueError, match="unapproved execution profile"):
         client._recover_approved(None, "sha256:" + "01" * 32, 32, Reader.generate(), auth,
                                  keeper="keeper", tx_hash="claim", batch_size=2)
 
@@ -394,15 +395,19 @@ def test_settled_delivery_fails_private_verification_without_hiding_payment(tmp_
     import json
     from types import SimpleNamespace
     import private_trial
-    from test_private_receipt import _result
+    from test_private_receipt import SETTINGS, _result
     from timp.wire import voucher_from_dict
 
-    execution, payload, reader, meter, signer = _setup()
+    from private_engine import profile
+    execution, payload, reader, meter, signer = _setup(
+        settings={**SETTINGS, "profile": profile(32)})
     envelope = execution.execute(payload, meter, signer, _result)
+    amount = execution.check(payload, envelope)
     voucher = voucher_from_dict(payload["voucher"])
     tx = "0x" + "ab" * 32
     keeper = private_trial.KEEPER
-    dummy = {"identity": {"settings": {"generation": "11" * 32}}}
+    dummy = {"identity": {"settings": {"generation": "11" * 32,
+                                         "profile": profile(32)}}}
     auth = dict(payload=payload, proof=dummy, challenge="22" * 32, tls="34", start_block=2)
     monkeypatch.setattr(client, "restore", lambda *_: auth)
     monkeypatch.setattr(client, "check_policy", lambda *_: None)
@@ -413,16 +418,19 @@ def test_settled_delivery_fails_private_verification_without_hiding_payment(tmp_
             return [{"transactionHash": bytes.fromhex(tx[2:])}]
 
     chain = SimpleNamespace(
-        buyer=payload["buyer"], provider=client.SELLER, amount=execution.check(payload, envelope),
+        buyer=payload["buyer"], provider=client.SELLER, amount=amount,
         block=12, contract=SimpleNamespace(events=SimpleNamespace(Delivered=Delivered)),
         w3=SimpleNamespace(eth=SimpleNamespace(block_number=12, get_transaction=lambda _: {"from": keeper})),
         recover=lambda *_: envelope,
     )
+    verification_attempts = []
     def invalid_evidence(*args):
+        verification_attempts.append(True)
         raise ValueError("private detail must not reach output")
     monkeypatch.setattr(type(execution), "recover", invalid_evidence)
     with pytest.raises(ValueError):
         private_trial.verify_paid(chain, "sha256:"+"23"*32, 32, reader, tmp_path, "one")
+    assert verification_attempts == [True]
     status = json.loads(capsys.readouterr().out)
     assert status == {"settled": True, "verified": False, "tx": tx,
                       "amount": chain.amount, "block": 12, "job": voucher.job.hex(),

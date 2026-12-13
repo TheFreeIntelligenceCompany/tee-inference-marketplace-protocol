@@ -23,6 +23,8 @@ MAX_MODEL_LEN = 4096
 EOS_TOKEN_ID = 151645
 END_OF_TEXT_ID = 151643
 ALLOWED_CAPS = (32, 128)
+FIXED_DELIVERY_FORMAT = "fixed-v2"
+FIXED_DELIVERY_ENCRYPTED_BYTES = 16_384
 
 _SAMPLING = {
     "n": 1, "best_of": 1, "presence_penalty": 0.0,
@@ -61,7 +63,7 @@ def _sampling_settings(max_tokens: int) -> dict[str, Any]:
 
 
 def profile(max_tokens: int = 32, *, batch_size: int = 1) -> dict[str, Any]:
-    """Return a public JSON-compatible profile without importing GPU libraries."""
+    """Return the current public profile without importing GPU libraries."""
     cap = _cap(max_tokens)
     if type(batch_size) is not int or batch_size not in (1, 2) or (batch_size == 2 and cap != 32):
         raise ValueError("unsupported private batch profile")
@@ -74,6 +76,10 @@ def profile(max_tokens: int = 32, *, batch_size: int = 1) -> dict[str, Any]:
             "max_prompt_tokens": MAX_MODEL_LEN // 2,
         }
     return {
+        "delivery": {
+            "format": FIXED_DELIVERY_FORMAT,
+            "encrypted_bytes": FIXED_DELIVERY_ENCRYPTED_BYTES,
+        },
         "model": {
             "id": MODEL_ID, "revision": MODEL_REVISION,
             "source": "verified-local-directory", "trust_remote_code": False,
@@ -110,6 +116,35 @@ def profile(max_tokens: int = 32, *, batch_size: int = 1) -> dict[str, Any]:
             "streaming": "visible-content-only",
         },
     }
+
+
+def historical_profile(signed_profile: Any, payload_profile: Any, max_tokens: int,
+                       *, batch_size: int = 1) -> dict[str, Any]:
+    """Select one local profile for authenticated historical recovery only.
+
+    Historical callers must supply the profile copied from both the verified
+    attested identity and the archived buyer payload. Only the exact current
+    fixed-v2 profile or its exact unpadded predecessor is accepted.
+    """
+    current = profile(max_tokens, batch_size=batch_size)
+    legacy = copy.deepcopy(current)
+    legacy.pop("delivery")
+
+    def canonical(value: Any) -> bytes:
+        try:
+            return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                              allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("historical profile is not canonical JSON") from exc
+
+    signed = canonical(signed_profile)
+    if signed != canonical(payload_profile):
+        raise ValueError("historical profile differs between buyer approval and attestation")
+    if signed == canonical(current):
+        return current
+    if signed == canonical(legacy):
+        return legacy
+    raise ValueError("unapproved execution profile")
 
 
 def _validate_schema(schema: Any, depth: int = 0) -> None:

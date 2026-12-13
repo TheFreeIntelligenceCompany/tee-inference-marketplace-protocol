@@ -86,7 +86,7 @@ def _require_expected_ueid(appraisal: Mapping[str, Any], expected: str | None) -
         raise ValueError("buyer GPU UEID does not match the expected device")
 
 
-def _approved_profile(profile: Any) -> dict[str, Any]:
+def _approved_profile(profile: Any, *, historical: bool = False) -> dict[str, Any]:
     if not isinstance(profile, dict):
         raise ValueError("profile must be an object")
     cloned = _canonical_clone(profile, "profile")
@@ -99,15 +99,22 @@ def _approved_profile(profile: Any) -> dict[str, Any]:
     runtime = cloned.get("runtime")
     if not isinstance(runtime, dict):
         raise ValueError("profile has no runtime")
-    expected = private_engine.profile(cap, batch_size=runtime.get("max_num_seqs"))
-    if _canonical_bytes(cloned, "profile") != _canonical_bytes(expected, "approved profile"):
+    batch_size = runtime.get("max_num_seqs")
+    expected = private_engine.profile(cap, batch_size=batch_size)
+    accepted = [expected]
+    if historical:
+        legacy = dict(expected)
+        legacy.pop("delivery")
+        accepted.append(legacy)
+    if not any(_canonical_bytes(cloned, "profile") == _canonical_bytes(item, "approved profile")
+               for item in accepted):
         raise ValueError("profile differs from the approved Qwen execution profile")
     return cloned
 
 
-def bound_settings(profile: dict, tls_der: bytes, generation: str) -> dict:
+def bound_settings(profile: dict, tls_der: bytes, generation: str, *, historical: bool = False) -> dict:
     """Return the exact public settings object committed by the worker identity."""
-    cloned = _approved_profile(profile)
+    cloned = _approved_profile(profile, historical=historical)
     if not isinstance(tls_der, bytes) or not tls_der or len(tls_der) > 1_048_576:
         raise ValueError("TLS certificate DER is missing or too large")
     if not isinstance(generation, str) or not _HEX_32.fullmatch(generation):
@@ -146,7 +153,7 @@ def _require_private_evidence(identity: Mapping[str, Any], evidence: Mapping[str
 
 
 def _validate_identity(identity: Mapping[str, Any], challenge: bytes, runtime: str,
-                       profile: dict, tls_der: bytes) -> tuple[dict[str, Any], str]:
+                       profile: dict, tls_der: bytes, *, historical: bool = False) -> tuple[dict[str, Any], str]:
     if set(identity) != {"challenge", "runtime", "model", "settings", "box", "meter", "signer"}:
         raise ValueError("identity fields")
     if not isinstance(challenge, bytes) or len(challenge) != 32:
@@ -173,7 +180,7 @@ def _validate_identity(identity: Mapping[str, Any], challenge: bytes, runtime: s
         raise ValueError("private settings fields")
     # Generation is deliberately sourced only from the challenge-bound identity.
     generation = supplied.get("generation")
-    expected = bound_settings(profile, tls_der, generation)
+    expected = bound_settings(profile, tls_der, generation, historical=historical)
     if _canonical_bytes(supplied, "identity settings") != _canonical_bytes(expected, "expected settings"):
         raise ValueError("private settings or TLS certificate mismatch")
     return expected, generation

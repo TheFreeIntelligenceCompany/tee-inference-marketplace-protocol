@@ -20,6 +20,7 @@ from coincurve import PrivateKey
 from eth_utils import keccak, to_checksum_address
 
 from timp.execution_evidence import (
+    FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES,
     SignedExecutionStatement,
     create_job_commitment,
     decode_fixed_execution_package_v2,
@@ -80,7 +81,10 @@ _TLS_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _UINT32_MAX = (1 << 32) - 1
 _POLICY_DOMAIN = b"TIMP/PrivateChatReceiptPolicy/v1\x00"
 _JOB_DOMAIN = b"TIMP/PrivateChatJob/v1\x00"
-_FIXED_DELIVERY_V2 = {"format": "fixed-v2", "encrypted_bytes": 16_384}
+_FIXED_DELIVERY_V2 = {
+    "format": "fixed-v2",
+    "encrypted_bytes": FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES,
+}
 
 
 def _now() -> int:

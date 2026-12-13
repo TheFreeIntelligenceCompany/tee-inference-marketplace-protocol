@@ -20,7 +20,7 @@ from private_attestation import (
     appraise_private, bound_settings, run_private_negative_controls,
     _require_expected_ueid, _validate_expected_ueid,
 )
-from private_engine import profile, validate_chat
+from private_engine import historical_profile, profile, validate_chat
 from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
 from private_transport import (PRIVATE_DELTA_MAX_FRAGMENTS, PRIVATE_TRANSPORT_VERSION,
@@ -263,8 +263,14 @@ def _recover_approved(chain, runtime, limit, reader, auth, *, keeper, tx_hash, t
     """Recover against one in-memory snapshot, including during a historical audit."""
     payload, bundle = auth["payload"], auth["proof"]
     h = bundle["identity"]
-    settings = bound_settings(profile(limit, batch_size=batch_size), bytes.fromhex(auth["tls"]),
-                              h["settings"]["generation"])
+    try:
+        selected = historical_profile(
+            h["settings"]["profile"], payload["settings"]["profile"], limit,
+            batch_size=batch_size)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("historical approval is missing its profile binding") from exc
+    settings = bound_settings(
+        selected, bytes.fromhex(auth["tls"]), h["settings"]["generation"], historical=True)
     check_policy(h, bytes.fromhex(auth["challenge"]), runtime, MODEL, settings)
     execution = session(bundle, session_factory=Session)
     voucher = voucher_from_dict(payload["voucher"])

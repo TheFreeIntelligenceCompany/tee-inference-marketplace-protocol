@@ -1,6 +1,8 @@
 """Historical verification uses the paid job, trusted time and independent verifier."""
+from copy import deepcopy
 from types import SimpleNamespace
 import time
+from unittest.mock import patch
 
 from coincurve import PrivateKey
 from nacl.public import PrivateKey as Reader
@@ -93,6 +95,32 @@ def test_genuine_signatures_rechecked_only_at_funding(sale):
     assert result["expired_now"] and len(sale.calls) == 1
     assert b"test result" not in encode(result)
     assert sale.proof["google"]["token"].encode() not in encode(result)
+
+
+def test_historical_unpadded_profile_recovers_only_from_archived_buyer_approval(sale):
+    legacy = profile(32)
+    legacy.pop("delivery")
+    settings = bound_settings(legacy, b"tls", "ab" * 32, historical=True)
+    h = identity(bytes.fromhex(sale.h["challenge"]), RUNTIME, MODEL, settings,
+                 sale.h["box"], sale.h["meter"], sale.h["signer"])
+    claims = deepcopy(sale.claims)
+    claims["eat_nonce"] = _nonce(bound_challenge(h, sale.gpu), sale.signer.public_key)
+    proof = {"identity": h, "google": sale.signer.make_proof(claims=claims), "gpu": sale.gpu}
+    worker = session(proof, session_factory=Session)
+    chat = {"messages": [{"role": "user", "content": "synthetic"}], "tools": []}
+    with patch.object(time, "time", return_value=sale.at):
+        payload, _, _ = client.authorize(worker, chat, sale.buyer, sale.reader)
+        envelope = worker.execute(payload, sale.meter, sale.execution_key, lambda _: {
+            "content": "test result", "finish_reason": "stop",
+            "usage": {"uncached": 5, "cached": 0, "visible": 2, "reasoning": 0}})
+        charge = worker.check(payload, envelope)
+    auth = dict(sale.auth, proof=proof, payload=payload)
+    sale.opened["args"]["channel"] = envelope.channel
+    sale.chain.amount = charge
+    sale.chain.recover = lambda *_: envelope
+    sale.monkeypatch.setattr(history, "verify_nvidia", lambda *_: _local_for(proof))
+    result = history.audit(sale.chain, auth, sale.reader, RUNTIME, 32, FUNDING, CLAIM)
+    assert result["delivery_verified"] and result["amount"] == charge
 
 
 def test_historical_appraisal_accepts_normalized_buyer_ueid_pin(sale):

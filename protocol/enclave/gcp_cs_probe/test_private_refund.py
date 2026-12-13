@@ -221,9 +221,34 @@ def test_paired_refund_rejects_approval_bound_to_single_batch_before_transaction
     auth["proof"] = {"identity": {"settings": {"profile": profile(32, batch_size=1)}}}
     auth["payload"]["settings"] = {"profile": profile(32, batch_size=1)}
     monkeypatch.setattr(private_refund, "_restore_approval", lambda *_a: auth)
-    with pytest.raises(ValueError, match="batch profile"):
+    with pytest.raises(ValueError, match="unapproved execution profile"):
         private_refund.refund_trial(chain, "runtime", 32, reader, root, "paired", batch_size=2)
     assert not chain.calls
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_paired_refund_validates_exact_supported_profile_variants(setup, monkeypatch, legacy):
+    from copy import deepcopy
+    import private_trial
+    from private_engine import profile
+
+    chain, _, reader = setup
+    auth = approval()
+    approved = profile(32, batch_size=2)
+    if legacy:
+        approved = deepcopy(approved)
+        approved.pop("delivery")
+    chat = {"messages": [{"role": "user", "content": "synthetic"}], "tools": []}
+    auth["proof"] = {"identity": {"settings": {"profile": approved}}}
+    auth["payload"]["settings"] = {"profile": deepcopy(approved)}
+    auth["payload"]["chat"] = chat
+    monkeypatch.setattr(private_trial, "synthetic", lambda _case: chat)
+
+    payload, _, voucher, channel, job, start_block = private_refund._validate(
+        chain, auth, reader, "paired", batch_size=2)
+    assert payload is auth["payload"]
+    assert voucher.job == job == JOB
+    assert channel == CHANNEL and start_block == 90
 
 
 def test_already_withdrawn_refund_is_idempotently_recovered(setup):
