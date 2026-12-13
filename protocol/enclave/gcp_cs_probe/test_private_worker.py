@@ -1,0 +1,64 @@
+"""Offline controls for the measured controller and the one-use child."""
+import io
+import time
+
+from eth_abi import encode as abi
+from coincurve import PrivateKey
+import pytest
+
+from private_worker import (DeliveryQueue, check_funding, validate_hello, child_env)
+from private_compute import admit
+from timp.wire import ChannelTerms, address_from_privkey, terms_to_dict
+
+BUYER = address_from_privkey(PrivateKey())
+TERMS = ChannelTerms(address_from_privkey(PrivateKey()), address_from_privkey(PrivateKey()),
+                     bytes(range(32)), int(time.time())+300, (1, 0, 2, 0))
+
+
+def test_refuse_key_setup_on_isolation_failure():
+    events = []
+    def fail():
+        events.append("isolation")
+        raise PermissionError
+    with pytest.raises(PermissionError):
+        admit(fail, lambda: events.append("key"))
+    assert events == ["isolation"]
+
+
+def test_only_exact_funding():
+    def state(amt=10000, spent=0, closed=False, buyer=BUYER):
+        return abi(["(address,address,bytes32,uint64,uint32[4],uint8)", "address",
+                    "uint128", "uint128", "bool"], [TERMS.as_tuple(), buyer, amt, spent, closed])
+    check_funding(state(), terms_to_dict(TERMS), BUYER)
+    for raw in (state(9999), state(spent=1), state(closed=True), state(buyer=TERMS.meter),
+                state()[:-1], state()+b"extra"):
+        with pytest.raises(ValueError):
+            check_funding(raw, terms_to_dict(TERMS), BUYER)
+
+
+def test_hello_has_no_private_fields():
+    hello = dict(challenge="ab"*32, runtime="sha256:"+"cd"*32, max_tokens=32)
+    validate_hello(hello)
+    for bad in (dict(prompt="sent too early"), dict(max_tokens=1), dict(max_tokens=32.0),
+                dict(runtime="default"), dict(challenge="")):
+        with pytest.raises(ValueError):
+            validate_hello({**hello, **bad})
+
+
+def test_no_inherited_proxy_or_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "invalid")
+    a, b = child_env(tmp_path/"a"), child_env(tmp_path/"b")
+    assert "HTTP_PROXY" not in a
+    for key in ("HOME", "TMPDIR", "HF_HOME", "VLLM_CACHE_ROOT", "TORCHINDUCTOR_CACHE_DIR"):
+        assert a[key] != b[key] and str(tmp_path/"a") in a[key]
+    assert a["VLLM_USE_V1"] == "0" and a["HF_HUB_OFFLINE"] == "1"
+
+
+def test_public_queue_replay_until_expiry():
+    queue = DeliveryQueue()
+    record = {"envelope": {"valid_until": int(time.time())+30}, "buyer": BUYER, "meter": TERMS.meter}
+    queue.put(record)
+    assert queue.next([], timeout=0) == record == queue.next([], timeout=0)
+    with pytest.raises(ValueError):
+        queue.put(dict(record, chat={}))
+    assert queue.next([], timeout=0, now=int(time.time())+31) is None

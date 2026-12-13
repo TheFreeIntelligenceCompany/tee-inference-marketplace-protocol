@@ -124,8 +124,10 @@ class Chain:
             raise RuntimeError("transaction_fee_budget_exceeded")
         return Web3.to_hex(tx_hash), receipt
 
-    def open(self, terms: ChannelTerms, channel_salt: bytes) -> bytes:
-        """Approve exactly 1,000 micro test USDC and open one short-lived demo channel."""
+    def open(self, terms: ChannelTerms, channel_salt: bytes, *, deposit: int = DEPOSIT) -> bytes:
+        """Open a fixed-size legacy or private qualification testnet channel."""
+        if type(deposit) is not int or deposit not in (DEPOSIT, 10_000):
+            raise ValueError("unsupported test deposit")
         if len(channel_salt) != 32 or not any(channel_salt):
             raise ValueError("channel_salt must be nonzero bytes32")
         if terms.provider != self.provider or terms.rates != RATES or terms.auth_mode != AUTH_EOA_ONLY:
@@ -135,25 +137,25 @@ class Chain:
             raise ValueError("channel_deadline_must_be_within_one_hour")
         if int(self.w3.eth.get_balance(self.buyer)) <= 0:
             raise RuntimeError("buyer_has_no_test_eth")
-        if int(self.token.functions.balanceOf(self.buyer).call()) < DEPOSIT:
+        if int(self.token.functions.balanceOf(self.buyer).call()) < deposit:
             raise RuntimeError("buyer_has_insufficient_test_usdc")
         allowance = int(self.token.functions.allowance(self.buyer, self.contract_address).call())
         if allowance != 0:
             raise RuntimeError("buyer_token_allowance_must_be_zero")
         # First transaction grants only the exact demo deposit.
-        _, approve_receipt = self._send(self.token.functions.approve(self.contract_address, DEPOSIT))
-        if int(self.token.functions.allowance(self.buyer, self.contract_address).call()) != DEPOSIT:
+        _, approve_receipt = self._send(self.token.functions.approve(self.contract_address, deposit))
+        if int(self.token.functions.allowance(self.buyer, self.contract_address).call()) != deposit:
             raise RuntimeError("exact_token_approval_failed")
         terms_tuple = terms.as_tuple()
-        channel = bytes(self.contract.functions.channelFor(self.buyer, channel_salt, terms_tuple, DEPOSIT).call())
+        channel = bytes(self.contract.functions.channelFor(self.buyer, channel_salt, terms_tuple, deposit).call())
         if len(channel) != 32 or channel == b"\x00" * 32:
             raise RuntimeError("invalid_channel_id")
-        _, opened = self._send(self.contract.functions.open(channel_salt, terms_tuple, DEPOSIT))
+        _, opened = self._send(self.contract.functions.open(channel_salt, terms_tuple, deposit))
         funded = self.contract.events.Funded().process_receipt(opened, errors=DISCARD)
         if len(funded) != 1 or bytes(funded[0].args.channel) != channel:
             raise RuntimeError("funded_event_mismatch")
         state = self.contract.functions.state(channel).call()
-        if to_checksum_address(state[1]) != self.buyer or int(state[2]) != DEPOSIT or bool(state[4]):
+        if to_checksum_address(state[1]) != self.buyer or int(state[2]) != deposit or bool(state[4]):
             raise RuntimeError("opened_channel_state_mismatch")
         self.open_tx = Web3.to_hex(opened.transactionHash)
         return channel

@@ -1,0 +1,275 @@
+"""IAP-only Confidential Space controller. Only the child holds inference keys."""
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+if __name__ == "__main__":
+    sys.path.insert(0, "/opt/timp")
+    sys.path.append("/opt/timp/libs")
+
+from eth_abi import encode as abi
+from eth_utils import keccak
+
+from private_transport import receive, send, server_context
+from qwen_link import bound_challenge, digest, encode, gpu_nonce
+from qwen_receipt import CONTRACT
+from timp.wire import envelope_from_dict, envelope_to_dict, terms_from_dict
+
+HEX = re.compile("[0-9a-f]{64}")
+SLOTS = threading.BoundedSemaphore(2)
+ATTEST = threading.Lock()
+
+
+def validate_hello(req):
+    if (set(req) != {"challenge", "runtime", "max_tokens"}
+            or not HEX.fullmatch(req["challenge"])
+            or not re.fullmatch("sha256:[0-9a-f]{64}", req["runtime"])
+            or type(req["max_tokens"]) is not int or req["max_tokens"] not in (32, 128)):
+        raise ValueError("unsupported profile")
+
+
+def check_funding(raw, terms, buyer):
+    expected = abi(["(address,address,bytes32,uint64,uint32[4],uint8)",
+                    "address", "uint128", "uint128", "bool"],
+                   [terms_from_dict(terms).as_tuple(), buyer, 10_000, 0, False])
+    if raw != expected:
+        raise ValueError("unfunded or inactive channel")
+
+
+def confirm_funding(request):
+    if set(request) != {"funding", "terms", "buyer"} or not HEX.fullmatch(request["funding"]):
+        raise ValueError("invalid public funding request")
+    data = "0x" + keccak(text="state(bytes32)")[:4].hex() + request["funding"]
+    body = encode(dict(jsonrpc="2.0", id=1, method="eth_call",
+                       params=[{"to": CONTRACT, "data": data}, "latest"]))
+    # No redirects, caller-selected destinations, inherited proxies or request contents.
+    with contextlib.closing(http.client.HTTPSConnection("sepolia.base.org", timeout=15)) as conn:
+        conn.request("POST", "/", body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        raw = response.read(4097)
+        if response.status != 200 or len(raw) > 4096:
+            raise ValueError("channel check unavailable")
+        reply = json.loads(raw)
+        if reply.get("id") != 1 or "error" in reply or not reply["result"].startswith("0x"):
+            raise ValueError("invalid channel response")
+        check_funding(bytes.fromhex(reply["result"][2:]), request["terms"], request["buyer"])
+
+
+def child_env(root):
+    env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH") if key in os.environ}
+    env.update(HOME=str(root), TMPDIR=str(root), VLLM_USE_V1="0", CUDA_VISIBLE_DEVICES="0",
+               HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1",
+               VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1", TOKENIZERS_PARALLELISM="false")
+    for key in ("HF_HOME", "XDG_CACHE_HOME", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
+                "TORCHINDUCTOR_CACHE_DIR", "CUDA_CACHE_PATH"):
+        env[key] = str(root / key)
+    return env
+
+
+@contextlib.contextmanager
+def child(path):
+    with tempfile.TemporaryDirectory(prefix="compute-") as root, contextlib.ExitStack() as stack:
+        reader, writer = os.pipe()
+        output, outbound = os.pipe()
+        src = stack.enter_context(os.fdopen(output, "rb", buffering=0))
+        dst = stack.enter_context(os.fdopen(writer, "wb", buffering=0))
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-u", "/opt/timp/private_compute.py",
+                 str(reader), str(outbound), path],
+                env=child_env(Path(root)), cwd=root, close_fds=True, pass_fds=(reader, outbound),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            os.close(reader)
+            os.close(outbound)
+        try:
+            yield src, dst
+        finally:
+            dst.close()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+class DeliveryQueue:
+    """Retain public claims until expiry, including after a collector disconnect.
+
+    Only an independently fsynced outbox is durable. Polls do not consume or
+    delete anything, so a competing collector cannot suppress delivery.
+    """
+    def __init__(self):
+        self.records = {}
+        self.condition = threading.Condition()
+
+    def _expire(self, now):
+        self.records = {k: r for k, r in self.records.items()
+                        if r["envelope"]["valid_until"] > now}
+
+    def put(self, record):
+        if set(record) != {"buyer", "meter", "envelope"}:
+            raise ValueError("invalid public record")
+        with self.condition:
+            self._expire(time.time())
+            if len(self.records) >= 64:
+                raise RuntimeError("queue full")
+            self.records[digest(b"public-claim", record).hex()] = record
+            self.condition.notify_all()
+
+    def next(self, seen, *, timeout=15, now=None):
+        if not isinstance(seen, list) or len(seen) > 64 or not all(HEX.fullmatch(v) for v in seen):
+            raise ValueError("invalid collector request")
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            while True:
+                self._expire(time.time() if now is None else now)
+                for key, record in self.records.items():
+                    if key not in seen:
+                        return record
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.condition.wait(remaining)
+
+
+def waiting(src, seconds):
+    if not select.select([src], [], [], seconds)[0]:
+        raise TimeoutError
+    return receive(src)
+
+
+def relay(peer, src, dst, deliveries, meter, buyer):
+    # A broken connection after authorization is not a cancellation. Explicit
+    # cancellation stops the child before a final claim, never bills a partial.
+    deadline = time.monotonic() + 120
+    connected = True
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        ready = ([peer] if connected and peer.pending() else
+                 select.select([src, peer] if connected else [src], [], [], remaining)[0])
+        if connected and peer in ready:
+            try:
+                if receive(peer, 128) == {"cancel": True}:
+                    send(dst, {"cancel": True})
+                    return
+                raise ValueError("unexpected control frame")
+            except (EOFError, OSError):
+                connected = False
+        if src not in ready:
+            continue
+        frame = receive(src)
+        final = "envelope" in frame
+        if final:
+            env = envelope_from_dict(frame["envelope"])
+            canonical = {"envelope": envelope_to_dict(env), "buyer": buyer, "meter": meter}
+            if encode(canonical) != encode(frame):
+                raise ValueError("noncanonical public claim")
+            deliveries.put(canonical)
+            frame = {"envelope": canonical["envelope"]}
+        elif set(frame) != {"delta"}:
+            raise ValueError("unexpected child reply")
+        if connected:
+            try:
+                send(peer, frame)
+            except OSError:
+                connected = False
+        if final:
+            return
+
+
+def order(server, peer, hello):
+    from qwen_gpu import collect
+    from qwen_worker import google
+
+    validate_hello(hello)
+    if not SLOTS.acquire(blocking=False):
+        raise RuntimeError("capacity")
+    stage = "launch"
+    try:
+        with child(server.model_path) as (src, dst):
+            send(dst, dict(hello, der=server.der.hex()))
+            if waiting(src, 300) != {"stage": "warm"}:
+                raise ValueError("engine not ready")
+            stage = "isolate"
+            h = waiting(src, 30)["identity"]
+            stage = "attest"
+            with ATTEST:
+                evidence = collect(gpu_nonce(h))
+                proof = google(bound_challenge(h, evidence))
+            bundle = dict(identity=h, gpu=evidence, google=proof)
+            send(dst, bundle)
+            send(peer, bundle)
+            stage = "order"
+            request = receive(peer, 65536)
+            if set(request) != {"sealed"}:
+                raise ValueError("expected sealed request")
+            send(dst, request)
+            funding = waiting(src, 30)
+            stage = "funding"
+            confirm_funding(funding)
+            send(dst, {"authorized": True})
+            stage = "inference"
+            relay(peer, src, dst, server.deliveries, h["meter"], funding["buyer"])
+    except Exception:
+        with contextlib.suppress(OSError):
+            send(peer, {"rejected": stage})
+    finally:
+        SLOTS.release()
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(10)
+        with self.server.context.wrap_socket(self.request, server_side=True) as peer:
+            req = receive(peer, 8192)
+            peer.settimeout(240)
+            if req == {"health": True}:
+                send(peer, {"ready": True})
+            elif set(req) == {"pull"}:
+                send(peer, {"record": self.server.deliveries.next(req["pull"])})
+            else:
+                order(self.server, peer, req)
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def handle_error(self, *_):
+        pass
+
+
+def main():
+    os.umask(0o077)
+    with open(os.devnull, "r+b") as sink:
+        for fd in (0, 1, 2):
+            os.dup2(sink.fileno(), fd)
+    from qwen_stage import stage_model
+
+    if sys.argv[1:] or os.geteuid() != 0:
+        raise ValueError("invalid launch")
+    with Server(("", 22), Handler, bind_and_activate=False) as server:
+        server.server_bind()
+        server.model_path = stage_model()
+        if os.getresuid() != (10001,) * 3:
+            raise PermissionError
+        server.context, server.der = server_context()
+        server.deliveries = DeliveryQueue()
+        server.server_activate()
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

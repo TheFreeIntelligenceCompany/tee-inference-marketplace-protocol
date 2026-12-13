@@ -1,0 +1,95 @@
+"""One isolated vLLM lifetime per order. No TLS, RPC or cloud credentials here."""
+import base64
+import os
+import secrets
+import select
+import sys
+import time
+
+if __name__ == "__main__":
+    sys.path.insert(0, "/opt/timp")
+    sys.path.append("/opt/timp/libs")
+
+from coincurve import PrivateKey
+from nacl.public import PrivateKey as BoxKey, SealedBox
+
+from private_transport import decode, encrypt_delta, receive, send
+from qwen_link import identity, session
+from timp.wire import (address_from_privkey, envelope_to_dict, terms_from_dict,
+                       terms_to_dict, voucher_from_dict)
+
+
+def admit(install, create):
+    # No fallback, even for a public test prompt.
+    install()
+    return create()
+
+
+def keys():
+    return BoxKey.generate(), PrivateKey(), PrivateKey()
+
+
+def run_child(source, sink, path):
+    from private_attestation import bound_settings
+    from private_engine import PrivateEngine, profile
+    from private_isolation import install
+    from private_receipt import Session
+    from qwen_stage import MODEL_ID
+
+    start = receive(source, 8192)
+    limit = start["max_tokens"]
+    engine = PrivateEngine(path)
+    send(sink, {"stage": "warm"})
+    box, meter, signer = admit(install, keys)
+    settings = bound_settings(profile(limit), bytes.fromhex(start["der"]), secrets.token_hex(32))
+    h = identity(bytes.fromhex(start["challenge"]), start["runtime"], MODEL_ID, settings,
+                 bytes(box.public_key).hex(), address_from_privkey(meter), address_from_privkey(signer))
+    send(sink, {"identity": h})
+    bundle = receive(source)
+    if bundle["identity"] != h:
+        raise ValueError("identity mismatch")
+    execution = session(bundle, session_factory=Session)
+    started = time.monotonic()
+    request = receive(source, 65536)
+    if time.monotonic() - started > 240 or set(request) != {"sealed"}:
+        raise ValueError("stale request")
+    payload = decode(SealedBox(box).decrypt(base64.b64decode(request["sealed"], validate=True)))
+    terms = terms_from_dict(payload["terms"])
+    voucher = voucher_from_dict(payload["voucher"])
+
+    def generate(chat):
+        # Session invokes this only after checking the voucher, channel and job.
+        send(sink, {"funding": voucher.channel.hex(), "terms": terms_to_dict(terms),
+                    "buyer": payload["buyer"]})
+        if receive(source, 128) != {"authorized": True}:
+            raise ValueError("funding not confirmed")
+        index = 0
+
+        def cancelled():
+            return bool(select.select([source], [], [], 0)[0])
+
+        def emit(text):
+            nonlocal index
+            if cancelled():
+                raise InterruptedError
+            send(sink, encrypt_delta(voucher.job, index, text, terms.reader, signer))
+            index += 1
+
+        result = engine.generate_chat(chat, limit, emit, cancelled)
+        if cancelled():
+            raise InterruptedError
+        return result
+
+    envelope = execution.execute(payload, meter, signer, generate)
+    send(sink, {"envelope": envelope_to_dict(envelope), "buyer": payload["buyer"], "meter": h["meter"]})
+
+
+if __name__ == "__main__":
+    # Only the two anonymous pipes are inherited in addition to /dev/null.
+    try:
+        with os.fdopen(int(sys.argv[1]), "rb", buffering=0) as src, \
+                os.fdopen(int(sys.argv[2]), "wb", buffering=0) as dst:
+            run_child(src, dst, sys.argv[3])
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
