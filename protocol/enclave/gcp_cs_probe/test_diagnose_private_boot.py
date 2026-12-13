@@ -60,6 +60,14 @@ def test_diagnostic_reuses_startup_checks_and_stops_before_tls_or_serving(monkey
     assert events == ["model", ("controls", "/synthetic-model"), "helper"]
 
 
+def test_unexpected_early_stop_is_not_reported_as_success():
+    import diagnose_private_boot as diagnostic
+
+    worker = SimpleNamespace(server_context=lambda: None,
+                             start=lambda server: server.server_activate())
+    assert diagnostic._diagnose(worker) == 99
+
+
 @pytest.mark.parametrize(("phase", "expected", "stdout"), [
     ("model", 70, b""),
     ("artifacts", 71, b""),

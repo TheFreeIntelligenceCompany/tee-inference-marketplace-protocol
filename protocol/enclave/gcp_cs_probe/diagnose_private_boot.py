@@ -156,7 +156,7 @@ def _diagnose(worker):
     try:
         worker.start(_ServerStub())
     except _StopBeforeServing:
-        return 0
+        return 0 if reached_tls_boundary else 99
     except SystemExit as exc:
         if reached_tls_boundary and type(exc.code) is int and exc.code == 74:
             return 0
@@ -170,7 +170,10 @@ def _diagnose(worker):
 
 def _redirect_standard_streams():
     """Save a non-inheritable result fd, then silence all standard streams."""
-    saved = os.dup(1)
+    try:
+        saved = os.dup(1)
+    except BaseException:
+        return None
     try:
         os.set_inheritable(saved, False)
         sink = os.open(os.devnull, os.O_RDWR)
@@ -195,7 +198,10 @@ def _redirect_standard_streams():
 
 
 def main():
-    output_fd = _redirect_standard_streams()
+    try:
+        output_fd = _redirect_standard_streams()
+    except BaseException:
+        return
     if output_fd is None:
         return
     code = 99
