@@ -54,7 +54,6 @@ SELLER = "0x2E58DB06a32EAF5Bb9969cF118d6E88Aefdf5AC1"
 MAX_ORDERS = 128
 MAX_OUTBOX_BYTES = 8 * 1024 * 1024
 MAX_ENVELOPE_BYTES = 96 * 1024
-RECONCILIATION_BLOCK_WINDOW = 1_000
 MAX_CLAIM_VALIDITY_SEC = 900
 _DB_VERSION = 1
 
@@ -147,10 +146,14 @@ def _read_db(path: Path) -> dict[str, Any]:
     if len(data["orders"]) > MAX_ORDERS:
         raise RelayError("outbox_order_limit_exceeded")
     for order in data["orders"]:
-        if not isinstance(order, dict) or set(order) != {
+        base_fields = {
             "channel", "job", "buyer", "meter", "envelope", "state", "tx", "block",
             "block_hash", "amount"
-        }:
+        }
+        if not isinstance(order, dict) or set(order) not in (base_fields, base_fields | {"reconciliation_floor"}):
+            raise RelayError("outbox_malformed")
+        floor = order.setdefault("reconciliation_floor", None)
+        if floor is not None and (type(floor) is not int or floor < 0):
             raise RelayError("outbox_malformed")
     return data
 
@@ -245,7 +248,7 @@ def store(path: Path, envelope: ClaimEnvelope, *, buyer: str, meter: str) -> boo
         data["orders"].append({
             "channel": order_id[0], "job": order_id[1], "buyer": buyer, "meter": meter,
             "envelope": serialized, "state": "pending", "tx": None, "block": None,
-            "block_hash": None, "amount": None,
+            "block_hash": None, "amount": None, "reconciliation_floor": None,
         })
         _write_db(path, data)
         return True
@@ -344,18 +347,28 @@ def _canonical_delivery(
     envelope: ClaimEnvelope,
     *,
     from_block: int | None = None,
+    search_floor: int | None = None,
 ) -> dict[str, Any] | None:
     channel = bytes.fromhex(str(order["channel"])[2:])
     job = bytes.fromhex(str(order["job"])[2:])
     try:
         head = int(w3.eth.block_number)
         if from_block is None:
-            start, end = max(0, head - RECONCILIATION_BLOCK_WINDOW), head
+            floor = search_floor
+            if floor is None:
+                floor = order.get("reconciliation_floor")
+            if floor is None:
+                first_paid = _legacy_paid_job_floor(w3, contract, order, envelope)
+            else:
+                first_paid = _first_paid_block(w3, contract, channel, job, floor, head)
+            start = end = first_paid
         else:
             start = end = int(from_block)
         filters = {"channel": channel, "job": job}
         delivered = read_logs(contract.events.Delivered(), start, end, filters)
         recovered = read_logs(contract.events.RecoveryData(), start, end, filters)
+    except RelayError:
+        raise
     except Exception as exc:
         raise RelayError("settlement_reconciliation_failed") from exc
     if not delivered and not recovered:
@@ -370,6 +383,8 @@ def _canonical_delivery(
             or bytes(recovery["args"]["channel"]) != channel or bytes(recovery["args"]["job"]) != job
             or bytes(paid["transactionHash"]) != bytes(recovery["transactionHash"])
             or bytes(paid["blockHash"]) != bytes(recovery["blockHash"])
+            or int(paid["blockNumber"]) != start
+            or int(recovery["blockNumber"]) != start
             or bytes(paid["args"]["packageHash"]) != envelope.receipt.package_hash
             or bytes(recovery["args"]["encrypted"]) != envelope.encrypted
             or bytes(recovery["args"]["release"]) != envelope.release_key):
@@ -439,16 +454,118 @@ def _record_field(value: Any, name: str, index: int) -> Any:
     raise RelayError("settlement_record_malformed")
 
 
-def _validate_live_channel(contract: Any, order: Mapping[str, Any], env: ClaimEnvelope) -> bool:
+def _deployment_block(w3: Web3) -> int:
+    """Read the pinned deployment transaction as the legacy-order scan anchor."""
+    deployment_path = Path(__file__).resolve().parents[2] / "deployments" / "base-sepolia.json"
     try:
-        terms, buyer, deposited, spent, closed = contract.functions.state(env.channel).call()
+        cfg = json.loads(deployment_path.read_text(encoding="utf-8"))
+        if (cfg.get("chain_id") != CHAIN_ID
+                or _checksum(cfg.get("delivery_channel"), "deployment") != DELIVERY_CHANNEL_ADDRESS
+                or _checksum(cfg.get("token"), "deployment") != TEST_USDC_ADDRESS):
+            raise RelayError("deployment_address_mismatch")
+        tx_hash = cfg["tx_hash"]
+        receipt = w3.eth.get_transaction_receipt(tx_hash)
+        if (int(receipt["status"]) != 1
+                or _checksum(receipt["contractAddress"], "deployment") != DELIVERY_CHANNEL_ADDRESS):
+            raise RelayError("deployment_receipt_invalid")
+        block_number = int(receipt["blockNumber"])
+        block = w3.eth.get_block(block_number)
+        if bytes(block["hash"]) != bytes(receipt["blockHash"]):
+            raise RelayError("deployment_not_canonical")
+        return block_number
+    except RelayError:
+        raise
+    except Exception as exc:
+        raise RelayError("deployment_anchor_unavailable") from exc
+
+
+def _first_paid_block(w3: Web3, contract: Any, channel: bytes, job: bytes,
+                      lower_bound: int, head: int) -> int:
+    """Find the canonical first paid block with logarithmic historical calls."""
+    try:
+        if (type(lower_bound) is not int or type(head) is not int
+                or lower_bound < 0 or head < lower_bound):
+            raise RelayError("reconciliation_floor_invalid")
+        paid_call = contract.functions.paidJob(channel, job)
+
+        def paid_at(block_number: int) -> bool:
+            try:
+                return bool(paid_call.call(block_identifier=block_number))
+            except Exception as exc:
+                raise RelayError("historical_paid_job_unavailable_use_archive_rpc") from exc
+
+        if paid_at(lower_bound):
+            return lower_bound
+        if not paid_at(head):
+            raise RelayError("paid_job_not_set_on_canonical_head")
+        low, high = lower_bound, head
+        while high - low > 1:
+            middle = (low + high) // 2
+            if paid_at(middle):
+                high = middle
+            else:
+                low = middle
+        return high
+    except RelayError:
+        raise
+    except Exception as exc:
+        raise RelayError("historical_paid_job_unavailable_use_archive_rpc") from exc
+
+
+def _legacy_paid_job_floor(
+    w3: Web3, contract: Any, order: Mapping[str, Any], envelope: ClaimEnvelope,
+) -> int:
+    """Recover an old order's exact first-paid block without scanning its history."""
+    try:
+        channel = bytes.fromhex(str(order["channel"])[2:])
+        job = bytes.fromhex(str(order["job"])[2:])
+        if (channel != bytes(envelope.channel) or job != bytes(envelope.receipt.job)
+                or to_checksum_address(contract.address) != DELIVERY_CHANNEL_ADDRESS
+                or int(w3.eth.chain_id) != CHAIN_ID):
+            raise RelayError("reconciliation_floor_unavailable")
+        deployment_block = _deployment_block(w3)
+        return _first_paid_block(w3, contract, channel, job,
+                                 deployment_block, int(w3.eth.block_number))
+    except RelayError:
+        raise
+    except Exception as exc:
+        raise RelayError("historical_paid_job_unavailable_use_archive_rpc") from exc
+
+
+def _persist_reconciliation_floor(path: Path, channel: bytes, job: bytes, floor: int) -> dict[str, Any]:
+    if type(floor) is not int or floor < 0:
+        raise RelayError("reconciliation_floor_invalid")
+    fd = _lock(path, create=False)
+    try:
+        data = _read_db(path)
+        order = _find_order(data, channel, job)
+        existing = order.get("reconciliation_floor")
+        order["reconciliation_floor"] = floor if existing is None else min(existing, floor)
+        _write_db(path, data)
+        return dict(order)
+    finally:
+        os.close(fd)
+
+
+def _validate_live_channel(
+    contract: Any, order: Mapping[str, Any], env: ClaimEnvelope, *,
+    block_identifier: int | None = None,
+) -> bool:
+    try:
+        state_call = contract.functions.state(env.channel)
+        paid_call = contract.functions.paidJob(env.channel, env.receipt.job)
+        if block_identifier is None:
+            terms, buyer, deposited, spent, closed = state_call.call()
+            paid = bool(paid_call.call())
+        else:
+            terms, buyer, deposited, spent, closed = state_call.call(block_identifier=block_identifier)
+            paid = bool(paid_call.call(block_identifier=block_identifier))
         seller = _checksum(terms[0], "seller")
         meter = _checksum(terms[1], "meter")
         buyer = _checksum(buyer, "buyer")
         rates = tuple(int(value) for value in terms[4])
         auth_mode = int(terms[5])
         deadline = int(terms[3])
-        paid = bool(contract.functions.paidJob(env.channel, env.receipt.job).call())
     except Exception as exc:
         raise RelayError("channel_state_unavailable") from exc
     if buyer != order["buyer"] or meter != order["meter"]:
@@ -641,8 +758,24 @@ def run_keeper(
         finally:
             os.close(fd)
 
-    paid_job = _validate_live_channel(contract, order, env)
-    paid = _canonical_delivery(w3, contract, order, env) if paid_job else None
+    # Pin channel and paid-job reads to the same head, then durably record that
+    # head before any claim can be submitted. A later restart can scan from this
+    # floor without guessing when the buyer created validUntil.
+    observed_head = int(w3.eth.block_number)
+    paid_job = _validate_live_channel(contract, order, env,
+                                      block_identifier=observed_head)
+    if paid_job:
+        floor = order.get("reconciliation_floor")
+        if floor is None:
+            floor = _legacy_paid_job_floor(w3, contract, order, env)
+        order = _persist_reconciliation_floor(path, env.channel, env.receipt.job, floor)
+        paid = _canonical_delivery(w3, contract, order, env, search_floor=floor)
+    else:
+        floor = order.get("reconciliation_floor")
+        if floor is None:
+            floor = observed_head
+        order = _persist_reconciliation_floor(path, env.channel, env.receipt.job, floor)
+        paid = None
     if paid is not None:
         intent = getattr(service, "_inflight_tx", None)
         if intent is not None:

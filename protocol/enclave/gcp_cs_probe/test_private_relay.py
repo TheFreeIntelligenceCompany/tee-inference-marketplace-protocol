@@ -17,6 +17,7 @@ from web3 import Web3
 from web3.exceptions import TimeExhausted, TransactionNotFound
 
 import private_relay
+from private_events import read_logs
 from private_relay import RelayError, run_keeper, status, store
 from qwen_chain import CHAIN_ID
 from timp.keeper import KeeperService
@@ -178,11 +179,11 @@ class _FakeContract:
         @staticmethod
         def state(channel):
             terms = (SELLER, METER, b"x" * 32, int(time.time()) + 3600, RATES, AUTH_EOA_ONLY)
-            return type("Call", (), {"call": lambda self: (terms, BUYER, DEPOSIT, 0, False)})()
+            return type("Call", (), {"call": lambda self, **kwargs: (terms, BUYER, DEPOSIT, 0, False)})()
 
         @staticmethod
         def paidJob(channel, job):
-            return type("Call", (), {"call": lambda self: True})()
+            return type("Call", (), {"call": lambda self, **kwargs: True})()
 
     class events:
         class Delivered:
@@ -198,7 +199,6 @@ class _FakeContract:
                 return [{"address": CONTRACT, "args": {
                     "channel": CHANNEL, "job": JOB, "encrypted": b"e" * 64, "release": b"r" * 32,
                 }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 100}]
-
 
 class _OrderSelectionContract:
     address = CONTRACT
@@ -227,9 +227,10 @@ def test_keeper_skips_expired_pending_order_but_reconciles_mined_expired_order(
     paid_jobs = {(expired.channel, expired.receipt.job)} if expired_is_mined else set()
     contract = _OrderSelectionContract(paid_jobs)
     monkeypatch.setattr(private_relay, "_connect", lambda **kwargs: (_FakeWeb3(), contract))
-    monkeypatch.setattr(private_relay, "_validate_live_channel", lambda _c, _o, _e: True)
+    monkeypatch.setattr(private_relay, "_validate_live_channel", lambda _c, _o, _e, **kw: True)
+    monkeypatch.setattr(private_relay, "_legacy_paid_job_floor", lambda *_args: 100)
 
-    def canonical(_w3, _contract, order, _env, *, from_block=None):
+    def canonical(_w3, _contract, order, _env, *, from_block=None, search_floor=None):
         selected_job = bytes.fromhex(order["job"][2:])
         expected = expired if expired_is_mined else payable
         if selected_job != expected.receipt.job:
@@ -252,6 +253,7 @@ def test_keeper_skips_expired_pending_order_but_reconciles_mined_expired_order(
 
 class _FakeWeb3:
     class eth:
+        chain_id = CHAIN_ID
         block_number = 100
 
         @staticmethod
@@ -266,6 +268,7 @@ class _FakeWeb3:
         def get_transaction_receipt(tx_hash):
             return {"status": 1, "transactionHash": b"t" * 32,
                     "blockNumber": 100, "blockHash": b"h" * 32,
+                    "contractAddress": CONTRACT,
                     "gasUsed": 21_000, "effectiveGasPrice": 1_000_000_000,
                     "l1Fee": 77}
 
@@ -300,7 +303,8 @@ def test_canonical_delivery_rejects_batched_settlement_transaction():
     contract.decode_function_input = lambda _tx_input: (
         type("Function", (), {"fn_name": "settleMany"})(), {}
     )
-    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex()}
+    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(),
+             "reconciliation_floor": 100}
     with pytest.raises(RelayError, match="settlement_transaction_function_unapproved"):
         private_relay._canonical_delivery(_FakeWeb3(), contract, order, claim())
 
@@ -309,6 +313,11 @@ def test_keeper_reconciles_paid_order_and_exposes_public_settlement_status(tmp_p
     path = tmp_path / "outbox.json"
     env = claim()
     contract = _FakeContract(env)
+    monkeypatch.setattr(private_relay, "_deployment_block", lambda _w3: 99)
+    class PaidCall:
+        def call(self, *, block_identifier=None):
+            return block_identifier is None or block_identifier >= 100
+    monkeypatch.setattr(contract.functions, "paidJob", lambda *_args: PaidCall())
     monkeypatch.setattr(private_relay, "_connect", lambda **kwargs: (_FakeWeb3(), contract))
     store(path, env, buyer=BUYER, meter=METER)
 
@@ -554,8 +563,162 @@ def test_reconciliation_limits_each_log_query_and_preserves_both_edges(monkeypat
         scanned.append((low, high))
         return []
     monkeypatch.setattr(_FakeWeb3.eth, "block_number", 2000)
-    for event in (_FakeContract.events.Delivered, _FakeContract.events.RecoveryData):
-        monkeypatch.setattr(event, "get_logs", staticmethod(page))
-    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex()}
-    assert private_relay._canonical_delivery(_FakeWeb3(), _FakeContract(), order, claim()) is None
-    assert sorted(i for a, b in scanned for i in range(a, b+1)) == sorted(list(range(1000, 2001))*2)
+    event = type("Event", (), {"get_logs": staticmethod(page)})()
+    assert read_logs(event, 1000, 2000, {}) == []
+    assert sorted(i for a, b in scanned for i in range(a, b+1)) == list(range(1000, 2001))
+
+
+def test_paid_restart_searches_from_durable_floor_after_more_than_1000_blocks(monkeypatch):
+    env = claim()
+    contract = _FakeContract(env)
+    scanned = []
+    paid_queries = []
+    monkeypatch.setattr(_FakeWeb3.eth, "block_number", 2_500)
+    monkeypatch.setattr(_FakeWeb3.eth, "get_transaction_receipt", staticmethod(
+        lambda _tx: {"status": 1, "transactionHash": b"t" * 32,
+                     "blockNumber": 1_200, "blockHash": b"h" * 32,
+                     "gasUsed": 21_000, "effectiveGasPrice": 1_000_000_000,
+                     "l1Fee": 77}))
+
+    def delivered(**kwargs):
+        low, high = kwargs["from_block"], kwargs["to_block"]
+        scanned.append((low, high))
+        if low <= 1_200 <= high:
+            return [{"address": CONTRACT, "args": {
+                "channel": CHANNEL, "job": JOB, "packageHash": env.receipt.package_hash,
+                "amount": 3,
+            }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 1_200}]
+        return []
+
+    def recovery(**kwargs):
+        low, high = kwargs["from_block"], kwargs["to_block"]
+        if low <= 1_200 <= high:
+            return [{"address": CONTRACT, "args": {
+                "channel": CHANNEL, "job": JOB, "encrypted": env.encrypted,
+                "release": env.release_key,
+            }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 1_200}]
+        return []
+
+    monkeypatch.setattr(_FakeContract.events.Delivered, "get_logs", staticmethod(delivered))
+    monkeypatch.setattr(_FakeContract.events.RecoveryData, "get_logs", staticmethod(recovery))
+    class PaidCall:
+        def call(self, *, block_identifier):
+            paid_queries.append(block_identifier)
+            return block_identifier >= 1_200
+    monkeypatch.setattr(contract.functions, "paidJob", lambda *_args: PaidCall())
+    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(),
+             "reconciliation_floor": 100}
+
+    result = private_relay._canonical_delivery(_FakeWeb3(), contract, order, env)
+
+    assert result["block"] == 1_200
+    assert scanned == [(1_200, 1_200)]
+    assert paid_queries[0] == 100 and paid_queries[1] == 2_500
+    assert len(paid_queries) <= 14
+
+
+def test_paginated_history_still_rejects_mismatched_recovery_event(monkeypatch):
+    env = claim()
+    contract = _FakeContract(env)
+    monkeypatch.setattr(_FakeWeb3.eth, "block_number", 2_500)
+
+    def delivered(**kwargs):
+        if kwargs["from_block"] <= 1_200 <= kwargs["to_block"]:
+            return [{"address": CONTRACT, "args": {
+                "channel": CHANNEL, "job": JOB, "packageHash": env.receipt.package_hash,
+                "amount": 3,
+            }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 1_200}]
+        return []
+
+    def recovery(**kwargs):
+        if kwargs["from_block"] <= 1_200 <= kwargs["to_block"]:
+            return [{"address": CONTRACT, "args": {
+                "channel": CHANNEL, "job": b"x" * 32, "encrypted": env.encrypted,
+                "release": env.release_key,
+            }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 1_200}]
+        return []
+
+    monkeypatch.setattr(_FakeContract.events.Delivered, "get_logs", staticmethod(delivered))
+    monkeypatch.setattr(_FakeContract.events.RecoveryData, "get_logs", staticmethod(recovery))
+    class PaidCall:
+        def call(self, *, block_identifier):
+            return block_identifier >= 1_200
+    monkeypatch.setattr(contract.functions, "paidJob", lambda *_args: PaidCall())
+    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(),
+             "reconciliation_floor": 100}
+    with pytest.raises(RelayError, match="settlement_event_mismatch"):
+        private_relay._canonical_delivery(_FakeWeb3(), contract, order, env)
+
+
+def test_legacy_paid_history_fails_closed_without_historical_state(monkeypatch):
+    monkeypatch.setattr(private_relay, "_deployment_block", lambda _w3: 50, raising=False)
+    monkeypatch.setattr(_FakeWeb3.eth, "block_number", 500)
+    contract = _FakeContract()
+    class Unavailable:
+        def call(self, **kwargs):
+            raise RuntimeError("historical state unavailable")
+    contract.functions.paidJob = lambda *_args: Unavailable()
+    with pytest.raises(RelayError, match="historical_paid_job_unavailable_use_archive_rpc"):
+        private_relay._legacy_paid_job_floor(
+            _FakeWeb3(), contract,
+            {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(), "buyer": BUYER}, claim())
+
+
+def test_legacy_history_binary_searches_paid_job_from_pinned_deployment(monkeypatch):
+    monkeypatch.setattr(private_relay, "_deployment_block", lambda _w3: 50)
+    monkeypatch.setattr(_FakeWeb3.eth, "block_number", 500)
+    contract = _FakeContract()
+    queried = []
+    class PaidState:
+        def call(self, *, block_identifier):
+            queried.append(block_identifier)
+            return block_identifier >= 100
+    contract.functions.paidJob = lambda *_args: PaidState()
+    assert private_relay._legacy_paid_job_floor(
+        _FakeWeb3(), contract,
+        {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(), "buyer": BUYER},
+        claim()) == 100
+    assert queried[0] == 50 and queried[1] == 500
+    assert len(queried) <= 12
+
+
+def test_legacy_outbox_without_floor_is_accepted_and_marked_unknown(tmp_path: Path):
+    path = tmp_path / "outbox.json"
+    store(path, claim(), buyer=BUYER, meter=METER)
+    data = json.loads(path.read_text())
+    data["orders"][0].pop("reconciliation_floor")
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+    loaded = private_relay._read_db(path)
+    assert loaded["orders"][0]["reconciliation_floor"] is None
+
+
+def test_keeper_persists_first_observed_floor_before_submitting_claim(tmp_path: Path, monkeypatch):
+    path = tmp_path / "outbox.json"
+    store(path, claim(), buyer=BUYER, meter=METER)
+    contract = _FakeContract()
+    class PaidCall:
+        def call(self, *, block_identifier=None):
+            return True
+    monkeypatch.setattr(contract.functions, "paidJob", lambda *_args: PaidCall())
+    monkeypatch.setattr(private_relay, "_connect", lambda **kwargs: (_FakeWeb3(), contract))
+    observations = []
+    monkeypatch.setattr(
+        private_relay, "_validate_live_channel",
+        lambda _contract, _order, _env, *, block_identifier: observations.append(block_identifier) or False,
+    )
+    monkeypatch.setattr(private_relay, "_canonical_delivery", lambda *args, **kwargs: {
+        "tx": "0x" + (b"t" * 32).hex(), "block": 100,
+        "block_hash": "0x" + (b"h" * 32).hex(), "amount": 3,
+        "l2_fee_wei": 1, "l1_fee_wei": 1,
+    })
+
+    class CheckingService(_Service):
+        def settle_envelopes(self, *args, **kwargs):
+            saved = private_relay._read_db(path)["orders"][0]["reconciliation_floor"]
+            assert saved == _FakeWeb3.eth.block_number
+            return super().settle_envelopes(*args, **kwargs)
+
+    run_keeper(path, keeper_key=KEEPER_KEY, expected_keeper=KEEPER,
+               service_factory=CheckingService)
+    assert observations == [_FakeWeb3.eth.block_number]
