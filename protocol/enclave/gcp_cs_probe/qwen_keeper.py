@@ -30,6 +30,7 @@ from timp.wire import (
 )
 
 MAX_STDIN_BYTES = 96 * 1024
+KEEPER = "0x2639Cf71f39365fcD17BA356616D64E3F1d28286"
 _ENVELOPE_FIELDS = {
     "channel", "ceiling", "valid_until", "voucher_sig", "receipt",
     "witness_sig", "encrypted", "release_key",
@@ -182,6 +183,8 @@ def settle_envelope(
         raise KeeperError("job_mismatch")
     if keeper_address in {SELLER, expected_buyer, expected_meter}:
         raise KeeperError("keeper_role_collision")
+    if keeper_address != KEEPER:
+        raise KeeperError("keeper_key_mismatch")
 
     try:
         chain = chain_factory(keeper_key, SELLER)

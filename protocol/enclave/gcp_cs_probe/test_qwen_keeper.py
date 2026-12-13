@@ -61,10 +61,11 @@ class _Chain:
 
 
 @pytest.fixture
-def valid_case():
+def valid_case(monkeypatch):
     buyer_key = PrivateKey(b"b" * 32)
     meter_key = PrivateKey(b"m" * 32)
     keeper_key = PrivateKey(b"k" * 32)
+    monkeypatch.setattr(qwen_keeper, "KEEPER", address_from_privkey(keeper_key))
     buyer = address_from_privkey(buyer_key)
     meter = address_from_privkey(meter_key)
     channel = b"c" * 32
@@ -99,6 +100,13 @@ def test_valid_encrypted_envelope_uses_only_keeper_as_claim_relayer(valid_case):
     assert result == {"tx": "0x" + "a" * 64, "block": 987, "amount": 3}
     assert len(calls) == 1 and calls[0][1] == SELLER
     assert chain.settle_calls == 1
+
+
+def test_wrong_keeper_key_rejected_before_connecting(valid_case):
+    raw, public, _, chain, calls, factory, _ = valid_case
+    with pytest.raises(KeeperError, match="keeper_key_mismatch"):
+        settle_envelope(raw, keeper_key=PrivateKey(b"z" * 32), chain_factory=factory, **public)
+    assert calls == [] and chain.settle_calls == 0
 
 
 def test_channel_mismatch_never_constructs_a_chain_or_sends(valid_case):

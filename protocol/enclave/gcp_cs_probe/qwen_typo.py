@@ -15,12 +15,11 @@ from qwen_link import encode
 from qwen_engine import MODEL_ID, MAX_TOKENS, TYPO_PREAMBLE, TYPO_SETTINGS
 from qwen_buyer import PROMPT, credentials, run, recover
 from qwen_chain import Chain
+from qwen_keeper import KEEPER
 from qwen_receipt import SELLER
 from timp.wire import envelope_to_dict
 
 BUYER = "0x23eF2E3C5887DB52a2549Ec9A30CeECc7b0859ef"
-KEEPER = "0x2639Cf71f39365fcD17BA356616D64E3F1d28286"
-
 
 
 def approved_request():
