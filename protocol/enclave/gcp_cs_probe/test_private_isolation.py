@@ -56,6 +56,20 @@ def _fork_report(action):
 
 
 class DeviceNameTests(unittest.TestCase):
+    def test_warmup_socket_diagnostics_are_fixed_categories(self):
+        a, b = socket.socketpair()
+        with a, b:
+            self.assertEqual(private_isolation.socket_kind(a.fileno()), "socket_local_pair")
+            self.assertEqual(a.send(b"x"), 1)
+            self.assertEqual(b.recv(1), b"x")
+    @unittest.skipUnless(sys.platform == "linux", "Linux SO_ACCEPTCONN semantics")
+    def test_listener_and_unconnected_socket_are_both_denied(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            self.assertEqual(private_isolation.socket_kind(tcp.fileno()), "socket_inet_unconnected")
+            tcp.bind(("127.0.0.1", 0))
+            tcp.listen()
+            self.assertEqual(private_isolation.socket_kind(tcp.fileno()), "socket_inet_listener")
+
     def test_only_pinned_nvidia_character_device_names(self):
         for name in ("nvidia0", "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):
             self.assertIsNotNone(private_isolation._SOCKET_DEVICE_RE.fullmatch("/dev/" + name), name)

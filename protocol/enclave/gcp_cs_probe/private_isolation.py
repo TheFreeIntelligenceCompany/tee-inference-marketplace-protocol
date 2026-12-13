@@ -17,7 +17,9 @@ from pathlib import Path
 import platform
 import re
 import resource
+import socket
 import stat
+import sys
 from typing import Any
 
 
@@ -133,6 +135,65 @@ def _fd_target(fd: int) -> str:
         raise IsolationError("cannot inspect inherited file descriptors") from None
 
 
+SOCKET_FAILURES = frozenset({
+    "socket_local_pair", "socket_local_named", "socket_local_unconnected",
+    "socket_inet_listener", "socket_inet_unconnected", "socket_inet_connected",
+    "socket_netlink", "socket_other",
+})
+
+
+_PHASES = ("entry", "torch", "cuda", "runtime", "rank", "engine", "warmup")
+_first_seen: dict[tuple[int, int], str] = {}
+
+
+def note_sockets(phase: str) -> None:
+    """Keep only local inode identities for pre-key diagnostics in this child."""
+    if phase not in _PHASES:
+        raise ValueError("unknown setup phase")
+    if sys.platform != "linux":
+        return
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            info = os.fstat(int(name))
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                continue
+            raise
+        if stat.S_ISSOCK(info.st_mode):
+            _first_seen.setdefault((info.st_dev, info.st_ino), phase)
+
+
+SOCKET_FAILURES = SOCKET_FAILURES | frozenset(
+    phase + "_" + kind for phase in _PHASES for kind in SOCKET_FAILURES
+)
+
+
+def socket_kind(fd: int) -> str:
+    """Classify an already rejected handle. Never reveal an endpoint."""
+    try:
+        handle = socket.socket(fileno=fd)
+        try:
+            local = handle.family == socket.AF_UNIX
+            if not local and handle.family not in (socket.AF_INET, socket.AF_INET6):
+                return ("socket_netlink" if handle.family == getattr(socket, "AF_NETLINK", -1)
+                        else "socket_other")
+            if not local and handle.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+                return "socket_inet_listener"
+            try:
+                peer = handle.getpeername()
+            except OSError as exc:
+                if exc.errno != errno.ENOTCONN:
+                    raise
+                return "socket_local_unconnected" if local else "socket_inet_unconnected"
+            if local:
+                return "socket_local_named" if peer or handle.getsockname() else "socket_local_pair"
+            return "socket_inet_connected"
+        finally:
+            handle.detach()
+    except (ValueError, OSError):
+        return "socket_other"
+
+
 def _audit_inherited_fds() -> None:
     """Reject network sockets and writable persistent descriptors before filtering."""
     if any(_fd_target(fd) != "/dev/null" for fd in (0, 1, 2)):
@@ -150,7 +211,10 @@ def _audit_inherited_fds() -> None:
                 continue
             raise IsolationError("cannot inspect inherited file descriptors") from None
         if stat.S_ISSOCK(mode):
-            raise IsolationError("inference child inherited a socket descriptor")
+            info = os.fstat(fd)
+            phase = _first_seen.get((info.st_dev, info.st_ino))
+            kind = socket_kind(fd)
+            raise IsolationError(phase + "_" + kind if phase else kind)
         target = _fd_target(fd)
         if target.startswith("/dev/net/"):
             raise IsolationError("inference child inherited a network tunnel descriptor")

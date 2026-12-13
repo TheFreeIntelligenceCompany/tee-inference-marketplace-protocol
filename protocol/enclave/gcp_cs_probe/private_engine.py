@@ -425,9 +425,13 @@ class PrivateEngine:
     def __init__(self, model_path: str):
         _offline_environment()
         self.model_path = _model_directory(model_path)
+        from private_isolation import note_sockets
+        note_sockets("entry")
         import torch
+        note_sockets("torch")
         if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
             raise RuntimeError("private Qwen engine requires exactly one visible CUDA device")
+        note_sockets("cuda")
         from transformers import AutoTokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(
             str(self.model_path), local_files_only=True, trust_remote_code=False, use_fast=True,
@@ -439,7 +443,9 @@ class PrivateEngine:
         if getattr(vllm, "__version__", None) != VLLM_VERSION:
             raise RuntimeError(f"expected vLLM {VLLM_VERSION}")
         from vllm.distributed import parallel_state
+        note_sockets("runtime")
         _init_local_rank(torch.distributed)
+        note_sockets("rank")
         self.llm = LLM(
             model=str(self.model_path), tokenizer=str(self.model_path),
             tokenizer_mode="auto", trust_remote_code=False, dtype="bfloat16",
@@ -452,6 +458,7 @@ class PrivateEngine:
             cpu_offload_gb=0, swap_space=0,
         )
         _release_cpu_groups(torch.distributed, parallel_state)
+        note_sockets("engine")
         self._engine = getattr(self.llm, "llm_engine", None)
         schedulers = getattr(self._engine, "scheduler", None)
         if self._engine is None or not isinstance(schedulers, list) or len(schedulers) != 1:
@@ -465,6 +472,10 @@ class PrivateEngine:
         # A synthetic warmup surfaces CUDA/model initialization errors at startup.
         # The configured maximum is kept small while preserving the same sampler.
         self._warmup()
+        # Release any unreachable Python resources created by model setup.
+        import gc
+        gc.collect()
+        note_sockets("warmup")
 
     @property
     def last_finish_reason(self) -> str | None:

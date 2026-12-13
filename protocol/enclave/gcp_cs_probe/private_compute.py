@@ -54,7 +54,7 @@ def keys():
 def run_child(source, sink, path):
     from private_attestation import bound_settings
     from private_engine import PrivateEngine, profile
-    from private_isolation import install
+    from private_isolation import install, SOCKET_FAILURES
     from private_receipt import Session
     from qwen_stage import MODEL_ID
 
@@ -97,6 +97,8 @@ def run_child(source, sink, path):
                 "inference child inherited a writable non-GPU device": "writable_device",
                 "inference child standard descriptors must use /dev/null": "standard_streams",
             }.get(str(exc), stage)
+            if str(exc) in SOCKET_FAILURES:
+                stage = str(exc)
         send(sink, {"failure": stage})
         raise
     settings = bound_settings(profile(limit), bytes.fromhex(start["der"]), secrets.token_hex(32))
