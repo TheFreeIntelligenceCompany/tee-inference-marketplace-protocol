@@ -98,15 +98,75 @@ def test_run_hides_raw_setup_errors(monkeypatch):
     import private_lifecycle_controls
 
     @contextlib.contextmanager
-    def broken_child(_path):
+    def broken_child(_path, **_kwargs):
         raise ValueError("synthetic-private-marker-should-not-escape")
         yield  # pragma: no cover
 
     monkeypatch.setattr(private_worker, "child", broken_child)
-    with pytest.raises(RuntimeError, match="synthetic lifecycle controls failed") as exc:
+    with pytest.raises(private_lifecycle_controls.StartupFailure) as exc:
         private_lifecycle_controls.run("/private/path/never-reported")
     assert "synthetic-private-marker" not in str(exc.value)
     assert "/private/path" not in str(exc.value)
+
+
+@pytest.mark.parametrize(("stage", "code"), [("swap", 81), ("dumpability", 82),
+                                                ("inherited_socket", 83),
+                                                ("mapping", 84), ("unknown", 80)])
+def test_child_startup_failure_has_only_fixed_exit_code(stage, code):
+    import private_lifecycle_controls as controls
+
+    with pytest.raises(controls.StartupFailure) as failure:
+        controls._child_startup_failure(stage)
+    assert failure.value.code == code
+    assert str(failure.value) == "startup refused"
+
+
+@pytest.mark.parametrize(("stage", "code"), [("swap", 81), ("dumpability", 82)])
+def test_real_child_context_preserves_fixed_setup_refusal(monkeypatch, stage, code):
+    import io
+    from types import SimpleNamespace
+    import private_lifecycle_controls as controls
+    import private_worker as worker
+
+    @contextlib.contextmanager
+    def fake_process(*_args, **_kwargs):
+        yield io.BytesIO(), io.BytesIO(), SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(worker, "_process", fake_process)
+    monkeypatch.setattr(controls.select, "select", lambda *_args: ([object()], [], []))
+    monkeypatch.setattr("private_transport.receive", lambda *_args: {"failure": stage})
+    monkeypatch.setattr(worker.os, "_exit", lambda value: (_ for _ in ()).throw(SystemExit(value)))
+    code_out = []
+
+    def on_failure(reason):
+        return code_out[0] if code_out else controls._scratch_failure_code(reason)
+
+    with pytest.raises(SystemExit) as exit_info:
+        with worker.child("/synthetic-model", on_failure=on_failure) as (source, _sink, _checkpoint):
+            controls._receive(source, 9999999999, 10, code_out)
+    assert exit_info.value.code == code
+
+
+@pytest.mark.parametrize(("reason", "code"), [("watch", 85), ("changed", 86),
+                                                ("rescan", 86), ("cleanup", 87),
+                                                ("reap", 80), ("private detail", 80)])
+def test_scratch_failure_mapping_is_fixed_and_bounded(reason, code):
+    import private_lifecycle_controls as controls
+
+    assert controls._scratch_failure_code(reason) == code
+
+
+def test_overlap_control_failure_has_fixed_code(monkeypatch):
+    import private_lifecycle_controls as controls
+
+    monkeypatch.setattr(controls, "_run_crash_control",
+                        lambda *_: (b"fingerprint", {"identity": True}, []))
+    monkeypatch.setattr(controls, "_run_restart_and_overlap",
+                        lambda *_: (_ for _ in ()).throw(ValueError("private marker")))
+    with pytest.raises(controls.StartupFailure) as failure:
+        controls.run("/private/model/path")
+    assert failure.value.code == 88
+    assert str(failure.value) == "startup refused"
 
 
 def test_run_hides_order_preparation_errors_after_checkpoint(monkeypatch, tmp_path):
@@ -118,7 +178,7 @@ def test_run_hides_order_preparation_errors_after_checkpoint(monkeypatch, tmp_pa
         raise ValueError("private synthetic marker and key must stay internal")
 
     monkeypatch.setattr(private_lifecycle_controls, "_private_order", fail_with_private_data)
-    with pytest.raises(RuntimeError, match="synthetic lifecycle controls failed") as exc:
+    with pytest.raises(private_lifecycle_controls.StartupFailure) as exc:
         private_lifecycle_controls.run("/synthetic-model")
     assert "private synthetic marker" not in str(exc.value)
     assert "key" not in str(exc.value)
@@ -137,6 +197,6 @@ def test_reject_nonoverlapping_or_mixed_streams(monkeypatch, tmp_path, mode):
                         _CHILD.replace("        emit(content)", "        " + inject + "\n        emit(content)"))
     _fixture_popen(monkeypatch, tmp_path)
     _stage_import_paths(monkeypatch)
-    with pytest.raises(RuntimeError, match="synthetic lifecycle controls failed"):
+    with pytest.raises(controls.StartupFailure):
         controls.run("/synthetic-model")
     assert list(tmp_path.iterdir()) == []

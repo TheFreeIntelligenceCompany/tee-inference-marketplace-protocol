@@ -26,7 +26,7 @@ def test_boot_rejects_missing_partial_duplicate_or_failed_controls(monkeypatch, 
         return outcome
 
     monkeypatch.setitem(sys.modules, "private_lifecycle_controls", SimpleNamespace(run=run))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(private_boot.StartupRefusal):
         private_boot.check("/model")
 
 
@@ -36,6 +36,17 @@ def test_boot_accepts_complete_controls(monkeypatch):
     monkeypatch.setitem(sys.modules, "private_lifecycle_controls",
                         SimpleNamespace(run=lambda _: ["P05", "P06", "P07"]))
     private_boot.check("/model")
+
+
+def test_boot_entrypoint_exits_with_fixed_code_and_no_diagnostic(monkeypatch, capsys):
+    import private_boot
+
+    monkeypatch.setattr(sys, "argv", ["private_boot.py", "/model"])
+    monkeypatch.setattr(private_boot, "check", lambda _: (_ for _ in ()).throw(private_boot.StartupRefusal(82)))
+    with pytest.raises(SystemExit) as exit_info:
+        private_boot.main()
+    assert exit_info.value.code == 82
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize("outcome", ["ok", "nonzero", "timeout", "unconfirmed"])
@@ -66,8 +77,10 @@ def test_serve_only_after_separate_successful_rehearsal(monkeypatch, outcome):
         worker.start(server)
         assert events == ["rehearse", "tls", "activate", "serve"]
     else:
-        with pytest.raises((RuntimeError, subprocess.SubprocessError)):
+        with pytest.raises(SystemExit) as exit_info:
             worker.start(server)
+        assert exit_info.value.code == {"nonzero": 73, "timeout": 72,
+                                        "unconfirmed": 73}[outcome]
         assert events == ["rehearse"]
 
 
@@ -86,5 +99,5 @@ def test_unrestricted_boot_process_must_be_refused_before_keys(monkeypatch, defe
     monkeypatch.setattr(private_compute, "admit", incorrect)
     monkeypatch.setitem(sys.modules, "private_lifecycle_controls",
                         SimpleNamespace(run=lambda _: ["P05", "P06", "P07"]))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(private_boot.StartupRefusal):
         private_boot.check("/model")

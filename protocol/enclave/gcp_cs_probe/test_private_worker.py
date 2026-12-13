@@ -1,5 +1,6 @@
 """Offline controls for the measured controller and the one-use child."""
 import errno
+import sys
 import time
 
 from eth_abi import encode as abi
@@ -74,6 +75,50 @@ def test_public_queue_replay_until_expiry():
     with pytest.raises(ValueError):
         queue.put(dict(record, chat={}))
     assert queue.next([], timeout=0, now=int(time.time())+31) is None
+
+
+@pytest.mark.parametrize(("stage", "code"), [("model", 70), ("artifacts", 71),
+                                                ("helper_timeout", 72),
+                                                ("helper_failure", 73)])
+def test_prelisten_failures_exit_with_fixed_codes_without_serving(monkeypatch, stage, code, capsys):
+    import subprocess
+    import private_worker as worker
+
+    events = []
+    server = type("Server", (), {
+        "server_activate": lambda self: events.append("activate"),
+        "serve_forever": lambda self: events.append("serve"),
+    })()
+    monkeypatch.setattr(worker.os, "getresuid", lambda: (10001,) * 3, raising=False)
+    if stage == "model":
+        monkeypatch.setitem(sys.modules, "qwen_stage", type("Stage", (), {
+            "stage_model": staticmethod(lambda: (_ for _ in ()).throw(ValueError("private path"))),
+        }))
+    else:
+        monkeypatch.setitem(sys.modules, "qwen_stage", type("Stage", (), {
+            "stage_model": staticmethod(lambda: "/model"),
+        }))
+    if stage == "artifacts":
+        monkeypatch.setitem(sys.modules, "private_model_controls", type("Controls", (), {
+            "run": staticmethod(lambda _: (_ for _ in ()).throw(ValueError("private artifact"))),
+        }))
+    else:
+        monkeypatch.setitem(sys.modules, "private_model_controls", type("Controls", (), {
+            "run": staticmethod(lambda _: ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]),
+        }))
+    if stage in ("helper_timeout", "helper_failure"):
+        def rehearse(*_args, **_kwargs):
+            if stage == "helper_timeout":
+                raise subprocess.TimeoutExpired("helper", 540)
+            raise subprocess.CalledProcessError(43, "helper")
+        monkeypatch.setattr(worker.subprocess, "run", rehearse)
+    monkeypatch.setattr(worker, "server_context", lambda: (events.append("tls"), b"der"))
+
+    with pytest.raises(SystemExit) as exit_info:
+        worker.start(server)
+    assert exit_info.value.code == code
+    assert events == []
+    assert capsys.readouterr() == ("", "")
 
 
 def test_require_effective_denial_before_key_creation(monkeypatch):

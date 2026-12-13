@@ -32,6 +32,15 @@ SLOTS = threading.BoundedSemaphore(2)
 ATTEST = threading.Lock()
 WARMUP = threading.Lock()
 
+# Publicly observable startup refusals are fixed phase codes only. Keep them
+# out of request handling and never propagate an arbitrary child status.
+_STARTUP_MODEL = 70
+_STARTUP_ARTIFACTS = 71
+_STARTUP_HELPER_TIMEOUT = 72
+_STARTUP_HELPER = 73
+_STARTUP_SETUP = 74
+_LIFECYCLE_CODES = frozenset(range(80, 90))
+
 
 def validate_hello(req):
     fields = {"challenge", "runtime", "max_tokens", "transport"}
@@ -144,11 +153,13 @@ def child(path, *, on_failure=None):
                 removed = False
             if failure or not removed:
                 # Failure details are available only to a no-order probe.
+                result = None
                 try:
                     if on_failure is not None:
-                        on_failure(failure if removed else "cleanup")
+                        result = on_failure(failure if removed else "cleanup")
                 finally:
-                    os._exit(1)
+                    code = result if type(result) is int and result in _LIFECYCLE_CODES else 1
+                    os._exit(code)
 
 
 @contextlib.contextmanager
@@ -380,25 +391,48 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 def start(server):
-    from qwen_stage import stage_model
-    from private_model_controls import run as check_artifacts
+    try:
+        from qwen_stage import stage_model
+    except BaseException:
+        raise SystemExit(_STARTUP_MODEL) from None
+    try:
+        from private_model_controls import run as check_artifacts
+    except BaseException:
+        raise SystemExit(_STARTUP_ARTIFACTS) from None
 
-    server.model_path = stage_model()
-    if os.getresuid() != (10001,) * 3:
-        raise PermissionError
-    if check_artifacts(server.model_path) != ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]:
-        raise ValueError("missing boot controls")
+    try:
+        server.model_path = stage_model()
+    except BaseException:
+        raise SystemExit(_STARTUP_MODEL) from None
+    try:
+        if os.getresuid() != (10001,) * 3:
+            raise PermissionError
+        if check_artifacts(server.model_path) != ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]:
+            raise ValueError("missing boot controls")
+    except BaseException:
+        raise SystemExit(_STARTUP_ARTIFACTS) from None
     # Keep synthetic authorizations and test keys out of the serving process.
     # The bound socket is neither listening nor inherited by the rehearsal.
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-u", "/opt/timp/private_boot.py", server.model_path],
-        close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, timeout=540, check=True)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-u", "/opt/timp/private_boot.py", server.model_path],
+            close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=540, check=True)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(_STARTUP_HELPER_TIMEOUT) from None
+    except subprocess.CalledProcessError as exc:
+        code = exc.returncode if type(exc.returncode) is int and exc.returncode in _LIFECYCLE_CODES else None
+        raise SystemExit(code if code is not None else _STARTUP_HELPER) from None
+    except BaseException:
+        raise SystemExit(_STARTUP_HELPER) from None
     if result.stdout != b"passed\n":
-        raise RuntimeError("missing lifecycle confirmation")
-    server.context, server.der = server_context()
-    server.deliveries = DeliveryQueue()
-    server.server_activate()
+        raise SystemExit(_STARTUP_HELPER)
+    try:
+        server.context, server.der = server_context()
+        server.deliveries = DeliveryQueue()
+        server.server_activate()
+    except BaseException:
+        raise SystemExit(_STARTUP_SETUP) from None
     server.serve_forever()
 
 
@@ -408,9 +442,16 @@ def main():
         for fd in (0, 1, 2):
             os.dup2(sink.fileno(), fd)
     if sys.argv[1:] or os.geteuid() != 0:
-        raise ValueError("invalid launch")
-    with Server(("", 22), Handler, bind_and_activate=False) as server:
-        server.server_bind()
+        raise SystemExit(_STARTUP_SETUP)
+    try:
+        server = Server(("", 22), Handler, bind_and_activate=False)
+    except BaseException:
+        raise SystemExit(_STARTUP_SETUP) from None
+    with server:
+        try:
+            server.server_bind()
+        except BaseException:
+            raise SystemExit(_STARTUP_SETUP) from None
         start(server)
 
 

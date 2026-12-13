@@ -36,6 +36,46 @@ _COMMON_PREFIX = (
 )
 
 
+class StartupFailure(Exception):
+    """A fixed, non-sensitive startup refusal for the boot supervisor."""
+
+    def __init__(self, code: int):
+        if type(code) is not int or code not in range(80, 90):
+            code = 89
+        self.code = code
+        super().__init__("startup refused")
+
+
+def _child_startup_failure(stage: Any, code_out: list[int] | None = None) -> None:
+    """Translate bounded labels from the existing anonymous child pipe."""
+    if stage == "swap":
+        code = 81
+    elif stage == "dumpability":
+        code = 82
+    elif stage in {"inherited_socket", "writable_file", "writable_device",
+                   "standard_streams", "descriptor"} or (
+            isinstance(stage, str) and (stage.startswith("socket_") or "_socket_" in stage)
+    ):
+        code = 83
+    elif stage == "mapping" or (isinstance(stage, str) and stage.startswith("mapping_")):
+        code = 84
+    else:
+        code = 80
+    if code_out is not None:
+        code_out[:] = [code]
+    raise StartupFailure(code)
+
+
+def _scratch_failure_code(reason: Any) -> int:
+    if reason == "watch":
+        return 85
+    if reason in ("changed", "rescan"):
+        return 86
+    if reason == "cleanup":
+        return 87
+    return 80
+
+
 @dataclass
 class _Job:
     source: Any
@@ -56,13 +96,17 @@ class _Job:
     result: dict[str, Any] | None = None
 
 
-def _receive(source: Any, deadline: float, phase_seconds: float) -> dict[str, Any]:
+def _receive(source: Any, deadline: float, phase_seconds: float,
+             code_out: list[int] | None = None) -> dict[str, Any]:
     from private_transport import receive
 
     remaining = min(deadline - time.monotonic(), phase_seconds)
     if remaining <= 0 or not select.select([source], [], [], remaining)[0]:
         raise RuntimeError("synthetic lifecycle control timed out")
-    return receive(source)
+    frame = receive(source)
+    if set(frame) == {"failure"}:
+        _child_startup_failure(frame["failure"], code_out)
+    return frame
 
 
 def _scratch_snapshot() -> dict[str, bytes]:
@@ -183,7 +227,13 @@ def _prepared_job(
     }
     before_scratch = _scratch_snapshot()
     created_names: set[str] = set()
-    with child_factory(model_path) as (source, sink, checkpoint):
+    startup_code: list[int] = []
+    def on_child_failure(reason: Any) -> int:
+        return startup_code[0] if startup_code else _scratch_failure_code(reason)
+
+    with child_factory(
+        model_path, on_failure=on_child_failure
+    ) as (source, sink, checkpoint):
         send(sink, {
             "der": der.hex(),
             "challenge": challenge.hex(),
@@ -191,10 +241,10 @@ def _prepared_job(
             "max_tokens": _CAP,
             "transport": PRIVATE_TRANSPORT_VERSION,
         })
-        warm = _receive(source, run_deadline, _START_TIMEOUT)
+        warm = _receive(source, run_deadline, _START_TIMEOUT, startup_code)
         if warm != {"stage": "warm"}:
             raise RuntimeError("synthetic lifecycle child did not warm")
-        identity_frame = _receive(source, run_deadline, _IDENTITY_TIMEOUT)
+        identity_frame = _receive(source, run_deadline, _IDENTITY_TIMEOUT, startup_code)
         identity = identity_frame.get("identity") if set(identity_frame) == {"identity"} else None
         if not isinstance(identity, dict) or identity.get("model") != MODEL_DIGEST:
             raise RuntimeError("synthetic lifecycle child identity is invalid")
@@ -442,6 +492,7 @@ def _run_restart_and_overlap(
 
 def run(model_path: str) -> list[str]:
     """Run bounded internal synthetic checks; return case IDs only on success."""
+    phase = 80
     try:
         import private_worker
 
@@ -450,6 +501,7 @@ def run(model_path: str) -> list[str]:
         first_root, first_identity, first_markers = _run_crash_control(
             child_factory, model_path, run_deadline, []
         )
+        phase = 88
         second_markers = _run_restart_and_overlap(
             child_factory, model_path, run_deadline, first_markers,
             [(first_root, first_identity)],
@@ -457,8 +509,10 @@ def run(model_path: str) -> list[str]:
         if any(marker in second_markers for marker in first_markers):
             raise RuntimeError("synthetic lifecycle marker was reused")
         return ["P05", "P06", "P07"]
+    except StartupFailure:
+        raise
     except Exception:
-        raise RuntimeError("synthetic lifecycle controls failed") from None
+        raise StartupFailure(phase) from None
 
 
-__all__ = ["run"]
+__all__ = ["run", "StartupFailure"]

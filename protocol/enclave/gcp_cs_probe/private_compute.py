@@ -101,17 +101,30 @@ def run_child(source, sink, path):
             trace = trace.tb_next
         # Classify fixed, pre-key policy denials only. Never emit a file
         # name, descriptor number, exception text or process state.
-        if stage == "audit_shared_file_mappings" and str(exc) in MAPPING_FAILURES:
-            stage = str(exc)
-        if stage == "audit_inherited_fds":
+        message = str(exc)
+        if message in {
+            "cannot verify inference child swap status",
+            "inference child requires swap to be disabled",
+        }:
+            stage = "swap"
+        elif message in {
+            "cannot verify inference child dumpability",
+            "cannot disable inference child dumpability",
+            "inference child remains dumpable",
+            "inference child became dumpable during confinement",
+        }:
+            stage = "dumpability"
+        elif stage == "audit_shared_file_mappings" and message in MAPPING_FAILURES:
+            stage = message
+        elif stage == "audit_inherited_fds":
             stage = {
                 "inference child inherited a socket descriptor": "inherited_socket",
                 "inference child inherited a writable regular file": "writable_file",
                 "inference child inherited a writable non-GPU device": "writable_device",
                 "inference child standard descriptors must use /dev/null": "standard_streams",
-            }.get(str(exc), stage)
-            if str(exc) in SOCKET_FAILURES:
-                stage = str(exc)
+            }.get(message, stage)
+            if message in SOCKET_FAILURES:
+                stage = message
         send(sink, {"failure": stage})
         raise
     settings = bound_settings(approved, bytes.fromhex(start["der"]), secrets.token_hex(32))
