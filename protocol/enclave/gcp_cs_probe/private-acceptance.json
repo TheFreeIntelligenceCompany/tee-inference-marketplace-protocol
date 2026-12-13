@@ -32,38 +32,38 @@
     {
       "id": "H04",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Checking the authentic Google token one second after its expiry using an injected clock triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "38e9fa9f7c74809a9bb64d57711de5086f96048d",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The original Typo Google token was past its actual expiry by the buyer clock. It failed current freshness and still passed appraisal at the canonical funding time. The age check ran before the expiry branch.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H05",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Replacing the local hardware class with the developer profile triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "observed": "The buyer added the authentic H100 VBIOS version to its own denylist and refused the live approval before authorizing a job. This tests a disallowed version, without changing the firmware.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H06",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Changing the container digest triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "observed": "An unmodified live Google proof failed with image_digest_mismatch when the buyer expected a different container digest.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H07",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Adding a second GPU to the signed inventory copy triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "observed": "The first live session’s genuine device report failed the second session’s Google nonce check. This tests different sessions on one device.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H08",
@@ -86,11 +86,11 @@
     {
       "id": "H10",
       "result": "pass",
-      "observed": "A revoked synthetic GPU identifier prevented approval and historical recovery succeeded under the original policy. Separately, a live generation revocation at 161a3e9 stopped new work. At 38e9fa9 all five real deliveries passed reappraisal after the test buyer denied their runtime for new work. A single run with the same revoked identity and revision across both phases remains outstanding.",
-      "revision": "c198291ed65e016699da00e0d7f69f00d380fd33",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "artifact": "test_private_revocation.py"
+      "observed": "The buyer refused its locally denied runtime on a fresh connection. The same runtime passed the original funding-time policy on both settled jobs and was marked denied under current policy. No public revocation service was used.",
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H11",
@@ -113,11 +113,11 @@
     {
       "id": "M02",
       "result": "pass",
-      "revision": "a213703417f78172b77c0c2f5a28cbb3cd3a41f1",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "The actual downloader rejected a synthetic one-bit mutation without publishing its partial file. Its shared streaming verifier separately rejected a changed 3,945,441,440-byte first Qwen shard while its original digest matched.",
-      "artifact": "test_qwen_stage.py"
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "observed": "Before listening the measured worker checked the approved first Qwen shard and required the downloader verifier to reject the same stream with one bit changed in memory. The verified file stayed unchanged.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M03",
@@ -167,11 +167,11 @@
     {
       "id": "M08",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "An unknown sampling field was rejected during session creation.",
-      "artifact": "test_private_receipt.py"
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "observed": "During public negotiation the live server explicitly rejected the unsupported temperature field with unsupported_profile before any funding or order.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M09",
@@ -194,16 +194,20 @@
     {
       "id": "M11",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "The JavaScript cross-check matched the Python manifest ID using the 11 pinned Hugging Face Git entries and LFS pointers at a09a35458c702b33eeacc393d103063234e8bc28. It did not rehash local multi-GB shards.",
-      "artifact": "../../conformance/check_qwen_candidate.mjs"
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "observed": "The JavaScript implementation derived the same manifest ID from the pinned Git tree and LFS descriptors as the live Python worker that verified the actual staged files. The JavaScript check used metadata, without downloading the shards.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M12",
-      "result": "blocked",
-      "observed": "The current one-sequence profile cannot demonstrate two GPU batch sizes. A separately approved profile is required."
+      "result": "pass",
+      "observed": "The buyer verified separately paid single and paired receipts for the same prompt. The measured executor required a joint prompt and first decode for the duplicate in the paired case. Only the primary sequence was billed. No assertion about equal text or cross-buyer batching.",
+      "revision": "8c005fc512fced8d719abf5058d153fd0e9b4ce3",
+      "profile": "Private Qwen on Google Confidential Space and Base Sepolia, one H100, single and paired 32-token trial",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "P01",
