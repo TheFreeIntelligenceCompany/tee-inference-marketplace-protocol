@@ -143,6 +143,8 @@ def _sink_counts(response, project):
             _fail()
         seen.add(name)
         if (sink.get("destination") != expected[name]
+                or ("resourceName" in sink
+                    and sink["resourceName"] != f"projects/{project}/sinks/{name}")
                 or sink.get("exclusions", []) != []
                 or sink.get("disabled", False) is not False
                 or sink.get("includeChildren", False) is not False
@@ -151,7 +153,7 @@ def _sink_counts(response, project):
         if any(key not in {
                 "name", "destination", "exclusions", "disabled", "includeChildren",
                 "interceptChildren", "filter", "description", "writerIdentity",
-                "createTime", "updateTime", "bigqueryOptions", "gcsOptions",
+                "resourceName", "createTime", "updateTime", "bigqueryOptions", "gcsOptions",
                 "pubsubOptions", "analyticsOptions", "uniqueWriterIdentity",
         } for key in sink):
             _fail()

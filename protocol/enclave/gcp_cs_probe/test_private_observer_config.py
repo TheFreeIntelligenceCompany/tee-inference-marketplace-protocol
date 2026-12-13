@@ -74,6 +74,34 @@ def test_accepts_unchanged_project_routing_and_reports_parent_scope_limit():
     assert result["links"] == 0
 
 
+def test_accepts_authentic_sink_resource_names_and_filter_fields():
+    before = _snapshot()
+    for sink in before["sinks"]["sinks"]:
+        sink["resourceName"] = f"projects/{PROJECT}/sinks/{sink['name']}"
+        sink["filter"] = ""
+    after = copy.deepcopy(before)
+
+    result = review_routing(before=before, after=after, project=PROJECT, instance=INSTANCE)
+
+    assert result["routing_unchanged"] is True
+
+
+@pytest.mark.parametrize("resource_name", [
+    "projects/other-project/sinks/_Required",
+    "projects/sample-project/sinks/_Default",
+    "projects/sample-project/sinks/",
+    None,
+    "folders/123/sinks/_Required",
+])
+def test_rejects_nonproject_or_mismatched_sink_resource_names(resource_name):
+    before = _snapshot()
+    before["sinks"]["sinks"][0]["resourceName"] = resource_name
+    after = copy.deepcopy(before)
+
+    with pytest.raises(ValueError, match="observer config review failed"):
+        review_routing(before=before, after=after, project=PROJECT, instance=INSTANCE)
+
+
 def test_rejects_incomplete_list_page():
     before = _snapshot()
     before["sinks"]["nextPageToken"] = "more"
