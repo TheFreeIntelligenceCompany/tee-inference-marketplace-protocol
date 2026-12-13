@@ -4,9 +4,9 @@
   "records": [
     {
       "id": "H01",
-      "result": "fail",
-      "observed": "The guest passed the descriptor audit, then stopped at the writable shared memory mapping check before generating keys. The buyer did not fund an order.",
-      "revision": "a213703417f78172b77c0c2f5a28cbb3cd3a41f1",
+      "result": "pass",
+      "observed": "The buyer accepted a live production Google Confidential Space TDX proof and appraised the joined H100 evidence with its own NVIDIA verifier before funding.",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
       "evidence": "hardware",
       "artifact": "PRIVATE_QUALIFICATION.md"
@@ -14,79 +14,79 @@
     {
       "id": "H02",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The software policy refused synthetic claims missing TDX.",
-      "artifact": "test_private_attestation.py"
+      "observed": "The buyer rejected a missing TDX claim using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "H03",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The buyer refused a missing GPU inventory and a status-only unsuccessful appraisal. Actual device appraisal remains unverified on this revision.",
-      "artifact": "test_private_attestation.py"
+      "observed": "Replacing the independent GPU appraisal with a negative status flag triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "H04",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The verifier rejected an expired signed test token and checked issuance time and audience.",
-      "artifact": "test_verify.py"
+      "observed": "Checking the authentic Google token one second after its expiry using an injected clock triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "H05",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The software control rejected an unexpected GPU hardware model.",
-      "artifact": "test_private_attestation.py"
+      "observed": "Replacing the local hardware class with the developer profile triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "H06",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The software control rejected a changed container digest.",
-      "artifact": "test_private_attestation.py"
+      "observed": "Changing the container digest triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "H07",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The software control rejected two devices on the single-GPU profile.",
-      "artifact": "test_private_attestation.py"
+      "observed": "Adding a second GPU to the signed inventory copy triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "H08",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "A different test certificate was rejected before session creation.",
-      "artifact": "test_private_attestation.py"
+      "revision": "161a3e9cbfb554d4273318162068aa64921a95f7",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "On a second live TLS connection the buyer rejected the first execution's approval before sending any order, despite both connections going to the same controller.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H09",
       "result": "pass",
-      "observed": "Successive simulated warmups generated distinct keys and generations. A stale proof failed the child identity check and a request encrypted to the previous key failed before funding.",
-      "revision": "42b4db96e2a48b14b16c9ce60cd23aa4ad545161",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "artifact": "test_private_restart.py"
+      "observed": "Two consecutive H100 inference child launches on one VM each passed fresh attestation. The challenge, generation, encryption key, meter and signer changed. The old approval was rejected. No VM reboot was tested.",
+      "revision": "161a3e9cbfb554d4273318162068aa64921a95f7",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "H10",
       "result": "pass",
-      "observed": "A revoked synthetic GPU identifier prevented a new approval. A previously signed purchase remained recoverable from the sealed archive under its original policy, with a simulated initial appraisal and blockchain.",
+      "observed": "A revoked synthetic GPU identifier prevented a new approval. A previously signed purchase remained recoverable from the sealed archive under its original policy, with a simulated initial appraisal and blockchain. The later live check rejected a newly revoked generation before ordering. Historical recovery under a changed policy was tested only in software.",
       "revision": "c198291ed65e016699da00e0d7f69f00d380fd33",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
@@ -95,16 +95,20 @@
     {
       "id": "H11",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The policy refused synthetic claims with debugging enabled and development-mode GPU settings.",
-      "artifact": "test_private_attestation.py"
+      "observed": "Changing the debug and confidential mode claims triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
+      "artifact": "private_attestation.py"
     },
     {
       "id": "M01",
-      "result": "blocked",
-      "observed": "The pinned snapshot is identified independently. The private worker still needs to establish a live execution on that snapshot."
+      "result": "pass",
+      "observed": "The private H100 image staged all pinned Qwen files before serving. The buyer verified the expected model manifest, measured runtime and settings on the paid Typo job and checked the signed delivery.",
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M02",
@@ -118,47 +122,47 @@
     {
       "id": "M03",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "A changed tokenizer failed the content check. The local software test used a controlled snapshot.",
-      "artifact": "test_private_model_controls.py"
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The measured controller required a real mutated copy of tokenizer.json to fail the artifact digest check before activating the listener.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M04",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "A changed chat template failed verification. The local software test used a controlled snapshot.",
-      "artifact": "test_private_model_controls.py"
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The measured controller required a chat template mutation on a copy of the staged artifact to fail the artifact digest check before activation.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M05",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "An unapproved switch to AWQ was rejected. The local software test used a controlled snapshot.",
-      "artifact": "test_private_model_controls.py"
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The measured boot control rejected an AWQ candidate in place of the pinned BF16 profile. This exercised candidate admission, not a second deployment with quantized files.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M06",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "An unapproved adapter was rejected. The local software test used a controlled snapshot.",
-      "artifact": "test_private_model_controls.py"
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The measured boot control rejected an added adapter descriptor before activation. It did not run a second model with an adapter.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M07",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Altered generation defaults failed verification. The local software test used a controlled snapshot.",
-      "artifact": "test_private_model_controls.py"
+      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Changing temperature in a copy of the staged generation defaults triggered the required digest rejection in the measured controller.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M08",
@@ -172,20 +176,20 @@
     {
       "id": "M09",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "A worker configured for 32 tokens rejected a 128-token authorization before calling the engine.",
-      "artifact": "test_private_qualification.py"
+      "revision": "161a3e9cbfb554d4273318162068aa64921a95f7",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The buyer accepted an unmodified 32-token live identity for a 32-token request and refused it when evaluating a 128-token policy without sending an order.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M10",
       "result": "pass",
-      "observed": "The compute child rejected a changed model identity and previously approved ciphertext across simulated warmups. No real GPU reload was exercised.",
-      "revision": "42b4db96e2a48b14b16c9ce60cd23aa4ad545161",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "artifact": "test_private_restart.py"
+      "observed": "The measured controller required refusal of a substituted model ID. A fresh load of the approved model rotated job keys and generation. The buyer refused the previous approval on the new live connection.",
+      "revision": "161a3e9cbfb554d4273318162068aa64921a95f7",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "M11",
@@ -204,7 +208,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Scan seller-visible outputs for a synthetic marker from a live completed order."
+      "observed": "Four live canaries were absent from collector files, keeper status, claim inputs and receipt logs. The broader seller-visible environment, including operational monitoring and VM diagnostics, remains unverified."
     },
     {
       "id": "P02",
@@ -227,11 +231,11 @@
     {
       "id": "P04",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "The cancellation fixture stopped its real subprocess, left the queue empty and removed the temporary cache.",
-      "artifact": "test_private_lifecycle.py"
+      "revision": "e4f0bdaa6c75a89a39e5d34852f35228cf06f89c",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The second cancellation received a positive acknowledgment after the child exited. No payment was observed. The first cancellation lacked a confirmed acknowledgment.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "P05",
@@ -263,29 +267,29 @@
     {
       "id": "P08",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Two concurrent subprocesses echoed distinct synthetic inputs on separate pipes. Live GPU concurrency remains untested.",
-      "artifact": "test_private_lifecycle.py"
+      "revision": "578c1a5042870d54fcf01b1b0e8f121d308e1e6d",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Two buyer clients overlapped, with different keys, challenges, channels and job IDs. Each independently verified its own marker and reader. GPU profiling was serialized. This did not establish simultaneous token generation.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "P09",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Only the expected reader could decrypt the synthetic package, including after expiry. A live public claim is still required.",
-      "artifact": "test_private_receipt.py"
+      "revision": "e4f0bdaa6c75a89a39e5d34852f35228cf06f89c",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Five real testnet deliveries decrypted under the intended reader and rejected a newly generated unrelated reader. The disconnected buyer recovered after the H100 was deleted.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "P10",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "The relay persisted only the public envelope. The synthetic plaintext marker was absent and a diagnostic containing it failed the scan. End-to-end keeper logs and chain data need a live scan.",
-      "artifact": "test_private_trial.py"
+      "revision": "b9f55079f0a46284c51663ede55315410f781f88",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "For all four synthetic marker deliveries, the buyer locally scanned the three collector directory files, canonical keeper status, direct claim input, and all eight receipt events and topics. No marker was found. Operational cloud monitoring was outside this check.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "P11",
@@ -304,11 +308,11 @@
     {
       "id": "S01",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "On local Anvil the keeper paid 204 mock micro-units to the seller. The buyer withdrew the unused 9,796 and a second refund invocation did not withdraw again.",
-      "artifact": "test_private_typo_settlement.py"
+      "revision": "e4f0bdaa6c75a89a39e5d34852f35228cf06f89c",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Five Base Sepolia claims paid 56, 113, 117, 293 and 122 test USDC micro-units. The seller's contract credit changed from zero at block 71247606 to 701 at block 71250523.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "S02",
@@ -331,38 +335,38 @@
     {
       "id": "S04",
       "result": "pass",
-      "observed": "An authorized buyer disconnected from the loopback provider without receiving an answer. After the keeper claimed the encrypted result on Anvil, the buyer recovered 42 from the chain.",
-      "revision": "92692d1427c607e3f03911efa1881b3017ce9aa0",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "artifact": "test_private_typo_settlement.py"
+      "observed": "The client closed its connection after sending the sealed authorization and received no answer directly. The claim settled and the buyer recovered the marker from Base Sepolia.",
+      "revision": "e4f0bdaa6c75a89a39e5d34852f35228cf06f89c",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "S05",
       "result": "pass",
-      "observed": "The collector persisted the signed claim while the synthetic provider was running. After seller exit and removal of the volatile queue, the independent keeper settled it from the durable outbox on Anvil.",
-      "revision": "92692d1427c607e3f03911efa1881b3017ce9aa0",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "artifact": "test_private_typo_settlement.py"
+      "observed": "After the collector acknowledged the last claim, the H100 VM was deleted. The keeper then settled the saved order at block 71250523.",
+      "revision": "e4f0bdaa6c75a89a39e5d34852f35228cf06f89c",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "S06",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "A new keeper instance reconciled the local pending transaction against a mined claim on Anvil.",
-      "artifact": "test_private_relay.py"
+      "revision": "578c1a5042870d54fcf01b1b0e8f121d308e1e6d",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "After the keeper's event read failed with HTTP 413 after submission, a fresh keeper invocation reconciled the pending order to the original mined transaction at block 71247607.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "S07",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "A simulated lost receipt after a mined Anvil transaction did not produce a second payment.",
-      "artifact": "test_private_relay.py"
+      "revision": "578c1a5042870d54fcf01b1b0e8f121d308e1e6d",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The keeper could not initially confirm a mined delivery. It located the same canonical payment on restart. The Typo channel was charged 56 micro-units exactly once.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "S08",
@@ -394,11 +398,11 @@
     {
       "id": "S11",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "With the synthetic provider stopped, Typo received the same answer as buyer recovery from the local settlement and sealed approval.",
-      "artifact": "test_private_typo_settlement.py"
+      "revision": "e4f0bdaa6c75a89a39e5d34852f35228cf06f89c",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The offline seller's delivery was verified from the sealed buyer archive and canonical chain data after deletion of the VM. The correct marker was present and another reader was rejected.",
+      "artifact": "PRIVATE_QUALIFICATION.md"
     },
     {
       "id": "S12",
