@@ -1,0 +1,431 @@
+{
+  "scope": "Partial qualification. This file records the strongest available evidence per case, including earlier software revisions. Software results include synthetic checks, local contracts, and restricted Linux containers. A software pass does not qualify a live deployment. See PRIVATE_QUALIFICATION.md for the limits of each run.",
+  "matrix_revision": "2a844906b90417dfd3854b45a46d7e6cbac91130",
+  "records": [
+    {
+      "id": "H01",
+      "result": "fail",
+      "observed": "The H100 server returned ready. The isolated engine failed during startup. No private keys, buyer approval or test payment followed.",
+      "revision": "9f9a099380187fa00dda744c4968c9d61d7631d1",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "artifact": "PRIVATE_QUALIFICATION.md"
+    },
+    {
+      "id": "H02",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The software policy refused synthetic claims missing TDX.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "H03",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The buyer refused a missing GPU inventory and a status-only unsuccessful appraisal. Actual device appraisal remains unverified on this revision.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "H04",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The verifier rejected an expired signed test token and checked issuance time and audience.",
+      "artifact": "test_verify.py"
+    },
+    {
+      "id": "H05",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The software control rejected an unexpected GPU hardware model.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "H06",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The software control rejected a changed container digest.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "H07",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The software control rejected two devices on the single-GPU profile.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "H08",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A different test certificate was rejected before session creation.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "H09",
+      "result": "pass",
+      "observed": "Successive simulated warmups generated distinct keys and generations. A stale proof failed the child identity check and a request encrypted to the previous key failed before funding.",
+      "revision": "42b4db96e2a48b14b16c9ce60cd23aa4ad545161",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "artifact": "test_private_restart.py"
+    },
+    {
+      "id": "H10",
+      "result": "pass",
+      "observed": "A revoked synthetic GPU identifier prevented a new approval. A previously signed purchase remained recoverable from the sealed archive under its original policy, with a simulated initial appraisal and blockchain.",
+      "revision": "c198291ed65e016699da00e0d7f69f00d380fd33",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "artifact": "test_private_revocation.py"
+    },
+    {
+      "id": "H11",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The policy refused synthetic claims with debugging enabled and development-mode GPU settings.",
+      "artifact": "test_private_attestation.py"
+    },
+    {
+      "id": "M01",
+      "result": "blocked",
+      "observed": "The pinned snapshot is identified independently. The private worker still needs to establish a live execution on that snapshot."
+    },
+    {
+      "id": "M02",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The Studio verified the original 3,945,441,440-byte first Qwen shard against its SHA-256 in the same pass that fed a one-bit-changed version to the actual download verifier. It rejected the altered bytes for digest mismatch.",
+      "artifact": "test_private_weight_bytes.py"
+    },
+    {
+      "id": "M03",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A changed tokenizer failed the content check. The local software test used a controlled snapshot.",
+      "artifact": "test_private_model_controls.py"
+    },
+    {
+      "id": "M04",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A changed chat template failed verification. The local software test used a controlled snapshot.",
+      "artifact": "test_private_model_controls.py"
+    },
+    {
+      "id": "M05",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "An unapproved switch to AWQ was rejected. The local software test used a controlled snapshot.",
+      "artifact": "test_private_model_controls.py"
+    },
+    {
+      "id": "M06",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "An unapproved adapter was rejected. The local software test used a controlled snapshot.",
+      "artifact": "test_private_model_controls.py"
+    },
+    {
+      "id": "M07",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Altered generation defaults failed verification. The local software test used a controlled snapshot.",
+      "artifact": "test_private_model_controls.py"
+    },
+    {
+      "id": "M08",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "An unknown sampling field was rejected during session creation.",
+      "artifact": "test_private_receipt.py"
+    },
+    {
+      "id": "M09",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A worker configured for 32 tokens rejected a 128-token authorization before calling the engine.",
+      "artifact": "test_private_qualification.py"
+    },
+    {
+      "id": "M10",
+      "result": "pass",
+      "observed": "The compute child rejected a changed model identity and previously approved ciphertext across simulated warmups. No real GPU reload was exercised.",
+      "revision": "42b4db96e2a48b14b16c9ce60cd23aa4ad545161",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "artifact": "test_private_restart.py"
+    },
+    {
+      "id": "M11",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The JavaScript cross-check matched the Python manifest ID using the 11 pinned Hugging Face Git entries and LFS pointers at a09a35458c702b33eeacc393d103063234e8bc28. It did not rehash local multi-GB shards.",
+      "artifact": "../../conformance/check_qwen_candidate.mjs"
+    },
+    {
+      "id": "M12",
+      "result": "blocked",
+      "observed": "The current one-sequence profile cannot demonstrate two GPU batch sizes. A separately approved profile is required."
+    },
+    {
+      "id": "P01",
+      "result": "blocked",
+      "observed": "Scan seller-visible outputs for a synthetic marker from a live completed order."
+    },
+    {
+      "id": "P02",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A synthetic engine emitted two encrypted signed deltas. The buyer checked their sequence and match to the final result. These observations do not cover real provider diagnostics.",
+      "artifact": "test_private_flow.py"
+    },
+    {
+      "id": "P03",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The reader recovered synthetic tool and reasoning content. A separate local relay test found no matching text in the saved outbox. The live profile suppresses reasoning.",
+      "artifact": "test_private_receipt.py"
+    },
+    {
+      "id": "P04",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The cancellation fixture stopped its real subprocess, left the queue empty and removed the temporary cache.",
+      "artifact": "test_private_lifecycle.py"
+    },
+    {
+      "id": "P05",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "An abrupt fixture exit after authorization left no canary in the test temporary directory. Standard descriptors were discarded and the fixture disabled core dumps. VM diagnostics and journals remain untested.",
+      "artifact": "test_private_lifecycle.py"
+    },
+    {
+      "id": "P06",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The next fixture process got a fresh cache root and its own input. No real GPU memory was examined.",
+      "artifact": "test_private_lifecycle.py"
+    },
+    {
+      "id": "P07",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Overlapping fixtures with a common prefix used separate cache directories. The engine profile disallows prefix caching. Live KV cache and timing effects are untested.",
+      "artifact": "test_private_lifecycle.py"
+    },
+    {
+      "id": "P08",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Two concurrent subprocesses echoed distinct synthetic inputs on separate pipes. Live GPU concurrency remains untested.",
+      "artifact": "test_private_lifecycle.py"
+    },
+    {
+      "id": "P09",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Only the expected reader could decrypt the synthetic package, including after expiry. A live public claim is still required.",
+      "artifact": "test_private_receipt.py"
+    },
+    {
+      "id": "P10",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The relay persisted only the public envelope. The synthetic plaintext marker was absent and a diagnostic containing it failed the scan. End-to-end keeper logs and chain data need a live scan.",
+      "artifact": "test_private_trial.py"
+    },
+    {
+      "id": "P11",
+      "result": "blocked",
+      "observed": "Audit the complete seller-visible monitoring data, including launcher and network metadata."
+    },
+    {
+      "id": "P12",
+      "result": "pass",
+      "revision": "9f9a099380187fa00dda744c4968c9d61d7631d1",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "An ARM64 Linux container rejected an inherited socket, blocked local service sockets before warmup, rejected a connected socket pair left open at admission and prevented outbound calls after lockdown on existing threads.",
+      "artifact": "test_private_isolation.py"
+    },
+    {
+      "id": "S01",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "On local Anvil the keeper paid 204 mock micro-units to the seller. The buyer withdrew the unused 9,796 and a second refund invocation did not withdraw again.",
+      "artifact": "test_private_typo_settlement.py"
+    },
+    {
+      "id": "S02",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A correctly signed meter receipt exceeding the voucher ceiling was refused.",
+      "artifact": "test_private_qualification.py"
+    },
+    {
+      "id": "S03",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Anvil showed a single seller credit after reconciliation of the same job.",
+      "artifact": "test_private_relay.py"
+    },
+    {
+      "id": "S04",
+      "result": "pass",
+      "observed": "An authorized buyer disconnected from the loopback provider without receiving an answer. After the keeper claimed the encrypted result on Anvil, the buyer recovered 42 from the chain.",
+      "revision": "92692d1427c607e3f03911efa1881b3017ce9aa0",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "artifact": "test_private_typo_settlement.py"
+    },
+    {
+      "id": "S05",
+      "result": "pass",
+      "observed": "The collector persisted the signed claim while the synthetic provider was running. After seller exit and removal of the volatile queue, the independent keeper settled it from the durable outbox on Anvil.",
+      "revision": "92692d1427c607e3f03911efa1881b3017ce9aa0",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "artifact": "test_private_typo_settlement.py"
+    },
+    {
+      "id": "S06",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A new keeper instance reconciled the local pending transaction against a mined claim on Anvil.",
+      "artifact": "test_private_relay.py"
+    },
+    {
+      "id": "S07",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A simulated lost receipt after a mined Anvil transaction did not produce a second payment.",
+      "artifact": "test_private_relay.py"
+    },
+    {
+      "id": "S08",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The reader rejected a changed encrypted completion even with a new valid meter signature.",
+      "artifact": "test_private_qualification.py"
+    },
+    {
+      "id": "S09",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Both an incorrect signer and a corrupted inner signature failed buyer verification independently of the payable outer receipt. No live payment was made.",
+      "artifact": "test_private_qualification.py"
+    },
+    {
+      "id": "S10",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "Interrupted and partial synthetic generations did not create a signed claim.",
+      "artifact": "test_private_receipt.py"
+    },
+    {
+      "id": "S11",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "With the synthetic provider stopped, Typo received the same answer as buyer recovery from the local settlement and sealed approval.",
+      "artifact": "test_private_typo_settlement.py"
+    },
+    {
+      "id": "S12",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "A complete encrypted package including the proof was accepted at the exact protocol limit. One extra byte was refused before signing.",
+      "artifact": "test_private_qualification.py"
+    },
+    {
+      "id": "S13",
+      "result": "pass",
+      "observed": "The v1 reader recovered an unchanged synthetic legacy delivery and amount. Its fixed read-only label distinguishes delivery from private execution verification. The recovery and Anvil subset passed 25 tests.",
+      "revision": "1d0eb1e4513ccbcce948eda11265bcc4066bd252",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "artifact": "../../tests/test_legacy_recovery_assurance.py"
+    },
+    {
+      "id": "S14",
+      "result": "pass",
+      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "profile": "Private Qwen software checks, including local contracts and fixtures",
+      "evidence": "software",
+      "observed": "The Foundry test testSettleManyPartialFailureEmitsSkippedWithReason used two valid entries alongside a duplicate, an invalid signature and an invalid release.",
+      "artifact": "../../contracts/test/DeliveryChannel.t.sol"
+    }
+  ]
+}
