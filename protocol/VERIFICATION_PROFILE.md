@@ -2,7 +2,7 @@
 
 The existing Base Sepolia registry describes a CPU gateway. It does not qualify the model execution path. Keep private prompts off the experimental profile. Use synthetic inputs until a specific deployment has passed hardware and privacy qualification.
 
-These components exercise independent parts of the [review plan](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/49bfb1784e41d54c6b034d38b18a8354c33ecf21/docs/artifacts/confidential-inference-review/TIMP-review.md). Only an explicitly configured local test provider can issue the new execution record.
+These components exercise the [review plan](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/49bfb1784e41d54c6b034d38b18a8354c33ecf21/docs/artifacts/confidential-inference-review/TIMP-review.md). The [live Qwen order and evidence](enclave/gcp_cs_probe/QWEN_DEMO.md) connect measured workload identity, independent NVIDIA appraisal, model and settings checks, and paid Base Sepolia recovery in a single experiment. The standard provider still limits the new record to the local synthetic profile. The experimental H100 worker has a separate entry point.
 
 In the [single-H100 trial](enclave/H100_TRIAL_RESULTS.md), the isolated Qwen engine handled standard and streaming requests before and after restart. The independent verifier accepted fresh hardware reports. Both quotes contained an all-zero RTMR3. We have no independent GPU identity pin or proof linking the protected device session to the worker and execution keys.
 
