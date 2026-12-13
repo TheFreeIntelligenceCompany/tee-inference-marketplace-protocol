@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 
@@ -58,10 +59,20 @@ def appraise(bundle, challenge, runtime, jwks, verify_nvidia):
     local = verify_nvidia(evidence, gpu_nonce(h))
     if local.get("verified") is not True:
         raise ValueError("NVIDIA appraisal failed")
-    for field in ("ueid", "driver_version", "vbios_version"):
-        if not local[field] or local[field] != gpu.get(field):
-            raise ValueError("GPU evidence disagreement on " + field)
+    check_gpu_join(local, gpu)
     return session(bundle)
+
+
+def check_gpu_join(local, gpu):
+    # NVAT 2.1.0 renders this H100 ID in decimal, Google uses 20-byte hex.
+    nv, cs = local.get("ueid"), gpu.get("ueid")
+    if (not isinstance(nv, str) or not re.fullmatch(r"[1-9][0-9]{0,48}", nv)
+            or not isinstance(cs, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", cs)
+            or int(nv, 10) != int(cs, 16)):
+        raise ValueError("GPU evidence disagreement on ueid")
+    for field in ("driver_version", "vbios_version"):
+        if not local.get(field) or local[field] != gpu.get(field):
+            raise ValueError("GPU evidence disagreement on " + field)
 
 
 def order(execution, buyer, reader, *, prompt=PROMPT):
