@@ -52,14 +52,32 @@ _COUNTERS = {
     "networking.googleapis.com/vm_flow/connection_count": "1",
 }
 _ALLOWED = {"compute.googleapis.com/" + kind for kind in _COMPUTE} | _FLOW | set(_COUNTERS)
-_LABELS = {
-    "device_name", "device_type", "instance_name", "storage_type", "status",
-    "loadbalanced", "reason", "ip_protocol", "protocol", "local_network",
-    "local_network_interface", "local_subnetwork", "network_topology_remote_label",
-    "remote_continent", "remote_country", "remote_location_type", "remote_network",
-    "remote_project_id", "remote_region", "remote_subnetwork", "remote_vpn_tunnel",
-    "remote_zone",
+_LABEL_VALUES = {
+    "device_name": frozenset({"local-ssd-0", "local-ssd-1"}),
+    "device_type": frozenset({"ephemeral", "permanent"}),
+    "instance_name": frozenset(),  # Checked against the expected VM name below.
+    "storage_type": frozenset({"local-ssd", "pd-ssd"}),
+    "status": frozenset({"passed", "failed", "unknown"}),
+    "loadbalanced": frozenset({"false"}),
+    "reason": frozenset({"invalid", "out_of_quota"}),
+    "ip_protocol": frozenset({"IPv4", "IPv6", "other"}),
+    "protocol": frozenset({"TCP"}),
+    "local_network": frozenset({"default"}),
+    "local_network_interface": frozenset({"nic0"}),
+    "local_subnetwork": frozenset({"default"}),
+    "network_topology_remote_label": frozenset({"UNSUPPORTED"}),
+    "remote_continent": frozenset({"America", "NOT_APPLICABLE"}),
+    "remote_country": frozenset({"United States", "NOT_APPLICABLE"}),
+    "remote_location_type": frozenset({"EXTERNAL", "GOOGLE_INTERNAL", "UNKNOWN"}),
+    "remote_network": frozenset({"REMOTE_IS_EXTERNAL"}),
+    "remote_project_id": frozenset({"REMOTE_IS_EXTERNAL"}),
+    "remote_region": frozenset({"REMOTE_IS_EXTERNAL"}),
+    "remote_subnetwork": frozenset({"REMOTE_IS_EXTERNAL"}),
+    "remote_vpn_tunnel": frozenset({"UNSUPPORTED"}),
+    "remote_zone": frozenset({"REMOTE_IS_EXTERNAL"}),
+    "performance_status": frozenset({"Healthy", "Degraded", "Severely Degraded"}),
 }
+_LABELS = set(_LABEL_VALUES) - {"performance_status"}
 _CUSTOM = ("custom.googleapis.com/", "external.googleapis.com/", "workload.googleapis.com/",
            "prometheus.googleapis.com/", "agent.googleapis.com/", "logging.googleapis.com/user/")
 
@@ -95,6 +113,14 @@ def _check_point(point, kind, start, end):
                  and math.isfinite(n), "double")
 
 
+def _approved_label_value(key, value, name):
+    if key == "instance_name":
+        return value == name
+    if key == "device_name":
+        return value == name or value in _LABEL_VALUES[key]
+    return value in _LABEL_VALUES[key]
+
+
 def _check_row(row, desc, expected, name, seen, start, end):
     _require(set(row) <= {"metric", "resource", "metricKind", "valueType", "points", "unit"}
              and row["resource"] == expected, "resource")
@@ -115,12 +141,15 @@ def _check_row(row, desc, expected, name, seen, start, end):
     _require(isinstance(labels, dict) and set(labels) == keys, "label keys")
     if disk_status:
         _require(keys == {"device_name", "storage_type", "performance_status"}
-                 and labels["performance_status"] in ("Healthy", "Degraded", "Severely Degraded"),
+                 and labels["performance_status"] in _LABEL_VALUES["performance_status"],
                  "disk status")
     else:
         _require(keys <= _LABELS, "label keys")
-    _require(all(isinstance(v, str) and len(v) <= 512 and v.isprintable() for v in labels.values())
-             and labels.get("instance_name", name) == name, "label values")
+    _require(all(
+        isinstance(value, str) and len(value) <= 512 and value.isprintable()
+        and _approved_label_value(key, value, name)
+        for key, value in labels.items()
+    ), "label values")
     key = (metric["type"], tuple(sorted(labels.items())))
     _require(key not in seen, "duplicate series")
     seen.add(key)
