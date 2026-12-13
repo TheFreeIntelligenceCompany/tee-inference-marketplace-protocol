@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import stat
 import sys
 import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
 
 from coincurve import PrivateKey
 from nacl.public import PrivateKey as Reader
@@ -41,12 +43,43 @@ MAX_BASE64_STRING_BYTES = 4 * 1024 * 1024
 MAX_BASE64_DECODED_BYTES = 8 * 1024 * 1024
 MAX_CLAIM_FIELDS = 4096
 MAX_CLAIM_BYTES = 32 * 1024 * 1024
+OBSERVER_WAIT_SECONDS = 90
 _HEX_TEXT = re.compile(rb"[0-9a-fA-F]+\Z")
 _BASE64_TEXT = re.compile(rb"[A-Za-z0-9+/_-]*={0,2}\Z")
 
 
 def report(**observations):
     print(json.dumps(observations, sort_keys=True), flush=True)
+
+
+def _wait_for_observer(timeout=OBSERVER_WAIT_SECONDS, *, fd=None):
+    """Wait for the exact local synchronization line without echoing input."""
+    try:
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError
+        if fd is None:
+            fd = sys.stdin.fileno()
+        deadline = time.monotonic() + timeout
+        expected = b"GO\n"
+        received = bytearray()
+        while len(received) < len(expected):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise ValueError
+            chunk = os.read(fd, 1)
+            if not chunk:
+                raise ValueError
+            received.extend(chunk)
+            if not expected.startswith(received):
+                raise ValueError
+        # Reject bytes already queued after the one permitted line. The
+        # controller keeps stdin open after sending its signal.
+        if select.select([fd], [], [], 0)[0] and os.read(fd, 1):
+            raise ValueError
+    except Exception:
+        raise ValueError("observer signal rejected") from None
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def synthetic(case):
@@ -465,6 +498,9 @@ def buyer_case(args):
         approved = prove(peer, args.runtime, limit, controls=True, revoked=args.revoked,
                          batch_size=batch_size)
         report(proof="accepted", controls=approved[1]["rejected"])
+        if getattr(args, "wait_for_observer", False):
+            private_start = _wait_for_observer()
+            report(observer_ready=True, private_start=private_start)
         root.mkdir(mode=0o700)
         def place(chat):
             action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
@@ -504,10 +540,15 @@ def main():
     p.add_argument("--typo", type=Path)
     p.add_argument("--outbox", type=Path)
     p.add_argument("--count", type=int, default=1)
+    p.add_argument("--wait-for-observer", action="store_true",
+                   help="wait for a local GO line after proof and before starting a synthetic order")
     p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool", "single", "paired"))
     p.add_argument("--revoked", action="append", default=[], metavar="IDENTIFIER",
                    help="deny an exact local attestation identifier (repeatable)")
     args = p.parse_args()
+    if (args.wait_for_observer
+            and (args.action != "buy" or args.case not in ("one", "two", "tool"))):
+        p.error("--wait-for-observer supports only buy cases one, two and tool")
     try:
         args.revoked = tuple(sorted(_revoked_values(args.revoked)))
     except ValueError as exc:
