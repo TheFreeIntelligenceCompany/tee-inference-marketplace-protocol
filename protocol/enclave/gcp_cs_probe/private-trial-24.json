@@ -1,0 +1,220 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "Synthetic echo purchase on Qwen2.5-7B-Instruct BF16, 128-token profile, Google Confidential Space TDX, one H100. These are operator observations. The public record is insufficient to reappraise private evidence.",
+  "source_revision": "b94d6531b6a250d668682dc2f3641f148a85f692",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "runtime": "sha256:4b351b7a9d46da3da68451e81d98f8e6028990f5ee109416cbdf204b1c43444d",
+  "layer_sha256": "6e57e07f48f8ecfaf826b30e52b0cb9ebc1b3fcc6b7170cc18bca5aae33f49d4",
+  "transport": "padded-v1",
+  "proof_only": {
+    "attestation_ref": "2143317c55c2faa03d822fc128c87268eab8ca46d425952c442fea96d654752c",
+    "close_roundtrip_ms": 14561,
+    "closed": true
+  },
+  "purchase": {
+    "attestation_ref": "5d20cb599e9d5504f9243f631523b2b1e170f5192ea3347c28d9678823ab45e1",
+    "approved_before_funding": true,
+    "memory_monitoring_enabled": false,
+    "launch_environment_checked": true,
+    "restart_policy": "Never",
+    "stream_matches_signed_result": true,
+    "synthetic_marker_in_recovered_answer": true,
+    "wrong_reader_rejected": true,
+    "usage": {
+      "uncached": 64,
+      "cached": 0,
+      "visible": 31,
+      "reasoning": 0
+    },
+    "frame_observation": {
+      "delta_frames": 30,
+      "final_claims": 1,
+      "frames_checked": 32,
+      "marker_matches": 0,
+      "sealed_frames": 1
+    },
+    "recovered_after_vm_deletion": true,
+    "commitments_recomputed_from_archived_approval": {
+      "settings_id": "b7312ad8741e938d55c8941843d730164bc98445e3e39caee37fb28eebb2d1b1",
+      "policy_id": "e2635927e81b15a762beaba515b7718c0c97e8e169c3b2cbbbfd60a7b0a1ad81",
+      "job": "5409f9c8cc8fb5a6bebc93065451717bda840aad12f8a0491d8c88c52d5c919b"
+    },
+    "negative_controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "negative_control_scope": "H02 and H03 remove evidence from live proofs before full appraisal. The rest include local policy and time checks. No debug VM or alternate firmware was used."
+  },
+  "settlement": {
+    "network": "Base Sepolia",
+    "chain_id": 84532,
+    "channel": "c3b3db92cc4f1fb4cb361ec804b5e0121705a8199151071a9a5584f3921adce5",
+    "job": "5409f9c8cc8fb5a6bebc93065451717bda840aad12f8a0491d8c88c52d5c919b",
+    "funding_tx": "0x2d9740c4ffacf1fcb15268949f5adfd9847114f2be7303dc217942436a2ab71b",
+    "funding_block": 71338195,
+    "funding_utc": "2026-12-13T19:18:27Z",
+    "claim_tx": "0xecf9e4106644c19f90aae43f241aa13ff6325fba4c4453a7d6142bfb4c1660e1",
+    "claim_block": 71338321,
+    "claim_utc": "2026-12-13T19:18:53Z",
+    "deadline_utc": "2026-12-13T19:33:26Z",
+    "deposit_micro_test_usdc": 10000,
+    "settled_micro_test_usdc": 126,
+    "close_block": 71342805,
+    "close_tx": "0x6bb2eeedb7cd37f595bcfb7db7900e198277d380bb25906ef4802a5e61ed30be",
+    "withdraw_block": 71342814,
+    "withdraw_tx": "0xc74a803586a0b1fd01d82795f8867f85a57998f412668996e8647097b2260637",
+    "returned_micro_test_usdc": 9874
+  },
+  "lifecycle": {
+    "evidence": "Startup required by the appraised digest before serving. These outcomes are inferred from the approved source, without an independent trace of GPU memory or execution.",
+    "crash_after_authenticated_delta": true,
+    "crash_queued_no_final_claim": true,
+    "post_crash_fresh_workers": 2,
+    "authenticated_streams_overlapped": true,
+    "checked_own_and_foreign_markers": true,
+    "prefix_cache_enabled": false,
+    "cpu_offload_gb": 0,
+    "swap_space_bytes": 0,
+    "unrestricted_process_refused_before_keys": true,
+    "paid_child_exit_success": true,
+    "paid_scratch_unchanged_at_comparison": true,
+    "paid_scratch_removed": true,
+    "watcher_required": true,
+    "empty_swap_table_required": true,
+    "dumpable_disabled_required": true
+  },
+  "observer": {
+    "files_checked": 3,
+    "receipt_events": 2,
+    "expanded_file_and_event_check": {
+      "revision": "edf0a4a1f8b14e3666b0bee0a64fca9cdee17957",
+      "files_checked": 3,
+      "receipt_events": 2,
+      "matches": 0
+    },
+    "project_log_sinks": 2,
+    "custom_project_log_sinks": 0,
+    "project_log_sink_exclusions": 0,
+    "firewall_rules": 4,
+    "logged_firewall_rules": 0,
+    "packet_mirroring_policies": 0,
+    "subnet_flow_logging_enabled": false,
+    "serial_before_bytes_by_port": [
+      91319,
+      714,
+      0,
+      0
+    ],
+    "serial_after_bytes_by_port": [
+      91760,
+      714,
+      0,
+      0
+    ],
+    "unchanged_ports": [
+      2,
+      3,
+      4
+    ],
+    "serial_marker_matches": 0,
+    "baseline_inputs": "Three fixed startup labels and an unused placeholder. The second scan substituted a fingerprint of the buyer's synthetic marker for the placeholder.",
+    "observation_start_utc": "2026-12-13T19:17:38Z",
+    "observation_end_utc": "2026-12-13T19:19:04Z",
+    "classification": {
+      "console_records": 4,
+      "retained_console_bytes": 457,
+      "direct_console_growth_bytes": 441,
+      "console_rows_matching_prior_text_after_decimal_normalization": 3,
+      "launcher_records": 4,
+      "challenge_creation": 1,
+      "confidential_space_verification": 1,
+      "vm_integrity": 1,
+      "console_records_same_second_as_or_after_funding_by_either_clock": 0,
+      "byte_for_byte_reconciliation": false
+    },
+    "retained": {
+      "start_utc": "2026-12-13T19:06:00Z",
+      "end_utc": "2026-12-13T19:41:00Z",
+      "log_pages": 7,
+      "log_entries": 6137,
+      "launcher_entries": 91,
+      "activity_entries": 15,
+      "integrity_entries": 7,
+      "serial_entries": {
+        "1": 1108,
+        "2": 20,
+        "3": 0,
+        "4": 0,
+        "debug": 4896
+      },
+      "before": 6122,
+      "overlapping": 11,
+      "after": 4,
+      "bracketed_by_console": false,
+      "active_instance_metric_types": 44,
+      "series": 70,
+      "mirroring_samples": 48,
+      "nonzero_mirroring_samples": 0,
+      "interception_samples": 72,
+      "nonzero_interception_samples": 0,
+      "connection_count_samples": 9,
+      "nonzero_connection_count_samples": 9,
+      "marker_fingerprints": 4,
+      "matches": 0,
+      "metric_policy_passed": false,
+      "metric_policy_refusal": "label values",
+      "points": 695,
+      "label_review": {
+        "metric": "networking.googleapis.com/vm_flow/connection_count",
+        "label": "remote_country",
+        "rejected_value": "Canada",
+        "transport": "TCP",
+        "location_type": "EXTERNAL",
+        "nonzero_sample_intervals_utc": [
+          [
+            "19:18:00",
+            "19:19:00"
+          ],
+          [
+            "19:19:00",
+            "19:20:00"
+          ]
+        ],
+        "process_attributed": false
+      }
+    }
+  },
+  "post_shutdown_buyer_review": {
+    "amount": 126,
+    "block": 71338321,
+    "claim": "0xecf9e4106644c19f90aae43f241aa13ff6325fba4c4453a7d6142bfb4c1660e1",
+    "delivery_controls": {
+      "execution_rejections": [
+        "S08",
+        "S09"
+      ],
+      "original_claim_unchanged": true,
+      "outer_claim_amount": 126
+    },
+    "delivery_verified": true,
+    "expired_now": false,
+    "historical_evidence_verified": true,
+    "revoked_now": true,
+    "stale_for_new_work": false
+  },
+  "limitations": [
+    "The supervisor ran local unpaid orders with ephemeral test authorizations. Its proofs cannot be used for real purchases.",
+    "The observer checked three fixed startup labels and the synthetic buyer marker. The additional random startup markers remain internal.",
+    "The observation starts before the purchase connection proof. The clocks of the observer, chain and log systems are independent.",
+    "Traffic timing, usage, network identifiers and encrypted package sizes remain visible.",
+    "No independent inspection of discarded telemetry, deleted files, GPU state or all labels and free-text fields.",
+    "Eleven records overlapped the observer interval and no retained console entry followed it. The monitoring label check refused the export. Neither P01 nor P11 is qualified."
+  ]
+}

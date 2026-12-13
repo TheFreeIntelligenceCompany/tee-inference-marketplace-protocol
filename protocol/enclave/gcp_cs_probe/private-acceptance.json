@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Trial 19 found no marker in collector and keeper outputs, public settlement, 1,070 serial lines before shutdown, 144 retained log entries or 70 monitoring series. The scratch comparison passed. Terminal serial output, transient files and the full retention boundary remain unobserved."
+      "observed": "Trial 24 found no marker in 32 encrypted frames, three seller files, two receipt events, the submitted transaction, four live console snapshots before and after the order, 6,137 retained records or 70 metric series. Port 1 grew by 441 bytes. Coverage of diagnostic storage and output after shutdown is incomplete."
     },
     {
       "id": "P02",
@@ -220,7 +220,7 @@
       "revision": "03d324278b07cf52624b07efa34c8ffd475ec0ca",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The synthetic buyer checked the sealed request before funding, then the encrypted deltas and final claim before decryption. A split marker across decoded delta frames was detected. Live coverage of intermediate state remains incomplete.",
+      "observed": "The scanner rejected a marker split across decoded deltas. Trial 24 checked one sealed request, 30 encrypted deltas and one final claim on the live path. The stream matched the signed result. Coverage of intermediate state remains incomplete.",
       "artifact": "test_private_frame_scan.py"
     },
     {
@@ -247,7 +247,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "Trial 20 required an H100 child to stop after one authenticated delta, with no deliverable claim, unchanged scratch digest and cleanup. No startup label was observed on the inspected surfaces. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
+      "observed": "Trial 24 required a synthetic crash after a signed delta, an empty swap table, process dump restrictions and scratch watches. No fixed label was observed. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
       "artifact": "test_private_lifecycle.py"
     },
     {
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 20 found no marker in 144 project logs or 685 metric samples. All observed metric shapes passed. One log category and one post-funding audit method were unclassified. Free-text fields and all network label values are not approved."
+      "observed": "Trial 24 had 11 records overlapping the broad order interval. The observer rejected the remote country label on one connection series. Zero marker matches cannot establish metadata-only logging."
     },
     {
       "id": "P12",
