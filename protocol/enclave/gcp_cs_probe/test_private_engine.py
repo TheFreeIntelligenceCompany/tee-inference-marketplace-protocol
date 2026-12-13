@@ -31,8 +31,11 @@ class FakeSamplingParams:
 
 
 class FakeScheduler:
-    def __init__(self):
+    def __init__(self, cache_config):
         self.admitted = []
+        self.cache_config = cache_config
+        self.block_manager = SimpleNamespace(
+            enable_caching=getattr(cache_config, "enable_prefix_caching", None))
 
     def add_seq_group(self, group):
         self.admitted.append(group)
@@ -66,9 +69,23 @@ class FakeLLMEngine:
     outputs = []
     add_error = None
     aborted = []
+    cache_overrides = {}
+    block_manager_cache_override = None
 
     def __init__(self):
-        self.scheduler = [FakeScheduler()]
+        values = {
+            "enable_prefix_caching": False,
+            "cpu_offload_gb": 0.0,
+            "swap_space": 0.0,
+            "swap_space_bytes": 0,
+        }
+        values.update(type(self).cache_overrides)
+        if "missing_cache_field" in values:
+            values.pop(values.pop("missing_cache_field"), None)
+        self.cache_config = SimpleNamespace(**values)
+        self.scheduler = [FakeScheduler(self.cache_config)]
+        if type(self).block_manager_cache_override is not None:
+            self.scheduler[0].block_manager.enable_caching = type(self).block_manager_cache_override
         self.steps = list(type(self).outputs)
         self.add_count = 0
         self.model_executor = SimpleNamespace(execute_model=lambda **kw: None)
@@ -126,6 +143,8 @@ class FakeAutoTokenizer:
 def fake_modules(*, outputs=(), add_error=False, cuda=True, count=1):
     FakeLLMEngine.outputs = list(outputs)
     FakeLLMEngine.add_error = add_error
+    FakeLLMEngine.cache_overrides = {}
+    FakeLLMEngine.block_manager_cache_override = None
     torch = ModuleType("torch")
     torch.cuda = SimpleNamespace(is_available=lambda: cuda, device_count=lambda: count)
     torch.distributed = SimpleNamespace(
@@ -161,6 +180,40 @@ def request_output(request_id, text, token_ids, *, finished=False, reason=None):
 
 
 class PrivateEngineContractTests(unittest.TestCase):
+    def test_live_cache_configuration_is_confirmed_and_fail_closed(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        model_dir = Path(directory.name)
+        for name in ("config.json", "tokenizer_config.json", "generation_config.json"):
+            (model_dir / name).write_text("{}", encoding="utf-8")
+        warmup = request_output("warmup", "OK", [1], finished=True, reason="stop")
+
+        # The supported zero values construct a valid engine. Missing, changed,
+        # or uninspectable values must fail before warmup can run.
+        modules = fake_modules(outputs=[warmup])
+        with patch.dict(sys.modules, modules):
+            PrivateEngine(str(model_dir))
+
+        for overrides in (
+            {"missing_cache_field": "enable_prefix_caching"},
+            {"enable_prefix_caching": True},
+            {"enable_prefix_caching": None},
+            {"cpu_offload_gb": 1.0},
+            {"cpu_offload_gb": "0"},
+            {"swap_space": 1.0},
+            {"swap_space_bytes": 1},
+            {"missing_cache_field": "swap_space_bytes"},
+        ):
+            with self.subTest(overrides=overrides):
+                modules = fake_modules(outputs=[warmup])
+                FakeLLMEngine.cache_overrides = overrides
+                with patch.dict(sys.modules, modules), self.assertRaises(RuntimeError):
+                    PrivateEngine(str(model_dir))
+        modules = fake_modules(outputs=[warmup])
+        FakeLLMEngine.block_manager_cache_override = True
+        with patch.dict(sys.modules, modules), self.assertRaises(RuntimeError):
+            PrivateEngine(str(model_dir))
+
     @unittest.skipUnless(sys.platform == "linux" and find_spec("tqdm") is not None,
                          "requires Linux and the model loader's tqdm dependency")
     def test_disabled_loader_progress_does_not_create_shared_mapping(self):

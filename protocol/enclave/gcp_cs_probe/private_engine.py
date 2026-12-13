@@ -268,6 +268,32 @@ def _model_directory(path: str) -> Path:
     return resolved
 
 
+def _verify_cache_configuration(engine: Any, schedulers: list[Any]) -> None:
+    """Confirm the constructed vLLM 0.8.5 V0 cache configuration.
+
+    Constructor arguments alone are not evidence that the live engine kept the
+    requested cache policy. These attributes are from the pinned V0
+    ``LLMEngine``/``Scheduler``/``BlockSpaceManager`` implementation.
+    """
+    missing = object()
+    cache_config = getattr(engine, "cache_config", missing)
+    if cache_config is missing or cache_config is None:
+        raise RuntimeError("vLLM live cache configuration is unavailable")
+    if getattr(cache_config, "enable_prefix_caching", missing) is not False:
+        raise RuntimeError("vLLM live prefix caching is not disabled")
+    for name in ("cpu_offload_gb", "swap_space", "swap_space_bytes"):
+        value = getattr(cache_config, name, missing)
+        if type(value) not in (int, float) or value != 0:
+            raise RuntimeError(f"vLLM live {name} is not zero")
+
+    for scheduler in schedulers:
+        if getattr(scheduler, "cache_config", missing) is not cache_config:
+            raise RuntimeError("vLLM scheduler cache configuration is not the live engine configuration")
+        block_manager = getattr(scheduler, "block_manager", missing)
+        if block_manager is missing or getattr(block_manager, "enable_caching", missing) is not False:
+            raise RuntimeError("vLLM block manager caching is not disabled")
+
+
 def _validate_sampling(params: Any, cap: int) -> None:
     expected = {**_SAMPLING, "max_tokens": cap}
     fields = set(getattr(type(params), "__struct_fields__", ()) or ())
@@ -516,6 +542,7 @@ class PrivateEngine:
         schedulers = getattr(self._engine, "scheduler", None)
         if self._engine is None or not isinstance(schedulers, list) or len(schedulers) != 1:
             raise RuntimeError("vLLM did not initialize a single V0 scheduler")
+        _verify_cache_configuration(self._engine, schedulers)
         for scheduler in schedulers:
             _guard_scheduler(scheduler, lambda: self._admission_cap)
         self._dispatch = _BatchDispatch(self._engine.model_executor)
