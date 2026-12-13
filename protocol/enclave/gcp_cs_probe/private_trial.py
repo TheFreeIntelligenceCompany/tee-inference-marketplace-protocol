@@ -283,14 +283,16 @@ def main():
                 if str(exc) in ("worker rejected launch", "worker rejected isolate", "worker rejected attest"):
                     report(stage=str(exc))
                 raise
+            started = time.monotonic()
             send(peer, {"probe": "finish"})
             response = receive(peer, 128)
             if response != {"probe": "closed"}:
-                for reason in ("reap", "rescan", "changed", "cleanup"):
+                for reason in ("reap", "timeout", "rescan", "changed", "cleanup"):
                     if response == {"probe": reason}:
                         report(stage=reason)
                 raise ValueError("probe cleanup unconfirmed")
-            report(proof="accepted", controls=auth["rejected"], ref=execution.attestation_ref.hex())
+            report(proof="accepted", controls=auth["rejected"], ref=execution.attestation_ref.hex(),
+                   probe_close_roundtrip_ms=round((time.monotonic() - started) * 1000))
     else:
         if (not args.keys or not args.case or not args.buyer or not args.runtime
                 or (args.action == "buy" and args.case == "typo" and not args.typo)):

@@ -239,7 +239,9 @@ def test_cli_prove_requires_confirmed_teardown_before_reporting_success(monkeypa
     assert sent == [{"probe": "finish"}]
     assert seen == {"runtime": "sha256:" + "01" * 32, "limit": 32,
                     "kwargs": {"controls": True, "revoked": (), "batch_size": 2}}
-    assert capsys.readouterr().out == '{"controls": [], "proof": "accepted", "ref": "' + (b"r" * 32).hex() + '"}\n'
+    result = private_trial.json.loads(capsys.readouterr().out)
+    assert result.pop("probe_close_roundtrip_ms") >= 0
+    assert result == {"controls": [], "proof": "accepted", "ref": (b"r" * 32).hex()}
 
 
 

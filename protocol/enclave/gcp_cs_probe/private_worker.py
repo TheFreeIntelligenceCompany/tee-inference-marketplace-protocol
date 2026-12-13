@@ -102,6 +102,9 @@ def child(path, *, on_failure=None):
                         return proc
 
                     yield src, dst, checkpoint
+            except subprocess.TimeoutExpired:
+                failure = "timeout"
+                raise
             finally:
                 if proc is not None and proc.returncode is not None and baseline is not None:
                     failure = "rescan"
@@ -146,10 +149,12 @@ def _process(path, root):
         finally:
             dst.close()
             try:
-                proc.wait(timeout=3)
+                # CUDA teardown may outlast the old three-second grace period.
+                # Keep the slot occupied until the kernel reports the exit.
+                proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=10)
+                proc.wait(timeout=30)
 
 
 class DeliveryQueue:

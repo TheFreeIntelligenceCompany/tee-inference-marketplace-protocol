@@ -223,3 +223,45 @@ def test_p07_p08_overlapping_children_keep_prompts_and_caches_separate(monkeypat
     assert all(not root.exists() for root in roots)
     assert stream_policy == [True, True]
     _assert_clean(roots, tmp_path)
+
+
+@pytest.mark.parametrize("outcome", ["slow", "stuck", "unreaped"])
+def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_path, outcome):
+    events = []
+
+    class Process:
+        returncode = None
+
+        def wait(self, timeout):
+            events.append(("wait", timeout))
+            if outcome == "slow" and timeout >= 15:
+                self.returncode = 0
+            elif outcome == "stuck" and "kill" in events:
+                self.returncode = -9
+            else:
+                raise subprocess.TimeoutExpired("synthetic", timeout)
+            return self.returncode
+
+        def kill(self):
+            events.append("kill")
+
+    def stop(status):
+        raise SystemExit(status)
+
+    proc = Process()
+    monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(private_worker.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    failures = []
+    ctx = pytest.raises(SystemExit) if outcome == "unreaped" else contextlib.nullcontext()
+    with ctx, private_worker.child("fixture", on_failure=failures.append) as (_, _, checkpoint):
+        assert checkpoint() is proc
+
+    if outcome == "slow":
+        assert proc.returncode == 0 and "kill" not in events
+    else:
+        assert events.count("kill") == 1
+        assert proc.returncode == (-9 if outcome == "stuck" else None)
+    assert failures == (["timeout"] if outcome == "unreaped" else [])
+    assert all(0 < event[1] <= 60 for event in events if event != "kill")
+    assert not list(tmp_path.iterdir())
