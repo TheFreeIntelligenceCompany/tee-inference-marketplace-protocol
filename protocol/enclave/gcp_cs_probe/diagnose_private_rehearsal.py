@@ -88,11 +88,13 @@ def _refusal_phase(refusal: BaseException) -> int:
     return code
 
 
-def _helper_result(check, model_path: str) -> int:
+def _helper_result(check, model_path: str, refusal_type: type[BaseException]) -> int:
     try:
         check(model_path)
-    except BaseException as refusal:
+    except refusal_type as refusal:
         return _refusal_phase(refusal)
+    except BaseException:
+        return 99
     return 0
 
 
@@ -160,9 +162,9 @@ def _helper_main(output_fd: int, argv: list[str]) -> int:
     try:
         sys.path.insert(0, "/opt/timp")
         sys.path.insert(1, "/opt/timp/libs")
-        from private_boot import check
+        from private_boot import StartupRefusal, check
 
-        status = _helper_result(check, argv[1])
+        status = _helper_result(check, argv[1], StartupRefusal)
     except BaseException:
         status = 99
     if status == 0:

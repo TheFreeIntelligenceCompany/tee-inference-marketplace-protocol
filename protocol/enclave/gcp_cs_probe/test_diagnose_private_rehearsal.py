@@ -155,18 +155,22 @@ def test_context_inspection_is_bounded_and_never_formats_unknown_exception():
 def test_helper_check_returns_only_fixed_status_or_success_line(monkeypatch):
     import diagnose_private_rehearsal as diagnostic
 
+    class StartupRefusal(RuntimeError):
+        pass
+
     seen = []
-    assert diagnostic._helper_result(lambda path: seen.append(path), "/synthetic/model") == 0
+    assert diagnostic._helper_result(lambda path: seen.append(path), "/synthetic/model",
+                                     StartupRefusal) == 0
     assert seen == ["/synthetic/model"]
 
     failure = RuntimeError("synthetic lifecycle result lost its own markers")
-    refusal = RuntimeError("startup refused")
+    refusal = StartupRefusal("startup refused")
     refusal.code = 88
     refusal.__context__ = failure
     assert diagnostic._helper_result(lambda _path: (_ for _ in ()).throw(refusal),
-                                      "/synthetic/model") == 95
+                                      "/synthetic/model", StartupRefusal) == 95
     assert diagnostic._helper_result(lambda _path: (_ for _ in ()).throw(RuntimeError("secret")),
-                                      "/synthetic/model") == 99
+                                      "/synthetic/model", StartupRefusal) == 99
 
 
 def test_sentinel_contains_only_fixed_status_and_completed_count():
@@ -213,11 +217,15 @@ def test_outer_main_redirects_before_import_and_emits_one_sentinel(monkeypatch, 
 def test_helper_mode_emits_only_success_confirmation_to_captured_pipe(monkeypatch):
     import diagnose_private_rehearsal as diagnostic
 
+    class StartupRefusal(RuntimeError):
+        pass
+
     read_fd, write_fd = os.pipe()
     monkeypatch.setattr(diagnostic, "_redirect_standard_streams", lambda: write_fd)
     monkeypatch.setattr(diagnostic.os, "geteuid", lambda: 10001)
-    monkeypatch.setitem(sys.modules, "private_boot",
-                        SimpleNamespace(check=lambda _path: None))
+    monkeypatch.setitem(sys.modules, "private_boot", SimpleNamespace(
+        check=lambda _path: None, StartupRefusal=StartupRefusal,
+    ))
     monkeypatch.setattr(sys, "argv", ["qwen_worker.py", "--synthetic-helper",
                                       "/synthetic/model"])
 
