@@ -46,6 +46,10 @@ _COMPUTE = {
 }
 _FLOW = {"networking.googleapis.com/vm_flow/" + direction + "_" + unit + "_count"
          for direction in ("ingress", "egress") for unit in ("bytes", "packets")}
+_PRESTART_EGRESS = {
+    "networking.googleapis.com/vm_flow/egress_bytes_count": "By",
+    "networking.googleapis.com/vm_flow/egress_packets_count": "1",
+}
 _COUNTERS = {
     "compute.googleapis.com/intercept/intercepted_bytes_count": "By",
     "compute.googleapis.com/intercept/intercepted_packets_count": "1",
@@ -93,13 +97,19 @@ def _time(value):
     return datetime.fromisoformat(value[:-1])
 
 
-def _check_point(point, kind, start, end):
+def _check_point(point, kind, start, end, *, private_start=None, nonnegative_count=False):
     _require(set(point) == {"interval", "value"}, "point fields")
     interval = point["interval"]
     _require(set(interval) in ({"endTime"}, {"startTime", "endTime"}), "interval")
     stamp = _time(interval["endTime"])
-    _require(start < stamp <= end and _time(interval.get("startTime", interval["endTime"])) <= stamp,
-             "point time")
+    if private_start is not None:
+        _require(set(interval) == {"startTime", "endTime"}, "private interval")
+        interval_start = _time(interval["startTime"])
+        _require(start <= interval_start < stamp < private_start and stamp <= end, "point time")
+    else:
+        _require(start < stamp <= end
+                 and _time(interval.get("startTime", interval["endTime"])) <= stamp,
+                 "point time")
     value = point["value"]
     if kind == "BOOL":
         _require(set(value) == {"boolValue"} and type(value["boolValue"]) is bool, "bool")
@@ -107,21 +117,25 @@ def _check_point(point, kind, start, end):
         n = value.get("int64Value")
         _require(set(value) == {"int64Value"} and type(n) is str
                  and re.fullmatch("-?[0-9]{1,19}", n) and -(2**63) <= int(n) < 2**63, "int64")
+        if nonnegative_count:
+            _require(int(n) >= 0, "negative count")
     else:
         n = value.get("doubleValue")
         _require(set(value) == {"doubleValue"} and type(n) in (float, int)
                  and math.isfinite(n), "double")
 
 
-def _approved_label_value(key, value, name):
+def _approved_label_value(key, value, name, *, allow_prestart_icmpv6=False):
     if key == "instance_name":
         return value == name
     if key == "device_name":
         return value == name or value in _LABEL_VALUES[key]
+    if key == "protocol" and allow_prestart_icmpv6 and value == "ICMPV6":
+        return True
     return value in _LABEL_VALUES[key]
 
 
-def _check_row(row, desc, expected, name, seen, start, end):
+def _check_row(row, desc, expected, name, seen, start, end, private_start):
     _require(set(row) <= {"metric", "resource", "metricKind", "valueType", "points", "unit"}
              and row["resource"] == expected, "resource")
     kind = row["valueType"]
@@ -145,9 +159,18 @@ def _check_row(row, desc, expected, name, seen, start, end):
                  "disk status")
     else:
         _require(keys <= _LABELS, "label keys")
+    prestart_icmpv6 = (
+        metric["type"] in _PRESTART_EGRESS and labels.get("protocol") == "ICMPV6"
+    )
+    if prestart_icmpv6:
+        unit = _PRESTART_EGRESS[metric["type"]]
+        _require(private_start is not None and desc.get("metricKind") == "DELTA"
+                 and desc.get("valueType") == "INT64" and desc.get("unit") == unit
+                 and row["metricKind"] == "DELTA" and kind == "INT64"
+                 and row.get("unit", desc.get("unit")) == unit, "prestart egress type")
     _require(all(
         isinstance(value, str) and len(value) <= 512 and value.isprintable()
-        and _approved_label_value(key, value, name)
+        and _approved_label_value(key, value, name, allow_prestart_icmpv6=prestart_icmpv6)
         for key, value in labels.items()
     ), "label values")
     key = (metric["type"], tuple(sorted(labels.items())))
@@ -155,14 +178,26 @@ def _check_row(row, desc, expected, name, seen, start, end):
     seen.add(key)
     _require(isinstance(row["points"], list) and row["points"], "empty series")
     for point in row["points"]:
-        _check_point(point, kind, start, end)
+        _check_point(point, kind, start, end,
+                     private_start=private_start if prestart_icmpv6 else None,
+                     nonnegative_count=prestart_icmpv6)
 
 
-def review_metrics(*, descriptors, pages, project, instance, zone, name, start, end, fingerprints):
-    """Return only totals. Refuse missing, partial or unrecognized series."""
+def review_metrics(*, descriptors, pages, project, instance, zone, name, start, end, fingerprints,
+                   private_start=None):
+    """Return totals only; private_start bounds review of two legacy egress labels.
+
+    This metadata exception does not permit, configure, or authorize network traffic.
+    """
     try:
         start, end = _time(start), _time(end)
         _require(start < end and all((project, instance, zone, name)), "scope")
+        if private_start is not None:
+            _require(isinstance(private_start, str) and re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", private_start),
+                "whole-second private start")
+            private_start = _time(private_start)
+            _require(start < private_start < end, "private start")
         expected = {"type": "gce_instance", "labels": {
             "project_id": project, "instance_id": instance, "zone": zone}}
         _require(not any(d["type"].startswith(_CUSTOM) for d in descriptors), "custom metrics")
@@ -179,7 +214,7 @@ def review_metrics(*, descriptors, pages, project, instance, zone, name, start, 
             _require(isinstance(rows, list), "series list")
             observed += bool(rows)
             for row in rows:
-                _check_row(row, descriptor, expected, name, seen, start, end)
+                _check_row(row, descriptor, expected, name, seen, start, end, private_start)
                 entries.append(row)
         result = summarize(entries, fingerprints)
         return {"active_instance_types": len(active), "observed_types": observed,

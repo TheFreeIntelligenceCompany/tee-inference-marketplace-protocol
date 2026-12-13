@@ -45,6 +45,118 @@ def _disk_status_sample(value=True):
     return data
 
 
+def _flow_sample(metric="networking.googleapis.com/vm_flow/egress_bytes_count", *,
+                 end_time="2026-12-13T14:09:59Z", start_time="2026-12-13T14:09:00Z"):
+    unit = "By" if metric.endswith("bytes_count") else "1"
+    descriptor = {"type": metric, "monitoredResourceTypes": ["gce_instance"],
+                  "labels": [{"key": "protocol", "valueType": "STRING"}],
+                  "metricKind": "DELTA", "valueType": "INT64", "unit": unit}
+    row = {"metric": {"type": metric, "labels": {"protocol": "ICMPV6"}},
+           "resource": {"type": "gce_instance", "labels": {
+               "project_id": "test-project", "instance_id": "123", "zone": "us-central1-a"}},
+           "metricKind": "DELTA", "valueType": "INT64", "unit": unit,
+           "points": [{"interval": {"startTime": start_time, "endTime": end_time},
+                       "value": {"int64Value": "12"}}]}
+    return {"descriptors": [descriptor], "pages": {metric: {"timeSeries": [row]}},
+            "project": "test-project", "instance": "123", "zone": "us-central1-a",
+            "name": "test-worker", "start": START, "end": END, "fingerprints": TAGS}
+
+
+@pytest.mark.parametrize("metric", [
+    "networking.googleapis.com/vm_flow/egress_bytes_count",
+    "networking.googleapis.com/vm_flow/egress_packets_count",
+])
+def test_documented_preworkload_icmpv6_egress_metadata_is_reviewable(metric):
+    data = _flow_sample(metric)
+    result = review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+    assert result == {"active_instance_types": 1, "observed_types": 1,
+                      "series": 1, "points": 1, "matches": 0}
+
+
+def test_icmpv6_egress_metadata_requires_explicit_cutoff():
+    with pytest.raises(ValueError):
+        review_metrics(**_flow_sample())
+
+
+@pytest.mark.parametrize(("start_time", "end_time"), [
+    ("2026-12-13T14:09:00Z", "2026-12-13T14:10:00Z"),  # exact cutoff second
+    ("2026-12-13T14:09:00Z", "2026-12-13T14:10:01Z"),  # after cutoff
+    ("2026-12-13T14:09:00Z", "2026-12-13T14:09:00Z"),  # zero-length interval
+    ("2026-12-13T14:04:59Z", "2026-12-13T14:09:59Z"),  # interval starts outside query
+])
+def test_prestart_exception_rejects_ambiguous_or_out_of_range_intervals(start_time, end_time):
+    data = _flow_sample(start_time=start_time, end_time=end_time)
+    with pytest.raises(ValueError):
+        review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+
+
+def test_prestart_exception_requires_explicit_point_interval():
+    data = _flow_sample()
+    del data["pages"][next(iter(data["pages"]))]["timeSeries"][0]["points"][0]["interval"]["startTime"]
+    with pytest.raises(ValueError):
+        review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+
+
+@pytest.mark.parametrize("private_start", [
+    "2026-12-13T14:05:00Z", "2026-12-13T14:30:00Z", "2026-02-30T14:10:00Z",
+    "2026-12-13T14:10:00.1Z",
+])
+def test_prestart_cutoff_must_be_a_real_time_inside_review_window(private_start):
+    with pytest.raises(ValueError):
+        review_metrics(**_flow_sample(), private_start=private_start)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("valueType", "DOUBLE"),
+    ("metricKind", "CUMULATIVE"),
+    ("unit", "s"),
+])
+def test_prestart_exception_requires_documented_int64_delta_unit(field, value):
+    data = _flow_sample()
+    descriptor = data["descriptors"][0]
+    row = data["pages"][descriptor["type"]]["timeSeries"][0]
+    descriptor[field] = value
+    row[field] = value
+    if field == "valueType":
+        row["points"][0]["value"] = {"doubleValue": 12.0}
+    with pytest.raises(ValueError):
+        review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+
+
+@pytest.mark.parametrize("int64_value", ["-1", "1.2", "9223372036854775808", 12])
+def test_prestart_egress_count_rejects_negative_or_malformed_values(int64_value):
+    data = _flow_sample()
+    data["pages"][next(iter(data["pages"]))]["timeSeries"][0]["points"][0]["value"][
+        "int64Value"] = int64_value
+    with pytest.raises(ValueError):
+        review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+
+
+def test_prestart_exception_rejects_row_unit_conflicting_with_descriptor():
+    data = _flow_sample()
+    data["pages"][next(iter(data["pages"]))]["timeSeries"][0]["unit"] = "s"
+    with pytest.raises(ValueError):
+        review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+
+
+def test_prestart_exception_uses_exact_descriptor_unit_when_row_unit_is_omitted():
+    data = _flow_sample()
+    del data["pages"][next(iter(data["pages"]))]["timeSeries"][0]["unit"]
+    result = review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+    assert result["points"] == 1
+
+
+@pytest.mark.parametrize("metric,protocol", [
+    ("networking.googleapis.com/vm_flow/ingress_bytes_count", "ICMPV6"),
+    ("networking.googleapis.com/vm_flow/egress_bytes_count", "ICMPV6-extra"),
+])
+def test_prestart_exception_is_limited_to_exact_egress_metric_and_protocol(metric, protocol):
+    data = _flow_sample(metric)
+    data["pages"][metric]["timeSeries"][0]["metric"]["labels"]["protocol"] = protocol
+    with pytest.raises(ValueError):
+        review_metrics(**data, private_start="2026-12-13T14:10:00Z")
+
+
 def test_only_counts_are_reported():
     data = sample()
     result = review_metrics(**data)
