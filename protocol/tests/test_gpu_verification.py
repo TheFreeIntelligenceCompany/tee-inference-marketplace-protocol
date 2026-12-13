@@ -12,7 +12,7 @@ import pytest
 
 from timp.gpu_verification import verify_collected_gpu_evidence, verify_gpu_evidence
 from timp.client import TimpClient
-from timp.registry import ProviderEntry
+from timp.registry import ProviderEntry, ProviderRegistry
 from timp.buyer import BuyerWallet, bind_request_fingerprint_to_gpu_policy
 
 
@@ -546,8 +546,13 @@ def test_gpu_stream_requires_https_nondevelopment_local_verifier(
     url, allow_dev, verifier, message
 ) -> None:
     client = object.__new__(TimpClient)
-    client.config = SimpleNamespace(allow_unverified_dev_attestation=allow_dev)
     entry = _entry("gpu-model", ["model-b"], require_gpu_attestation=True, gpu_policy=POLICY)
+    client._registry = ProviderRegistry.from_entries([entry])
+    client.config = SimpleNamespace(
+        allow_unverified_dev_attestation=allow_dev,
+        require_gpu_attestation=False,
+        attestation_verifier=(lambda *_args: None) if verifier is not None else None,
+    )
     if verifier == "marked":
         def verifier(*args):
             return None
