@@ -96,6 +96,18 @@ This example deliberately places the original runtime on the current test buyer'
 
 At `38e9fa9`, the buyer rechecked all five settled deliveries with the seller offline. The claim amounts again totaled 701 micro-units of test USDC. All five passed historical verification, matched the local runtime denial for new work, and were older than the buyer's 300-second freshness limit. At this check their issuer expiry times had not yet passed. The earlier live refusal used a revoked generation, while this retrospective test used a revoked runtime. They were separate checks. Historical success grants no permission to submit another job.
 
+## Repeat the limited log check
+
+Use only synthetic trial conversations. For each of the four marker cases, the buyer computes SHA-256 of the 32 lowercase ASCII characters in the random code. Collect those four distinct hexadecimal digests in a private file separated by whitespace. Never pass prompt text, a reader key or a marker to a logging service. Query by project and time only.
+
+The [offline checker](private_log_scan.py) implements the two comparisons used for the trial. It accepts a JSON array from standard input and prints only counts on success. Here is the trial query with buyer-supplied paths and project. Use a shell with pipeline failure reporting enabled and check the exit status of the whole pipeline.
+
+```sh
+gcloud logging read 'timestamp>="2026-12-13T14:05:00Z" AND timestamp<"2026-12-13T14:30:00Z"' --project="$TEST_PROJECT" --order=asc --limit=5000 --format=json | python3 -I -B protocol/enclave/gcp_cs_probe/private_log_scan.py "$FINGERPRINT_FILE"
+```
+
+Empty, malformed, oversized or capped input and any detected marker stop the check. Split large time ranges and account for the complete interval separately. Verify the logging view, retention and VM coverage independently. A clean result alone cannot establish either privacy case P01 or P11.
+
 ## Observed test history
 
 * On the Studio, the initial integrated Python run completed with 569 passes, 11 environment-specific skips and three warnings. The skipped Linux and NVIDIA checks were exercised separately. An independent offline reconstruction from the locked artifacts produced the same 970-file worker layer for `f8ac990`, SHA-256 `72d26f223f6d7278bbcec01e28ab0109e53aa1f7991a2e8d61fdc41e5e5b5e1f`. This comparison covered the appended tar layer.
