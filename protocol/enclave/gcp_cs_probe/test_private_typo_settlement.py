@@ -18,6 +18,7 @@ import ssl
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 
 from coincurve import PrivateKey
 from eth_utils import keccak, to_checksum_address
@@ -31,6 +32,7 @@ import private_client
 import private_receipt
 import private_relay
 import private_transport
+import private_trial
 import qwen_buyer
 import qwen_chain
 import qwen_link
@@ -38,7 +40,7 @@ from private_attestation import bound_settings
 from private_receipt import Session
 from private_transport import decode, encrypt_delta, receive, send
 from qwen_link import digest
-from timp.wire import address_from_privkey, envelope_to_dict
+from timp.wire import address_from_privkey, envelope_from_dict, envelope_to_dict
 
 
 RUN = os.environ.get("TIMP_PRIVATE_TYPO_SETTLEMENT_E2E") == "1"
@@ -130,7 +132,8 @@ def _run_anvil(anvil: str, port: int):
     )
 
 
-def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("buyer_disconnects", (False, True), ids=("typo-complete", "s04-leaves-after-authorization"))
+def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, monkeypatch, buyer_disconnects):
     """Run Typo -> real buyer -> encrypted signed claim -> keeper -> buyer recovery."""
     anvil = shutil.which("anvil") or str(Path("~/.foundry/bin/anvil").expanduser())
     protocol_root = Path(__file__).resolve().parents[2]
@@ -141,9 +144,11 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
 
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(key, raising=False)
-    rpc_port, tls_port = _free_loopback_port(), _free_loopback_port()
-    while rpc_port == tls_port:
+    rpc_port, tls_port, collector_port = _free_loopback_port(), _free_loopback_port(), _free_loopback_port()
+    while tls_port == rpc_port:
         tls_port = _free_loopback_port()
+    while collector_port in {rpc_port, tls_port}:
+        collector_port = _free_loopback_port()
     proc = None
     root = tmp_path / "buyer-approval"
     root.mkdir(mode=0o700)
@@ -157,8 +162,18 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
     listener.bind(("127.0.0.1", tls_port))
     listener.listen(1)
     listener.settimeout(45)
+    collector_listener = None
+    if buyer_disconnects:
+        collector_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        collector_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        collector_listener.bind(("127.0.0.1", collector_port))
+        collector_listener.listen(1)
+        collector_listener.settimeout(5)
     server_errors: list[BaseException] = []
+    collector_errors: list[BaseException] = []
     delivered: dict[str, object] = {}
+    queued = threading.Event()
+    seller_exit = threading.Event()
     server_box = BoxPrivateKey.generate()
     generation = ("01" + "00" * 7) + os.urandom(24).hex()
     challenge = os.urandom(32)
@@ -220,6 +235,8 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             attestation_ref=digest(b"proof", proof), meter=meter, signer=signer,
         )
         approved = (execution, auth)
+        from private_worker import DeliveryQueue
+        delivery_queue = DeliveryQueue()
 
         def serve_purchase():
             try:
@@ -234,6 +251,11 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                     payload = decode(plaintext)
                     terms = private_receipt.terms_from_dict(payload["terms"])
                     voucher = private_receipt.voucher_from_dict(payload["voucher"])
+                    if buyer_disconnects:
+                        # The existing buyer disconnect option closes its TLS
+                        # connection after authorization; the worker still runs.
+                        if peer.recv(1) != b"":
+                            raise ValueError("buyer did not disconnect after authorization")
                     engine = _SyntheticEngine()
 
                     def generate(chat):
@@ -241,14 +263,25 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
 
                         def emit(text):
                             nonlocal index
-                            send(peer, encrypt_delta(voucher.job, index, text, terms.reader, SIGNER_KEY))
+                            frame = encrypt_delta(voucher.job, index, text, terms.reader, SIGNER_KEY)
+                            if not buyer_disconnects:
+                                send(peer, frame)
                             index += 1
 
                         return engine.generate_chat(chat, execution.max_tokens, emit, lambda: False)
 
                     envelope = execution.execute(payload, METER_KEY, SIGNER_KEY, generate)
-                    delivered["envelope"] = envelope
-                    send(peer, {"envelope": envelope_to_dict(envelope)})
+                    if buyer_disconnects:
+                        delivery_queue.put({
+                            "envelope": envelope_to_dict(envelope), "buyer": payload["buyer"],
+                            "meter": meter,
+                        })
+                        queued.set()
+                        if not seller_exit.wait(timeout=30):
+                            raise TimeoutError("seller fixture was not released after collector custody")
+                    else:
+                        delivered["envelope"] = envelope
+                        send(peer, {"envelope": envelope_to_dict(envelope)})
             except BaseException as exc:
                 server_errors.append(exc)
             finally:
@@ -264,7 +297,32 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                     peer.settimeout(45)
                     yield peer
 
+        @contextmanager
+        def local_collector_connect():
+            with closing(socket.create_connection(("127.0.0.1", collector_port), timeout=10)) as sock:
+                with private_transport.client_context().wrap_socket(sock, server_hostname="timp-local.invalid") as peer:
+                    peer.settimeout(45)
+                    yield peer
+
+        def serve_collector():
+            try:
+                assert collector_listener is not None
+                raw, _ = collector_listener.accept()
+                with server_context.wrap_socket(raw, server_side=True) as peer:
+                    request = receive(peer, 8192)
+                    if set(request) != {"pull"}:
+                        raise ValueError("collector sent an invalid request")
+                    record = delivery_queue.next(request["pull"], timeout=10)
+                    send(peer, {"record": record})
+            except BaseException as exc:
+                collector_errors.append(exc)
+            finally:
+                if collector_listener is not None:
+                    collector_listener.close()
+
         monkeypatch.setattr(private_client, "connect", local_client_connect)
+        if buyer_disconnects:
+            monkeypatch.setattr(private_trial, "connect", local_collector_connect)
         chain = qwen_chain.Chain(BUYER_KEY, SELLER)
         callback_result: dict[str, object] = {}
 
@@ -301,17 +359,62 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             assert public["tx"] == callback_result["settled"]["tx"]
             return {key: final[key] for key in ("content", "finish_reason", "usage")}
 
-        import private_typo
-        assert private_typo.exercise(TYPO, typo_purchase) is None
+        if buyer_disconnects:
+            from qwen_typo import approved_request
+            from private_typo import chat_of
+
+            reader = BoxPrivateKey.generate()
+            with private_client.connect() as peer:
+                direct = private_client.purchase(
+                    peer, approved, chat_of(approved_request()), chain, BUYER_KEY,
+                    reader, root, action="disconnect",
+                )
+            assert direct is None
+            assert queued.wait(timeout=10)
+
+            collector = threading.Thread(target=serve_collector, name="loopback-durable-collector", daemon=True)
+            collector.start()
+            collect_clock = iter((time.monotonic(), time.monotonic() + 1, time.monotonic() + 901))
+            monkeypatch.setattr(private_trial, "time", SimpleNamespace(
+                monotonic=lambda: next(collect_clock), sleep=lambda _seconds: None,
+            ))
+            private_trial.collect(outbox, 1)
+            collector.join(timeout=10)
+            if collector.is_alive() or collector_errors:
+                raise RuntimeError("durable collector did not finish cleanly") from (collector_errors[0] if collector_errors else None)
+            records = json.loads(outbox.read_text(encoding="utf-8"))["orders"]
+            assert len(records) == 1 and records[0]["state"] == "pending"
+            assert records[0]["envelope"] == delivery_queue.records[next(iter(delivery_queue.records))]["envelope"]
+            assert b'"chat"' not in outbox.read_bytes() and b'"content"' not in outbox.read_bytes()
+            collected_env = envelope_from_dict(records[0]["envelope"])
+            assert private_relay.status(outbox, channel=collected_env.channel, job=collected_env.receipt.job)["state"] == "pending"
+            assert worker.is_alive(), "collector must persist custody before seller exit"
+            seller_exit.set()
+            worker.join(timeout=10)
+            if worker.is_alive() or server_errors:
+                raise RuntimeError("seller fixture did not exit cleanly") from (server_errors[0] if server_errors else None)
+            with delivery_queue.condition:
+                delivery_queue.records.clear()
+            callback_result["settled"] = private_relay.run_keeper(
+                outbox, keeper_key=KEEPER_KEY, expected_keeper=keeper,
+                service_factory=local_anvil_keeper,
+            )
+            callback_result.update(result=None, reader=reader, envelope=None)
+        else:
+            import private_typo
+            assert private_typo.exercise(TYPO, typo_purchase) is None
         worker.join(timeout=10)
         if worker.is_alive():
             raise TimeoutError("loopback inference worker did not finish")
         if server_errors:
             raise AssertionError("synthetic loopback worker failed") from server_errors[0]
-        assert callback_result["result"]["content"] == "42"
-        assert delivered["envelope"] == callback_result["envelope"]
-
-        env = callback_result["envelope"]
+        if buyer_disconnects:
+            assert callback_result["result"] is None, "disconnect must not return a direct answer"
+            env = collected_env
+        else:
+            assert callback_result["result"]["content"] == "42"
+            assert delivered["envelope"] == callback_result["envelope"]
+            env = callback_result["envelope"]
         settled = callback_result["settled"]
         assert settled["state"] == "settled"
         assert settled["amount"] == 204
@@ -322,7 +425,11 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             chain, runtime, 32, callback_result["reader"], root, keeper=keeper, timeout=2,
         )
         assert recovered_env == env
-        assert recovered["content"] == callback_result["result"]["content"] == "42"
+        if buyer_disconnects:
+            assert callback_result["result"] is None
+            assert recovered["content"] == "42"
+        else:
+            assert recovered["content"] == callback_result["result"]["content"] == "42"
         assert recovered["finish_reason"] == "stop"
         assert public["tx"] == settled["tx"]
         assert public["block"] == settled["block"]
@@ -345,10 +452,19 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             chain, runtime, 32, callback_result["reader"], root, "typo",
         ) == refund
     finally:
+        seller_exit.set()
         try:
             listener.close()
         except OSError:
             pass
+        if collector_listener is not None:
+            try:
+                collector_listener.close()
+            except OSError:
+                pass
+        for thread in (locals().get("worker"), locals().get("collector")):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=5)
         if proc is not None and proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
