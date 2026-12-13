@@ -39,6 +39,32 @@ def test_h10_revoked_identity_is_rejected_before_new_work(monkeypatch):
         )
 
 
+def test_prove_passes_configured_revocations_to_buyer_appraiser(monkeypatch):
+    import private_client
+    challenge = b"p" * 32
+    peer = SimpleNamespace(getpeercert=lambda *, binary_form: TLS_DER)
+    bundle = _bundle(challenge, private_attestation.bound_settings(
+        profile(32), TLS_DER, GENERATION,
+    ))
+    revoked = (f"ueid:{UEID}", f"runtime:{RUNTIME}")
+    seen = {}
+    monkeypatch.setattr(private_client, "secrets", SimpleNamespace(
+        token_bytes=lambda _size: challenge,
+    ))
+    monkeypatch.setattr(private_client, "send", lambda *_a: None)
+    monkeypatch.setattr(private_client, "receive", lambda *_a: bundle)
+    monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
+
+    def appraise(*args, **kwargs):
+        seen["revoked"] = kwargs["revoked"]
+        from qwen_link import session
+        return session(bundle, session_factory=Session)
+
+    monkeypatch.setattr(private_client, "appraise_private", appraise)
+    _execution, _auth = private_client.prove(peer, RUNTIME, 32, revoked=revoked)
+    assert seen["revoked"] == revoked
+
+
 def test_h10_sealed_prior_purchase_recovers_under_its_original_policy(tmp_path, monkeypatch):
     """A current revocation rejects new approval but preserves prior recovery."""
     tmp_path.chmod(0o700)

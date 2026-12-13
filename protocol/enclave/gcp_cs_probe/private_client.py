@@ -95,6 +95,9 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False):
 
     execution = appraise_private(bundle, challenge, runtime, approved, tls, jwks,
                                  appraise_nvidia, revoked=revoked)
+    # Keep the socket only on the in-memory approved execution. The sealed
+    # archive contains public proof data, never a live socket or descriptor.
+    execution._approval_peer = peer
     rejected = []
     if controls:
         rejected = run_private_negative_controls(bundle, challenge, runtime, approved, tls,
@@ -145,7 +148,27 @@ def cancel(peer):
         raise ValueError("cancellation unconfirmed")
 
 
-def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete"):
+def _check_live_approval(peer, execution, auth, revoked):
+    if getattr(execution, "_approval_peer", None) is not peer:
+        raise ValueError("purchase must use the same TLS connection as approval")
+    remote = peer.getpeercert(binary_form=True)
+    if remote.hex() != auth["tls"] or digest(b"proof", auth["proof"]) != execution.attestation_ref:
+        raise ValueError("connection or approval changed")
+    now = time.time()
+    if not 0 <= now - auth["checked_at"] < 210:
+        raise ValueError("approval expired")
+    claims = verify.verify_google_token(auth["proof"]["google"]["token"],
+                                        jwks=auth["google_public_keys"])
+    # Reapply the supplied local denylist against the already appraised signed
+    # evidence. NVAT has run once during prove; purchase does not repeat it.
+    from private_attestation import _check_revocations, _gpu_claim
+    identity = auth["proof"]["identity"]
+    signed_gpu = _gpu_claim(claims)
+    _check_revocations(identity, auth["proof"]["gpu"], signed_gpu,
+                       identity["settings"]["generation"], revoked)
+
+
+def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete", revoked=()):
     if action not in ("complete", "disconnect", "cancel"):
         raise ValueError("unsupported order action")
     execution, auth = approved
@@ -154,23 +177,21 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
         raise ValueError("request required normalization before approval")
     if chain.buyer != address_from_privkey(buyer) or chain.provider != SELLER:
         raise ValueError("unexpected participant")
+    _check_live_approval(peer, execution, auth, revoked)
     payload, terms, salt = authorize(execution, chat, buyer, reader)
     h = auth["proof"]["identity"]
-    remote = peer.getpeercert(binary_form=True)
-    if remote.hex() != auth["tls"] or digest(b"proof", auth["proof"]) != execution.attestation_ref:
-        raise ValueError("connection or approval changed")
     request = seal(payload, h["box"])
     if len(encode(request)) > 65536:
         raise ValueError("order too large")
     auth = dict(auth, payload=payload, start_block=chain.w3.eth.block_number)
     archive(root, auth, reader)
     voucher = voucher_from_dict(payload["voucher"])
+    _check_live_approval(peer, execution, auth, revoked)
     if chain.open(terms, salt, deposit=DEPOSIT) != voucher.channel:
         raise ValueError("channel mismatch")
-    # Recheck expiry after waiting for the funding transactions.
-    verify.verify_google_token(auth["proof"]["google"]["token"], jwks=auth["google_public_keys"])
-    if not 0 <= time.time() - auth["checked_at"] < 210:
-        raise ValueError("approval expired while funding")
+    # Funding can take time; require the same live peer and current approval
+    # immediately before disclosing the sealed order.
+    _check_live_approval(peer, execution, auth, revoked)
     send(peer, request)
     if action == "disconnect":
         return None

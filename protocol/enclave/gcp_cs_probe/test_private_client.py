@@ -1,6 +1,8 @@
 """Pre-disclosure, reader recovery and seller handoff boundaries."""
 import io
 import pytest
+from types import SimpleNamespace
+from coincurve import PrivateKey
 from nacl.public import PrivateKey as Reader
 from nacl.exceptions import CryptoError
 
@@ -8,6 +10,7 @@ import private_client as client
 from test_private_receipt import _setup
 from private_transport import receive, send, encrypt_delta
 from timp.wire import envelope_to_dict
+from qwen_link import digest
 
 
 class Peer:
@@ -83,6 +86,148 @@ def test_cancel_requires_positive_acknowledgment():
     client.cancel(peer)
     peer.outs.seek(0)
     assert receive(peer.outs) == {"cancel": True}
+
+
+@pytest.mark.parametrize("failure", ["expired-token", "stale-approval"])
+def test_purchase_rejects_expired_or_stale_approval_before_funding(tmp_path, monkeypatch, failure):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    calls = {"token": 0, "appraisal": 0}
+
+    def verify_token(*_args, **_kwargs):
+        calls["token"] += 1
+        if failure == "expired-token":
+            raise ValueError("token_expired")
+        return _signed_claims()
+
+    monkeypatch.setattr(client.verify, "verify_google_token", verify_token)
+    monkeypatch.setattr(client, "appraise_private", lambda *a, **k: calls.__setitem__("appraisal", 1))
+    if failure == "stale-approval":
+        approved[1]["checked_at"] = int(client.time.time()) - 210
+
+    with pytest.raises(ValueError):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert chain.opens == 0
+    assert not (tmp_path / "approval.sealed").exists()
+
+
+def test_purchase_rechecks_token_after_funding(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    calls = {"token": 0}
+
+    def verify_token(*_args, **_kwargs):
+        calls["token"] += 1
+        if calls["token"] == 3:
+            raise ValueError("token_expired")
+        return _signed_claims()
+
+    monkeypatch.setattr(client.verify, "verify_google_token", verify_token)
+    monkeypatch.setattr(client, "appraise_private", lambda *a, **k: approved[0])
+    monkeypatch.setattr(client, "send", lambda *_args: None)
+
+    with pytest.raises(ValueError, match="token_expired"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert chain.opens == 1
+    assert calls["token"] == 3
+
+
+def test_purchase_requires_the_same_live_peer_object_even_with_same_certificate(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    different_peer = Peer()
+    assert different_peer.getpeercert(binary_form=True) == peer.getpeercert(binary_form=True)
+    monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
+
+    with pytest.raises(ValueError, match="same TLS connection"):
+        client.purchase(different_peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert chain.opens == 0
+
+
+@pytest.mark.parametrize("revoked", [
+    "ueid:0x" + "17" * 20,
+    "driver:550.90",
+    "vbios:96.00.00.00.01",
+])
+def test_purchase_applies_configured_gpu_revocations_before_funding(tmp_path, monkeypatch, revoked):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: pytest.fail(
+        "purchase must not repeat the local NVAT appraisal",
+    ))
+    with pytest.raises(ValueError, match="revoked"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect", revoked=(revoked,))
+    assert chain.opens == 0
+
+
+def test_purchase_rechecks_staleness_after_funding(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    times = iter((1000, 1000, 1210))
+    monkeypatch.setattr(client.time, "time", lambda: next(times))
+    approved[1]["checked_at"] = 1000
+    monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
+    monkeypatch.setattr(client, "send", lambda *_args: pytest.fail("disclosure after stale approval"))
+    with pytest.raises(ValueError, match="approval expired"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+    assert chain.opens == 1
+
+
+def _purchase_fixture(tmp_path, monkeypatch):
+    from test_private_receipt import _setup
+    from timp.wire import address_from_privkey
+
+    tmp_path.chmod(0o700)
+    execution, initial, reader, _meter, _signer = _setup()
+    monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
+    buyer = PrivateKey()
+    payload = {"chat": initial["chat"], "settings": execution.settings,
+               "voucher": {"channel": "00" * 32, "job": "11" * 32,
+                           "ceiling": 10000, "valid_until": 9999999999}}
+    proof = {
+        "identity": {"box": "55" * 32, "runtime": "sha256:" + "11" * 32,
+                     "model": "sha256:" + "22" * 32, "meter": "0x" + "33" * 20,
+                     "signer": "0x" + "44" * 20,
+                     "settings": {"generation": "66" * 32, "tls_sha256": "77" * 32}},
+        "gpu": {}, "google": {"token": "synthetic-token"},
+    }
+    execution.attestation_ref = digest(b"proof", proof)
+    peer = Peer()
+    execution._approval_peer = peer
+    approved = (execution, {
+        "proof": proof, "tls": b"actual peer".hex(), "checked_at": int(client.time.time()),
+        "google_public_keys": {"keys": []}, "challenge": "22" * 32,
+        "gpu_appraisal": {"verified": True},
+        "rejected": [],
+    })
+    chain = SimpleNamespace(
+        buyer=address_from_privkey(buyer), provider=client.SELLER, opens=0,
+        w3=SimpleNamespace(eth=SimpleNamespace(block_number=3)),
+    )
+
+    def open_channel(*_args, **_kwargs):
+        chain.opens += 1
+        return bytes.fromhex(payload["voucher"]["channel"])
+
+    chain.open = open_channel
+    monkeypatch.setattr(client, "authorize", lambda *_args: (payload, object(), bytes(32)))
+    monkeypatch.setattr(client, "seal", lambda *_args: {"sealed": "synthetic"})
+    monkeypatch.setattr(client, "voucher_from_dict", lambda _raw: SimpleNamespace(
+        channel=bytes.fromhex(payload["voucher"]["channel"]),
+    ))
+    return peer, approved, chain, buyer, reader, payload
+
+
+def _signed_claims():
+    return {"submods": {"nvidia_gpu": {
+        "cc_mode": "ON", "cc_feature": "SPT", "gpus": [{
+            "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
+            "driver_version": "550.90", "vbios_version": "96.00.00.00.01",
+        }],
+    }}}
 
 
 def test_settled_delivery_fails_private_verification_without_hiding_payment(tmp_path, monkeypatch, capsys):

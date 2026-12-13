@@ -14,6 +14,7 @@ from nacl.public import PrivateKey as Reader
 from nacl.exceptions import CryptoError
 
 from private_client import SettledButUnverified, StartupError, connect, prove, purchase, recover, restore
+from private_attestation import _revoked_values
 from private_engine import validate_chat
 from private_receipt import SELLER
 from private_transport import receive, send
@@ -69,26 +70,33 @@ def accept_record(path, record):
     env = envelope_from_dict(record["envelope"])
     if encode(envelope_to_dict(env)) != encode(record["envelope"]):
         raise ValueError("unapproved envelope fields")
-    store(path, env, buyer=record["buyer"], meter=record["meter"])
-    return env
+    created = store(path, env, buyer=record["buyer"], meter=record["meter"])
+    if type(created) is not bool:
+        raise ValueError("relay store did not report whether it created a record")
+    return env, created
 
 
 def collect(path, count):
     if not 1 <= count <= 8:
         raise ValueError("invalid order count")
     seen = []
+    created = 0
     deadline = time.monotonic() + 900
-    while len(seen) < count and time.monotonic() < deadline:
+    while created < count and time.monotonic() < deadline:
         with connect() as peer:
             peer.settimeout(25)
             send(peer, {"pull": seen})
             record = receive(peer)["record"]
         if record is None:
             continue
-        env = accept_record(path, record)
-        seen.append(digest(b"public-claim", record).hex())
-        report(durable=True, channel=env.channel.hex(), job=env.receipt.job.hex())
-    if len(seen) != count:
+        env, is_new = accept_record(path, record)
+        claim_id = digest(b"public-claim", record).hex()
+        if claim_id not in seen:
+            seen.append(claim_id)
+        if is_new:
+            created += 1
+        report(durable=is_new, channel=env.channel.hex(), job=env.receipt.job.hex())
+    if created != count:
         raise TimeoutError("missing orders")
 
 
@@ -166,12 +174,13 @@ def buyer_case(args):
     if root.exists():
         raise ValueError("case already started")
     with connect() as peer:
-        approved = prove(peer, args.runtime, limit, controls=True)
+        approved = prove(peer, args.runtime, limit, controls=True, revoked=args.revoked)
         report(proof="accepted", controls=approved[1]["rejected"])
         root.mkdir(mode=0o700)
         def place(chat):
             action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
-            received = purchase(peer, approved, chat, chain, buyer, reader, root, action=action)
+            received = purchase(peer, approved, chat, chain, buyer, reader, root,
+                                action=action, revoked=args.revoked)
             report(funding=chain.open_tx, action=action)
             if received is not None:
                 return verify_paid(chain, args.runtime, limit, reader, root, case, received)
@@ -194,7 +203,13 @@ def main():
     p.add_argument("--outbox", type=Path)
     p.add_argument("--count", type=int, default=1)
     p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool"))
+    p.add_argument("--revoked", action="append", default=[], metavar="IDENTIFIER",
+                   help="deny an exact local attestation identifier (repeatable)")
     args = p.parse_args()
+    try:
+        args.revoked = tuple(sorted(_revoked_values(args.revoked)))
+    except ValueError as exc:
+        p.error(str(exc))
     if args.action == "collect":
         collect(args.outbox, args.count)
     elif args.action == "health":
@@ -206,7 +221,7 @@ def main():
     elif args.action == "prove":
         with connect() as peer:
             try:
-                execution, auth = prove(peer, args.runtime, 32, controls=True)
+                execution, auth = prove(peer, args.runtime, 32, controls=True, revoked=args.revoked)
             except StartupError as exc:
                 report(stage=str(exc))
                 raise

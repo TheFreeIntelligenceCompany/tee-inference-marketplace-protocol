@@ -1,4 +1,5 @@
 """Qualification harness must not log private canaries or store unchecked records."""
+from types import SimpleNamespace
 from coincurve import PrivateKey
 from private_client import authorize
 
@@ -53,3 +54,67 @@ def test_refund_cli_selects_only_archived_case(tmp_path, monkeypatch, capsys):
     private_trial.main()
     assert calls == [(chain, "runtime", 128, reader, tmp_path / "cancel", "cancel")]
     assert capsys.readouterr().out.strip() == '{"amount": 10000}'
+
+
+def test_collector_does_not_count_idempotent_existing_claim(tmp_path, monkeypatch):
+    import private_trial
+    from contextlib import contextmanager
+
+    first = {"envelope": {"marker": "duplicate"}, "buyer": "buyer", "meter": "meter"}
+    second = {"envelope": {"marker": "new"}, "buyer": "buyer", "meter": "meter"}
+    records = iter((first, second))
+    sent = []
+
+    class Peer:
+        def settimeout(self, _timeout):
+            pass
+
+    @contextmanager
+    def connect():
+        yield Peer()
+
+    def send(_peer, message):
+        sent.append(list(message["pull"]))
+
+    monkeypatch.setattr(private_trial, "connect", connect)
+    monkeypatch.setattr(private_trial, "send", send)
+    monkeypatch.setattr(private_trial, "receive", lambda _peer: {"record": next(records)})
+    monkeypatch.setattr(private_trial, "accept_record", lambda _path, record: (
+        SimpleNamespace(channel=b"c", receipt=SimpleNamespace(job=b"j")),
+        record is second,
+    ))
+    private_trial.collect(tmp_path / "relay.json", 1)
+    assert len(sent) == 2
+    assert sent[0] == []
+    assert sent[1] == [private_trial.digest(b"public-claim", first).hex()]
+
+
+def test_accept_record_reports_new_vs_idempotent_store(tmp_path, monkeypatch):
+    import private_relay
+    execution, payload, reader, meter, signer = _setup()
+    payload, _, _ = authorize(execution, payload["chat"], PrivateKey(), reader)
+    envelope = execution.execute(payload, meter, signer, _result)
+    record = {"envelope": envelope_to_dict(envelope), "buyer": payload["buyer"],
+              "meter": execution.meter}
+    outcomes = iter((True, False))
+    monkeypatch.setattr(private_relay, "store", lambda *_a, **_k: next(outcomes))
+    assert accept_record(tmp_path / "claims.json", record)[1] is True
+    assert accept_record(tmp_path / "claims.json", record)[1] is False
+
+
+def test_cli_revocations_are_repeatable_and_validated(tmp_path, monkeypatch):
+    import private_trial
+    import sys
+    calls = []
+    monkeypatch.setattr(private_trial, "buyer_case", lambda args: calls.append(args.revoked))
+    monkeypatch.setattr(sys, "argv", ["trial", "buy", "--case", "one", "--runtime", "runtime",
+                                      "--keys", str(tmp_path), "--buyer", "buyer",
+                                      "--revoked", "ueid:0x" + "17" * 20,
+                                      "--revoked", "runtime:sha256:" + "01" * 32])
+    private_trial.main()
+    assert calls == [("runtime:sha256:" + "01" * 32, "ueid:0x" + "17" * 20)]
+    monkeypatch.setattr(sys, "argv", ["trial", "prove", "--revoked", "malformed identifier"])
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+    assert exc.value.code == 2
+    assert calls == [("runtime:sha256:" + "01" * 32, "ueid:0x" + "17" * 20)]

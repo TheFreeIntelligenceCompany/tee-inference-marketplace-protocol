@@ -19,7 +19,7 @@ from typing import Any, Callable
 from eth_utils import to_checksum_address
 from web3 import Web3
 
-from private_client import recover as recover_private_claim
+from private_client import SettledButUnverified, recover as recover_private_claim
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER
 from qwen_chain import DELIVERY_CHANNEL_ADDRESS, TEST_USDC_ADDRESS
 from nacl.public import SealedBox
@@ -28,6 +28,7 @@ from qwen_keeper import KEEPER
 from timp.wire import (
     AUTH_EOA_ONLY,
     channel_id,
+    compute_charge,
     terms_from_dict,
     verify_voucher,
     voucher_from_dict,
@@ -35,6 +36,8 @@ from timp.wire import (
 
 STATE_FILE = "refund.state.json"
 _MAX_APPROVAL_BYTES = 4 * 1024 * 1024
+_LOG_PAGE_BLOCKS = 2_000
+_MAX_LOG_SCAN_BLOCKS = 5_000_000
 
 
 def _directory(path: Path) -> None:
@@ -126,10 +129,22 @@ def _check_transaction(chain: Any, tx_hash: Any, block_number: int) -> Any:
     return tx
 
 
+def _paged_logs(chain: Any, event: Any, start_block: int, filters: dict[str, Any]) -> list[Any]:
+    end_block = int(chain.w3.eth.block_number)
+    if start_block < 0 or end_block < start_block:
+        raise ValueError("invalid historical event range")
+    if end_block - start_block + 1 > _MAX_LOG_SCAN_BLOCKS:
+        raise RuntimeError("historical event search exceeds the configured safety bound")
+    result = []
+    for page_start in range(start_block, end_block + 1, _LOG_PAGE_BLOCKS):
+        page_end = min(end_block, page_start + _LOG_PAGE_BLOCKS - 1)
+        result.extend(event.get_logs(from_block=page_start, to_block=page_end,
+                                     argument_filters=filters))
+    return result
+
+
 def _find_channel_close(chain: Any, start_block: int, channel: bytes, amount: int) -> tuple[str, int]:
-    search_from = max(start_block, int(chain.w3.eth.block_number) - 1_000)
-    logs = chain.contract.events.Closed().get_logs(
-        from_block=search_from, to_block="latest", argument_filters={"channel": channel})
+    logs = _paged_logs(chain, chain.contract.events.Closed(), start_block, {"channel": channel})
     matching = [log for log in logs
                 if bytes(_event_value(_event_args(log), "channel", 0)) == channel
                 and int(_event_value(_event_args(log), "returned", 1)) == amount]
@@ -143,9 +158,8 @@ def _find_channel_close(chain: Any, start_block: int, channel: bytes, amount: in
 
 
 def _find_withdrawal(chain: Any, start_block: int, amount: int) -> tuple[str, int]:
-    search_from = max(start_block, int(chain.w3.eth.block_number) - 1_000)
-    logs = chain.contract.events.Withdrawn().get_logs(
-        from_block=search_from, to_block="latest", argument_filters={"account": chain.buyer})
+    logs = _paged_logs(chain, chain.contract.events.Withdrawn(), start_block,
+                       {"account": chain.buyer})
     matching = [log for log in logs
                 if _checksum(_event_value(_event_args(log), "account", 0)) == chain.buyer
                 and int(_event_value(_event_args(log), "amount", 1)) == amount]
@@ -161,11 +175,9 @@ def _find_withdrawal(chain: Any, start_block: int, amount: int) -> tuple[str, in
     return _tx_hash(tx_hash), block
 
 
-def _find_delivery_tx(chain: Any, start_block: int, channel: bytes, job: bytes) -> str:
-    search_from = max(start_block, int(chain.w3.eth.block_number) - 1_000)
-    logs = chain.contract.events.Delivered().get_logs(
-        from_block=search_from, to_block="latest",
-        argument_filters={"channel": channel, "job": job})
+def _find_delivery(chain: Any, start_block: int, channel: bytes, job: bytes) -> tuple[str, int, int]:
+    logs = _paged_logs(chain, chain.contract.events.Delivered(), start_block,
+                       {"channel": channel, "job": job})
     matching = [log for log in logs
                 if bytes(_event_value(_event_args(log), "channel", 0)) == channel
                 and bytes(_event_value(_event_args(log), "job", 1)) == job]
@@ -175,7 +187,10 @@ def _find_delivery_tx(chain: Any, start_block: int, channel: bytes, job: bytes) 
     tx_hash = log["transactionHash"] if isinstance(log, dict) else log.transactionHash
     block = int(log["blockNumber"] if isinstance(log, dict) else log.blockNumber)
     _check_transaction(chain, tx_hash, block)
-    return _tx_hash(tx_hash)
+    amount = int(_event_value(_event_args(log), "amount", 3))
+    if amount <= 0:
+        raise ValueError("selected delivery has an invalid settled amount")
+    return _tx_hash(tx_hash), block, amount
 
 
 def _restore_approval(root: Path, reader: Any) -> dict[str, Any]:
@@ -255,6 +270,52 @@ def _journal_matches(state: dict[str, Any], *, channel: bytes, job: bytes,
     return all(state.get(key) == value for key, value in expected.items())
 
 
+def _decoded_field(value: Any, name: str, index: int) -> Any:
+    if isinstance(value, dict):
+        return value[name]
+    if isinstance(value, (tuple, list)):
+        return value[index]
+    raise ValueError("malformed canonical claim input")
+
+
+def _verify_unverified_settlement(chain: Any, settlement: Any, *, start_block: int,
+                                  channel: bytes, job: bytes, spent: int,
+                                  event_tx: str, event_block: int,
+                                  event_amount: int) -> int:
+    """Verify on-chain payment independently when private result checks failed."""
+    fields = {"tx", "amount", "block", "channel", "job"}
+    if not isinstance(settlement, dict) or set(settlement) != fields:
+        raise ValueError("unverified settlement evidence is malformed")
+    if (event_block < start_block or settlement["tx"] != event_tx or settlement["channel"] != channel.hex()
+            or settlement["job"] != job.hex()
+            or type(settlement["amount"]) is not int or settlement["amount"] != event_amount
+            or type(settlement["block"]) is not int or settlement["block"] != event_block):
+        raise ValueError("unverified settlement does not match canonical delivery")
+    tx = chain.w3.eth.get_transaction(event_tx)
+    tx_input = tx["input"] if isinstance(tx, dict) else tx.input
+    sender = tx["from"] if isinstance(tx, dict) else tx["from"]
+    if _checksum(sender) != _checksum(KEEPER):
+        raise ValueError("unverified settlement has an unexpected keeper")
+    function, args = chain.contract.decode_function_input(tx_input)
+    if getattr(function, "fn_name", None) != "claim":
+        raise ValueError("unverified settlement transaction is not a direct claim")
+    claim_channel = bytes(args["channel"])
+    receipt = args["receipt"]
+    claim_job = bytes(_decoded_field(receipt, "job", 0))
+    counts = _decoded_field(receipt, "counters", 1)
+    ceiling = int(args["ceiling"])
+    if (claim_channel != channel or claim_job != job
+            or not 0 < ceiling <= DEPOSIT or event_amount > ceiling):
+        raise ValueError("unverified claim input does not match the selected trial")
+    computed = compute_charge(counts, RATES)
+    if (computed != event_amount or chain.amount is None
+            or int(chain.amount) != event_amount or int(spent) != event_amount):
+        raise ValueError("unverified claim amount does not match canonical spend")
+    if not chain.contract.functions.paidJob(channel, job).call():
+        raise ValueError("unverified delivery is not marked paid")
+    return event_amount
+
+
 def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_root: Path,
                  case: str, *, recovery: Callable[..., Any] | None = None) -> dict[str, Any]:
     """Close and withdraw one expired synthetic trial's unused buyer deposit.
@@ -284,19 +345,38 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
         raise ValueError("trial channel has not expired")
 
     paid = bool(chain.contract.functions.paidJob(channel, job).call())
+    settlement_verified = False
+    private_execution_verified = False
+    settlement_tx = None
+    settlement_block = None
+    settlement_amount = None
     if paid:
         recover_fn = recovery or recover_private_claim
-        tx_hash = _find_delivery_tx(chain, start_block, channel, job)
-        recovered = recover_fn(chain, runtime, limit, reader, root,
-                               keeper=KEEPER, tx_hash=tx_hash)
-        if not isinstance(recovered, tuple) or len(recovered) != 3:
-            raise ValueError("private claim recovery returned invalid evidence")
-        _, envelope, public = recovered
-        amount = int(chain.amount if chain.amount is not None else public.get("amount", 0))
-        if (bytes(envelope.channel) != channel or bytes(envelope.receipt.job) != job
-                or int(public.get("amount", -1)) != amount or amount <= 0
-                or int(spent) != amount or amount > DEPOSIT):
-            raise ValueError("settlement does not match the selected trial job")
+        tx_hash, event_block, event_amount = _find_delivery(chain, start_block, channel, job)
+        try:
+            recovered = recover_fn(chain, runtime, limit, reader, root,
+                                   keeper=KEEPER, tx_hash=tx_hash)
+        except SettledButUnverified as exc:
+            amount = _verify_unverified_settlement(
+                chain, exc.settlement, start_block=start_block,
+                channel=channel, job=job, spent=int(spent),
+                event_tx=tx_hash, event_block=event_block,
+                event_amount=event_amount)
+            settlement_verified = True
+            settlement_tx, settlement_block, settlement_amount = tx_hash, event_block, amount
+        else:
+            if not isinstance(recovered, tuple) or len(recovered) != 3:
+                raise ValueError("private claim recovery returned invalid evidence")
+            _, envelope, public = recovered
+            amount = int(chain.amount if chain.amount is not None else public.get("amount", 0))
+            if (bytes(envelope.channel) != channel or bytes(envelope.receipt.job) != job
+                    or int(public.get("amount", -1)) != amount or amount <= 0
+                    or int(spent) != amount or amount > DEPOSIT or amount != event_amount
+                    or public.get("tx") != tx_hash or public.get("block") != event_block):
+                raise ValueError("settlement does not match the selected trial job")
+            settlement_verified = True
+            private_execution_verified = True
+            settlement_tx, settlement_block, settlement_amount = tx_hash, event_block, amount
     else:
         amount = 0
         if int(spent) != 0:
@@ -308,7 +388,12 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
     state_file = _read_state(path)
     expected_journal = dict(version=1, channel=channel.hex(), job=job.hex(),
                             buyer=chain.buyer, amount=refund_amount,
-                            start_block=start_block)
+                            start_block=start_block,
+                            settlement_verified=settlement_verified,
+                            private_execution_verified=private_execution_verified,
+                            settlement_tx=settlement_tx,
+                            settlement_block=settlement_block,
+                            settlement_amount=settlement_amount)
     if state_file is not None and not _journal_matches(
             state_file, channel=channel, job=job, buyer=chain.buyer,
             amount=refund_amount, start_block=start_block):
@@ -360,7 +445,10 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
         _write_state(path, state_file)
         return {"channel": channel.hex(), "job": job.hex(), "amount": refund_amount,
                 "close_tx": close_tx, "close_block": close_block,
-                "withdraw_tx": tx_hash, "withdraw_block": block}
+                "withdraw_tx": tx_hash, "withdraw_block": block,
+                "settlement_verified": bool(state_file.get("settlement_verified", False)),
+                "private_execution_verified": bool(state_file.get("private_execution_verified", False)),
+                "settlement_tx": state_file.get("settlement_tx")}
 
     if state_file is not None and state_file.get("stage") == "complete":
         raise ValueError("completed refund journal conflicts with on-chain credit")
@@ -372,19 +460,11 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
         raise ValueError("refund journal has an invalid stage")
 
     if state_file.get("stage") == "withdraw_intent":
-        if int(state_file.get("balance_before", -1)) != token_balance:
-            raise ValueError("withdrawal intent conflicts with current token balance")
-        recent = chain.contract.events.Withdrawn().get_logs(
-            from_block=max(int(state_file["intent_block"]), int(chain.w3.eth.block_number) - 1_000),
-            to_block="latest", argument_filters={"account": chain.buyer})
-        if recent:
-            raise ValueError("withdrawal outcome is unresolved; reconcile the chain before retrying")
-        state_file["stage"] = "ready"
-        _write_state(path, state_file)
+        raise RuntimeError("refund withdrawal is indeterminate; refusing to submit a second withdrawal")
 
     if credit != refund_amount:
         raise ValueError("buyer refund credit does not match approved unused balance")
-    state_file.update(stage="withdraw_intent", close_tx=close_tx,
+    state_file.update(expected_journal, stage="withdraw_intent", close_tx=close_tx,
                       close_block=close_block, balance_before=token_balance,
                       intent_block=int(chain.w3.eth.block_number))
     _write_state(path, state_file)
@@ -407,4 +487,7 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
     _write_state(path, state_file)
     return {"channel": channel.hex(), "job": job.hex(), "amount": refund_amount,
             "close_tx": close_tx, "close_block": close_block,
-            "withdraw_tx": verified_tx, "withdraw_block": withdrawal_block}
+            "withdraw_tx": verified_tx, "withdraw_block": withdrawal_block,
+            "settlement_verified": settlement_verified,
+            "private_execution_verified": private_execution_verified,
+            "settlement_tx": settlement_tx}

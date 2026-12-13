@@ -39,7 +39,6 @@ import qwen_link
 from private_attestation import bound_settings
 from private_receipt import Session
 from private_transport import decode, encrypt_delta, receive, send
-from qwen_link import digest
 from timp.wire import address_from_privkey, envelope_from_dict, envelope_to_dict
 
 
@@ -176,7 +175,6 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
     seller_exit = threading.Event()
     server_box = BoxPrivateKey.generate()
     generation = ("01" + "00" * 7) + os.urandom(24).hex()
-    challenge = os.urandom(32)
     runtime = "sha256:" + os.urandom(32).hex()
     buyer = address_from_privkey(BUYER_KEY)
     keeper = address_from_privkey(KEEPER_KEY)
@@ -184,10 +182,6 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
     signer = address_from_privkey(SIGNER_KEY)
     settings = bound_settings(private_client.profile(32), tls_der, generation)
     proof = {"identity": {}, "gpu": {}, "google": {"token": "synthetic-local-token"}}
-    auth = {
-        "proof": proof, "tls": tls_der.hex(), "checked_at": int(time.time()),
-        "google_public_keys": [], "challenge": challenge.hex(),
-    }
 
     try:
         proc = _run_anvil(anvil, rpc_port)
@@ -221,20 +215,17 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
         monkeypatch.setattr(private_relay, "TEST_USDC_ADDRESS", token_address)
         local_contract = w3.eth.contract(address=contract_address, abi=private_relay.DELIVERY_CHANNEL_ABI)
         monkeypatch.setattr(private_relay, "_connect", lambda: (w3, local_contract))
-        monkeypatch.setattr(private_client.verify, "verify_google_token", lambda token, *, jwks: None)
+        monkeypatch.setattr(private_client.verify, "verify_google_token", lambda token, *, jwks: {
+            "submods": {"nvidia_gpu": {"cc_mode": "ON", "cc_feature": "SPT", "gpus": [{
+                "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
+                "driver_version": "550.90", "vbios_version": "96.00.00.00.01",
+            }]}}
+        })
+        monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
 
-        model_id = bytes.fromhex(MODEL.removeprefix("sha256:"))
-        runtime_id = bytes.fromhex(runtime.removeprefix("sha256:"))
         execution_box = server_box.public_key
-        identity = qwen_link.identity(
-            challenge, runtime, MODEL, settings, bytes(execution_box).hex(), meter, signer,
-        )
-        proof["identity"] = identity
-        execution = Session(
-            model_id=model_id, runtime_id=runtime_id, settings=settings,
-            attestation_ref=digest(b"proof", proof), meter=meter, signer=signer,
-        )
-        approved = (execution, auth)
+        monkeypatch.setattr(private_client, "appraise_private",
+                            lambda bundle, *args, **kwargs: qwen_link.session(bundle, session_factory=Session))
         from private_worker import DeliveryQueue
         delivery_queue = DeliveryQueue()
 
@@ -242,6 +233,18 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             try:
                 raw, _ = listener.accept()
                 with server_context.wrap_socket(raw, server_side=True) as peer:
+                    request = receive(peer, 65536)
+                    if set(request) != {"challenge", "runtime", "max_tokens"}:
+                        raise ValueError("unexpected buyer proof request")
+                    if (request["runtime"] != runtime or request["max_tokens"] != 32
+                            or len(request["challenge"]) != 64):
+                        raise ValueError("buyer proof request differs from the synthetic profile")
+                    live_challenge = bytes.fromhex(request["challenge"])
+                    proof["identity"] = qwen_link.identity(
+                        live_challenge, runtime, MODEL, settings, bytes(execution_box).hex(), meter, signer,
+                    )
+                    execution = qwen_link.session(proof, session_factory=Session)
+                    send(peer, proof)
                     request = receive(peer, 65536)
                     if set(request) != {"sealed"}:
                         raise ValueError("unexpected buyer request envelope")
@@ -336,6 +339,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
         def typo_purchase(chat):
             reader = BoxPrivateKey.generate()
             with private_client.connect() as peer:
+                approved = private_client.prove(peer, runtime, 32)
                 received, envelope = private_client.purchase(
                     peer, approved, chat, chain, BUYER_KEY, reader, root,
                 )
@@ -365,6 +369,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
 
             reader = BoxPrivateKey.generate()
             with private_client.connect() as peer:
+                approved = private_client.prove(peer, runtime, 32)
                 direct = private_client.purchase(
                     peer, approved, chat_of(approved_request()), chain, BUYER_KEY,
                     reader, root, action="disconnect",

@@ -49,15 +49,16 @@ CONTRACT = "0xA54538446Add7a6cCbb62087eA9a433eA712806e"
 
 
 def claim(*, buyer_key: PrivateKey = BUYER_KEY, meter_key: PrivateKey = METER_KEY,
-          encrypted: bytes = b"e" * 64, validity_sec: int = 840) -> ClaimEnvelope:
+          encrypted: bytes = b"e" * 64, validity_sec: int = 840,
+          channel: bytes = CHANNEL, job: bytes = JOB) -> ClaimEnvelope:
     separator = domain_separator(84532, CONTRACT)
     release = b"r" * 32
-    voucher = JobVoucher(CHANNEL, JOB, DEPOSIT, int(time.time()) + validity_sec)
-    receipt = FinalReceipt(JOB, MeterCounts(1, 0, 1, 0), keccak(encrypted), keccak(release))
+    voucher = JobVoucher(channel, job, DEPOSIT, int(time.time()) + validity_sec)
+    receipt = FinalReceipt(job, MeterCounts(1, 0, 1, 0), keccak(encrypted), keccak(release))
     return ClaimEnvelope(
-        CHANNEL, DEPOSIT, voucher.valid_until,
+        channel, DEPOSIT, voucher.valid_until,
         sign_voucher(buyer_key, separator, voucher), receipt,
-        sign_receipt(meter_key, separator, CHANNEL, receipt), encrypted, release,
+        sign_receipt(meter_key, separator, channel, receipt), encrypted, release,
     )
 
 
@@ -65,7 +66,7 @@ def test_store_persists_only_public_identities_and_encrypted_claim(tmp_path: Pat
     path = tmp_path / "outbox.json"
     env = claim()
 
-    store(path, env, buyer=BUYER, meter=METER)
+    assert store(path, env, buyer=BUYER, meter=METER) is True
 
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     record = json.loads(path.read_text())
@@ -86,10 +87,10 @@ def test_store_persists_only_public_identities_and_encrypted_claim(tmp_path: Pat
 def test_duplicate_store_is_idempotent_but_conflicting_claim_is_rejected(tmp_path: Path):
     path = tmp_path / "outbox.json"
     env = claim()
-    store(path, env, buyer=BUYER, meter=METER)
+    assert store(path, env, buyer=BUYER, meter=METER) is True
     before = path.read_bytes()
 
-    store(path, env, buyer=BUYER, meter=METER)
+    assert store(path, env, buyer=BUYER, meter=METER) is False
     assert path.read_bytes() == before
 
     different = claim(encrypted=b"x" * 64)
@@ -199,6 +200,56 @@ class _FakeContract:
                 }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 100}]
 
 
+class _OrderSelectionContract:
+    address = CONTRACT
+
+    def __init__(self, paid_jobs=()):
+        self.paid_jobs = set(paid_jobs)
+
+        class Functions:
+            def paidJob(inner_self, channel, job):
+                key = (bytes(channel), bytes(job))
+                return type("Call", (), {"call": lambda self: key in self_owner.paid_jobs})()
+
+        self_owner = self
+        self.functions = Functions()
+
+
+@pytest.mark.parametrize("expired_is_mined", [False, True])
+def test_keeper_skips_expired_pending_order_but_reconciles_mined_expired_order(
+    tmp_path: Path, monkeypatch, expired_is_mined: bool
+):
+    path = tmp_path / "outbox.json"
+    expired = claim(channel=b"x" * 32, job=b"a" * 32, validity_sec=-1)
+    payable = claim(channel=b"y" * 32, job=b"b" * 32, validity_sec=600)
+    store(path, expired, buyer=BUYER, meter=METER)
+    store(path, payable, buyer=BUYER, meter=METER)
+    paid_jobs = {(expired.channel, expired.receipt.job)} if expired_is_mined else set()
+    contract = _OrderSelectionContract(paid_jobs)
+    monkeypatch.setattr(private_relay, "_connect", lambda **kwargs: (_FakeWeb3(), contract))
+    monkeypatch.setattr(private_relay, "_validate_live_channel", lambda _c, _o, _e: True)
+
+    def canonical(_w3, _contract, order, _env, *, from_block=None):
+        selected_job = bytes.fromhex(order["job"][2:])
+        expected = expired if expired_is_mined else payable
+        if selected_job != expected.receipt.job:
+            return None
+        return {"tx": "0x" + (b"t" * 32).hex(), "block": 100,
+                "block_hash": "0x" + (b"h" * 32).hex(), "amount": 3,
+                "l2_fee_wei": 21_000_000_000_000, "l1_fee_wei": 77}
+
+    monkeypatch.setattr(private_relay, "_canonical_delivery", canonical)
+    result = run_keeper(
+        path, keeper_key=KEEPER_KEY, expected_keeper=KEEPER,
+        service_factory=_Service,
+    )
+
+    expected = expired if expired_is_mined else payable
+    assert result["channel"] == "0x" + expected.channel.hex()
+    assert result["job"] == "0x" + expected.receipt.job.hex()
+    if not expired_is_mined:
+        assert status(path, channel=expired.channel, job=expired.receipt.job)["state"] == "pending"
+
 class _FakeWeb3:
     class eth:
         block_number = 100
@@ -214,7 +265,9 @@ class _FakeWeb3:
         @staticmethod
         def get_transaction_receipt(tx_hash):
             return {"status": 1, "transactionHash": b"t" * 32,
-                    "blockNumber": 100, "blockHash": b"h" * 32}
+                    "blockNumber": 100, "blockHash": b"h" * 32,
+                    "gasUsed": 21_000, "effectiveGasPrice": 1_000_000_000,
+                    "l1Fee": 77}
 
         @staticmethod
         def get_transaction(tx_hash):
@@ -223,6 +276,8 @@ class _FakeWeb3:
 
 class _Service:
     def __init__(self, w3, contract, **kwargs):
+        assert kwargs["private_key"] == KEEPER_KEY.secret
+        assert kwargs["expected_chain_id"] == CHAIN_ID
         self.kwargs = kwargs
         self.w3 = _FakeWeb3()
         self.contract = _FakeContract()
@@ -240,6 +295,16 @@ class _Service:
         })()
 
 
+def test_canonical_delivery_rejects_batched_settlement_transaction():
+    contract = _FakeContract()
+    contract.decode_function_input = lambda _tx_input: (
+        type("Function", (), {"fn_name": "settleMany"})(), {}
+    )
+    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex()}
+    with pytest.raises(RelayError, match="settlement_transaction_function_unapproved"):
+        private_relay._canonical_delivery(_FakeWeb3(), contract, order, claim())
+
+
 def test_keeper_reconciles_paid_order_and_exposes_public_settlement_status(tmp_path: Path, monkeypatch):
     path = tmp_path / "outbox.json"
     env = claim()
@@ -255,8 +320,9 @@ def test_keeper_reconciles_paid_order_and_exposes_public_settlement_status(tmp_p
 
     assert result == {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(),
                       "buyer": BUYER, "meter": METER, "state": "settled",
-                      "tx": "0x" + (b"t" * 32).hex(), "block": 100, "amount": 3}
-    assert status(path, channel=CHANNEL, job=JOB)["state"] == "settled"
+                      "tx": "0x" + (b"t" * 32).hex(), "block": 100, "amount": 3,
+                      "l2_fee_wei": 21_000_000_000_000, "l1_fee_wei": 77}
+    assert status(path, channel=CHANNEL, job=JOB) == result
 
 
 def test_status_rejects_saved_settlement_missing_from_canonical_chain(tmp_path: Path, monkeypatch):
@@ -451,6 +517,7 @@ def test_anvil_claim_survives_keeper_restart_after_lost_local_status(tmp_path: P
             "channel": "0x" + channel.hex(), "job": "0x" + job.hex(),
             "buyer": buyer, "meter": METER, "state": "settled",
             "tx": result["tx"], "block": result["block"], "amount": 3,
+            "l2_fee_wei": result["l2_fee_wei"], "l1_fee_wei": result["l1_fee_wei"],
         }
         assert int(contract.functions.credit(SELLER).call()) == paid_credit
         assert not wal_path.exists()
@@ -462,3 +529,17 @@ def test_anvil_claim_survives_keeper_restart_after_lost_local_status(tmp_path: P
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_cli_only_uses_keeper_accepted_by_trial_buyer(monkeypatch, tmp_path):
+    from qwen_keeper import KEEPER as expected
+    called = []
+    def run(outbox, **kwargs):
+        called.append(kwargs["expected_keeper"])
+        return {}
+    monkeypatch.setattr(private_relay, "run_keeper", run)
+    args = ["keeper", "--outbox", str(tmp_path / "orders.json"), "--expected-keeper"]
+    assert private_relay.main([*args, BUYER]) == 2
+    assert not called
+    assert private_relay.main([*args, expected]) == 0
+    assert called == [expected]

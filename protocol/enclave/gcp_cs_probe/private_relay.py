@@ -216,8 +216,8 @@ def _validate_envelope(envelope: ClaimEnvelope, buyer: str, meter: str) -> None:
         raise RelayError("claim_charge_not_positive")
 
 
-def store(path: Path, envelope: ClaimEnvelope, *, buyer: str, meter: str) -> None:
-    """Durably store one validated encrypted claim with its public identities."""
+def store(path: Path, envelope: ClaimEnvelope, *, buyer: str, meter: str) -> bool:
+    """Persist a new validated claim; return False for an identical duplicate."""
     path = Path(path)
     buyer = _checksum(buyer, "buyer")
     meter = _checksum(meter, "meter")
@@ -236,7 +236,7 @@ def store(path: Path, envelope: ClaimEnvelope, *, buyer: str, meter: str) -> Non
         if existing is not None:
             if (existing["buyer"] == buyer and existing["meter"] == meter
                     and existing["envelope"] == serialized):
-                return
+                return False
             raise RelayError("duplicate_order_conflict")
         if len(data["orders"]) >= MAX_ORDERS:
             raise RelayError("outbox_order_limit_exceeded")
@@ -246,6 +246,7 @@ def store(path: Path, envelope: ClaimEnvelope, *, buyer: str, meter: str) -> Non
             "block_hash": None, "amount": None,
         })
         _write_db(path, data)
+        return True
     finally:
         os.close(fd)
 
@@ -262,6 +263,14 @@ def _find_order(data: dict[str, Any], channel: bytes, job: bytes) -> dict[str, A
 
 def _public_order(item: Mapping[str, Any]) -> dict[str, Any]:
     return {key: item[key] for key in ("channel", "job", "buyer", "meter", "state", "tx", "block", "amount")}
+
+
+def _public_fees(result: Mapping[str, Any]) -> dict[str, int | None]:
+    """Report actual L2 execution gas and the RPC-reported L1 data fee separately."""
+    l2_fee = result.get("l2_fee_wei")
+    return {"l2_fee_wei": None if l2_fee is None else int(l2_fee),
+            "l1_fee_wei": (None if result.get("l1_fee_wei") is None
+                           else int(result["l1_fee_wei"]))}
 
 
 def status(path: Path, *, channel: bytes, job: bytes) -> dict[str, Any]:
@@ -286,6 +295,8 @@ def status(path: Path, *, channel: bytes, job: bytes) -> dict[str, Any]:
                 or (order["block_hash"] is not None
                     and paid["block_hash"].lower() != str(order["block_hash"]).lower())):
             raise RelayError("settlement_not_canonical")
+    if order["state"] == "settled":
+        return {**_public_order(order), **_public_fees(paid)}
     return _public_order(order)
 
 
@@ -375,12 +386,9 @@ def _canonical_delivery(
         if to_checksum_address(tx["to"]) != DELIVERY_CHANNEL_ADDRESS:
             raise RelayError("settlement_transaction_target_mismatch")
         function, args = contract.decode_function_input(tx["input"])
-        if function.fn_name == "claim":
-            entries = [args]
-        elif function.fn_name == "settleMany":
-            entries = _record_field(args, "entries", 0)
-        else:
+        if function.fn_name != "claim":
             raise RelayError("settlement_transaction_function_unapproved")
+        entries = [args]
         matching_entries = [entry for entry in entries
                             if bytes(_record_field(entry, "channel", 0)) == channel
                             and bytes(_record_field(_record_field(entry, "receipt", 4), "job", 0)) == job]
@@ -413,8 +421,15 @@ def _canonical_delivery(
             or bytes(block["hash"]) != bytes(receipt["blockHash"])
             or amount != expected_amount or amount <= 0 or amount > DEPOSIT):
         raise RelayError("settlement_receipt_invalid")
+    l2_fee_wei = int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"])
+    l1_fee_raw = receipt.get("l1Fee")
+    if isinstance(l1_fee_raw, str) and l1_fee_raw.startswith("0x"):
+        l1_fee_wei = int(l1_fee_raw, 16)
+    else:
+        l1_fee_wei = None if l1_fee_raw is None else int(l1_fee_raw)
     return {"tx": Web3.to_hex(tx_hash), "block": int(receipt["blockNumber"]),
-            "block_hash": Web3.to_hex(bytes(receipt["blockHash"])), "amount": amount}
+            "block_hash": Web3.to_hex(bytes(receipt["blockHash"])), "amount": amount,
+            "l2_fee_wei": l2_fee_wei, "l1_fee_wei": l1_fee_wei}
 
 
 def _record_field(value: Any, name: str, index: int) -> Any:
@@ -464,7 +479,7 @@ def _persist_settlement(path: Path, channel: bytes, job: bytes, result: Mapping[
         order.update({"state": "settled", "tx": result["tx"], "block": int(result["block"]),
                       "block_hash": result["block_hash"], "amount": int(result["amount"])})
         _write_db(path, data)
-        return _public_order(order)
+        return {**_public_order(order), **_public_fees(result)}
     finally:
         os.close(fd)
 
@@ -491,32 +506,86 @@ def run_keeper(
         raise RelayError("keeper_key_mismatch")
 
     lock_fd = _lock(path, create=False)
+    pending_candidates: list[tuple[dict[str, Any], ClaimEnvelope]] = []
     try:
         data = _read_db(path)
         candidates = data["orders"]
-        if channel is not None or job is not None:
+        explicit_selector = channel is not None or job is not None
+        if explicit_selector:
             if channel is None or job is None:
                 raise RelayError("channel_and_job_must_be_paired")
             candidates = [_find_order(data, _hex32(channel, "channel"), _hex32(job, "job"))]
-        order = next((item for item in candidates if item["state"] != "settled"), None)
         previously_settled = False
-        if order is None:
-            if candidates:
-                order = candidates[0]
-                previously_settled = True
-            else:
-                raise RelayError("no_pending_orders")
-        try:
-            env = envelope_from_dict(order["envelope"])
-        except Exception as exc:
-            raise RelayError("stored_claim_malformed") from exc
-        _validate_envelope(env, order["buyer"], order["meter"])
+        pending = [item for item in candidates if item["state"] != "settled"]
+        if explicit_selector:
+            order = candidates[0]
+            previously_settled = order["state"] == "settled"
+            try:
+                env = envelope_from_dict(order["envelope"])
+            except Exception as exc:
+                raise RelayError("stored_claim_malformed") from exc
+            _validate_envelope(env, order["buyer"], order["meter"])
+        elif pending:
+            scanned: list[tuple[dict[str, Any], ClaimEnvelope]] = []
+            for item in pending:
+                try:
+                    candidate_env = envelope_from_dict(item["envelope"])
+                except Exception as exc:
+                    raise RelayError("stored_claim_malformed") from exc
+                _validate_envelope(candidate_env, item["buyer"], item["meter"])
+                scanned.append((item, candidate_env))
+            now = int(time.time())
+            pending_candidates = scanned
+            payable = [(item, candidate_env) for item, candidate_env in scanned
+                       if candidate_env.valid_until > now]
+            expired = [(item, candidate_env) for item, candidate_env in scanned
+                       if candidate_env.valid_until <= now]
+            order, env = (payable or expired)[0]
+        elif candidates:
+            order = candidates[0]
+            previously_settled = True
+            try:
+                env = envelope_from_dict(order["envelope"])
+            except Exception as exc:
+                raise RelayError("stored_claim_malformed") from exc
+            _validate_envelope(env, order["buyer"], order["meter"])
+        else:
+            raise RelayError("no_pending_orders")
         if keeper_address in {SELLER, order["buyer"], order["meter"]}:
             raise RelayError("keeper_role_collision")
     finally:
         os.close(lock_fd)
 
     w3, contract = _connect()
+    # Expired orders do not block payable work, but reconcile one already marked
+    # paid on-chain before selecting a later order.
+    now = int(time.time())
+    expired_candidates = [(item, candidate_env) for item, candidate_env in pending_candidates
+                          if candidate_env.valid_until <= now]
+    expired_paid_order: tuple[dict[str, Any], ClaimEnvelope] | None = None
+    if not explicit_selector and expired_candidates:
+        for expired_order, expired_env in expired_candidates:
+            try:
+                expired_paid = bool(contract.functions.paidJob(
+                    expired_env.channel, expired_env.receipt.job
+                ).call())
+            except Exception as exc:
+                raise RelayError("paid_job_lookup_failed") from exc
+            if expired_paid:
+                expired_paid_order = (expired_order, expired_env)
+                break
+    if not explicit_selector and not previously_settled:
+        if expired_paid_order is not None:
+            order, env = expired_paid_order
+        else:
+            still_payable = [(item, candidate_env) for item, candidate_env in pending_candidates
+                             if candidate_env.valid_until > int(time.time())]
+            if still_payable:
+                order, env = still_payable[0]
+            elif expired_candidates:
+                order, env = expired_candidates[0]
+        if keeper_address in {SELLER, order["buyer"], order["meter"]}:
+            raise RelayError("keeper_role_collision")
     # The KeeperService WAL lives beside the outbox and is reloaded before each run.
     wal_path = Path(path).with_name(Path(path).name + ".keeper-state.json")
     try:
@@ -525,6 +594,7 @@ def run_keeper(
             tx_state_path=wal_path, confirmations=0, max_batch=1,
             gas_limit=MAX_TX_GAS, max_gas_per_cycle=MAX_TX_GAS,
             max_gas_per_provider_per_cycle=MAX_TX_GAS,
+            # This is an L2 execution-gas cap; Base L1 data fees are reported separately.
             max_fee_per_gas_wei=MAX_TX_FEE_WEI // MAX_TX_GAS,
             max_priority_fee_per_gas_wei=min(20_000_000, MAX_TX_FEE_WEI // MAX_TX_GAS),
             max_fee_bumps=1,
@@ -554,7 +624,7 @@ def run_keeper(
                         and intent.sender.lower() == keeper_address.lower()
                         and intent.calldata_hash == expected_calldata):
                     service._set_inflight_tx(None)
-            return _public_order(order)
+            return {**_public_order(order), **_public_fees(paid)}
         try:
             still_paid = bool(contract.functions.paidJob(env.channel, env.receipt.job).call())
         except Exception as exc:
@@ -659,6 +729,9 @@ def main(argv: list[str] | None = None) -> int:
             result = status(args.outbox, channel=_parse_hex32(args.channel, "channel"),
                             job=_parse_hex32(args.job, "job"))
         else:
+            from qwen_keeper import KEEPER
+            if _checksum(args.expected_keeper, "keeper") != _checksum(KEEPER, "keeper"):
+                raise RelayError("keeper_not_approved_by_trial_buyer")
             channel = _parse_hex32(args.channel, "channel") if args.channel is not None else None
             job = _parse_hex32(args.job, "job") if args.job is not None else None
             result = run_keeper(
