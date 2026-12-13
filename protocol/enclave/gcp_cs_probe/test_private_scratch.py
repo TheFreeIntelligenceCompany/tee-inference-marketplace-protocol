@@ -109,6 +109,34 @@ def test_digest_rejects_configured_work_limits(tmp_path, monkeypatch, limit):
         private_scratch.scratch_digest(root)
 
 
+def test_directory_enumeration_stops_at_entry_budget(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    observed = []
+
+    class FakeEntry:
+        def __init__(self, name):
+            self.name = name
+
+    class FakeScanner:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(100_000):
+                observed.append(index)
+                yield FakeEntry(f"entry-{index}")
+
+    monkeypatch.setattr(private_scratch, "MAX_ENTRIES", 2)
+    monkeypatch.setattr(private_scratch.os, "scandir", lambda _fd: FakeScanner())
+    with pytest.raises(ValueError, match="scratch tree exceeds configured limits"):
+        private_scratch.scratch_digest(root)
+    assert observed == [0, 1, 2]
+
+
 def test_digest_rejects_missing_root(tmp_path):
     with pytest.raises(ValueError, match="scratch directory is unavailable"):
         private_scratch.scratch_digest(tmp_path / "missing")

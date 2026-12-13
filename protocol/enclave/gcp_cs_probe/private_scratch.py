@@ -204,5 +204,12 @@ def scratch_digest(root: Path) -> bytes:
         if _signature(current_path) != _signature(root_status) or _signature(current_fd) != _signature(root_status):
             raise ValueError("scratch tree changed during digest")
         return hasher.digest()
+    except ValueError:
+        raise
+    except (OSError, TypeError, NotImplementedError, UnicodeError):
+        raise ValueError("scratch tree changed during digest") from None
     finally:
-        os.close(root_fd)
+        try:
+            os.close(root_fd)
+        except OSError:
+            raise ValueError("scratch directory is unavailable") from None
