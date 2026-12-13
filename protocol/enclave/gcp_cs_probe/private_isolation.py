@@ -67,7 +67,7 @@ _WRITE_OPEN_FLAGS = tuple(
         getattr(os, "O_TMPFILE", 0),
     ) if flag
 )
-_SOCKET_DEVICE_RE = re.compile(r"^/dev/nvidia(?:[0-9]+|ctl|uvm(?:-tools)?)$")
+_SOCKET_DEVICE_RE = re.compile(r"^/dev/nvidia(?:[0-9]+|ctl|-uvm(?:-tools)?)$")
 
 
 class IsolationError(RuntimeError):

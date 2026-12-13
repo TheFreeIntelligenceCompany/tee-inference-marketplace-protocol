@@ -55,6 +55,15 @@ def _fork_report(action):
     return os.waitstatus_to_exitcode(status), json.loads(b"".join(chunks))
 
 
+class DeviceNameTests(unittest.TestCase):
+    def test_only_pinned_nvidia_character_device_names(self):
+        for name in ("nvidia0", "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):
+            self.assertIsNotNone(private_isolation._SOCKET_DEVICE_RE.fullmatch("/dev/" + name), name)
+        for name in ("nvidiauvm", "nvidia-uvm0", "nvidia-uvm-tools2", "nvidia-caps/nvidia-cap1",
+                     "nvidia0 (deleted)", "net/tun", "tty", "zero", "nvidia"):
+            self.assertIsNone(private_isolation._SOCKET_DEVICE_RE.fullmatch("/dev/" + name), name)
+
+
 @unittest.skipUnless(
     sys.platform == "linux" and platform.machine() == "aarch64" and os.geteuid() == 10001
     and Path("/usr/lib/aarch64-linux-gnu/libseccomp.so.2").is_file(),
