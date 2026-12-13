@@ -44,11 +44,11 @@ def post(endpoint, request):
         conn.close()
 
 
-def appraise(bundle, challenge, runtime, jwks, verify_nvidia):
+def appraise(bundle, challenge, runtime, jwks, verify_nvidia, *, settings=SETTINGS):
     if set(bundle) != {"identity", "gpu", "google"}:
         raise ValueError("proof fields")
     h, evidence, proof = (bundle[k] for k in ("identity", "gpu", "google"))
-    check_policy(h, challenge, runtime, MODEL, SETTINGS)
+    check_policy(h, challenge, runtime, MODEL, settings)
     expected = dict(expected_project=PROJECT, expected_image=IMAGE+"@"+runtime,
                     expected_digest=runtime, jwks=jwks)
     bound = bound_challenge(h, evidence)
@@ -84,7 +84,7 @@ def order(execution, buyer, reader, *, prompt=PROMPT):
     voucher = JobVoucher(channel, execution.job(prompt, salt), DEPOSIT, terms.deadline-60)
     sig = sign_voucher(buyer, domain_separator(CHAIN_ID, CONTRACT), voucher)
     payload = dict(prompt=prompt, salt=salt.hex(), terms=terms_to_dict(terms),
-                   voucher=voucher_to_dict(voucher), voucher_sig=sig.hex(), settings=SETTINGS,
+                   voucher=voucher_to_dict(voucher), voucher_sig=sig.hex(), settings=execution.settings,
                    buyer=address, channel_salt=channel_salt.hex(), deposit=DEPOSIT)
     return payload, terms, channel_salt
 
@@ -101,8 +101,8 @@ def save(name, obj):
         os.fsync(f.fileno())
 
 
-def verified_charge(execution, payload, envelope, reader):
-    if encode(execution.settings) != encode(SETTINGS) or encode(payload["settings"]) != encode(SETTINGS):
+def verified_charge(execution, payload, envelope, reader, *, settings=SETTINGS):
+    if encode(execution.settings) != encode(settings) or encode(payload["settings"]) != encode(settings):
         raise ValueError("unapproved settings")
     charge = execution.check(payload, envelope)
     if not 0 < charge <= DEPOSIT:
@@ -121,17 +121,19 @@ def check_archive(auth):
         raise ValueError("archived proof mismatch")
 
 
-def run(runtime, pay, chain, buyer, reader):
+def run(runtime, pay, chain, buyer, reader, *, settings=SETTINGS, relay=None, prompt=PROMPT):
     from qwen_gpu import verify as verify_nvidia
     challenge = secrets.token_bytes(32)
     bundle = post("/prove", dict(challenge=challenge.hex(), runtime=runtime))
     jwks = verify.fetch_google_jwks()
-    execution = appraise(bundle, challenge, runtime, jwks, verify_nvidia)
+    execution = appraise(bundle, challenge, runtime, jwks, verify_nvidia, settings=settings)
     print("Google workload, NVIDIA report, GPU identity and negative controls passed", flush=True)
     if not pay:
         return
     h = bundle["identity"]
-    payload, terms, channel_salt = order(execution, buyer, reader)
+    if prompt != PROMPT:
+        raise ValueError("only the public arithmetic question is approved")
+    payload, terms, channel_salt = order(execution, buyer, reader, prompt=prompt)
     voucher = voucher_from_dict(payload["voucher"])
     # Buyer-private evidence, never part of the settlement or exported report.
     # The key snapshot is an audit aid, never a replacement for trusted keys.
@@ -142,7 +144,11 @@ def run(runtime, pay, chain, buyer, reader):
     print("channel opened", chain.open_tx, flush=True)
     envelope = envelope_from_dict(post("/infer", seal(payload, h["box"])))
     # Check the inner signature now. No completion or envelope is written locally.
-    charge = verified_charge(execution, payload, envelope, reader)
+    charge = verified_charge(execution, payload, envelope, reader, settings=settings)
+    if relay is not None:
+        settlement = relay(chain, envelope, h["meter"], charge)
+        save("settlement.json", dict(settlement, funding=chain.open_tx))
+        return recover(runtime, chain, reader, settings=settings)
     tx_hash = chain.settle(envelope)
     if chain.amount != charge:
         raise ValueError("settled amount differs from verified usage")
@@ -151,13 +157,13 @@ def run(runtime, pay, chain, buyer, reader):
     print("settled", tx_hash, chain.amount, "micro test USDC", flush=True)
 
 
-def recover(runtime, chain, reader):
+def recover(runtime, chain, reader, *, settings=SETTINGS):
     auth = json.loads((ROOT / "authorization.json").read_bytes())
     check_archive(auth)
     settlement = json.loads((ROOT / "settlement.json").read_bytes())
     h, payload = auth["identity"], auth["payload"]
-    check_policy(h, bytes.fromhex(h["challenge"]), runtime, MODEL, SETTINGS)
-    execution = Session(bytes.fromhex(MODEL[7:]), bytes.fromhex(runtime[7:]), SETTINGS,
+    check_policy(h, bytes.fromhex(h["challenge"]), runtime, MODEL, settings)
+    execution = Session(bytes.fromhex(MODEL[7:]), bytes.fromhex(runtime[7:]), settings,
                         bytes.fromhex(auth["ref"]), h["meter"], h["signer"])
     voucher = voucher_from_dict(payload["voucher"])
     envelope = chain.recover(settlement["tx"], voucher.channel, voucher.job)
@@ -172,6 +178,17 @@ def recover(runtime, chain, reader):
                           counters=envelope.receipt.counters.as_tuple(),
                           completion_sha256=hashlib.sha256(result["content"].encode()).hexdigest(),
                           answered_42=result["content"].strip()=="42"), sort_keys=True))
+    return result
+
+
+def credentials():
+    if ROOT.is_symlink() or ROOT.stat().st_mode & 0o077 or ROOT.stat().st_uid != os.getuid():
+        raise ValueError("unsafe state directory")
+    buyer = PrivateKey((ROOT/"buyer").read_bytes())
+    reader = Reader((ROOT/"reader").read_bytes())
+    if (ROOT/"seller.address").read_text() != SELLER or address_from_privkey(buyer) == SELLER:
+        raise ValueError("seller mismatch")
+    return buyer, reader
 
 
 def main():
@@ -181,12 +198,7 @@ def main():
     parser.add_argument("mode", choices=["prove", "pay", "recover"])
     parser.add_argument("digest")
     args = parser.parse_args()
-    if ROOT.is_symlink() or ROOT.stat().st_mode & 0o077 or ROOT.stat().st_uid != os.getuid():
-        raise ValueError("unsafe state directory")
-    buyer = PrivateKey((ROOT/"buyer").read_bytes())
-    reader = Reader((ROOT/"reader").read_bytes())
-    if (ROOT/"seller.address").read_text() != SELLER or address_from_privkey(buyer) == SELLER:
-        raise ValueError("seller mismatch")
+    buyer, reader = credentials()
     chain = Chain(buyer, SELLER)
     if args.mode == "recover":
         recover(args.digest, chain, reader)
