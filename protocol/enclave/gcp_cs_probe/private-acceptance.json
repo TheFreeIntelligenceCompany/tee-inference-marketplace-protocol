@@ -14,20 +14,20 @@
     {
       "id": "H02",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "The buyer rejected a missing TDX claim using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Before funding on two live connections the strict buyer entrypoint refused a copy of the received proof with Google's token omitted. No session or GPU verification callback was accepted for that copy.",
+      "artifact": "private-trial-20.json"
     },
     {
       "id": "H03",
       "result": "pass",
-      "revision": "5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Replacing the independent GPU appraisal with a negative status flag triggered the expected rejection when using the authenticated proof as input. This was a local policy exercise, not an alternate deployment.",
-      "artifact": "private_attestation.py"
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "The buyer refused the live proof stripped of its NVIDIA report, both with and without a seller success flag. The original passed buyer-local verification. No alternative hardware was deployed.",
+      "artifact": "private-trial-20.json"
     },
     {
       "id": "H04",
@@ -229,7 +229,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The reader recovered synthetic tool and reasoning content. A separate local relay test found no matching text in the saved outbox. The live profile suppresses reasoning.",
+      "observed": "The synthetic tests cover tools and reasoning. Trial 20 confirmed an exact authorized tool argument and no marker on inspected outputs. Reasoning was suppressed and the diagnostic scope remains partial.",
       "artifact": "test_private_receipt.py"
     },
     {
@@ -247,26 +247,26 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "An abrupt fixture exit after authorization left no canary in the test temporary directory. Standard descriptors were discarded and the fixture disabled core dumps. VM diagnostics and journals remain untested.",
+      "observed": "Trial 20 required an H100 child to stop after one authenticated delta, with no deliverable claim, unchanged scratch digest and cleanup. No startup label was observed on the inspected surfaces. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
       "artifact": "test_private_lifecycle.py"
     },
     {
       "id": "P06",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "The next fixture process got a fresh cache root and its own input. No real GPU memory was examined.",
-      "artifact": "test_private_lifecycle.py"
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "After the first job was terminated during its stream, two replacement inference processes used fresh keys, generations and scratch roots. Their recovered outputs contained their own markers and neither crashed-job marker. This is a process restart, not a reboot of the VM.",
+      "artifact": "private-trial-20.json"
     },
     {
       "id": "P07",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Overlapping fixtures with a common prefix used separate cache directories. The engine profile disallows prefix caching. Live KV cache and timing effects are untested.",
-      "artifact": "test_private_lifecycle.py"
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Two real H100 children shared a prompt prefix. Both authenticated streams began before either final envelope. The measured code required separate roots and keys, disabled prefix caching in the running engine and block manager, and no cross-delivered marker. GPU timing isolation was not tested.",
+      "artifact": "private-trial-20.json"
     },
     {
       "id": "P08",
@@ -298,16 +298,16 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 19 checked 144 log entries and 534 metric samples against four fingerprints. The metric schema passed, but the content of every launcher event and network label has not been approved."
+      "observed": "Trial 20 found no marker in 144 project logs or 685 metric samples. All observed metric shapes passed. One log category and one post-funding audit method were unclassified. Free-text fields and all network label values are not approved."
     },
     {
       "id": "P12",
       "result": "pass",
-      "revision": "09c1a9b742412c77806aa4fd24e415dbaa3742ef",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Restricted Linux ARM64 tests rejected connected peers, duplicate listeners, wrong phases, outstanding helpers and writable shared files. The early filter denied accept and accept4, then the final filter blocked new connections and socket messages.",
-      "artifact": "test_private_isolation.py"
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "Before serving, the measured boot supervisor used the real admission check on its unrestricted socket policy and required rejection before key creation. Each live child separately required kernel denials after isolation. No packet was sent by the control.",
+      "artifact": "private-trial-20.json"
     },
     {
       "id": "S01",
@@ -330,11 +330,11 @@
     {
       "id": "S03",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Anvil showed a single seller credit after reconciliation of the same job.",
-      "artifact": "test_private_relay.py"
+      "revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "live-chain-simulation",
+      "observed": "The identical public claim succeeded by read-only eth_call at block 71303875 and returned InvalidOrPaidJob at 71303876. For that channel, paidJob changed from false to true and spend from 0 to 288. One transaction was mined. No second transaction was broadcast.",
+      "artifact": "private-trial-20.json"
     },
     {
       "id": "S04",
