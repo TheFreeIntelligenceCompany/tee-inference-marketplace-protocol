@@ -162,7 +162,7 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
 
     events = []
     proc = SimpleNamespace(returncode=None)
-    src, dst, peer = object(), object(), object()
+    src, dst, peer = object(), object(), SimpleNamespace(settimeout=lambda _: None)
     record = {"envelope": {"valid_until": int(time.time()) + 30}, "meter": TERMS.meter, "buyer": BUYER}
     server = SimpleNamespace(deliveries=DeliveryQueue(), model_path="unused", der=b"synthetic")
 
@@ -176,6 +176,7 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
         events.append("cleanup")
         proc.returncode = 1 if outcome in ("nonzero", "failed_probe") else 0
         if outcome == "cleanup":
+            kwargs["on_failure"]("changed")
             raise RuntimeError
 
     def deliver(stream, frame):
@@ -203,5 +204,6 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     expected = "envelope" if paid else ("cancelled" if outcome == "cancel" else "rejected")
     if outcome == "probe":
         expected = "probe"
+    # Neither a paid job nor a failed private cleanup may publish probe details.
     assert events == ["baseline", "identity", "cleanup", expected]
     assert server.deliveries.next([], timeout=0) == (record if paid else None)
