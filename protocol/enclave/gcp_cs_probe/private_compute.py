@@ -69,7 +69,7 @@ def run_child(source, sink, path):
         trace = exc.__traceback__
         while trace:
             name = trace.tb_frame.f_code.co_name
-            if name in {"_warmup", "_sampling_params", "_validate_sampling", "guarded",
+            if name in {"_init_local_rank", "_release_cpu_groups", "_warmup", "_sampling_params", "_validate_sampling", "guarded",
                         "_model_directory", "generate_chat", "from_pretrained"}:
                 stage = name.strip("_")
             trace = trace.tb_next
@@ -88,6 +88,15 @@ def run_child(source, sink, path):
                         "check_restrictions", "keys"}:
                 stage = name.strip("_")
             trace = trace.tb_next
+        # Classify fixed, pre-key policy denials only. Never emit a file
+        # name, descriptor number, exception text or process state.
+        if stage == "audit_inherited_fds":
+            stage = {
+                "inference child inherited a socket descriptor": "inherited_socket",
+                "inference child inherited a writable regular file": "writable_file",
+                "inference child inherited a writable non-GPU device": "writable_device",
+                "inference child standard descriptors must use /dev/null": "standard_streams",
+            }.get(str(exc), stage)
         send(sink, {"failure": stage})
         raise
     settings = bound_settings(profile(limit), bytes.fromhex(start["der"]), secrets.token_hex(32))

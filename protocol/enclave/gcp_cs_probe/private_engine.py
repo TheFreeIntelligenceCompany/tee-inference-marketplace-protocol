@@ -395,6 +395,31 @@ def _parse_output(raw: str, chat: dict[str, Any]) -> tuple[str, list[dict[str, A
     return content, calls or None
 
 
+def _init_local_rank(dist):
+    # vLLM 0.8.5 reuses an initialized process group. Keep rendezvous in
+    # process rather than starting the default TCP store for one GPU.
+    if dist.is_initialized():
+        raise RuntimeError("unexpected existing process group")
+    dist.init_process_group(backend="nccl", store=dist.HashStore(), world_size=1, rank=0)
+
+
+def _release_cpu_groups(dist, state):
+    # vLLM creates Gloo CPU groups even for world_size=1. Remove them
+    # through PyTorch before warmup, without closing arbitrary descriptors.
+    import gc
+    groups = (state.get_world_group(), state.get_tp_group(),
+              state.get_pp_group(), state.get_dp_group())
+    if dist.get_world_size() != 1 or dist.get_rank() != 0 or any(
+        group.world_size != 1 or group.rank != 0 or group.cpu_group is None
+        or dist.get_backend(group.cpu_group) != "gloo" for group in groups
+    ):
+        raise RuntimeError("expected single-rank CPU coordination groups")
+    for group in groups:
+        dist.destroy_process_group(group.cpu_group)
+        group.cpu_group = None
+    gc.collect()
+
+
 class PrivateEngine:
     """One offline, single-GPU V0 engine with guarded incremental generation."""
     def __init__(self, model_path: str):
@@ -413,6 +438,8 @@ class PrivateEngine:
         from vllm import LLM
         if getattr(vllm, "__version__", None) != VLLM_VERSION:
             raise RuntimeError(f"expected vLLM {VLLM_VERSION}")
+        from vllm.distributed import parallel_state
+        _init_local_rank(torch.distributed)
         self.llm = LLM(
             model=str(self.model_path), tokenizer=str(self.model_path),
             tokenizer_mode="auto", trust_remote_code=False, dtype="bfloat16",
@@ -424,6 +451,7 @@ class PrivateEngine:
             generation_config="vllm", disable_log_stats=True,
             cpu_offload_gb=0, swap_space=0,
         )
+        _release_cpu_groups(torch.distributed, parallel_state)
         self._engine = getattr(self.llm, "llm_engine", None)
         schedulers = getattr(self._engine, "scheduler", None)
         if self._engine is None or not isinstance(schedulers, list) or len(schedulers) != 1:

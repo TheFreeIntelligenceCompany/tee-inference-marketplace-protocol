@@ -121,6 +121,15 @@ def fake_modules(*, outputs=(), add_error=False, cuda=True, count=1):
     FakeLLMEngine.add_error = add_error
     torch = ModuleType("torch")
     torch.cuda = SimpleNamespace(is_available=lambda: cuda, device_count=lambda: count)
+    torch.distributed = SimpleNamespace(
+        is_initialized=lambda: False, HashStore=object,
+        init_process_group=lambda **kw: None, destroy_process_group=lambda group: None,
+        get_backend=lambda group: "gloo", get_world_size=lambda: 1, get_rank=lambda: 0)
+    def group():
+        return SimpleNamespace(world_size=1, rank=0, cpu_group=object())
+    distributed = ModuleType("vllm.distributed")
+    distributed.parallel_state = SimpleNamespace(
+        get_world_group=group, get_tp_group=group, get_pp_group=group, get_dp_group=group)
     transformers = ModuleType("transformers")
     transformers.AutoTokenizer = FakeAutoTokenizer
     vllm = ModuleType("vllm")
@@ -129,7 +138,7 @@ def fake_modules(*, outputs=(), add_error=False, cuda=True, count=1):
     vllm.SamplingParams = FakeSamplingParams
     sampling_params = ModuleType("vllm.sampling_params")
     sampling_params.RequestOutputKind = SimpleNamespace(DELTA=OutputKind.DELTA)
-    return {"torch": torch, "transformers": transformers, "vllm": vllm,
+    return {"torch": torch, "vllm.distributed": distributed, "transformers": transformers, "vllm": vllm,
             "vllm.sampling_params": sampling_params}
 
 
@@ -311,3 +320,35 @@ class PrivateEngineContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_single_rank_coordination_is_local_and_released():
+    import private_engine as engine
+    import pytest
+    modules = fake_modules()
+    dist = modules["torch"].distributed
+    state = modules["vllm.distributed"].parallel_state
+    events = []
+    store = object()
+    dist.HashStore = lambda: store
+    dist.init_process_group = lambda **kw: events.append(kw)
+    dist.destroy_process_group = events.append
+    groups = []
+    for name in ("get_world_group", "get_tp_group", "get_pp_group", "get_dp_group"):
+        group = getattr(state, name)()
+        groups.append(group)
+        setattr(state, name, lambda g=group: g)
+    handles = [g.cpu_group for g in groups]
+    engine._init_local_rank(dist)
+    assert events == [dict(backend="nccl", store=store, world_size=1, rank=0)]
+    dist.is_initialized = lambda: True
+    with pytest.raises(RuntimeError):
+        engine._init_local_rank(dist)
+    groups[-1].world_size = 2
+    with pytest.raises(RuntimeError):
+        engine._release_cpu_groups(dist, state)
+    assert len(events) == 1
+    groups[-1].world_size = 1
+    engine._release_cpu_groups(dist, state)
+    assert events[1:] == handles
+    assert all(g.cpu_group is None for g in groups)

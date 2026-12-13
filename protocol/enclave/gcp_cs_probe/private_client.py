@@ -73,7 +73,8 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False):
     send(peer, {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit})
     bundle = receive(peer)
     if "failure" in bundle and bundle["failure"] in {
-        "startup", "warmup", "sampling_params", "validate_sampling", "guarded",
+        "inherited_socket", "writable_file", "writable_device", "standard_streams",
+        "init_local_rank", "release_cpu_groups", "startup", "warmup", "sampling_params", "validate_sampling", "guarded",
         "model_directory", "generate_chat", "from_pretrained", "isolate",
         "require_child_identity", "audit_inherited_fds", "audit_shared_file_mappings",
         "install_filter", "load_libseccomp", "resolve_syscall", "add_rule", "check_restrictions", "keys"
