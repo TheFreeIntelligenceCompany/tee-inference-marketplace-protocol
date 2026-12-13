@@ -20,7 +20,7 @@ The TIMP-enabled Typo binary submitted the arithmetic request through its local 
 
 The five claims added 701 micro-units to the agreed seller's contract credit, from zero at block 71247606 to 701 at block 71250523. Each channel's spent amount matched its receipt. All cached and reasoning counts were zero. Test prices were one micro-unit per input token and two per visible output token. The seller did not withdraw this credit. These are demonstration prices. They do not measure serving costs.
 
-After all seven channels expired, the buyers withdrew 69,299 of the 70,000 deposited micro-units of test USDC. The five paid channels returned 9,944, 9,887, 9,883, 9,707 and 9,878 micro-units in table order. Both cancellation channels returned the entire 10,000 micro-units each. The first cancellation's absent acknowledgment remains unresolved even though there was no charge. Together the withdrawals and seller credit account for all deposits. Test ETH network fees were separate.
+After the seven channels in the first trial expired, the buyers withdrew 69,299 of the 70,000 deposited micro-units of test USDC. The five paid channels returned 9,944, 9,887, 9,883, 9,707 and 9,878 micro-units in table order. Both cancellation channels returned the entire 10,000 micro-units each. The first cancellation's absent acknowledgment remains unresolved even though there was no charge. Together the withdrawals and seller credit account for all deposits. Test ETH network fees were separate.
 
 ### What happened during the run
 
@@ -53,6 +53,8 @@ The buyer accepted the paired proof without sending an order, then opened two ne
 | paired | [Funding](https://sepolia.basescan.org/tx/0xea298ac4c69c4d7e16edd4c26434520077fd2bfb4b2c92e5e1283684bada4f7b) | [71270512](https://sepolia.basescan.org/tx/0xe2e1875b75e9afc98df548211d21057ee4dff9b71d2983e9530342a5a98f6263) | `37be926f419393cce4302ae7a4718babce509ecde405fb0846d65b44619f9085` |
 
 The seller's contract credit rose from 701 to 786 micro-units at block 71270154 and from 786 to 871 at block 71270512. These amounts are contract balances. No seller withdrawal was made during this trial.
+
+After both channels expired, the buyer recovered 9,915 micro-units per channel in the [single withdrawal](https://sepolia.basescan.org/tx/0x734d3ce48db18db366088272f1cfb100d7c29b0d49af5c221677f6e02d416f2b) and [paired withdrawal](https://sepolia.basescan.org/tx/0xffa07cc6620a2c499a3da597d1b033944dfc2e9453dd34ab34c8f4198b6f848b). Each refund verified the private execution and the original settlement. Across both trials, nine deposits totaling 90,000 micro-units of test USDC funded seven purchases and two cancellations. Buyer withdrawals totaled 89,129 micro-units and the seller earned 871 in contract credit. These amounts account for every deposit. Test ETH network fees were separate.
 
 Two new connections rotated the challenge, keys and model generation. The buyer refused the old connection, a disallowed generation, an unapproved VBIOS version and the denied runtime. The signed 32-token single profile failed both a 128-token expectation and a paired expectation. The buyer also rejected the other connection's real GPU report and a different expected image digest. The server explicitly refused a temperature override during negotiation. These checks used genuine evidence from the same H100. They do not exercise a second physical device or an alternative firmware installation.
 
