@@ -116,3 +116,25 @@ def test_boolean_disk_performance_gauge_requires_real_boolean(value):
     else:
         with pytest.raises(ValueError):
             review_metrics(**data)
+
+
+@pytest.mark.parametrize("name,unit", [
+    ("compute.googleapis.com/intercept/intercepted_bytes_count", "By"),
+    ("compute.googleapis.com/intercept/intercepted_packets_count", "1"),
+    ("networking.googleapis.com/vm_flow/connection_count", "1"),
+])
+def test_managed_network_counters_only_accept_integer_deltas(name, unit):
+    data = sample()
+    desc = data["descriptors"][0]
+    page = data["pages"].pop(METRIC)
+    data["pages"][name] = page
+    row = page["timeSeries"][0]
+    desc["type"] = row["metric"]["type"] = name
+    desc["valueType"] = row["valueType"] = "INT64"
+    desc["metricKind"] = row["metricKind"] = "DELTA"
+    desc["unit"] = row["unit"] = unit
+    row["points"][0]["value"] = {"int64Value": "0"}
+    assert review_metrics(**data)["points"] == 1
+    desc["metricKind"] = row["metricKind"] = "GAUGE"
+    with pytest.raises(ValueError):
+        review_metrics(**data)

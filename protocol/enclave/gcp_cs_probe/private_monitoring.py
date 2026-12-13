@@ -46,7 +46,12 @@ _COMPUTE = {
 }
 _FLOW = {"networking.googleapis.com/vm_flow/" + direction + "_" + unit + "_count"
          for direction in ("ingress", "egress") for unit in ("bytes", "packets")}
-_ALLOWED = {"compute.googleapis.com/" + kind for kind in _COMPUTE} | _FLOW
+_COUNTERS = {
+    "compute.googleapis.com/intercept/intercepted_bytes_count": "By",
+    "compute.googleapis.com/intercept/intercepted_packets_count": "1",
+    "networking.googleapis.com/vm_flow/connection_count": "1",
+}
+_ALLOWED = {"compute.googleapis.com/" + kind for kind in _COMPUTE} | _FLOW | set(_COUNTERS)
 _LABELS = {
     "device_name", "device_type", "instance_name", "storage_type", "status",
     "loadbalanced", "reason", "ip_protocol", "protocol", "local_network",
@@ -99,6 +104,9 @@ def _check_row(row, desc, expected, name, seen, start, end):
               if disk_status else kind in ("INT64", "DOUBLE")) and kind == desc["valueType"]
              and row["metricKind"] == desc["metricKind"] in ("GAUGE", "CUMULATIVE", "DELTA")
              and row.get("unit", desc.get("unit")) == desc.get("unit"), "type or unit")
+    if desc["type"] in _COUNTERS:
+        _require(kind == "INT64" and row["metricKind"] == "DELTA"
+                 and desc.get("unit") == _COUNTERS[desc["type"]], "network counters")
     metric = row["metric"]
     _require(set(metric) <= {"type", "labels"} and metric["type"] == desc["type"]
              and metric["type"] in _ALLOWED, "metric")
