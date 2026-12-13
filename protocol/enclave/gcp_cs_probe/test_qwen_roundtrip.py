@@ -50,3 +50,13 @@ def test_independent_execution_without_shared_job_cache():
     with pytest.raises(ValueError):
         session(changed).recover(request, envelope, reader)
     assert session(bundle).recover(request, envelope, reader)["content"] == "fixture-answer"
+
+
+def test_mismatched_inner_result_never_reaches_settlement():
+    from unittest.mock import Mock
+    from qwen_buyer import verified_charge
+    execution = Mock(settings=SETTINGS)
+    execution.check.return_value = 45
+    execution.recover.return_value = {"status":"complete","model":"other","content":"wrong"}
+    with pytest.raises(ValueError, match="result"):
+        verified_charge(execution, {"settings": SETTINGS}, Mock(), Mock())

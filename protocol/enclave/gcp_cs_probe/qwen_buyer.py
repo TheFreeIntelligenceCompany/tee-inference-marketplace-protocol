@@ -88,6 +88,18 @@ def save(name, obj):
         os.fsync(f.fileno())
 
 
+def verified_charge(execution, payload, envelope, reader):
+    if encode(execution.settings) != encode(SETTINGS) or encode(payload["settings"]) != encode(SETTINGS):
+        raise ValueError("unapproved settings")
+    charge = execution.check(payload, envelope)
+    if not 0 < charge <= DEPOSIT:
+        raise ValueError("charge outside authorized range")
+    result = execution.recover(payload, envelope, reader)
+    if result["status"] != "complete" or result["model"] != MODEL or not result["content"].strip():
+        raise ValueError("unapproved execution result")
+    return charge
+
+
 def run(runtime, pay, chain, buyer, reader):
     from qwen_gpu import verify as verify_nvidia
     challenge = secrets.token_bytes(32)
@@ -104,11 +116,11 @@ def run(runtime, pay, chain, buyer, reader):
         raise RuntimeError("funded channel mismatch")
     print("channel opened", chain.open_tx, flush=True)
     envelope = envelope_from_dict(post("/infer", seal(payload, h["box"])))
-    charge = execution.check(payload, envelope)
-    if not 0 < charge <= DEPOSIT:
-        raise ValueError("charge outside authorized range")
-    # No plaintext completion is opened here. Only the keeper gets the claim.
+    # Check the inner signature now. No completion or envelope is written locally.
+    charge = verified_charge(execution, payload, envelope, reader)
     tx_hash = chain.settle(envelope)
+    if chain.amount != charge:
+        raise ValueError("settled amount differs from verified usage")
     save("settlement.json", dict(tx=tx_hash, block=chain.block, amount=chain.amount,
                                  funding=chain.open_tx))
     print("settled", tx_hash, chain.amount, "micro test USDC", flush=True)
@@ -127,8 +139,8 @@ def recover(runtime, chain, reader):
             or execution.check(payload, envelope, allow_expired=True) != chain.amount):
         raise ValueError("recovered transaction or price mismatch")
     result = execution.recover(payload, envelope, reader)
-    if not result["content"].strip():
-        raise ValueError("empty completion")
+    if result["status"] != "complete" or result["model"] != MODEL or not result["content"].strip():
+        raise ValueError("unapproved recovered result")
     print(json.dumps(dict(settlement=settlement, job=voucher.job.hex(), channel=voucher.channel.hex(),
                           model=MODEL, runtime=runtime, attestation_ref=auth["ref"],
                           counters=envelope.receipt.counters.as_tuple(),
