@@ -32,6 +32,7 @@ from qwen_chain import (
     MAX_TX_GAS,
     RPC_URL,
     TEST_USDC_ADDRESS,
+    _accepted_claim_entries,
 )
 from timp.keeper import KeeperService
 from timp.recovery import DELIVERY_CHANNEL_ABI
@@ -475,26 +476,40 @@ def _canonical_delivery(
         if to_checksum_address(tx["to"]) != DELIVERY_CHANNEL_ADDRESS:
             raise RelayError("settlement_transaction_target_mismatch")
         function, args = contract.decode_function_input(tx["input"])
-        if function.fn_name != "claim":
+        if function.fn_name not in {"claim", "settleMany"}:
             raise RelayError("settlement_transaction_function_unapproved")
-        entries = [args]
-        matching_entries = [entry for entry in entries
-                            if bytes(_record_field(entry, "channel", 0)) == channel
-                            and bytes(_record_field(_record_field(entry, "receipt", 4), "job", 0)) == job]
+        accepted = _accepted_claim_entries(contract, receipt, function.fn_name, args)
+        matching_entries = []
+        for entry, delivered_event, recovery_event in accepted.values():
+            entry_channel = bytes(_record_field(entry, "channel", 0))
+            claimed_receipt = _record_field(entry, "receipt", 4)
+            entry_job = bytes(_record_field(claimed_receipt, "job", 0))
+            counters = tuple(int(value) for value in _record_field(claimed_receipt, "counters", 1))
+            matches = (
+                entry_channel == channel and entry_job == job
+                and int(_record_field(entry, "ceiling", 1)) == envelope.ceiling
+                and int(_record_field(entry, "validUntil", 2)) == envelope.valid_until
+                and bytes(_record_field(entry, "voucher", 3)) == envelope.voucher_sig
+                and bytes(_record_field(entry, "witness", 5)) == envelope.witness_sig
+                and bytes(_record_field(entry, "encrypted", 6)) == envelope.encrypted
+                and bytes(_record_field(entry, "release", 7)) == envelope.release_key
+                and counters == envelope.receipt.counters.as_tuple()
+                and bytes(_record_field(claimed_receipt, "packageHash", 2)) == envelope.receipt.package_hash
+                and bytes(_record_field(claimed_receipt, "releaseHash", 3)) == envelope.receipt.release_hash
+                and bytes(delivered_event.transactionHash) == tx_hash
+                and bytes(recovery_event.transactionHash) == tx_hash
+                and bytes(delivered_event.blockHash) == bytes(receipt["blockHash"])
+                and bytes(recovery_event.blockHash) == bytes(receipt["blockHash"])
+                and int(delivered_event.blockNumber) == int(receipt["blockNumber"])
+                and int(recovery_event.blockNumber) == int(receipt["blockNumber"])
+                and int(delivered_event.args.amount) == int(paid["args"]["amount"])
+                and bytes(delivered_event.args.packageHash) == envelope.receipt.package_hash
+                and bytes(recovery_event.args.encrypted) == envelope.encrypted
+                and bytes(recovery_event.args.release) == envelope.release_key
+            )
+            if matches:
+                matching_entries.append(entry)
         if len(matching_entries) != 1:
-            raise RelayError("settlement_transaction_input_mismatch")
-        entry = matching_entries[0]
-        claimed_receipt = _record_field(entry, "receipt", 4)
-        counters = tuple(int(value) for value in _record_field(claimed_receipt, "counters", 1))
-        if (int(_record_field(entry, "ceiling", 1)) != envelope.ceiling
-                or int(_record_field(entry, "validUntil", 2)) != envelope.valid_until
-                or bytes(_record_field(entry, "voucher", 3)) != envelope.voucher_sig
-                or bytes(_record_field(entry, "witness", 5)) != envelope.witness_sig
-                or bytes(_record_field(entry, "encrypted", 6)) != envelope.encrypted
-                or bytes(_record_field(entry, "release", 7)) != envelope.release_key
-                or counters != envelope.receipt.counters.as_tuple()
-                or bytes(_record_field(claimed_receipt, "packageHash", 2)) != envelope.receipt.package_hash
-                or bytes(_record_field(claimed_receipt, "releaseHash", 3)) != envelope.receipt.release_hash):
             raise RelayError("settlement_transaction_input_mismatch")
     except RelayError:
         raise
@@ -503,6 +518,9 @@ def _canonical_delivery(
     amount = int(paid["args"]["amount"])
     expected_amount = compute_charge(envelope.receipt.counters, RATES)
     if (int(receipt["status"]) != 1
+            or bytes(tx["hash"]) != tx_hash
+            or int(tx["blockNumber"]) != int(receipt["blockNumber"])
+            or bytes(tx["blockHash"]) != bytes(receipt["blockHash"])
             or bytes(receipt["transactionHash"]) != tx_hash
             or bytes(receipt["blockHash"]) != bytes(paid["blockHash"])
             or int(receipt["blockNumber"]) != int(paid["blockNumber"])

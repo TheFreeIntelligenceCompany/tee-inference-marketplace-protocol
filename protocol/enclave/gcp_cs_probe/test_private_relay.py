@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import time
+from types import SimpleNamespace as NS
 
 import pytest
 from coincurve import PrivateKey
@@ -153,9 +154,6 @@ def test_store_rejects_symlink_and_unsafe_directory(tmp_path: Path):
 class _FakeContract:
     address = CONTRACT
 
-    def __init__(self, envelope: ClaimEnvelope | None = None):
-        self.envelope = envelope or claim()
-
     def decode_function_input(self, tx_input):
         envelope = self.envelope
         return type("Function", (), {"fn_name": "claim"})(), {
@@ -193,12 +191,42 @@ class _FakeContract:
                     "channel": CHANNEL, "job": JOB, "packageHash": keccak(b"e" * 64), "amount": 3,
                 }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 100}]
 
+            @staticmethod
+            def process_receipt(_receipt, errors):
+                assert errors.name == "Discard"
+                env = _FakeContract.current.envelope
+                return [NS(address=CONTRACT, transactionHash=_receipt["transactionHash"],
+                           blockHash=_receipt["blockHash"], blockNumber=_receipt["blockNumber"], logIndex=0, args=NS(
+                               channel=env.channel, job=env.receipt.job,
+                               packageHash=env.receipt.package_hash, amount=3))]
+
         class RecoveryData:
             @staticmethod
             def get_logs(**kwargs):
                 return [{"address": CONTRACT, "args": {
                     "channel": CHANNEL, "job": JOB, "encrypted": b"e" * 64, "release": b"r" * 32,
                 }, "transactionHash": b"t" * 32, "blockHash": b"h" * 32, "blockNumber": 100}]
+
+            @staticmethod
+            def process_receipt(_receipt, errors):
+                assert errors.name == "Discard"
+                env = _FakeContract.current.envelope
+                return [NS(address=CONTRACT, transactionHash=_receipt["transactionHash"],
+                           blockHash=_receipt["blockHash"], blockNumber=_receipt["blockNumber"], logIndex=1, args=NS(
+                               channel=env.channel, job=env.receipt.job,
+                               encrypted=env.encrypted, release=env.release_key))]
+
+        class Skipped:
+            @staticmethod
+            def process_receipt(_receipt, errors):
+                assert errors.name == "Discard"
+                return []
+
+    current = None
+
+    def __init__(self, envelope: ClaimEnvelope | None = None):
+        self.envelope = envelope or claim()
+        _FakeContract.current = self
 
 class _OrderSelectionContract:
     address = CONTRACT
@@ -274,7 +302,8 @@ class _FakeWeb3:
 
         @staticmethod
         def get_transaction(tx_hash):
-            return {"to": CONTRACT, "input": b"encoded"}
+            return {"to": CONTRACT, "input": b"encoded", "hash": b"t" * 32,
+                    "blockHash": b"h" * 32, "blockNumber": 100}
 
 
 class _Service:
@@ -298,15 +327,47 @@ class _Service:
         })()
 
 
-def test_canonical_delivery_rejects_batched_settlement_transaction():
+def test_canonical_delivery_rejects_nonclaim_nonbatch_transaction():
     contract = _FakeContract()
     contract.decode_function_input = lambda _tx_input: (
-        type("Function", (), {"fn_name": "settleMany"})(), {}
+        type("Function", (), {"fn_name": "transfer"})(), {}
     )
     order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex(),
              "reconciliation_floor": 100}
     with pytest.raises(RelayError, match="settlement_transaction_function_unapproved"):
         private_relay._canonical_delivery(_FakeWeb3(), contract, order, claim())
+
+
+def test_canonical_delivery_accepts_only_exact_accepted_settle_many_entry(monkeypatch):
+    env = claim()
+    contract = _FakeContract(env)
+    entry = {
+        "channel": env.channel, "ceiling": env.ceiling, "validUntil": env.valid_until,
+        "voucher": env.voucher_sig, "witness": env.witness_sig,
+        "encrypted": env.encrypted, "release": env.release_key,
+        "receipt": {"job": env.receipt.job, "counters": env.receipt.counters.as_tuple(),
+                    "packageHash": env.receipt.package_hash, "releaseHash": env.receipt.release_hash},
+    }
+    contract.decode_function_input = lambda _tx_input: (
+        type("Function", (), {"fn_name": "settleMany"})(), {"entries": [entry]}
+    )
+    monkeypatch.setattr(private_relay, "_deployment_block", lambda _w3: 99)
+    monkeypatch.setattr(_FakeWeb3.eth, "block_number", 100)
+    class Paid:
+        def call(self, **kwargs):
+            return True
+    monkeypatch.setattr(contract.functions, "paidJob", lambda *_args: Paid())
+    order = {"channel": "0x" + env.channel.hex(), "job": "0x" + env.receipt.job.hex(),
+             "reconciliation_floor": 100}
+    result = private_relay._canonical_delivery(_FakeWeb3(), contract, order, env)
+    assert result["tx"] == "0x" + (b"t" * 32).hex()
+
+    altered = dict(entry, voucher=b"x" * 65)
+    contract.decode_function_input = lambda _tx_input: (
+        type("Function", (), {"fn_name": "settleMany"})(), {"entries": [altered]}
+    )
+    with pytest.raises(RelayError, match="settlement_transaction_input_mismatch"):
+        private_relay._canonical_delivery(_FakeWeb3(), contract, order, env)
 
 
 def test_keeper_reconciles_paid_order_and_exposes_public_settlement_status(tmp_path: Path, monkeypatch):
@@ -638,6 +699,9 @@ def test_paid_restart_searches_from_durable_floor_after_more_than_1000_blocks(mo
                      "blockNumber": 1_200, "blockHash": b"h" * 32,
                      "gasUsed": 21_000, "effectiveGasPrice": 1_000_000_000,
                      "l1Fee": 77}))
+    monkeypatch.setattr(_FakeWeb3.eth, "get_transaction", staticmethod(
+        lambda _tx: {"to": CONTRACT, "input": b"encoded", "hash": b"t" * 32,
+                     "blockHash": b"h" * 32, "blockNumber": 1_200}))
 
     def delivered(**kwargs):
         low, high = kwargs["from_block"], kwargs["to_block"]

@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
+from eth_utils import keccak
 from nacl.public import PrivateKey as ReaderKey, SealedBox
 
 import private_refund
@@ -16,6 +17,7 @@ METER = "0x2222222222222222222222222222222222222222"
 READER = b"r" * 32
 CHANNEL = b"c" * 32
 JOB = b"j" * 32
+CLAIM_TX = "0x" + (b"t" * 32).hex()
 DEPOSIT = 10_000
 
 
@@ -38,7 +40,21 @@ class Events:
         return SimpleNamespace(get_logs=lambda **kw: self._page(self.chain.withdrawn_logs, **kw))
 
     def Delivered(self):
-        return SimpleNamespace(get_logs=lambda **kw: self._page(self.chain.delivered_logs, **kw))
+        return SimpleNamespace(get_logs=lambda **kw: self._page(self.chain.delivered_logs, **kw),
+                               process_receipt=lambda receipt, **kw: [SimpleNamespace(
+                                   address=self.chain.contract_address, transactionHash=b"t" * 32,
+                                   blockHash=b"h" * 32, blockNumber=receipt["blockNumber"], logIndex=0,
+                                   args=SimpleNamespace(channel=CHANNEL, job=JOB,
+                                                        packageHash=keccak(b"x"), amount=125))])
+
+    def RecoveryData(self):
+        return SimpleNamespace(process_receipt=lambda receipt, **kw: [SimpleNamespace(
+            address=self.chain.contract_address, transactionHash=b"t" * 32,
+            blockHash=b"h" * 32, blockNumber=receipt["blockNumber"], logIndex=1,
+            args=SimpleNamespace(channel=CHANNEL, job=JOB, encrypted=b"x", release=b"r"))])
+
+    def Skipped(self):
+        return SimpleNamespace(process_receipt=lambda receipt, **kw: self.chain.batch_skips)
 
     def _page(self, logs, **kwargs):
         start = kwargs["from_block"]
@@ -58,15 +74,16 @@ class Chain:
             chain_id=chain_id,
             block_number=100,
             get_block=lambda block: {"timestamp": 10_000, "hash": b"h" * 32},
-            get_transaction=lambda tx: {"from": private_refund.KEEPER if self.claim_tx and tx == "0xclaim" else BUYER,
+            get_transaction=lambda tx: {"from": private_refund.KEEPER if self.claim_tx and tx == CLAIM_TX else BUYER,
                                         "to": self.contract_address, "blockNumber": 100,
-                                        "input": b"claim"},
+                                        "input": b"claim", "hash": b"t" * 32, "blockHash": b"h" * 32},
             get_transaction_receipt=lambda tx: {"status": 1, "blockNumber": 100,
-                                                 "blockHash": b"h" * 32},
+                                                 "blockHash": b"h" * 32, "transactionHash": b"t" * 32},
         ))
         self.spent, self.paid, self.closed, self.credit = spent, paid, closed, credit
         self.balance = 50_000
         self.claim_tx = False
+        self.batch_skips = []
         self.calls = []
         self.closed_logs, self.withdrawn_logs, self.delivered_logs = [], [], []
         self.terms = ((SELLER, METER, READER, 9_999, (1_000_000, 0, 2_000_000, 0), 0),
@@ -87,12 +104,14 @@ class Chain:
                     return lambda: Fn(lambda: ("withdraw",))
                 raise AssertionError(name)
 
-        self.contract = SimpleNamespace(functions=Functions(), events=self.events)
+        self.contract = SimpleNamespace(functions=Functions(), events=self.events,
+                                        address=self.contract_address)
         self.contract.decode_function_input = lambda tx_input: (
             SimpleNamespace(fn_name="claim"),
-            {"channel": CHANNEL, "receipt": {"job": JOB, "counters": (125, 0, 0, 0)},
+            {"channel": CHANNEL, "receipt": {"job": JOB, "counters": (125, 0, 0, 0),
+                                                "packageHash": keccak(b"x"), "releaseHash": keccak(b"r")},
              "encrypted": b"x", "release": b"r", "ceiling": DEPOSIT,
-             "validUntil": 9_900})
+             "validUntil": 9_900, "voucher": b"\x00" * 65, "witness": b"\x00" * 65})
         self.contract.functions.token = lambda: Fn(lambda: self.token_address)
         self.token = SimpleNamespace(functions=SimpleNamespace(
             balanceOf=lambda account: Fn(lambda: self.balance)))
@@ -140,6 +159,7 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(private_refund, "_restore_approval", lambda root, reader: approval())
     monkeypatch.setattr(private_refund, "channel_id", lambda *args: CHANNEL)
     monkeypatch.setattr(private_refund, "verify_voucher", lambda *args: True)
+    monkeypatch.setattr(private_refund, "verify_receipt", lambda *args: True)
     return Chain(), root, SimpleNamespace(public_key=READER)
 
 
@@ -247,12 +267,12 @@ def test_paid_trial_refunds_only_amount_left_after_verified_recovery(setup, monk
     chain.terms = (chain.terms[0], chain.terms[1], chain.terms[2], 125, chain.terms[4])
     chain.amount = 125
     chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
-                             "transactionHash": "0xclaim", "blockNumber": 100}]
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
     envelope = SimpleNamespace(channel=CHANNEL,
                                receipt=SimpleNamespace(job=JOB))
     monkeypatch.setattr(private_refund, "recover_private_claim",
                         lambda *args, **kwargs: ({}, envelope,
-                                                 {"amount": 125, "tx": "0xclaim", "block": 100}))
+                                                 {"amount": 125, "tx": CLAIM_TX, "block": 100}))
     result = private_refund.refund_trial(chain, "runtime", 128, reader, root, "one")
     assert result["amount"] == DEPOSIT - 125
     assert chain.balance == 50_000 + DEPOSIT - 125
@@ -265,12 +285,12 @@ def test_paid_trial_rejects_recovered_job_mismatch_before_sending(setup, monkeyp
     chain.terms = (chain.terms[0], chain.terms[1], chain.terms[2], 125, chain.terms[4])
     chain.amount = 125
     chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
-                             "transactionHash": "0xclaim", "blockNumber": 100}]
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
     envelope = SimpleNamespace(channel=CHANNEL,
                                receipt=SimpleNamespace(job=b"x" * 32))
     monkeypatch.setattr(private_refund, "recover_private_claim",
                         lambda *args, **kwargs: ({}, envelope,
-                                                 {"amount": 125, "tx": "0xclaim", "block": 100}))
+                                                 {"amount": 125, "tx": CLAIM_TX, "block": 100}))
     with pytest.raises(ValueError):
         private_refund.refund_trial(chain, "runtime", 128, reader, root, "one")
     assert not chain.calls
@@ -297,8 +317,8 @@ def test_settled_but_unverified_claim_refunds_only_canonical_unused_balance(setu
     chain.amount = 125
     chain.claim_tx = True
     chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
-                             "transactionHash": "0xclaim", "blockNumber": 100}]
-    settlement = {"tx": "0xclaim", "amount": 125, "block": 100,
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
+    settlement = {"tx": CLAIM_TX, "amount": 125, "block": 100,
                   "channel": CHANNEL.hex(), "job": JOB.hex()}
 
     def unverified(*args, **kwargs):
@@ -309,8 +329,40 @@ def test_settled_but_unverified_claim_refunds_only_canonical_unused_balance(setu
     assert result["amount"] == DEPOSIT - 125
     assert result["settlement_verified"] is True
     assert result["private_execution_verified"] is False
-    assert result["settlement_tx"] == "0xclaim"
+    assert result["settlement_tx"] == CLAIM_TX
     assert chain.balance == 50_000 + DEPOSIT - 125
+
+
+def test_settled_but_unverified_batch_refunds_only_unique_accepted_duplicate(setup, monkeypatch):
+    chain, root, reader = setup
+    chain.paid = True
+    chain.spent = 125
+    chain.terms = (chain.terms[0], chain.terms[1], chain.terms[2], 125, chain.terms[4])
+    chain.amount = 125
+    chain.claim_tx = True
+    chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
+    settlement = {"tx": CLAIM_TX, "amount": 125, "block": 100,
+                  "channel": CHANNEL.hex(), "job": JOB.hex()}
+    direct = chain.contract.decode_function_input(b"claim")[1]
+    entry = {"channel": CHANNEL, "ceiling": DEPOSIT, "validUntil": 9_900,
+             "voucher": b"\x00" * 65, "witness": b"\x00" * 65,
+             "encrypted": b"x", "release": b"r", "receipt": direct["receipt"]}
+    chain.contract.decode_function_input = lambda _raw: (SimpleNamespace(fn_name="settleMany"),
+                                                         {"entries": [entry, dict(entry)]})
+    chain.batch_skips = [SimpleNamespace(address=chain.contract_address, transactionHash=b"t" * 32,
+                                         blockHash=b"h" * 32, blockNumber=100, logIndex=2,
+                                         args=SimpleNamespace(index=1, channel=CHANNEL, job=JOB,
+                                                              reason=b"already paid"))]
+
+    def unverified(*args, **kwargs):
+        raise SettledButUnverified(settlement)
+
+    monkeypatch.setattr(private_refund, "recover_private_claim", unverified)
+    result = private_refund.refund_trial(chain, "runtime", 128, reader, root, "one")
+    assert result["amount"] == DEPOSIT - 125
+    assert result["settlement_verified"] is True
+    assert result["private_execution_verified"] is False
 
 
 def test_settled_but_unverified_mismatched_spend_fails_closed(setup, monkeypatch):
@@ -321,10 +373,10 @@ def test_settled_but_unverified_mismatched_spend_fails_closed(setup, monkeypatch
     chain.amount = 125
     chain.claim_tx = True
     chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
-                             "transactionHash": "0xclaim", "blockNumber": 100}]
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
 
     def unverified(*args, **kwargs):
-        raise SettledButUnverified({"tx": "0xclaim", "amount": 125, "block": 100,
+        raise SettledButUnverified({"tx": CLAIM_TX, "amount": 125, "block": 100,
                                     "channel": CHANNEL.hex(), "job": JOB.hex()})
 
     monkeypatch.setattr(private_refund, "recover_private_claim", unverified)
@@ -348,8 +400,8 @@ def test_unverified_settlement_reference_mismatch_fails_closed(setup, monkeypatc
     chain.amount = 125
     chain.claim_tx = True
     chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
-                             "transactionHash": "0xclaim", "blockNumber": 100}]
-    settlement = {"tx": "0xclaim", "amount": 125, "block": 100,
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
+    settlement = {"tx": CLAIM_TX, "amount": 125, "block": 100,
                   "channel": CHANNEL.hex(), "job": JOB.hex()}
     settlement[field] = bad_value
 
@@ -370,8 +422,28 @@ def test_unverified_noncanonical_delivery_fails_closed(setup, monkeypatch):
     chain.amount = 125
     chain.claim_tx = True
     chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
-                             "transactionHash": "0xclaim", "blockNumber": 100}]
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
     chain.w3.eth.get_block = lambda block: {"timestamp": 10_000, "hash": b"z" * 32}
+    monkeypatch.setattr(private_refund, "recover_private_claim",
+                        lambda *args, **kwargs: pytest.fail("recovery must follow canonicality check"))
+    with pytest.raises(ValueError, match="not canonical"):
+        private_refund.refund_trial(chain, "runtime", 128, reader, root, "one")
+    assert not chain.calls
+
+
+def test_delivery_rejects_transaction_block_hash_mismatch_before_recovery(setup, monkeypatch):
+    chain, root, reader = setup
+    chain.paid = True
+    chain.spent = 125
+    chain.terms = (chain.terms[0], chain.terms[1], chain.terms[2], 125, chain.terms[4])
+    chain.amount = 125
+    chain.claim_tx = True
+    chain.delivered_logs = [{"args": {"channel": CHANNEL, "job": JOB, "amount": 125},
+                             "transactionHash": CLAIM_TX, "blockNumber": 100}]
+    chain.w3.eth.get_transaction = lambda _tx: {
+        "from": private_refund.KEEPER, "to": chain.contract_address,
+        "blockNumber": 100, "blockHash": b"x" * 32, "hash": b"t" * 32, "input": b"claim",
+    }
     monkeypatch.setattr(private_refund, "recover_private_claim",
                         lambda *args, **kwargs: pytest.fail("recovery must follow canonicality check"))
     with pytest.raises(ValueError, match="not canonical"):

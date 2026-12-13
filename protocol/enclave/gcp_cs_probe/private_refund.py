@@ -16,7 +16,7 @@ import stat
 import time
 from typing import Any, Callable
 
-from eth_utils import to_checksum_address
+from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
 from private_events import read_logs
@@ -24,15 +24,18 @@ from private_engine import profile
 
 from private_client import SettledButUnverified, recover as recover_private_claim
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER
-from qwen_chain import DELIVERY_CHANNEL_ADDRESS, TEST_USDC_ADDRESS
+from qwen_chain import DELIVERY_CHANNEL_ADDRESS, TEST_USDC_ADDRESS, _accepted_claim_entries
 from nacl.public import SealedBox
 from private_transport import decode
 from qwen_keeper import KEEPER
 from timp.wire import (
     AUTH_EOA_ONLY,
+    FinalReceipt,
+    MeterCounts,
     channel_id,
     compute_charge,
     terms_from_dict,
+    verify_receipt,
     verify_voucher,
     voucher_from_dict,
 )
@@ -112,7 +115,7 @@ def _event_value(args: Any, name: str, index: int) -> Any:
     return getattr(args, name) if hasattr(args, name) else args[index]
 
 
-def _check_transaction(chain: Any, tx_hash: Any, block_number: int) -> Any:
+def _check_transaction(chain: Any, tx_hash: Any, block_number: int, *, include_receipt: bool = False) -> Any:
     tx = chain.w3.eth.get_transaction(tx_hash)
     receipt = chain.w3.eth.get_transaction_receipt(tx_hash)
     if (int(receipt["status"] if isinstance(receipt, dict) else receipt.status) != 1
@@ -125,9 +128,11 @@ def _check_transaction(chain: Any, tx_hash: Any, block_number: int) -> Any:
     block = chain.w3.eth.get_block(block_number)
     block_hash = block["hash"] if isinstance(block, dict) else block.hash
     receipt_hash = receipt["blockHash"] if isinstance(receipt, dict) else receipt.blockHash
-    if bytes(block_hash) != bytes(receipt_hash):
+    tx_hash_at_block = tx["blockHash"] if isinstance(tx, dict) else tx.blockHash
+    if (bytes(block_hash) != bytes(receipt_hash)
+            or bytes(block_hash) != bytes(tx_hash_at_block)):
         raise ValueError("refund transaction is not canonical")
-    return tx
+    return (tx, receipt) if include_receipt else tx
 
 
 def _paged_logs(chain: Any, event: Any, start_block: int, filters: dict[str, Any]) -> list[Any]:
@@ -289,7 +294,8 @@ def _decoded_field(value: Any, name: str, index: int) -> Any:
 def _verify_unverified_settlement(chain: Any, settlement: Any, *, start_block: int,
                                   channel: bytes, job: bytes, spent: int,
                                   event_tx: str, event_block: int,
-                                  event_amount: int) -> int:
+                                  event_amount: int, voucher: Any,
+                                  voucher_sig: bytes, meter: str) -> int:
     """Verify on-chain payment independently when private result checks failed."""
     fields = {"tx", "amount", "block", "channel", "job"}
     if not isinstance(settlement, dict) or set(settlement) != fields:
@@ -299,21 +305,47 @@ def _verify_unverified_settlement(chain: Any, settlement: Any, *, start_block: i
             or type(settlement["amount"]) is not int or settlement["amount"] != event_amount
             or type(settlement["block"]) is not int or settlement["block"] != event_block):
         raise ValueError("unverified settlement does not match canonical delivery")
-    tx = chain.w3.eth.get_transaction(event_tx)
+    tx, mined = _check_transaction(chain, event_tx, event_block, include_receipt=True)
     tx_input = tx["input"] if isinstance(tx, dict) else tx.input
     sender = tx["from"] if isinstance(tx, dict) else tx["from"]
     if _checksum(sender) != _checksum(KEEPER):
         raise ValueError("unverified settlement has an unexpected keeper")
+    tx_hash = tx["hash"] if isinstance(tx, dict) else tx.hash
+    mined_hash = mined["transactionHash"] if isinstance(mined, dict) else mined.transactionHash
+    if _tx_hash(tx_hash).lower() != event_tx.lower() or _tx_hash(mined_hash).lower() != event_tx.lower():
+        raise ValueError("unverified settlement transaction reference mismatch")
     function, args = chain.contract.decode_function_input(tx_input)
-    if getattr(function, "fn_name", None) != "claim":
-        raise ValueError("unverified settlement transaction is not a direct claim")
-    claim_channel = bytes(args["channel"])
-    receipt = args["receipt"]
-    claim_job = bytes(_decoded_field(receipt, "job", 0))
+    accepted = _accepted_claim_entries(chain.contract, mined, getattr(function, "fn_name", ""), args)
+    matching = []
+    for entry, delivered, recovery in accepted.values():
+        entry_channel = bytes(_decoded_field(entry, "channel", 0))
+        receipt = _decoded_field(entry, "receipt", 4)
+        claim_job = bytes(_decoded_field(receipt, "job", 0))
+        if entry_channel == channel and claim_job == job:
+            matching.append((entry, receipt, delivered, recovery))
+    if len(matching) != 1:
+        raise ValueError("unverified settlement has no unique accepted input row")
+    entry, receipt, delivered, recovery = matching[0]
     counts = _decoded_field(receipt, "counters", 1)
-    ceiling = int(args["ceiling"])
-    if (claim_channel != channel or claim_job != job
-            or not 0 < ceiling <= DEPOSIT or event_amount > ceiling):
+    ceiling = int(_decoded_field(entry, "ceiling", 1))
+    valid_until = int(_decoded_field(entry, "validUntil", 2))
+    submitted_voucher = bytes(_decoded_field(entry, "voucher", 3))
+    witness = bytes(_decoded_field(entry, "witness", 5))
+    encrypted = bytes(_decoded_field(entry, "encrypted", 6))
+    release = bytes(_decoded_field(entry, "release", 7))
+    package_hash = bytes(_decoded_field(receipt, "packageHash", 2))
+    release_hash = bytes(_decoded_field(receipt, "releaseHash", 3))
+    if (valid_until != voucher.valid_until or submitted_voucher != voucher_sig
+            or voucher.channel != channel or voucher.job != job or voucher.ceiling != ceiling
+            or not 0 < ceiling <= DEPOSIT or event_amount > ceiling
+            or package_hash != bytes(delivered.args.packageHash)
+            or int(delivered.args.amount) != event_amount
+            or keccak(encrypted) != package_hash or keccak(release) != release_hash
+            or bytes(recovery.args.encrypted) != encrypted or bytes(recovery.args.release) != release
+            or not verify_voucher(chain.separator, voucher, submitted_voucher, chain.buyer)
+            or not verify_receipt(chain.separator, channel,
+                                  FinalReceipt(job, MeterCounts(*[int(v) for v in counts]),
+                                               package_hash, release_hash), witness, meter)):
         raise ValueError("unverified claim input does not match the selected trial")
     computed = compute_charge(counts, RATES)
     if (computed != event_amount or chain.amount is None
@@ -376,7 +408,8 @@ def refund_trial(chain: Any, runtime: str, limit: int, reader: Any, approval_roo
                 chain, exc.settlement, start_block=start_block,
                 channel=channel, job=job, spent=int(spent),
                 event_tx=tx_hash, event_block=event_block,
-                event_amount=event_amount)
+                event_amount=event_amount, voucher=voucher,
+                voucher_sig=bytes.fromhex(payload["voucher_sig"]), meter=terms.meter)
             settlement_verified = True
             settlement_tx, settlement_block, settlement_amount = tx_hash, event_block, amount
         else:
