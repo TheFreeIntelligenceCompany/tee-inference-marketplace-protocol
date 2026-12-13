@@ -79,6 +79,15 @@ func layer(r io.Reader) (string, descriptor, error) {
 	}, nil
 }
 
+// Pin both policies in the image independently of operator metadata.
+func setPrivatePolicy(c *configFile) {
+	if c.Config.Labels == nil {
+		c.Config.Labels = make(map[string]string)
+	}
+	c.Config.Labels["tee.launch_policy.log_redirect"] = "never"
+	c.Config.Labels["tee.launch_policy.monitoring_memory_allow"] = "never"
+}
+
 func rebuild(base, config []byte, tar io.Reader) (string, error) {
 	if digest(base) != basePin {
 		return "", errors.New("unexpected vLLM base manifest")
@@ -104,7 +113,7 @@ func rebuild(base, config []byte, tar io.Reader) (string, error) {
 	c.Config.User = "0:0"
 	c.Config.WorkingDir = "/opt/timp"
 	c.Config.ExposedPorts = map[string]struct{}{"22/tcp": {}}
-	c.Config.Labels["tee.launch_policy.log_redirect"] = "never"
+	setPrivatePolicy(&c)
 	b, err := json.Marshal(c)
 	if err != nil {
 		return "", err

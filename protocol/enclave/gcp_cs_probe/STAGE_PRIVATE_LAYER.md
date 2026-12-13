@@ -20,7 +20,7 @@ The archive builder validates the staged file hashes and modes and hashes the al
 
 ## Reconstruct the measured H100 image digest
 
-The December 13 private trial used worker source `5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b`. Use that revision in a separate clean staging tree for the two steps above. Use absolute output paths outside the tree. Run the following commands from the checkout containing the [digest verifier](image_digest/main.go). The verifier is separate from the code included in the image.
+The December 13 private trial used worker source `5ca9cba682ca855dcd5ad7024b54bf8d8ff22c7b`. Use that revision in a separate clean staging tree for the two steps above. Use absolute output paths outside the tree. For the historical comparison below, run the following commands from a separate checkout of verifier revision `fc7d6dd`. That historical [digest verifier](image_digest/main.go) reconstructed the original log policy. The current verifier additionally requires the image label `tee.launch_policy.monitoring_memory_allow=never` along with `tee.launch_policy.log_redirect=never`. For new images use the current verifier, both labels in the build and the new expected digest. The historical digest must fail under this new policy. The verifier is separate from the code included in the image.
 
 Obtain the two raw public vLLM base descriptors by digest, or use verified copies from a mirror. These commands use crane v0.20.6. Preserve the bytes without formatting the JSON or adding a newline.
 

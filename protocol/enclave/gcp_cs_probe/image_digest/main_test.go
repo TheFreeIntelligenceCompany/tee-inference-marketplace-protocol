@@ -42,3 +42,16 @@ func TestImagePin(t *testing.T) {
 		t.Fatal("expected exact image pin")
 	}
 }
+
+func TestPrivateMonitoringPolicy(t *testing.T) {
+	c := configFile{}
+	c.Config.Labels = map[string]string{
+		"tee.launch_policy.monitoring_memory_allow": "always",
+		"tee.launch_policy.log_redirect":            "always",
+	}
+	setPrivatePolicy(&c)
+	if c.Config.Labels["tee.launch_policy.monitoring_memory_allow"] != "never" ||
+		c.Config.Labels["tee.launch_policy.log_redirect"] != "never" {
+		t.Fatal("the reconstructed image must prohibit operator memory monitoring and log redirection")
+	}
+}
