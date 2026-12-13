@@ -131,7 +131,8 @@ def _check_self_link(value, path, port):
         raise ValueError("serial response scope is invalid")
     try:
         parsed = urlsplit(value)
-        pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+        # Python 3.9 treats an absent query as one malformed field in strict mode.
+        pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True) if parsed.query else []
         port_value = parsed.port
     except (ValueError, UnicodeError):
         raise ValueError("serial response scope is invalid") from None
