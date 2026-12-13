@@ -93,6 +93,7 @@ def _source_map() -> dict[str, str]:
     )
     private_modules = (
         "private_worker",
+        "private_scratch",
         "private_compute",
         "private_transport",
         "private_attestation",

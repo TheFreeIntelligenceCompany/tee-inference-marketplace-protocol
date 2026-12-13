@@ -1,0 +1,114 @@
+"""Synthetic tests for the private scratch snapshot digest."""
+
+import os
+from pathlib import Path
+
+import pytest
+
+import private_scratch
+
+
+def test_digest_is_stable_and_covers_names_contents_modes_and_empty_dirs(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    for root, names in ((first, ("a", "b")), (second, ("b", "a"))):
+        root.mkdir(mode=0o700)
+        (root / "empty").mkdir(mode=0o710)
+        (root / "nested").mkdir(mode=0o700)
+        for name in names:
+            path = root / "nested" / name
+            path.write_bytes((name * 7).encode())
+            path.chmod(0o640)
+
+    original = private_scratch.scratch_digest(first)
+    assert len(original) == 32
+    assert private_scratch.scratch_digest(second) == original
+
+    (first / "empty").rmdir()
+    without_empty_dir = private_scratch.scratch_digest(first)
+    assert without_empty_dir != original
+    (first / "empty").mkdir(mode=0o711)
+    changed_mode = private_scratch.scratch_digest(first)
+    assert changed_mode != original
+    (first / "empty").chmod(0o710)
+    changed_file_mode = private_scratch.scratch_digest(first)
+    assert changed_file_mode == original
+    (first / "nested" / "a").write_bytes(b"changed content")
+    assert private_scratch.scratch_digest(first) != original
+
+
+def test_digest_rejects_symlinks_hardlinks_and_special_files(tmp_path):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    source = root / "source"
+    source.write_bytes(b"synthetic")
+
+    symlink = root / "link"
+    symlink.symlink_to(source)
+    with pytest.raises(ValueError, match="unsupported scratch entry"):
+        private_scratch.scratch_digest(root)
+    symlink.unlink()
+
+    hardlink = root / "hardlink"
+    os.link(source, hardlink)
+    with pytest.raises(ValueError, match="unsupported scratch entry"):
+        private_scratch.scratch_digest(root)
+    hardlink.unlink()
+
+    fifo = root / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="unsupported scratch entry"):
+        private_scratch.scratch_digest(root)
+
+
+def test_digest_fails_closed_on_truncated_read_without_leaking_paths(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    (root / "payload").write_bytes(b"synthetic-private-data")
+    real_read = os.read
+
+    def truncate_read(_fd, _size):
+        return b""
+
+    monkeypatch.setattr(private_scratch.os, "read", truncate_read)
+    with pytest.raises(ValueError, match="scratch tree changed during digest") as error:
+        private_scratch.scratch_digest(root)
+    assert str(root) not in str(error.value)
+    monkeypatch.setattr(private_scratch.os, "read", real_read)
+    assert private_scratch.scratch_digest(root) == private_scratch.scratch_digest(root)
+
+
+def test_digest_detects_file_replaced_between_stat_and_open(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    (root / "a-target").write_bytes(b"target")
+    payload = root / "z-payload"
+    payload.write_bytes(b"before")
+    real_open = os.open
+
+    def race_open(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "z-payload" and dir_fd is not None:
+            os.unlink(path, dir_fd=dir_fd)
+            os.symlink("a-target", path, dir_fd=dir_fd)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(private_scratch.os, "open", race_open)
+    with pytest.raises(ValueError, match="scratch entry is unavailable") as error:
+        private_scratch.scratch_digest(root)
+    assert str(root) not in str(error.value)
+
+
+@pytest.mark.parametrize("limit", ["MAX_DEPTH", "MAX_ENTRIES", "MAX_TOTAL_BYTES"])
+def test_digest_rejects_configured_work_limits(tmp_path, monkeypatch, limit):
+    root = tmp_path / "scratch"
+    nested = root / "one"
+    nested.mkdir(parents=True)
+    (nested / "payload").write_bytes(b"1234")
+    monkeypatch.setattr(private_scratch, limit, 0)
+    with pytest.raises(ValueError, match="scratch tree exceeds configured limits"):
+        private_scratch.scratch_digest(root)
+
+
+def test_digest_rejects_missing_root(tmp_path):
+    with pytest.raises(ValueError, match="scratch directory is unavailable"):
+        private_scratch.scratch_digest(tmp_path / "missing")

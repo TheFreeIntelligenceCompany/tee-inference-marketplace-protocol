@@ -101,7 +101,7 @@ def test_cancellation_preempts_delivery():
     worker.send(peer, {"cancel": True})
     peer.seek(0)
     queue = DeliveryQueue()
-    assert worker.relay(peer, src, dst, queue, TERMS.meter, BUYER) is True
+    assert worker.relay(peer, src, dst, TERMS.meter, BUYER) is None
     assert queue.next([], timeout=0) is None
     dst.seek(0)
     assert worker.receive(dst) == {"cancel": True}
@@ -148,5 +148,57 @@ def test_no_unsealed_stream_data_forwarded(monkeypatch):
     src.seek(0)
     monkeypatch.setattr(worker.select, "select", lambda *_: ([src], [], []))
     with pytest.raises(ValueError):
-        worker.relay(peer, src, dst, queue, TERMS.meter, BUYER)
+        worker.relay(peer, src, dst, TERMS.meter, BUYER)
     assert not peer.getvalue() and queue.next([], timeout=0) is None
+
+
+@pytest.mark.parametrize("outcome", ["normal", "disconnect", "cleanup", "nonzero", "cancel"])
+def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
+    import contextlib
+    from types import SimpleNamespace
+    import private_worker as worker
+    import qwen_gpu
+    import qwen_worker
+
+    events = []
+    proc = SimpleNamespace(returncode=None)
+    src, dst, peer = object(), object(), object()
+    record = {"envelope": {"valid_until": int(time.time()) + 30}, "meter": TERMS.meter, "buyer": BUYER}
+    server = SimpleNamespace(deliveries=DeliveryQueue(), model_path="unused", der=b"synthetic")
+
+    @contextlib.contextmanager
+    def process(_):
+        def checkpoint():
+            events.append("baseline")
+            return proc
+        yield src, dst, checkpoint
+        assert server.deliveries.next([], timeout=0) is None
+        events.append("cleanup")
+        proc.returncode = 1 if outcome == "nonzero" else 0
+        if outcome == "cleanup":
+            raise RuntimeError
+
+    def deliver(stream, frame):
+        if stream is peer:
+            events.append(next(iter(frame)))
+            if outcome == "disconnect" and "envelope" in frame:
+                raise BrokenPipeError
+
+    monkeypatch.setattr(worker, "child", process)
+    monkeypatch.setattr(worker, "await_admission", lambda *_: {"meter": TERMS.meter})
+    monkeypatch.setattr(worker, "gpu_nonce", lambda *_: b"")
+    monkeypatch.setattr(worker, "bound_challenge", lambda *_: b"")
+    monkeypatch.setattr(qwen_gpu, "collect", lambda *_: {})
+    monkeypatch.setattr(qwen_worker, "google", lambda *_: {})
+    monkeypatch.setattr(worker, "send", deliver)
+    monkeypatch.setattr(worker, "receive", lambda *_: {"sealed": ""})
+    monkeypatch.setattr(worker, "validate_private_ciphertext", lambda *_: None)
+    monkeypatch.setattr(worker, "waiting", lambda *_: {"buyer": BUYER})
+    monkeypatch.setattr(worker, "confirm_funding", lambda *_: None)
+    monkeypatch.setattr(worker, "relay", lambda *_: None if outcome == "cancel" else record)
+    worker.order(server, peer, dict(challenge="ab"*32, runtime="sha256:"+"cd"*32,
+                                    transport="padded-v1", max_tokens=32))
+    paid = outcome in ("normal", "disconnect")
+    expected = "envelope" if paid else ("cancelled" if outcome == "cancel" else "rejected")
+    assert events == ["baseline", "identity", "cleanup", expected]
+    assert server.deliveries.next([], timeout=0) == (record if paid else None)

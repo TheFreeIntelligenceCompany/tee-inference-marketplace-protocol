@@ -57,9 +57,11 @@ send({"stage": "warm", "private_cache": private_cache, "core_disabled": core_dis
 if mode == "cancel":
     cancelled = receive() == {"cancel": True}
     send({"cancelled": cancelled, "claim_created": False})
-elif mode == "crash":
+elif mode in ("crash", "clean-crash"):
     if receive() != {"authorized": True}:
         os._exit(74)
+    if mode == "clean-crash":
+        os._exit(73)
     (root / "synthetic-private-canary").write_bytes(b"synthetic-private-canary")
     os._exit(73)
 elif mode == "echo":
@@ -126,12 +128,13 @@ def test_p04_explicit_cancellation_releases_child_without_claim(monkeypatch, tmp
     peer.seek(0)
     deliveries = private_worker.DeliveryQueue()
 
-    with private_worker.child("cancel") as (src, dst):
+    with private_worker.child("cancel") as (src, dst, checkpoint):
         _start(src, dst)
-        cancelled = private_worker.relay(peer, src, dst, deliveries, "synthetic-meter", "synthetic-buyer")
+        checkpoint()
+        cancelled = private_worker.relay(peer, src, dst, "synthetic-meter", "synthetic-buyer")
         assert private_worker.receive(src) == {"cancelled": True, "claim_created": False}
         assert deliveries.next([], timeout=0) is None
-        assert cancelled is True
+        assert cancelled is None
 
     assert processes[0].returncode == 0
     assert stream_policy == [True]
@@ -141,11 +144,17 @@ def test_p04_explicit_cancellation_releases_child_without_claim(monkeypatch, tmp
 def test_p05_crash_after_authorization_leaves_no_core_or_persistent_canary(monkeypatch, tmp_path):
     roots, processes, stream_policy = _fixture_child(monkeypatch, tmp_path)
 
-    with private_worker.child("crash") as (src, dst):
-        _start(src, dst)
-        private_worker.send(dst, {"authorized": True})
-        with pytest.raises(EOFError):
-            private_worker.receive(src)
+    def stop(code):
+        assert all(not root.exists() for root in roots)
+        raise SystemExit(code)
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="1"):
+        with private_worker.child("crash") as (src, dst, checkpoint):
+            _start(src, dst)
+            checkpoint()
+            private_worker.send(dst, {"authorized": True})
+            with pytest.raises(EOFError):
+                private_worker.receive(src)
 
     assert processes[0].returncode == 73
     assert stream_policy == [True]
@@ -154,13 +163,26 @@ def test_p05_crash_after_authorization_leaves_no_core_or_persistent_canary(monke
     assert not list(tmp_path.rglob("synthetic-private-canary"))
 
 
+def test_p05_clean_crash_reaps_before_reusing_controller(monkeypatch, tmp_path):
+    roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
+    with private_worker.child("clean-crash") as (src, dst, checkpoint):
+        _start(src, dst)
+        checkpoint()
+        private_worker.send(dst, {"authorized": True})
+        with pytest.raises(EOFError):
+            private_worker.receive(src)
+    assert processes[0].returncode == 73
+    _assert_clean(roots, tmp_path)
+
+
 def test_p06_restart_uses_a_fresh_child_and_private_cache(monkeypatch, tmp_path):
     roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
     observed = []
     for buyer, canary in (("buyer-one", "synthetic-canary-one"),
                           ("buyer-two", "synthetic-canary-two")):
-        with private_worker.child("echo") as (src, dst):
+        with private_worker.child("echo") as (src, dst, checkpoint):
             _start(src, dst)
+            checkpoint()
             private_worker.send(dst, {"buyer": buyer, "prompt": canary})
             observed.append(private_worker.receive(src))
         assert processes[-1].returncode == 0
@@ -181,16 +203,17 @@ def test_p07_p08_overlapping_children_keep_prompts_and_caches_separate(monkeypat
 
     with contextlib.ExitStack() as children:
         channels = [children.enter_context(private_worker.child("echo")) for _ in range(2)]
-        for src, dst in channels:
+        for src, dst, checkpoint in channels:
             _start(src, dst)
+            checkpoint()
         assert len(processes) == 2 and all(process.poll() is None for process in processes)
         requests = [
             {"buyer": "buyer-alpha", "prompt": "shared synthetic prefix alpha-only-canary"},
             {"buyer": "buyer-beta", "prompt": "shared synthetic prefix beta-only-canary"},
         ]
-        for (_, dst), request in zip(channels, requests, strict=True):
+        for (_, dst, _), request in zip(channels, requests, strict=True):
             private_worker.send(dst, request)
-        replies = [private_worker.receive(src) for src, _ in channels]
+        replies = [private_worker.receive(src) for src, _, _ in channels]
 
     assert replies[0]["request"] == requests[0]
     assert replies[1]["request"] == requests[1]

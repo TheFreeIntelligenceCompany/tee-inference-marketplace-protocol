@@ -20,6 +20,7 @@ if __name__ == "__main__":
 from eth_abi import encode as abi
 from eth_utils import keccak
 
+from private_scratch import scratch_digest
 from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
                                validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
@@ -84,7 +85,44 @@ def child_env(root):
 
 @contextlib.contextmanager
 def child(path):
-    with tempfile.TemporaryDirectory(prefix="compute-") as root, contextlib.ExitStack() as stack:
+    """A job may be published only after the process and its scratch space are gone."""
+    baseline = None
+    checked = False
+    root = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="compute-") as root:
+            proc = None
+            try:
+                with _process(path, root) as (src, dst, proc):
+                    def checkpoint():
+                        nonlocal baseline
+                        if baseline is not None:
+                            raise RuntimeError("duplicate scratch checkpoint")
+                        baseline = scratch_digest(Path(root))
+                        return proc
+
+                    yield src, dst, checkpoint
+            finally:
+                if proc is not None and proc.returncode is not None and baseline is not None:
+                    checked = scratch_digest(Path(root)) == baseline
+    finally:
+        if root is not None:
+            try:
+                os.lstat(root)
+            except FileNotFoundError:
+                removed = True
+            except OSError:
+                removed = False
+            else:
+                removed = False
+            if not checked or not removed:
+                # Never accept another order after uncertain isolation or cleanup.
+                os._exit(1)
+
+
+@contextlib.contextmanager
+def _process(path, root):
+    with contextlib.ExitStack() as stack:
         reader, writer = os.pipe()
         output, outbound = os.pipe()
         src = stack.enter_context(os.fdopen(output, "rb", buffering=0))
@@ -99,7 +137,7 @@ def child(path):
             os.close(reader)
             os.close(outbound)
         try:
-            yield src, dst
+            yield src, dst, proc
         finally:
             dst.close()
             try:
@@ -155,7 +193,7 @@ def waiting(src, seconds):
     return receive(src)
 
 
-def relay(peer, src, dst, deliveries, meter, buyer):
+def relay(peer, src, dst, meter, buyer):
     # A broken connection after authorization is not a cancellation. Explicit
     # cancellation stops the child before a final claim, never bills a partial.
     deadline = time.monotonic() + 120
@@ -171,7 +209,7 @@ def relay(peer, src, dst, deliveries, meter, buyer):
                 if encode(receive(peer, 128)) == encode({"cancel": True}):
                     with contextlib.suppress(BrokenPipeError):
                         send(dst, {"cancel": True})
-                    return True
+                    return None
                 raise ValueError("unexpected control frame")
             except (EOFError, OSError):
                 connected = False
@@ -184,17 +222,13 @@ def relay(peer, src, dst, deliveries, meter, buyer):
             canonical = {"envelope": envelope_to_dict(env), "buyer": buyer, "meter": meter}
             if encode(canonical) != encode(frame):
                 raise ValueError("noncanonical public claim")
-            deliveries.put(canonical)
-            frame = {"envelope": canonical["envelope"]}
-        else:
-            validate_private_ciphertext(frame, "delta")
+            return canonical
+        validate_private_ciphertext(frame, "delta")
         if connected:
             try:
                 send(peer, frame)
             except OSError:
                 connected = False
-        if final:
-            return False
 
 
 def await_admission(peer, src):
@@ -238,9 +272,10 @@ def order(server, peer, hello):
         with contextlib.ExitStack() as scope:
             # Avoid overlapping the two independent vLLM memory profilers.
             with WARMUP:
-                src, dst = scope.enter_context(child(server.model_path))
+                src, dst, checkpoint = scope.enter_context(child(server.model_path))
                 send(dst, dict(hello, der=server.der.hex()))
                 h = await_admission(peer, src)
+                proc = checkpoint()
             stage = "attest"
             with ATTEST:
                 evidence = collect(gpu_nonce(h))
@@ -257,10 +292,16 @@ def order(server, peer, hello):
             confirm_funding(funding)
             send(dst, {"authorized": True})
             stage = "inference"
-            cancelled = relay(peer, src, dst, server.deliveries, h["meter"], funding["buyer"])
-        if cancelled:
+            record = relay(peer, src, dst, h["meter"], funding["buyer"])
+        if record is None:
             # Child has exited and no claim was queued for this one-use job.
             send(peer, {"cancelled": True})
+        else:
+            if proc.returncode != 0:
+                raise RuntimeError("incomplete job")
+            server.deliveries.put(record)
+            with contextlib.suppress(OSError):
+                send(peer, {"envelope": record["envelope"]})
     except Exception:
         with contextlib.suppress(OSError):
             send(peer, {"rejected": stage})
