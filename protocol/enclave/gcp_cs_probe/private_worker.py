@@ -40,6 +40,58 @@ _STARTUP_HELPER_TIMEOUT = 72
 _STARTUP_HELPER = 73
 _STARTUP_SETUP = 74
 _LIFECYCLE_CODES = frozenset(range(80, 90))
+GUEST_WATCH_ROOTS = (Path("/var/tmp"), Path("/dev/shm"))
+
+
+def _watch_paths(root):
+    """Return the fixed per-job and guest-local trees, rejecting incomplete scope."""
+    try:
+        if not isinstance(GUEST_WATCH_ROOTS, tuple) or not GUEST_WATCH_ROOTS:
+            raise ValueError
+        roots = (Path(root), *GUEST_WATCH_ROOTS)
+        if (any(not isinstance(path, Path) or not path.is_absolute() for path in roots)
+                or len(set(roots)) != len(roots)):
+            raise ValueError
+        return roots
+    except (TypeError, ValueError, OSError):
+        raise ValueError("scratch watch roots are unavailable") from None
+
+
+def _start_scratch_watches(root, guards):
+    paths = _watch_paths(root)
+    snapshots = []
+    try:
+        for path in paths:
+            guard = ScratchMutationGuard(path)
+            guards.append((guard, path, None))
+            guard.start()
+            guard.check_clean()
+            baseline = scratch_digest(path)
+            guard.check_clean()
+            guards[-1] = (guard, path, baseline)
+            snapshots.append((path, baseline))
+        for guard, _path, _baseline in guards:
+            guard.check_clean()
+    except BaseException:
+        raise ValueError("scratch mutation guard setup failed") from None
+    if len(snapshots) != len(paths):
+        raise ValueError("scratch mutation guard setup failed")
+    return tuple(snapshots)
+
+
+def _rescan_scratch_watches(guards, baseline):
+    if not guards or len(guards) != len(baseline):
+        raise ValueError("scratch mutation guard is unavailable")
+    unchanged = True
+    for (guard, path, saved), (expected_path, expected_digest) in zip(guards, baseline, strict=True):
+        if path != expected_path or saved != expected_digest:
+            raise ValueError("scratch mutation guard is unavailable")
+        guard.check_clean()
+        current = scratch_digest(path)
+        guard.check_clean()
+        unchanged = unchanged and current == expected_digest
+    if not unchanged:
+        raise ValueError("scratch mutation detected")
 
 
 def validate_hello(req):
@@ -98,24 +150,20 @@ def child(path, *, on_failure=None):
     baseline = None
     failure = "reap"
     root = None
-    guard = None
+    guards = []
     try:
         with tempfile.TemporaryDirectory(prefix="compute-") as root:
             proc = None
             try:
                 with _process(path, root) as (src, dst, proc):
                     def checkpoint():
-                        nonlocal baseline, failure, guard
+                        nonlocal baseline, failure
                         if baseline is not None:
                             raise RuntimeError("duplicate scratch checkpoint")
-                        if guard is not None:
+                        if guards:
                             raise RuntimeError("duplicate scratch guard")
                         failure = "watch"
-                        guard = ScratchMutationGuard(Path(root))
-                        guard.start()
-                        guard.check_clean()
-                        baseline = scratch_digest(Path(root))
-                        guard.check_clean()
+                        baseline = _start_scratch_watches(Path(root), guards)
                         failure = "reap"
                         return proc
 
@@ -127,15 +175,11 @@ def child(path, *, on_failure=None):
                 if proc is not None and proc.returncode is not None and baseline is not None:
                     failure = "rescan"
                     try:
-                        if guard is None:
-                            raise ValueError("scratch mutation guard is unavailable")
-                        guard.check_clean()
-                        unchanged = scratch_digest(Path(root)) == baseline
-                        guard.check_clean()
-                        failure = None if unchanged else "changed"
+                        _rescan_scratch_watches(guards, baseline)
+                        failure = None
                     except BaseException:
                         failure = "changed"
-                if guard is not None:
+                for guard, _guard_root, _guard_baseline in reversed(guards):
                     try:
                         guard.close()
                     except BaseException:

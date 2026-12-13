@@ -96,6 +96,16 @@ def _fixture_popen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(private_worker.subprocess, "Popen", popen)
+    guest_roots = (tmp_path / "guest-var-tmp", tmp_path / "guest-dev-shm")
+    for root in guest_roots:
+        root.mkdir()
+    monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots)
+
+
+def _assert_fixture_roots_empty(tmp_path: Path) -> None:
+    guest_roots = set(private_worker.GUEST_WATCH_ROOTS)
+    assert set(tmp_path.iterdir()) == guest_roots
+    assert all(root.is_dir() and list(root.iterdir()) == [] for root in guest_roots)
 
 
 def _stage_import_paths(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,7 +149,7 @@ def test_run_requests_literal_echo_and_returns_only_controls(monkeypatch, tmp_pa
 
     assert result == ["P05", "P06", "P07"]
     assert capsys.readouterr() == ("", "")
-    assert list(tmp_path.iterdir()) == []
+    _assert_fixture_roots_empty(tmp_path)
 
 
 def test_run_hides_raw_setup_errors(monkeypatch):
@@ -230,7 +240,7 @@ def test_run_hides_order_preparation_errors_after_checkpoint(monkeypatch, tmp_pa
         private_lifecycle_controls.run("/synthetic-model")
     assert "private synthetic marker" not in str(exc.value)
     assert "key" not in str(exc.value)
-    assert list(tmp_path.iterdir()) == []
+    _assert_fixture_roots_empty(tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["late_delta", "foreign_marker", "missing_marker"])
@@ -251,4 +261,4 @@ def test_reject_nonoverlapping_or_mixed_streams(monkeypatch, tmp_path, mode):
     _stage_import_paths(monkeypatch)
     with pytest.raises(controls.StartupFailure):
         controls.run("/synthetic-model")
-    assert list(tmp_path.iterdir()) == []
+    _assert_fixture_roots_empty(tmp_path)

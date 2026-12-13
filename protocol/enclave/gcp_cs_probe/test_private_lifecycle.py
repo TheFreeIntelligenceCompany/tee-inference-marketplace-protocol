@@ -119,6 +119,10 @@ def _fixture_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(private_worker.tempfile, "TemporaryDirectory", track_temp_directory)
     monkeypatch.setattr(private_worker.subprocess, "Popen", fixture_popen)
+    guest_roots = (tmp_path / "guest-var-tmp", tmp_path / "guest-dev-shm")
+    for root in guest_roots:
+        root.mkdir()
+    monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots, raising=False)
     if not sys.platform.startswith("linux"):
         monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
     return roots, processes, stream_policy
@@ -133,7 +137,187 @@ def _start(src, dst):
 def _assert_clean(roots: list[Path], tmp_path: Path):
     assert roots
     assert all(not root.exists() for root in roots)
-    assert list(tmp_path.iterdir()) == []
+    guest_roots = set(private_worker.GUEST_WATCH_ROOTS)
+    assert set(tmp_path.iterdir()) == guest_roots
+    assert all(root.is_dir() and list(root.iterdir()) == [] for root in guest_roots)
+
+
+def test_guest_watch_detects_same_size_external_scratch_change(monkeypatch, tmp_path):
+    roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
+    guest_root = private_worker.GUEST_WATCH_ROOTS[0]
+    artifact = guest_root / "synthetic-label-file"
+    artifact.write_bytes(b"before")
+    failures = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="80"):
+        with private_worker.child("echo", on_failure=lambda reason: failures.append(reason) or 80) as (
+            src, dst, checkpoint
+        ):
+            _start(src, dst)
+            checkpoint()
+            artifact.write_bytes(b"change")
+            private_worker.send(dst, {"synthetic": True})
+            private_worker.receive(src)
+
+    assert failures == ["changed"]
+    assert processes[0].returncode == 0
+    assert artifact.read_bytes() == b"change"
+    assert all(not root.exists() for root in roots)
+    assert "synthetic-label-file" not in repr(failures)
+
+
+def test_guest_watch_detects_transient_create_and_delete(monkeypatch, tmp_path):
+    roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
+    guest_root = private_worker.GUEST_WATCH_ROOTS[1]
+    artifact = guest_root / "synthetic-transient-label"
+    failures = []
+    transient_event = [False]
+
+    class EventInjectionGuard(_SyntheticMutationGuard):
+        def __init__(self, root):
+            super().__init__(root)
+            self.root = root
+
+        def check_clean(self):
+            if self.root == guest_root and transient_event[0]:
+                raise ValueError("scratch mutation detected")
+
+    def stop(status):
+        raise SystemExit(status)
+
+    if not sys.platform.startswith("linux"):
+        monkeypatch.setattr(private_worker, "ScratchMutationGuard", EventInjectionGuard)
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="80"):
+        with private_worker.child("echo", on_failure=lambda reason: failures.append(reason) or 80) as (
+            src, dst, checkpoint
+        ):
+            _start(src, dst)
+            checkpoint()
+            artifact.write_bytes(b"synthetic")
+            artifact.unlink()
+            if not sys.platform.startswith("linux"):
+                transient_event[0] = True
+            private_worker.send(dst, {"synthetic": True})
+            private_worker.receive(src)
+
+    assert failures == ["changed"]
+    assert processes[0].returncode == 0
+    assert all(not root.exists() for root in roots)
+    assert "guest-dev-shm" not in repr(failures)
+
+
+def test_later_watch_setup_transient_event_invalidates_earlier_guard(monkeypatch, tmp_path):
+    _roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
+    first_guest_root, second_guest_root = private_worker.GUEST_WATCH_ROOTS
+    transient = first_guest_root / "synthetic-setup-transient"
+    earlier_watch_changed = [False]
+
+    class SetupRaceGuard(_SyntheticMutationGuard):
+        def __init__(self, root):
+            super().__init__(root)
+            self.root = root
+
+        def start(self):
+            if self.root == second_guest_root:
+                transient.write_bytes(b"marker")
+                transient.unlink()
+                earlier_watch_changed[0] = True
+
+        def check_clean(self):
+            if self.root == first_guest_root and earlier_watch_changed[0]:
+                raise ValueError("synthetic watch event")
+
+    failures = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(private_worker, "ScratchMutationGuard", SetupRaceGuard)
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    setup_errors = []
+    with pytest.raises(SystemExit, match="80"):
+        with private_worker.child(
+            "echo", on_failure=lambda reason: failures.append(reason) or 80
+        ) as (src, dst, checkpoint):
+            _start(src, dst)
+            try:
+                checkpoint()
+            except ValueError as error:
+                setup_errors.append(str(error))
+            if not setup_errors:
+                private_worker.send(dst, {"synthetic": True})
+                private_worker.receive(src)
+
+    assert setup_errors == ["scratch mutation guard setup failed"]
+    assert processes[0].returncode == 1
+    assert failures == ["watch"]
+    assert not transient.exists()
+    assert str(first_guest_root) not in repr(failures)
+
+
+def test_later_guest_guard_failure_closes_earlier_guards(monkeypatch, tmp_path):
+    _roots, _processes, _ = _fixture_child(monkeypatch, tmp_path)
+    guards = []
+
+    class FailingGuard(_SyntheticMutationGuard):
+        def __init__(self, root):
+            super().__init__(root)
+            self.root = root
+            guards.append(self)
+
+        def start(self):
+            if len(guards) == 3:
+                raise ValueError("synthetic path must not escape")
+
+    monkeypatch.setattr(private_worker, "ScratchMutationGuard", FailingGuard)
+    failures = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="80"):
+        with private_worker.child("echo", on_failure=lambda reason: failures.append(reason) or 80) as (
+            src, dst, checkpoint
+        ):
+            _start(src, dst)
+            with pytest.raises(ValueError) as error:
+                checkpoint()
+            assert "synthetic path" not in str(error.value)
+
+    assert len(guards) == 3
+    assert all(guard.closed for guard in guards)
+    assert failures == ["watch"]
+
+
+@pytest.mark.parametrize("guest_roots", [(), [Path("/tmp/unsupported")], (Path("relative"),)])
+def test_unsupported_guest_watch_roots_fail_closed_without_path_output(
+    monkeypatch, tmp_path, guest_roots
+):
+    _roots, _processes, _ = _fixture_child(monkeypatch, tmp_path)
+    monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots)
+    failures = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="80"):
+        with private_worker.child("echo", on_failure=lambda reason: failures.append(reason) or 80) as (
+            src, dst, checkpoint
+        ):
+            _start(src, dst)
+            with pytest.raises(ValueError) as error:
+                checkpoint()
+            assert "unsupported" not in str(error.value)
+            assert str(tmp_path) not in str(error.value)
+
+    assert failures == ["watch"]
 
 
 def test_p04_explicit_cancellation_releases_child_without_claim(monkeypatch, tmp_path):
@@ -209,7 +393,7 @@ def test_child_closes_guard_when_final_digest_fails(monkeypatch, tmp_path):
     def digest(_root):
         nonlocal digest_calls
         digest_calls += 1
-        if digest_calls == 1:
+        if digest_calls <= 3:
             return b"baseline"
         raise ValueError("synthetic digest failure")
 
@@ -225,7 +409,7 @@ def test_child_closes_guard_when_final_digest_fails(monkeypatch, tmp_path):
             checkpoint()
             private_worker.send(dst, {"cancel": True})
 
-    assert digest_calls == 2
+    assert digest_calls == 4
     assert guards and all(guard.closed for guard in guards)
     assert processes[0].returncode == 0
     _assert_clean(roots, tmp_path)
@@ -308,6 +492,10 @@ def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_p
     monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(private_worker.subprocess, "Popen", lambda *a, **kw: proc)
     monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
+    guest_roots = (tmp_path / "guest-var-tmp", tmp_path / "guest-dev-shm")
+    for root in guest_roots:
+        root.mkdir()
+    monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots, raising=False)
     monkeypatch.setattr(private_worker.os, "_exit", stop)
     failures = []
     ctx = pytest.raises(SystemExit) if outcome == "unreaped" else contextlib.nullcontext()
@@ -321,4 +509,5 @@ def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_p
         assert proc.returncode == (-9 if outcome == "stuck" else None)
     assert failures == (["timeout"] if outcome == "unreaped" else [])
     assert all(0 < event[1] <= 60 for event in events if event != "kill")
-    assert not list(tmp_path.iterdir())
+    assert set(tmp_path.iterdir()) == set(guest_roots)
+    assert all(list(root.iterdir()) == [] for root in guest_roots)
