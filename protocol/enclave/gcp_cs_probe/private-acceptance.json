@@ -5,8 +5,8 @@
     {
       "id": "H01",
       "result": "fail",
-      "observed": "The H100 server returned ready. The isolated engine failed during startup. No private keys, buyer approval or test payment followed.",
-      "revision": "9f9a099380187fa00dda744c4968c9d61d7631d1",
+      "observed": "The guest passed the descriptor audit, then stopped at the writable shared memory mapping check before generating keys. The buyer did not fund an order.",
+      "revision": "a213703417f78172b77c0c2f5a28cbb3cd3a41f1",
       "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
       "evidence": "hardware",
       "artifact": "PRIVATE_QUALIFICATION.md"
@@ -109,11 +109,11 @@
     {
       "id": "M02",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "a213703417f78172b77c0c2f5a28cbb3cd3a41f1",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The Studio verified the original 3,945,441,440-byte first Qwen shard against its SHA-256 in the same pass that fed a one-bit-changed version to the actual download verifier. It rejected the altered bytes for digest mismatch.",
-      "artifact": "test_private_weight_bytes.py"
+      "observed": "The actual downloader rejected a synthetic one-bit mutation without publishing its partial file. Its shared streaming verifier separately rejected a changed 3,945,441,440-byte first Qwen shard while its original digest matched.",
+      "artifact": "test_qwen_stage.py"
     },
     {
       "id": "M03",
@@ -295,10 +295,10 @@
     {
       "id": "P12",
       "result": "pass",
-      "revision": "9f9a099380187fa00dda744c4968c9d61d7631d1",
+      "revision": "09c1a9b742412c77806aa4fd24e415dbaa3742ef",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "An ARM64 Linux container rejected an inherited socket, blocked local service sockets before warmup, rejected a connected socket pair left open at admission and prevented outbound calls after lockdown on existing threads.",
+      "observed": "Restricted Linux ARM64 tests rejected connected peers, duplicate listeners, wrong phases, outstanding helpers and writable shared files. The early filter denied accept and accept4, then the final filter blocked new connections and socket messages.",
       "artifact": "test_private_isolation.py"
     },
     {
@@ -376,11 +376,11 @@
     {
       "id": "S09",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "f8fd142bd8bfae158c0841996db72d1077c24640",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "Both an incorrect signer and a corrupted inner signature failed buyer verification independently of the payable outer receipt. No live payment was made.",
-      "artifact": "test_private_qualification.py"
+      "observed": "Recovery rejected corrupted inner signatures. A separate mock refund test verified the canonical payment while private verification failed, returned only the unused balance, and preserved both statuses.",
+      "artifact": "test_private_refund.py"
     },
     {
       "id": "S10",
