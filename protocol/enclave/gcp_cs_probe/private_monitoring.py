@@ -135,7 +135,8 @@ def _approved_label_value(key, value, name, *, allow_prestart_icmpv6=False):
     return value in _LABEL_VALUES[key]
 
 
-def _check_row(row, desc, expected, name, seen, start, end, private_start):
+def _check_row(row, desc, expected, name, seen, start, end, private_start, *,
+               allow_label_value_failure=False):
     _require(set(row) <= {"metric", "resource", "metricKind", "valueType", "points", "unit"}
              and row["resource"] == expected, "resource")
     kind = row["valueType"]
@@ -154,9 +155,7 @@ def _check_row(row, desc, expected, name, seen, start, end, private_start):
     keys = {item["key"] for item in desc.get("labels", [])}
     _require(isinstance(labels, dict) and set(labels) == keys, "label keys")
     if disk_status:
-        _require(keys == {"device_name", "storage_type", "performance_status"}
-                 and labels["performance_status"] in _LABEL_VALUES["performance_status"],
-                 "disk status")
+        _require(keys == {"device_name", "storage_type", "performance_status"}, "disk status")
     else:
         _require(keys <= _LABELS, "label keys")
     prestart_icmpv6 = (
@@ -168,11 +167,28 @@ def _check_row(row, desc, expected, name, seen, start, end, private_start):
                  and desc.get("valueType") == "INT64" and desc.get("unit") == unit
                  and row["metricKind"] == "DELTA" and kind == "INT64"
                  and row.get("unit", desc.get("unit")) == unit, "prestart egress type")
-    _require(all(
-        isinstance(value, str) and len(value) <= 512 and value.isprintable()
-        and _approved_label_value(key, value, name, allow_prestart_icmpv6=prestart_icmpv6)
+    _require(all(isinstance(value, str) and len(value) <= 512 and value.isprintable()
+                 for value in labels.values()), "label values")
+    labels_approved = all(
+        _approved_label_value(key, value, name, allow_prestart_icmpv6=prestart_icmpv6)
         for key, value in labels.items()
-    ), "label values")
+    )
+    if disk_status:
+        labels_approved = (labels_approved and
+                           labels["performance_status"] in _LABEL_VALUES["performance_status"])
+    _require(labels_approved or allow_label_value_failure, "label values")
+    diagnostic_counter = (
+        allow_label_value_failure and not labels_approved
+        and (metric["type"] in _PRESTART_EGRESS
+             or metric["type"] == "networking.googleapis.com/vm_flow/connection_count")
+    )
+    if diagnostic_counter:
+        expected_unit = _PRESTART_EGRESS.get(
+            metric["type"], _COUNTERS["networking.googleapis.com/vm_flow/connection_count"])
+        _require(desc.get("metricKind") == "DELTA" and desc.get("valueType") == "INT64"
+                 and desc.get("unit") == expected_unit and row["metricKind"] == "DELTA"
+                 and kind == "INT64" and row.get("unit", desc.get("unit")) == expected_unit,
+                 "diagnostic counter type")
     key = (metric["type"], tuple(sorted(labels.items())))
     _require(key not in seen, "duplicate series")
     seen.add(key)
@@ -180,15 +196,17 @@ def _check_row(row, desc, expected, name, seen, start, end, private_start):
     for point in row["points"]:
         _check_point(point, kind, start, end,
                      private_start=private_start if prestart_icmpv6 else None,
-                     nonnegative_count=prestart_icmpv6)
+                     nonnegative_count=prestart_icmpv6 or diagnostic_counter)
+        if diagnostic_counter:
+            interval = point["interval"]
+            _require(set(interval) == {"startTime", "endTime"}, "diagnostic counter interval")
+            point_start, point_end = _time(interval["startTime"]), _time(interval["endTime"])
+            _require(start <= point_start < point_end <= end, "diagnostic counter time")
+    return labels_approved
 
 
-def review_metrics(*, descriptors, pages, project, instance, zone, name, start, end, fingerprints,
-                   private_start=None):
-    """Return totals only; private_start bounds review of two legacy egress labels.
-
-    This metadata exception does not permit, configure, or authorize network traffic.
-    """
+def _review_metrics(*, descriptors, pages, project, instance, zone, name, start, end, fingerprints,
+                    private_start=None, private_end=None, diagnostic=False):
     try:
         start, end = _time(start), _time(end)
         _require(start < end and all((project, instance, zone, name)), "scope")
@@ -198,6 +216,12 @@ def review_metrics(*, descriptors, pages, project, instance, zone, name, start, 
                 "whole-second private start")
             private_start = _time(private_start)
             _require(start < private_start < end, "private start")
+        if diagnostic:
+            _require(isinstance(private_end, str) and re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", private_end),
+                "whole-second private end")
+            private_end = _time(private_end)
+            _require(private_start < private_end < end, "private window")
         expected = {"type": "gce_instance", "labels": {
             "project_id": project, "instance_id": instance, "zone": zone}}
         _require(not any(d["type"].startswith(_CUSTOM) for d in descriptors), "custom metrics")
@@ -205,6 +229,7 @@ def review_metrics(*, descriptors, pages, project, instance, zone, name, start, 
         _require(0 < len(active) == len(pages) and {d["type"] for d in active} == set(pages),
                  "descriptor coverage")
         seen, entries, observed = set(), [], 0
+        rejected = []
         for descriptor in active:
             page = pages[descriptor["type"]]
             _require(set(page) <= {"timeSeries", "unit"}, "partial page")
@@ -214,11 +239,59 @@ def review_metrics(*, descriptors, pages, project, instance, zone, name, start, 
             _require(isinstance(rows, list), "series list")
             observed += bool(rows)
             for row in rows:
-                _check_row(row, descriptor, expected, name, seen, start, end, private_start)
+                labels_approved = _check_row(
+                    row, descriptor, expected, name, seen, start, end, private_start,
+                    allow_label_value_failure=diagnostic)
                 entries.append(row)
+                if not labels_approved:
+                    rejected.append(row)
         result = summarize(entries, fingerprints)
+        if diagnostic:
+            counts = {"points_before_private_start": 0,
+                      "points_overlapping_private_window": 0,
+                      "points_after_private_end": 0, "points_unclassifiable": 0}
+            for row in rejected:
+                for point in row["points"]:
+                    interval = point["interval"]
+                    point_end = _time(interval["endTime"])
+                    if "startTime" in interval:
+                        point_start = _time(interval["startTime"])
+                        if point_end < private_start:
+                            counts["points_before_private_start"] += 1
+                        elif point_start > private_end:
+                            counts["points_after_private_end"] += 1
+                        else:
+                            counts["points_overlapping_private_window"] += 1
+                    elif point_end < private_start:
+                        counts["points_before_private_start"] += 1
+                    elif point_end <= private_end:
+                        counts["points_overlapping_private_window"] += 1
+                    else:
+                        counts["points_unclassifiable"] += 1
+            _require(bool(rejected), "no rejected labels")
+            return {"rejected_series": len(rejected), **counts}
         return {"active_instance_types": len(active), "observed_types": observed,
                 "series": result["entries"], "points": sum(len(r["points"]) for r in entries),
                 "matches": result["matches"]}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         raise ValueError("monitoring export is incomplete, unapproved or contains a marker") from None
+
+
+def review_metrics(*, descriptors, pages, project, instance, zone, name, start, end, fingerprints,
+                   private_start=None):
+    """Return totals only; private_start bounds review of two legacy egress labels.
+
+    This metadata exception does not permit, configure, or authorize network traffic.
+    """
+    return _review_metrics(descriptors=descriptors, pages=pages, project=project,
+                           instance=instance, zone=zone, name=name, start=start, end=end,
+                           fingerprints=fingerprints, private_start=private_start)
+
+
+def diagnose_label_policy_failures(*, descriptors, pages, project, instance, zone, name,
+                                   start, end, fingerprints, private_start, private_end):
+    """Count otherwise-valid series refused only for label values; never admits them."""
+    return _review_metrics(descriptors=descriptors, pages=pages, project=project,
+                           instance=instance, zone=zone, name=name, start=start, end=end,
+                           fingerprints=fingerprints, private_start=private_start,
+                           private_end=private_end, diagnostic=True)

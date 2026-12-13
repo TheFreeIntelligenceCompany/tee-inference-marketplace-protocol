@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from private_monitoring import review_metrics
+from private_monitoring import diagnose_label_policy_failures, review_metrics
 
 
 TAGS = [hashlib.sha256((ch * 32).encode()).hexdigest() for ch in "abcd"]
@@ -252,6 +252,94 @@ def test_country_label_rejects_unobserved_country():
     row["metric"]["labels"]["remote_country"] = "Canada"
     with pytest.raises(ValueError):
         review_metrics(**data)
+
+
+def _combined_protocol_sample(*, udp_interval=None, include_icmp=True):
+    data = _flow_sample()
+    metric = next(iter(data["pages"]))
+    base_row = data["pages"][metric]["timeSeries"][0]
+    base_row["metric"]["labels"]["protocol"] = "UDP"
+    if udp_interval:
+        base_row["points"][0]["interval"] = udp_interval
+    if include_icmp:
+        icmp = _flow_sample("networking.googleapis.com/vm_flow/egress_packets_count")
+        icmp_metric = next(iter(icmp["pages"]))
+        data["descriptors"].append(icmp["descriptors"][0])
+        data["pages"][icmp_metric] = icmp["pages"][icmp_metric]
+    return data
+
+
+def test_diagnostic_counts_only_policy_rejected_label_series_by_point_window():
+    data = _combined_protocol_sample(
+        udp_interval={"startTime": "2026-12-13T14:11:00Z", "endTime": "2026-12-13T14:12:00Z"})
+    result = diagnose_label_policy_failures(
+        **data, private_start="2026-12-13T14:10:00Z", private_end="2026-12-13T14:20:00Z")
+    assert result == {"rejected_series": 1, "points_before_private_start": 0,
+                      "points_overlapping_private_window": 1, "points_after_private_end": 0,
+                      "points_unclassifiable": 0}
+    assert "UDP" not in json.dumps(result)
+
+
+def test_diagnostic_classifies_prestart_udp_refusal_but_not_allowed_icmpv6():
+    data = _combined_protocol_sample()
+    result = diagnose_label_policy_failures(
+        **data, private_start="2026-12-13T14:10:00Z", private_end="2026-12-13T14:20:00Z")
+    assert result["rejected_series"] == 1
+    assert result["points_before_private_start"] == 1
+
+
+def test_diagnostic_refuses_negative_rejected_flow_counter():
+    data = _combined_protocol_sample(include_icmp=False)
+    udp = data["pages"][next(iter(data["pages"]))]["timeSeries"][0]
+    udp["points"][0]["value"]["int64Value"] = "-1"
+    with pytest.raises(ValueError):
+        diagnose_label_policy_failures(
+            **data, private_start="2026-12-13T14:10:00Z", private_end="2026-12-13T14:20:00Z")
+
+
+@pytest.mark.parametrize("interval", [
+    {"endTime": "2026-12-13T14:09:59Z"},
+    {"startTime": "2026-12-13T14:09:59Z", "endTime": "2026-12-13T14:09:59Z"},
+    {"startTime": "2026-12-13T14:04:59Z", "endTime": "2026-12-13T14:09:59Z"},
+])
+def test_diagnostic_refuses_rejected_flow_counter_with_invalid_start_interval(interval):
+    data = _combined_protocol_sample(include_icmp=False)
+    udp = data["pages"][next(iter(data["pages"]))]["timeSeries"][0]
+    udp["points"][0]["interval"] = interval
+    with pytest.raises(ValueError):
+        diagnose_label_policy_failures(
+            **data, private_start="2026-12-13T14:10:00Z", private_end="2026-12-13T14:20:00Z")
+
+
+def test_diagnostic_does_not_return_unknown_label_text():
+    data = _combined_protocol_sample(include_icmp=False)
+    udp = data["pages"][next(iter(data["pages"]))]["timeSeries"][0]
+    secretish = "private buyer prompt"
+    udp["metric"]["labels"]["protocol"] = secretish
+    result = diagnose_label_policy_failures(
+        **data, private_start="2026-12-13T14:10:00Z", private_end="2026-12-13T14:20:00Z")
+    assert result["rejected_series"] == 1
+    assert secretish not in json.dumps(result)
+
+
+@pytest.mark.parametrize("mutation", ["resource", "interval", "descriptor", "marker", "label_shape"])
+def test_diagnostic_refuses_to_classify_when_any_other_validation_fails(mutation):
+    data = _combined_protocol_sample()
+    udp = data["pages"][next(iter(data["pages"]))]["timeSeries"][0]
+    if mutation == "resource":
+        udp["resource"]["labels"]["instance_id"] = "sensitive"
+    elif mutation == "interval":
+        udp["points"][0]["interval"]["endTime"] = START
+    elif mutation == "descriptor":
+        data["pages"].pop(next(iter(data["pages"])))
+    elif mutation == "marker":
+        udp["metric"]["labels"]["protocol"] = "a" * 32
+    else:
+        udp["metric"]["labels"]["protocol"] = ["UDP"]
+    with pytest.raises(ValueError) as error:
+        diagnose_label_policy_failures(
+            **data, private_start="2026-12-13T14:10:00Z", private_end="2026-12-13T14:20:00Z")
+    assert "sensitive" not in str(error.value)
 
 
 def test_approved_disk_labels_complete_the_full_review():
