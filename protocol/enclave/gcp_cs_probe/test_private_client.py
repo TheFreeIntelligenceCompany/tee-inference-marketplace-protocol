@@ -204,6 +204,69 @@ def test_cancel_requires_positive_acknowledgment():
     assert receive(peer.outs) == {"cancel": True}
 
 
+def test_cancel_after_first_delta_authenticates_scans_and_discards_until_ack():
+    from private_frame_scan import PrivateFrameScanner
+
+    execution, payload, reader, _meter, signer = _setup()
+    job = client.voucher_from_dict(payload["voucher"]).job
+    marker = "a" * 32
+    scanner = PrivateFrameScanner(marker)
+    # The actual purchase path observes this sealed request before the stream.
+    from private_transport import seal_private_order
+    from nacl.public import PrivateKey as BoxPrivateKey
+    scanner.observe(seal_private_order(payload, BoxPrivateKey.generate().public_key))
+    first = encrypt_delta(job, 0, "private marker " + marker, bytes(reader.public_key), signer)
+    second = encrypt_delta(job, 1, "in-flight", bytes(reader.public_key), signer)
+    peer = Peer(first, second, {"cancelled": True})
+
+    result = client.cancel_after_first_delta_stream(peer, execution, payload, reader,
+                                                    frame_observer=scanner)
+
+    assert result == {"cancelled": True, "authenticated_deltas": 2}
+    peer.outs.seek(0)
+    assert receive(peer.outs) == {"cancel": True}
+    assert peer.outs.read() == b""
+    assert scanner._counts["delta"] == 2
+
+
+@pytest.mark.parametrize("replies", [
+    ({"cancelled": True},),
+    (),
+    ({"envelope": {}},),
+    ({"delta": {}},),
+])
+def test_cancel_after_first_delta_rejects_missing_or_invalid_first_frame(replies):
+    execution, payload, reader, _meter, _signer = _setup()
+    with pytest.raises((EOFError, ValueError)):
+        client.cancel_after_first_delta_stream(
+            Peer(*replies), execution, payload, reader,
+            frame_observer=SimpleNamespace(observe=lambda _f: None))
+
+
+def test_cancel_after_first_delta_rejects_noncontiguous_or_terminal_stream():
+    execution, payload, reader, _meter, signer = _setup()
+    job = client.voucher_from_dict(payload["voucher"]).job
+    delta0 = encrypt_delta(job, 0, "first", bytes(reader.public_key), signer)
+    delta2 = encrypt_delta(job, 2, "skip", bytes(reader.public_key), signer)
+    observer = SimpleNamespace(observe=lambda _f: None)
+    with pytest.raises(ValueError):
+        client.cancel_after_first_delta_stream(Peer(delta0, delta2, {"cancelled": True}),
+                                              execution, payload, reader, frame_observer=observer)
+    with pytest.raises(ValueError):
+        client.cancel_after_first_delta_stream(Peer(delta0, {"envelope": {}}),
+                                              execution, payload, reader, frame_observer=observer)
+
+
+def test_cancel_after_first_delta_rejects_empty_first_delta():
+    execution, payload, reader, _meter, signer = _setup()
+    job = client.voucher_from_dict(payload["voucher"]).job
+    empty = encrypt_delta(job, 0, "", bytes(reader.public_key), signer)
+    with pytest.raises(ValueError, match="cancellation unconfirmed"):
+        client.cancel_after_first_delta_stream(
+            Peer(empty), execution, payload, reader,
+            frame_observer=SimpleNamespace(observe=lambda _f: None))
+
+
 @pytest.mark.parametrize("failure", ["expired-token", "stale-approval"])
 def test_purchase_rejects_expired_or_stale_approval_before_funding(tmp_path, monkeypatch, failure):
     peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
@@ -225,6 +288,50 @@ def test_purchase_rejects_expired_or_stale_approval_before_funding(tmp_path, mon
                         action="disconnect")
 
     assert chain.opens == 0
+    assert not (tmp_path / "approval.sealed").exists()
+
+
+def test_purchase_routes_opt_in_cancel_once_and_does_not_settle_after_ack(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(client, "send", lambda *_args: None)
+    calls = []
+    result = {"cancelled": True, "authenticated_deltas": 1}
+
+    def cancel_after_delta(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result
+
+    monkeypatch.setattr(client, "cancel_after_first_delta_stream", cancel_after_delta)
+    observer = SimpleNamespace(observe=lambda _frame: None)
+    assert client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                           action="cancel", cancel_after_first_delta=True,
+                           frame_observer=observer) is result
+    assert chain.opens == 1
+    assert len(calls) == 1 and calls[0][1] == {"frame_observer": observer}
+
+
+def test_cancel_after_first_delta_requires_cancel_action_before_funding(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="requires cancellation"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="complete", cancel_after_first_delta=True)
+    assert chain.opens == 0
+
+
+@pytest.mark.parametrize("observer", [None, SimpleNamespace(observe=None)])
+def test_cancel_after_first_delta_requires_callable_observer_before_funding_or_disclosure(
+        tmp_path, monkeypatch, observer):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+
+    with pytest.raises(ValueError, match="observer"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="cancel", cancel_after_first_delta=True,
+                        frame_observer=observer)
+
+    assert chain.opens == 0
+    assert sent == []
     assert not (tmp_path / "approval.sealed").exists()
 
 

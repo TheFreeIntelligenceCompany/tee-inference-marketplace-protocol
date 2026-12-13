@@ -82,6 +82,131 @@ def test_expected_ueid_flag_is_rejected_on_unsupported_trial_actions(monkeypatch
     assert "buy" in output or "prove" in output
 
 
+def test_cancel_after_first_delta_flag_is_limited_to_cancel_buy_before_credentials(monkeypatch):
+    import private_trial
+    import sys
+
+    calls = []
+    monkeypatch.setattr(private_trial, "buyer_case", lambda args: calls.append(args))
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: pytest.fail("credentials loaded"))
+    monkeypatch.setattr(sys, "argv", ["trial", "buy", "--case", "cancel",
+                                      "--cancel-after-first-delta", "--keys", "/synthetic",
+                                      "--buyer", "synthetic", "--runtime", "sha256:" + "01" * 32])
+    private_trial.main()
+    assert len(calls) == 1 and calls[0].cancel_after_first_delta is True
+
+
+def test_cancel_after_first_delta_allows_pre_prompt_observer_gate(monkeypatch):
+    import private_trial
+    import sys
+
+    seen = []
+    monkeypatch.setattr(private_trial, "buyer_case", lambda args: seen.append(
+        (args.wait_for_observer, args.cancel_after_first_delta)))
+    monkeypatch.setattr(sys, "argv", ["trial", "buy", "--case", "cancel",
+                                      "--wait-for-observer", "--cancel-after-first-delta",
+                                      "--keys", "/synthetic", "--buyer", "synthetic",
+                                      "--runtime", "sha256:" + "01" * 32])
+
+    private_trial.main()
+
+    assert seen == [(True, True)]
+
+
+def test_cancel_after_first_delta_observer_gate_rejects_immediate_cancel(monkeypatch, capsys):
+    import private_trial
+    import sys
+
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: pytest.fail("credentials loaded"))
+    monkeypatch.setattr(sys, "argv", ["trial", "buy", "--case", "cancel",
+                                      "--wait-for-observer", "--keys", "/synthetic",
+                                      "--buyer", "synthetic", "--runtime", "sha256:" + "01" * 32])
+
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+
+    assert exc.value.code == 2
+    assert "--wait-for-observer" in capsys.readouterr().err
+
+
+def test_cancel_after_first_delta_buy_uses_scanner_and_reports_only_ack_and_count(
+        tmp_path, monkeypatch):
+    import private_trial
+    from contextlib import contextmanager
+
+    calls = {}
+    events = []
+    real_synthetic = private_trial.synthetic
+    buyer, reader, chain, peer = object(), object(), SimpleNamespace(open_tx="0xtx"), object()
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: (buyer, reader))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_a: chain)
+    monkeypatch.setattr(private_trial, "trial_archive_path", lambda *_a: tmp_path / "cancel")
+
+    @contextmanager
+    def connect():
+        yield peer
+
+    monkeypatch.setattr(private_trial, "connect", connect)
+    monkeypatch.setattr(private_trial, "prove", lambda *_a, **_kw: (
+        events.append("proof") or (object(), {"rejected": []})))
+    monkeypatch.setattr(private_trial, "_wait_for_observer", lambda: (
+        events.append("gate") or "2026-12-13T00:00:00Z"))
+    monkeypatch.setattr(private_trial, "synthetic", lambda case: (
+        events.append("marker") or real_synthetic(case)))
+
+    class Scanner:
+        def __init__(self, marker):
+            calls["marker"] = marker
+
+        def summary(self):
+            pytest.fail("partial cancellation must not require a final-envelope scan summary")
+
+    monkeypatch.setattr(private_trial, "PrivateFrameScanner", Scanner)
+
+    def purchase(_peer, _approved, chat, _chain, _buyer, _reader, _root, **kwargs):
+        events.append("purchase")
+        calls["chat"] = chat
+        calls["purchase"] = kwargs
+        return {"cancelled": True, "authenticated_deltas": 2}
+
+    monkeypatch.setattr(private_trial, "purchase", purchase)
+    reports = []
+    monkeypatch.setattr(private_trial, "report", lambda **kwargs: reports.append(kwargs))
+    args = SimpleNamespace(action="buy", case="cancel", keys=tmp_path, buyer="buyer",
+                           runtime="sha256:" + "01" * 32, revoked=(), outbox=None,
+                           cancel_after_first_delta=True, expected_ueid=None,
+                           wait_for_observer=True)
+
+    private_trial.buyer_case(args)
+
+    assert calls["chat"]["tools"] == []
+    assert calls["chat"]["messages"][-1]["content"].startswith("Repeat only this code")
+    assert calls["marker"] in calls["chat"]["messages"][-1]["content"]
+    assert calls["purchase"]["cancel_after_first_delta"] is True
+    assert calls["purchase"]["action"] == "cancel"
+    assert events == ["proof", "gate", "marker", "purchase"]
+    assert reports[-1] == {"funding": "0xtx", "action": "cancel", "cancelled": True,
+                           "authenticated_deltas": 2}
+
+
+@pytest.mark.parametrize("argv", [
+    ["trial", "buy", "--case", "one", "--cancel-after-first-delta"],
+    ["trial", "refund", "--case", "cancel", "--cancel-after-first-delta"],
+    ["trial", "health", "--cancel-after-first-delta"],
+])
+def test_cancel_after_first_delta_flag_rejects_unsupported_combinations_before_credentials(
+        monkeypatch, capsys, argv):
+    import private_trial
+    import sys
+
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: pytest.fail("credentials loaded"))
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+    assert exc.value.code == 2
+    assert "--cancel-after-first-delta" in capsys.readouterr().err
+
+
 def test_paired_recovery_accepts_any_valid_nonempty_signed_response(tmp_path, monkeypatch, capsys):
     import private_trial
     import timp.wire

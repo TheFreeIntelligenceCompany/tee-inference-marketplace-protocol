@@ -486,6 +486,7 @@ def verify_paid(chain, runtime, limit, reader, root, case, observed=None, *, bat
 
 def buyer_case(args):
     case = args.case
+    cancel_after_first_delta = bool(getattr(args, "cancel_after_first_delta", False))
     limit = limit_for_case(case)
     batch_size = batch_size_for_case(case)
     expected_ueid = getattr(args, "expected_ueid", None)
@@ -527,7 +528,8 @@ def buyer_case(args):
         def place(chat):
             action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
             frame_observer = None
-            if case in ("one", "two", "tool") and action == "complete":
+            if ((case in ("one", "two", "tool") and action == "complete")
+                    or (case == "cancel" and cancel_after_first_delta)):
                 marker = chat["messages"][-1]["content"].split()[-1]
                 if not re.fullmatch(r"[0-9a-f]{32}", marker):
                     raise ValueError("invalid synthetic observation input")
@@ -535,15 +537,22 @@ def buyer_case(args):
             purchase_options = {"action": action, "revoked": args.revoked}
             if expected_ueid is not None:
                 purchase_options["expected_ueid"] = expected_ueid
+            if cancel_after_first_delta:
+                purchase_options["cancel_after_first_delta"] = True
             if frame_observer is not None:
                 purchase_options["frame_observer"] = frame_observer
             received = purchase(peer, approved, chat, chain, buyer, reader, root,
                                 **purchase_options)
-            observation = (frame_observer.summary() if frame_observer is not None else None)
-            report(funding=chain.open_tx, action=action, **(
-                {"frame_observation": observation} if observation is not None else {}
-            ))
-            if received is not None:
+            if cancel_after_first_delta:
+                # The partial stream intentionally has no final envelope, so
+                # report only the confirmed worker acknowledgment and count.
+                report(funding=chain.open_tx, action=action, **received)
+            else:
+                observation = (frame_observer.summary() if frame_observer is not None else None)
+                report(funding=chain.open_tx, action=action, **(
+                    {"frame_observation": observation} if observation is not None else {}
+                ))
+            if received is not None and not cancel_after_first_delta:
                 return verify_paid(chain, args.runtime, limit, reader, root, case, received,
                                    batch_size=batch_size)
         if case == "typo":
@@ -572,6 +581,8 @@ def main():
                    help="deny an exact local attestation identifier (repeatable)")
     p.add_argument("--expected-ueid",
                    help="pin the independently approved nonzero H100 UEID (0x followed by 40 hex digits)")
+    p.add_argument("--cancel-after-first-delta", action="store_true",
+                   help="for buy --case cancel, wait for and verify one synthetic encrypted delta before canceling")
     args = p.parse_args()
     if args.expected_ueid is not None:
         if args.action not in ("buy", "prove"):
@@ -580,9 +591,17 @@ def main():
             args.expected_ueid = _validate_expected_ueid(args.expected_ueid)
         except ValueError:
             p.error("--expected-ueid must be a nonzero 0x-prefixed 20-byte hexadecimal identifier")
-    if (args.wait_for_observer
-            and (args.action != "buy" or args.case not in ("one", "two", "tool"))):
-        p.error("--wait-for-observer supports only buy cases one, two and tool")
+    if (args.cancel_after_first_delta
+            and (args.action != "buy" or args.case != "cancel")):
+        p.error("--cancel-after-first-delta supports only buy --case cancel")
+    if args.wait_for_observer:
+        supported_observer_case = (
+            args.action == "buy"
+            and (args.case in ("one", "two", "tool")
+                 or (args.case == "cancel" and args.cancel_after_first_delta))
+        )
+        if not supported_observer_case:
+            p.error("--wait-for-observer supports buy cases one, two, tool, and opt-in cancel")
     try:
         args.trial_id = validate_trial_id(args.trial_id)
     except ValueError as exc:

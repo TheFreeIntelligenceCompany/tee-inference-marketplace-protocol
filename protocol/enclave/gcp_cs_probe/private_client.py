@@ -11,6 +11,7 @@ import socket
 import stat
 import time
 
+from nacl.exceptions import CryptoError
 from nacl.public import SealedBox
 from web3 import Web3
 
@@ -173,6 +174,40 @@ def cancel(peer, execution=None, payload=None, reader=None):
     raise ValueError("cancellation unconfirmed")
 
 
+def cancel_after_first_delta_stream(peer, execution, payload, reader, *, frame_observer):
+    """Authenticate and scan one synthetic delta before requesting cancellation.
+
+    The worker may already have queued later encrypted deltas by the time it
+    receives the cancel request. Authenticate and discard those in order until
+    the worker's post-exit acknowledgment arrives. Plaintext is never returned.
+    """
+    if (execution is None or type(payload) is not dict or reader is None
+            or frame_observer is None or not callable(getattr(frame_observer, "observe", None))):
+        raise ValueError("cancellation unconfirmed")
+    try:
+        job = voucher_from_dict(payload["voucher"]).job
+        frame = receive(peer)
+        if type(frame) is not dict or set(frame) != {"delta"}:
+            raise ValueError("cancellation unconfirmed")
+        frame_observer.observe(frame)
+        first_delta = decrypt_delta(frame, job, 0, reader, execution.signer)
+        if not first_delta:
+            raise ValueError("cancellation unconfirmed")
+        send(peer, {"cancel": True})
+        count = 1
+        while True:
+            frame = receive(peer)
+            if type(frame) is dict and set(frame) == {"cancelled"} and frame["cancelled"] is True:
+                return {"cancelled": True, "authenticated_deltas": count}
+            if count >= PRIVATE_DELTA_MAX_FRAGMENTS or type(frame) is not dict or set(frame) != {"delta"}:
+                raise ValueError("cancellation unconfirmed")
+            frame_observer.observe(frame)
+            decrypt_delta(frame, job, count, reader, execution.signer)
+            count += 1
+    except (EOFError, CryptoError) as exc:
+        raise ValueError("cancellation unconfirmed") from exc
+
+
 def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None):
     if getattr(execution, "_approval_peer", None) is not peer:
         raise ValueError("purchase must use the same TLS connection as approval")
@@ -201,9 +236,15 @@ def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None):
 
 
 def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete", revoked=(),
-             frame_observer=None, expected_ueid=None):
+             frame_observer=None, expected_ueid=None, cancel_after_first_delta=False):
     if action not in ("complete", "disconnect", "cancel"):
         raise ValueError("unsupported order action")
+    if cancel_after_first_delta and action != "cancel":
+        raise ValueError("cancel-after-first-delta requires cancellation")
+    if (cancel_after_first_delta
+            and (frame_observer is None
+                 or not callable(getattr(frame_observer, "observe", None)))):
+        raise ValueError("cancel-after-first-delta requires a frame observer")
     execution, auth = approved
     normalized = validate_chat(chat, execution.max_tokens)
     if encode(chat) != encode(normalized):
@@ -232,6 +273,9 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     if action == "disconnect":
         return None
     if action == "cancel":
+        if cancel_after_first_delta:
+            return cancel_after_first_delta_stream(peer, execution, payload, reader,
+                                                   frame_observer=frame_observer)
         cancel(peer, execution, payload, reader)
         return None
     return finish(peer, execution, payload, reader, frame_observer=frame_observer)
