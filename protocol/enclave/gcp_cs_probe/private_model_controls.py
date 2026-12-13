@@ -1,10 +1,9 @@
 """Fail-closed negative model controls for the pinned Qwen boot snapshot.
 
 Call ``run(path)`` immediately after ``qwen_stage.stage_model()`` returns. The
-live pass performs metadata-only checks over the immutable snapshot and copies
-only small tokenizer/template/default artifacts into private temporary folders.
-It does not rehash or copy the model weight shards. Candidate mutations exercise
-the pinned identity gate before any model bytes are opened.
+live pass rehashes the first staged weight shard while testing a one-bit
+mutation in memory. It copies only small tokenizer, template and default
+artifacts into private temporary folders. The staged weights remain immutable.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ class ModelControlError(RuntimeError):
 
 
 _SMALL_ARTIFACT_LIMIT = 16 * 1024 * 1024
+_WEIGHT_STREAM_BLOCK = 1024 * 1024
 _TEMPERATURE_RE = re.compile(rb'("temperature"\s*:\s*)(-?\d+(?:\.\d+)?)(?=[,}])')
 
 
@@ -280,13 +280,83 @@ def _candidate_replacement_case(candidate: dict[str, Any]) -> None:
     _expect_candidate_rejection(changed, "M10")
 
 
+class _HashingBitFlipStream:
+    """Hash source bytes while yielding a one-bit mutation in bounded chunks."""
+
+    def __init__(self, source: Any) -> None:
+        self.source = source
+        self.hasher = hashlib.sha256()
+        self.bytes_read = 0
+        self.flipped = False
+
+    def read(self, size: int = -1) -> bytes:
+        if type(size) is not int or not 0 < size <= _WEIGHT_STREAM_BLOCK:
+            raise ModelControlError("M02 weight verifier requested an unsafe read size")
+        block = self.source.read(size)
+        if not block:
+            return block
+        self.bytes_read += len(block)
+        self.hasher.update(block)
+        if not self.flipped:
+            self.flipped = True
+            return bytes((block[0] ^ 1,)) + block[1:]
+        return block
+
+
+def _weight_shard_stream_case(snapshot: Path, candidate: dict[str, Any]) -> None:
+    """Verify one real shard and require the shared stream verifier to reject its mutation."""
+    descriptor = _descriptor(candidate, role="weights")
+    try:
+        expected_size, expected_digest = qwen_stage._artifact_descriptor(descriptor)
+        relative = qwen_stage._safe_relative_path(descriptor.get("path"))
+    except (qwen_stage.StageError, TypeError, ValueError):
+        raise ModelControlError("M02 pinned weight shard descriptor is invalid") from None
+    source_path = snapshot.joinpath(*relative)
+    try:
+        path_status = source_path.lstat()
+        if stat.S_ISLNK(path_status.st_mode) or not stat.S_ISREG(path_status.st_mode):
+            raise ModelControlError("M02 staged weight shard is not a regular file")
+        if path_status.st_size != expected_size:
+            raise ModelControlError("M02 source weight shard length mismatch")
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(source_path, flags)
+        with os.fdopen(fd, "rb", buffering=0) as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != expected_size:
+                raise ModelControlError("M02 staged weight shard changed before verification")
+            altered = _HashingBitFlipStream(source)
+            rejection: str | None = None
+            try:
+                qwen_stage._verify_download_stream(altered, descriptor)
+            except qwen_stage.StageError as exc:
+                rejection = str(exc)
+            except ModelControlError:
+                raise
+            except Exception:
+                raise ModelControlError("M02 weight stream verifier failed") from None
+    except ModelControlError:
+        raise
+    except OSError:
+        raise ModelControlError("M02 staged weight shard is unavailable") from None
+
+    if altered.bytes_read != expected_size or not altered.flipped:
+        raise ModelControlError("M02 source weight shard length mismatch")
+    if "sha256:" + altered.hasher.hexdigest() != expected_digest:
+        raise ModelControlError("M02 source weight shard digest mismatch")
+    if rejection is None:
+        raise ModelControlError("M02 corrupted weight stream was accepted")
+    if rejection != "downloaded artifact digest mismatch":
+        raise ModelControlError("M02 corrupted weight stream was rejected unexpectedly")
+
+
 def _run_content_controls(snapshot: Path, candidate: dict[str, Any], tmpdir: Path) -> list[str]:
     controls: list[str] = []
 
     # Changing the expected digest for one actual pinned weight shard must not
-    # replace the Qwen identity. This checks the candidate gate without reading
-    # or copying multi-gigabyte weights a second time.
+    # replace the Qwen identity. Also hash the original first staged shard and
+    # require the shared bounded stream verifier to reject a one-bit mutation.
     _candidate_digest_case(candidate, "M02")
+    _weight_shard_stream_case(snapshot, candidate)
     controls.append("M02")
 
     tokenizer = _descriptor(candidate, path="tokenizer.json")

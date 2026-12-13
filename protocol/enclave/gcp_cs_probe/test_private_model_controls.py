@@ -86,6 +86,47 @@ class PrivateModelControlTests(unittest.TestCase):
                  for path in self.snapshot.rglob("*") if path.is_file()}
         self.assertEqual(after, before)
 
+    def test_m02_streams_first_weight_shard_and_checks_original_and_changed_bytes(self) -> None:
+        source = self.snapshot / "model.safetensors"
+        original = source.read_bytes()
+        verifier = qwen_stage._verify_download_stream
+        observed = []
+
+        def inspect(stream, descriptor, *, output=None):
+            observed.append((descriptor["path"], output))
+            return verifier(stream, descriptor, output=output)
+
+        with mock.patch.object(qwen_stage, "_verify_download_stream", side_effect=inspect) as verify:
+            cases = self._run_controls()
+
+        self.assertEqual(cases, ["M02", "M03", "M04", "M05", "M06", "M07", "M10"])
+        # M02 uses the first call; M03/M04/M07 verify their small synthetic copies.
+        self.assertEqual(verify.call_count, 4)
+        self.assertEqual(observed[0][0], "model.safetensors")
+        self.assertIsNone(observed[0][1])
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_m02_rejects_corrupted_actual_weight_shard(self) -> None:
+        source = self.snapshot / "model.safetensors"
+        original = source.read_bytes()
+        source.write_bytes(bytes((original[0] ^ 1,)) + original[1:])
+
+        with self.assertRaisesRegex(controls.ModelControlError, "M02 source weight shard digest mismatch"):
+            self._run_controls()
+
+    def test_m02_fails_closed_if_corruption_stream_verifier_accepts_changed_bytes(self) -> None:
+        def accept_after_reading(stream, descriptor, *, output=None):
+            consumed = 0
+            while block := stream.read(1024 * 1024):
+                consumed += len(block)
+            return consumed
+
+        with (
+            mock.patch.object(qwen_stage, "_verify_download_stream", side_effect=accept_after_reading),
+            self.assertRaisesRegex(controls.ModelControlError, "M02 corrupted weight stream was accepted"),
+        ):
+            self._run_controls()
+
 
 if __name__ == "__main__":
     unittest.main()
