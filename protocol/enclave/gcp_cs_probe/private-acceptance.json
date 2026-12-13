@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Four live canaries were absent from collector files, keeper status, claim inputs, receipt logs and 199 returned project log entries under the tested representations. Unretained VM diagnostics, temporary storage and other seller-visible systems remain unverified."
+      "observed": "Four live canaries were absent from collector files, keeper status, claim inputs, receipt logs, 199 returned project log entries and 70 monitoring series. The original trial lacks full serial and temporary storage observations."
     },
     {
       "id": "P02",
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "The four-marker scan covered 199 returned project log entries. A full audit of permitted metadata across monitoring, launcher and network outputs remains outstanding."
+      "observed": "Four markers were absent from 199 returned project log entries and 1,131 monitoring points. Metrics passed the bounded descriptor checks. Review of launcher messages, network metadata and other seller-visible outputs remains incomplete."
     },
     {
       "id": "P12",
