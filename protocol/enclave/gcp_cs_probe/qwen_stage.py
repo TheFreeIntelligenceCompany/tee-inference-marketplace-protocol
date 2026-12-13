@@ -37,9 +37,13 @@ DOWNLOAD_TIMEOUT_SECONDS = 60
 DOWNLOAD_ATTEMPTS = 3
 DOWNLOAD_WORKERS = 4
 MAX_REDIRECTS = 5
+# Hugging Face can select a different US edge based on the source network.
+# https://huggingface.co/docs/hub/models-downloading
 TRUSTED_DOWNLOAD_HOSTS = frozenset({
     "huggingface.co",
     "us.aws.cdn.hf.co",
+    "us.gcp.cdn.hf.co",
+    "transfer.xethub.hf.co",
     "cdn-lfs.huggingface.co",
     "cdn-lfs-us-1.huggingface.co",
     "cdn-lfs-us-1.hf.co",
