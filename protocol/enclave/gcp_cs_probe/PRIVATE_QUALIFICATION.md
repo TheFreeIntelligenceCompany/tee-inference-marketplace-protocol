@@ -235,7 +235,7 @@ At `1090d01`, only a refusal of the expected startup exception type is eligible 
 
 At `472a58f` the synthetic startup request puts the copying instruction in the shared system message. Each user message contains exactly two codes separated by one space. The earlier request included an additional case name and instructions alongside the codes. The same checks require both markers, reject foreign markers and verify the signed streams and their overlap. The change adds no retries. The Studio passed 20 focused tests and a separate restricted Linux run passed 29 lifecycle tests.
 
-The integrated Studio run at this revision reported 1,071 passes, 30 skips and three warnings. The restricted Linux run exercised 23 of the skipped checks. Seven initially refused the test runner's inherited writable file. With the test runner's output capture disabled, all seven passed with the same worker policy.
+The integrated Studio run at this revision reported 1,071 passes, 30 skips and three warnings. The restricted Linux run exercised 23 of the skipped checks. Seven initially refused the test runner's inherited writable file. With the test runner's output capture disabled, all seven passed with the same worker policy. A separate Linux container passed the five skipped loader cases. The Studio also verified rejection of a single-bit change to the public first weight shard and replayed archived NVIDIA evidence, including a nonce mismatch. All 30 skipped tests therefore passed separately. These tests cannot substitute for fresh purchase evidence on the H100.
 
 ## What a buyer can verify
 
