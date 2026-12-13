@@ -52,7 +52,7 @@ def _funding_time(chain, tx_hash, channel, claim_block):
 
 
 def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revoked=(), revoked=(),
-          batch_size=1):
+          batch_size=1, delivery_controls=False):
     """Verify actual seller credit evidence and reappraise the historical hardware.
 
     The caller supplies trusted policy inputs, including any restrictions in
@@ -102,10 +102,23 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
         if exc.reason not in ("token_expired", "token_too_old"):
             raise
         stale = True
-    return {"claim": claim, "block": public["block"], "amount": public["amount"],
-            "delivery_verified": True, "historical_evidence_verified": True,
-            "revoked_now": denied, "stale_for_new_work": stale,
-            "expired_now": claims["exp"] <= now}
+    report = {"claim": claim, "block": public["block"], "amount": public["amount"],
+              "delivery_verified": True, "historical_evidence_verified": True,
+              "revoked_now": denied, "stale_for_new_work": stale,
+              "expired_now": claims["exp"] <= now}
+    if delivery_controls:
+        from private_delivery_controls import run_paid_private_delivery_controls
+        from private_receipt import Session
+        from qwen_link import session
+
+        try:
+            report["delivery_controls"] = run_paid_private_delivery_controls(
+                session(bundle, session_factory=Session), auth["payload"], envelope, reader,
+                settled_amount=public["amount"])
+        except Exception:
+            # Qualification can fail without reversing the verified payment.
+            report["delivery_controls"] = {"failed": True}
+    return report
 
 
 def main():
@@ -117,6 +130,8 @@ def main():
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--original-revoked", action="append", default=[])
     parser.add_argument("--revoked", action="append", default=[])
+    parser.add_argument("--delivery-controls", action="store_true",
+                        help="Check altered results and wrong approval on local copies only")
     args = parser.parse_args()
     try:
         reader = Reader(read_key(args.keys, "reader"))
@@ -129,8 +144,10 @@ def main():
         batch_size = batch_size_for_case(args.case)
         result = audit(chain, auth, reader, args.runtime, limit, args.funding, args.claim,
                        original_revoked=args.original_revoked, revoked=args.revoked,
-                       batch_size=batch_size)
+                       batch_size=batch_size, delivery_controls=args.delivery_controls)
         print(json.dumps(result, sort_keys=True))
+        if result.get("delivery_controls", {}).get("failed"):
+            raise SystemExit(1)
     except Exception as exc:
         # A failed reappraisal cannot undo an existing settlement.
         print(json.dumps({"historical_evidence_verified": False, "failed": type(exc).__name__}))

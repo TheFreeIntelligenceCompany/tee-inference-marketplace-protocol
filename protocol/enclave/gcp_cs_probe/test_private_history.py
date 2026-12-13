@@ -95,6 +95,30 @@ def test_genuine_signatures_rechecked_only_at_funding(sale):
     assert sale.proof["google"]["token"].encode() not in encode(result)
 
 
+def test_optional_delivery_controls_preserve_original_settlement(sale):
+    result = sale.audit(delivery_controls=True)
+    assert result["delivery_controls"] == {
+        "outer_claim_amount": sale.charge,
+        "execution_rejections": ["S08", "S09"],
+        "original_claim_unchanged": True,
+    }
+    assert result["delivery_verified"] and result["amount"] == sale.charge
+    assert b"test result" not in encode(result)
+
+
+def test_failed_local_controls_preserve_verified_payment(sale, monkeypatch):
+    import private_delivery_controls
+
+    def fail(*args, **kwargs):
+        raise ValueError("private text")
+
+    monkeypatch.setattr(private_delivery_controls, "run_paid_private_delivery_controls", fail)
+    result = sale.audit(delivery_controls=True)
+    assert result["delivery_controls"] == {"failed": True}
+    assert result["delivery_verified"] and result["amount"] == sale.charge
+    assert b"private text" not in encode(result)
+
+
 def test_untrusted_archived_keys_never_replace_trusted_keys(sale, monkeypatch):
     sale.auth["google_public_keys"] = sale.signer.jwks
     monkeypatch.setattr(history.verify, "fetch_google_jwks", lambda: {"keys": []})
