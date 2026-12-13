@@ -52,6 +52,8 @@ The [seller payout](https://sepolia.basescan.org/tx/0xd9ffb48f6a8ee137a70713faac
 
 The [refund helper](qwen_refund.py) checks that the channel expired, the intended job was paid and the caller owns the channel. It checks the resulting credit and wallet balance change. The first buyer [closed its channel](https://sepolia.basescan.org/tx/0xdf6b29285fd5566e48b8d391df5cebda6dec48dae0b8e9a83d1193aa4a7052bd) and [withdrew 947 micro test USDC](https://sepolia.basescan.org/tx/0x085cefc9d6548d576cfb8f39fe6ca1e13b93d38f918368e16cd6a37c8eb6849f).
 
+The Typo buyer [closed its channel](https://sepolia.basescan.org/tx/0x4ca73738617399b90a589fc3bbb90b40b1176d6179bef4e143548589fa6d7e92) and [withdrew 944 micro test USDC](https://sepolia.basescan.org/tx/0xc07e84331b44d7992a5d21945023b968f021198825d9384943aecdbb2a59bdd2). Both channels are closed. The original deposits totaled 2,000 micro test USDC. The two refunds totaled 1,891 and the seller withdrew the remaining 109. The test wallets paid network fees separately in test ETH.
+
 ## What counts as success
 
 The buyer must approve the workload before sending a request. One nonzero settlement must credit the intended seller. A fresh process must retrieve the encrypted completion from that settlement and verify the model, settings, request, usage and execution signature without a working inference endpoint. A successful warmup, a standalone quote, a funded channel or an Anvil transaction alone does not qualify.
