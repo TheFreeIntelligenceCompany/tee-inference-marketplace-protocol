@@ -105,6 +105,16 @@ SETTINGS: dict[str, Any] = {
     },
 }
 
+TYPO_PREAMBLE = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+TYPO_SETTINGS = {
+    **SETTINGS,
+    "tokenizer": {
+        **SETTINGS["tokenizer"],
+        "chat_format": "fixed-system-and-one-user-message-with-generation-prompt",
+        "system_message": TYPO_PREAMBLE + "\n\n<cwd>\n/\n</cwd>",
+    },
+}
+
 _DERIVED_SAMPLING_FIELDS = {
     "_all_stop_token_ids",
     "_bad_words_token_ids",
@@ -177,7 +187,8 @@ def _local_model_directory(model_path: str) -> Path:
 class Engine:
     """A single visible CUDA GPU serving one fixed-profile request at a time."""
 
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, *, typo: bool = False):
+        self.settings = TYPO_SETTINGS if typo else SETTINGS
         _prepare_offline_environment()
         self.model_path = _local_model_directory(model_path)
 
@@ -245,8 +256,12 @@ class Engine:
             raise ValueError("prompt must be a non-empty string")
 
         try:
+            messages = [{"role": "user", "content": prompt}]
+            system = self.settings["tokenizer"].get("system_message")
+            if system is not None:
+                messages.insert(0, {"role": "system", "content": system})
             prompt_token_ids = self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}],
+                messages,
                 tokenize=True,
                 add_generation_prompt=True,
             )

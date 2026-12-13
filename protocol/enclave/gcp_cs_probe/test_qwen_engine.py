@@ -102,6 +102,7 @@ class FakeTokenizer:
     def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
         if not tokenize or not add_generation_prompt:
             raise AssertionError("expected tokenized chat template with generation prompt")
+        self.messages = messages
         return [11, 12, 13]
 
 
@@ -239,6 +240,21 @@ class QwenEngineProfileTests(unittest.TestCase):
                 prompt, use_tqdm = FakeLLM.requests[-1]
                 self.assertEqual(prompt, {"prompt_token_ids": [11, 12, 13]})
                 self.assertFalse(use_tqdm)
+
+    def test_typo_system_message_is_both_committed_and_rendered(self):
+        from qwen_engine import TYPO_SETTINGS
+        with TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            for filename in ("config.json", "tokenizer_config.json", "generation_config.json"):
+                (model_dir / filename).write_text("{}", encoding="utf-8")
+            with patch.dict(sys.modules, runtime_modules()):
+                engine = Engine(str(model_dir), typo=True)
+                engine.generate("test")
+                self.assertEqual(engine.settings, TYPO_SETTINGS)
+                self.assertNotEqual(engine.settings, SETTINGS)
+                self.assertEqual(engine.tokenizer.messages, [
+                    dict(role="system", content=TYPO_SETTINGS["tokenizer"]["system_message"]),
+                    dict(role="user", content="test")])
 
     def test_mocked_cpu_only_runtime_is_rejected(self):
         with TemporaryDirectory() as directory:

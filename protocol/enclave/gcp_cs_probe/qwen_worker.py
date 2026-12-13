@@ -51,7 +51,6 @@ class Worker:
         self.done = False
 
     def prove(self, req):
-        from qwen_engine import SETTINGS
         from qwen_stage import MODEL_ID
         from qwen_gpu import collect
         if set(req) != {"challenge", "runtime"} or self.done:
@@ -61,7 +60,7 @@ class Worker:
         if len(challenge) != 32 or not runtime.startswith("sha256:") or len(runtime) != 71:
             raise ValueError()
         box, meter, signer = BoxKey.generate(), PrivateKey(), PrivateKey()
-        h = identity(challenge, runtime, MODEL_ID, SETTINGS, bytes(box.public_key).hex(),
+        h = identity(challenge, runtime, MODEL_ID, self.engine.settings, bytes(box.public_key).hex(),
                      address_from_privkey(meter), address_from_privkey(signer))
         evidence = collect(gpu_nonce(h))
         proof = google(bound_challenge(h, evidence))
@@ -127,7 +126,9 @@ def main():
         if os.geteuid() != 10001:
             raise RuntimeError("privileges")
         print("timp_demo snapshot_verified", flush=True)
-        worker = Worker(Engine(path))
+        if sys.argv[1:] not in ([], ["--typo"]):
+            raise ValueError("unsupported worker profile")
+        worker = Worker(Engine(path, typo=sys.argv[1:] == ["--typo"]))
         server.worker = worker
         print("timp_demo engine_ready", flush=True)
         # Discard all process logs before handling even the synthetic request.
