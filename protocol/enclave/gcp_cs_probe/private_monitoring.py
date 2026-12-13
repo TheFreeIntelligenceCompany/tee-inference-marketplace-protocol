@@ -1,0 +1,142 @@
+"""Review a bounded Google Monitoring export without printing telemetry.
+
+An operator supplies the active descriptors and one complete, unaggregated
+FULL response for every active gce_instance metric. The caller is responsible
+for authenticating the responses. A schema check cannot verify the origin of
+a string label, coverage of other resource types or time-series side channels.
+"""
+from datetime import datetime
+import math
+import re
+
+from private_log_scan import summarize
+
+_COMPUTE = {
+    "instance/clock_accuracy/ptp_kvm/nanosecond_accuracy",
+    "instance/cpu/guest_visible_vcpus",
+    "instance/cpu/reserved_cores",
+    "instance/cpu/usage_time",
+    "instance/cpu/utilization",
+    "instance/disk/average_io_latency",
+    "instance/disk/average_io_queue_depth",
+    "instance/disk/max_read_bytes_count",
+    "instance/disk/max_read_ops_count",
+    "instance/disk/max_write_bytes_count",
+    "instance/disk/max_write_ops_count",
+    "instance/disk/performance_status",
+    "instance/disk/provisioning/size",
+    "instance/disk/read_bytes_count",
+    "instance/disk/read_ops_count",
+    "instance/disk/write_bytes_count",
+    "instance/disk/write_ops_count",
+    "instance/integrity/early_boot_validation_status",
+    "instance/integrity/late_boot_validation_status",
+    "instance/network/received_bytes_count",
+    "instance/network/received_packets_count",
+    "instance/network/sent_bytes_count",
+    "instance/network/sent_packets_count",
+    "instance/uptime",
+    "instance/uptime_total",
+    "firewall/dropped_bytes_count",
+    "firewall/dropped_packets_count",
+    "network/dropped_packets/no_vm_receive_buffers_count",
+    "mirroring/dropped_packets_count",
+    "mirroring/mirrored_bytes_count",
+    "mirroring/mirrored_packets_count",
+}
+_FLOW = {"networking.googleapis.com/vm_flow/" + direction + "_" + unit + "_count"
+         for direction in ("ingress", "egress") for unit in ("bytes", "packets")}
+_ALLOWED = {"compute.googleapis.com/" + kind for kind in _COMPUTE} | _FLOW
+_LABELS = {
+    "device_name", "device_type", "instance_name", "storage_type", "status",
+    "loadbalanced", "reason", "ip_protocol", "protocol", "local_network",
+    "local_network_interface", "local_subnetwork", "network_topology_remote_label",
+    "remote_continent", "remote_country", "remote_location_type", "remote_network",
+    "remote_project_id", "remote_region", "remote_subnetwork", "remote_vpn_tunnel",
+    "remote_zone",
+}
+_CUSTOM = ("custom.googleapis.com/", "external.googleapis.com/", "workload.googleapis.com/",
+           "prometheus.googleapis.com/", "agent.googleapis.com/", "logging.googleapis.com/user/")
+
+
+def _require(ok, category):
+    if not ok:
+        raise ValueError("monitoring review failed: " + category)
+
+
+def _time(value):
+    _require(isinstance(value, str) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", value), "time")
+    return datetime.fromisoformat(value[:-1])
+
+
+def _check_point(point, kind, start, end):
+    _require(set(point) == {"interval", "value"}, "point fields")
+    interval = point["interval"]
+    _require(set(interval) in ({"endTime"}, {"startTime", "endTime"}), "interval")
+    stamp = _time(interval["endTime"])
+    _require(start < stamp <= end and _time(interval.get("startTime", interval["endTime"])) <= stamp,
+             "point time")
+    value = point["value"]
+    if kind == "INT64":
+        n = value.get("int64Value")
+        _require(set(value) == {"int64Value"} and type(n) is str
+                 and re.fullmatch("-?[0-9]{1,19}", n) and -(2**63) <= int(n) < 2**63, "int64")
+    else:
+        n = value.get("doubleValue")
+        _require(set(value) == {"doubleValue"} and type(n) in (float, int)
+                 and math.isfinite(n), "double")
+
+
+def _check_row(row, desc, expected, name, seen, start, end):
+    _require(set(row) <= {"metric", "resource", "metricKind", "valueType", "points", "unit"}
+             and row["resource"] == expected, "resource")
+    kind = row["valueType"]
+    _require(kind in ("INT64", "DOUBLE") and kind == desc["valueType"]
+             and row["metricKind"] == desc["metricKind"] in ("GAUGE", "CUMULATIVE", "DELTA")
+             and row.get("unit", desc.get("unit")) == desc.get("unit"), "type or unit")
+    metric = row["metric"]
+    _require(set(metric) <= {"type", "labels"} and metric["type"] == desc["type"]
+             and metric["type"] in _ALLOWED, "metric")
+    labels = metric.get("labels", {})
+    keys = {item["key"] for item in desc.get("labels", [])}
+    _require(isinstance(labels, dict) and set(labels) == keys and keys <= _LABELS, "label keys")
+    _require(all(isinstance(v, str) and len(v) <= 512 and v.isprintable() for v in labels.values())
+             and labels.get("instance_name", name) == name, "label values")
+    key = (metric["type"], tuple(sorted(labels.items())))
+    _require(key not in seen, "duplicate series")
+    seen.add(key)
+    _require(isinstance(row["points"], list) and row["points"], "empty series")
+    for point in row["points"]:
+        _check_point(point, kind, start, end)
+
+
+def review_metrics(*, descriptors, pages, project, instance, zone, name, start, end, fingerprints):
+    """Return only totals. Refuse missing, partial or unrecognized series."""
+    try:
+        start, end = _time(start), _time(end)
+        _require(start < end and all((project, instance, zone, name)), "scope")
+        expected = {"type": "gce_instance", "labels": {
+            "project_id": project, "instance_id": instance, "zone": zone}}
+        _require(not any(d["type"].startswith(_CUSTOM) for d in descriptors), "custom metrics")
+        active = [d for d in descriptors if "gce_instance" in d.get("monitoredResourceTypes", ())]
+        _require(0 < len(active) == len(pages) and {d["type"] for d in active} == set(pages),
+                 "descriptor coverage")
+        seen, entries, observed = set(), [], 0
+        for descriptor in active:
+            page = pages[descriptor["type"]]
+            _require(set(page) <= {"timeSeries", "unit"}, "partial page")
+            if "unit" in page:
+                _require(page["unit"] == descriptor.get("unit"), "page unit")
+            rows = page.get("timeSeries", [])
+            _require(isinstance(rows, list), "series list")
+            observed += bool(rows)
+            for row in rows:
+                _check_row(row, descriptor, expected, name, seen, start, end)
+                entries.append(row)
+        result = summarize(entries, fingerprints)
+        return {"active_instance_types": len(active), "observed_types": observed,
+                "series": result["entries"], "points": sum(len(r["points"]) for r in entries),
+                "matches": result["matches"]}
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        raise ValueError("monitoring export is incomplete, unapproved or contains a marker") from None
