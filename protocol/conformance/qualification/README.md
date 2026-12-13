@@ -11,6 +11,17 @@ coverage. It does not certify acceptance, enforce policy, or make
 security decisions, and it never trusts a self-declared success field in
 the run record.
 
+## Private settlement examples
+
+[private-vectors.json](private-vectors.json) provides synthetic inputs and fixed encrypted outputs for the buyer, seller and keeper. Its test keys are derived from public labels. Never use them for funds or real conversations. The test chain ID and address specify the signature domain only. The example requires no chain access.
+
+1. Derive the four disposable keys as described in the file. Reconstruct the channel from the domain, buyer, salt, terms and deposit. Recompute the settings, policy and job identifiers and compare the buyer voucher and signature with the fixed values.
+2. Validate the public meter signature, encrypted package commitment, release commitment, charge and ceiling without the reader key. The expected charge is three test micro-units.
+3. As the reader, decrypt the fixed envelope and check the inner execution statement and complete result. Encryption uses randomness. Another implementation should verify the supplied ciphertext and compare the decoded values. Newly encrypted bytes can differ.
+4. Repeat with the two invalid envelopes. Both pass the public meter checks. The buyer must reject a partial result and a changed answer with the original execution signature. Distinguish an invalid delivery from the public payment status.
+
+The [Python test](../../enclave/gcp_cs_probe/test_private_vectors.py) exercises these examples and rejects inconsistent domain and channel inputs. It also requires rejection of the synthetic object on the hardware appraisal path. This fixture does not establish independent implementation compatibility or qualify a real H100.
+
 ## Run record format
 
 JSON object with a `records` list (a bare list is also accepted). Each
