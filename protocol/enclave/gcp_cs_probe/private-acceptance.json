@@ -217,11 +217,11 @@
     {
       "id": "P02",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "03d324278b07cf52624b07efa34c8ffd475ec0ca",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The fixture confirmed signed delta ordering and final content. Trial 19 also checked the encrypted live stream against the recovered result. Coverage of all intermediate state remains incomplete.",
-      "artifact": "test_private_flow.py"
+      "observed": "The synthetic buyer checked the sealed request before funding, then the encrypted deltas and final claim before decryption. A split marker across decoded delta frames was detected. Live coverage of intermediate state remains incomplete.",
+      "artifact": "test_private_frame_scan.py"
     },
     {
       "id": "P03",
@@ -429,11 +429,11 @@
     {
       "id": "S14",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
+      "revision": "ab29d4605e172c73a87fd163f1c9b25f0afa5462",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The Foundry test testSettleManyPartialFailureEmitsSkippedWithReason used two valid entries alongside a duplicate, an invalid signature and an invalid release.",
-      "artifact": "../../contracts/test/DeliveryChannel.t.sol"
+      "observed": "Anvil settled two valid entries and skipped an altered duplicate of one accepted job. A new reader recovered the correct delivery and the keeper matched the canonical event and payment. This was a local contract transaction.",
+      "artifact": "test_qwen_chain.py"
     }
   ]
 }
