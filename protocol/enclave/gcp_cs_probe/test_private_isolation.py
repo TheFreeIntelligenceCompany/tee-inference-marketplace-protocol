@@ -110,6 +110,34 @@ class PrivateIsolationTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(result, {"rejected": True})
 
+    def test_local_socket_denied_before_warmup_then_full_policy_applies(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
+                pass
+            private_isolation.before_warmup()
+            with self.assertRaises(PermissionError):
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+                pass
+            # Anonymous connected pairs are distinct from a local service
+            # socket. Setup may use them but must release both ends.
+            left, right = socket.socketpair()
+            with left, right:
+                with self.assertRaisesRegex(private_isolation.IsolationError, "socket_local_pair"):
+                    private_isolation.install()
+            private_isolation.install()
+            with self.assertRaises(PermissionError):
+                socket.socketpair()
+            for family in (socket.AF_INET, socket.AF_UNIX):
+                with self.assertRaises(PermissionError):
+                    socket.socket(family, socket.SOCK_STREAM)
+            return {"stacked": True}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result, {"stacked": True})
+
     def test_real_crypto_works_after_confinement(self):
         def run():
             _use_studio_arm64_test_backend()

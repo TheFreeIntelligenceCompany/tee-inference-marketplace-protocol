@@ -318,7 +318,27 @@ def _build_filter(library: Any, context: Any) -> None:
     _add_rule(library, context, "clone", (_masked_eq(0, CLONE_THREAD, 0),))
     _add_rule(library, context, "clone3", action=SCMP_ACT_ERRNO | errno.ENOSYS)
 
-def _install_filter() -> None:
+
+def _deny_local_sockets(library: Any, context: Any) -> None:
+    # Linux takes an int domain. Match the low 32 bits of the syscall argument.
+    _add_rule(library, context, "socket", (_masked_eq(0, 0xFFFFFFFF, socket.AF_UNIX),))
+
+
+def before_warmup() -> None:
+    """Prevent local service sockets during CUDA setup, before any secrets."""
+    _require_amd64()
+    _require_child_identity()
+    _audit_inherited_fds()
+    _install_filter(_deny_local_sockets)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
+            raise IsolationError("local socket creation allowed before warmup")
+    except PermissionError as exc:
+        if exc.errno != errno.EPERM:
+            raise
+
+
+def _install_filter(build=_build_filter) -> None:
     library = _load_libseccomp()
     context = library.seccomp_init(SCMP_ACT_ALLOW)
     if not context:
@@ -329,7 +349,7 @@ def _install_filter() -> None:
             raise IsolationError("pinned libseccomp lacks thread synchronization")
         if library.seccomp_attr_set(context, SCMP_FLTATR_CTL_NNP, 0) < 0:
             raise IsolationError("pinned libseccomp cannot preserve no_new_privs")
-        _build_filter(library, context)
+        build(library, context)
         if library.seccomp_load(context) < 0:
             raise IsolationError("kernel rejected the synchronized isolation filter")
         loaded = True
@@ -368,4 +388,4 @@ def install() -> None:
     _audit_shared_file_mappings()
 
 
-__all__ = ["IsolationError", "install"]
+__all__ = ["IsolationError", "before_warmup", "install"]

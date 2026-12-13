@@ -54,7 +54,7 @@ def keys():
 def run_child(source, sink, path):
     from private_attestation import bound_settings
     from private_engine import PrivateEngine, profile
-    from private_isolation import install, SOCKET_FAILURES
+    from private_isolation import before_warmup, install, SOCKET_FAILURES
     from private_receipt import Session
     from qwen_stage import MODEL_ID
 
@@ -63,13 +63,14 @@ def run_child(source, sink, path):
     # Only pre-key setup can report a failure category. No exception text,
     # tracebacks or model data leave this process.
     try:
+        before_warmup()
         engine = PrivateEngine(path)
     except Exception as exc:
         stage = "startup"
         trace = exc.__traceback__
         while trace:
             name = trace.tb_frame.f_code.co_name
-            if name in {"_init_local_rank", "_release_cpu_groups", "_warmup", "_sampling_params", "_validate_sampling", "guarded",
+            if name in {"before_warmup", "_init_local_rank", "_release_cpu_groups", "_warmup", "_sampling_params", "_validate_sampling", "guarded",
                         "_model_directory", "generate_chat", "from_pretrained"}:
                 stage = name.strip("_")
             trace = trace.tb_next

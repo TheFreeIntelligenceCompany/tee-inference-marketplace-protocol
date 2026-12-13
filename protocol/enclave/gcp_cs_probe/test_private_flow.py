@@ -41,6 +41,7 @@ def test_private_handoff(monkeypatch, limit):
                         usage=dict(uncached=20, cached=0, visible=16, reasoning=0))
 
     monkeypatch.setattr(private_engine, "PrivateEngine", Engine)
+    monkeypatch.setattr(private_isolation, "before_warmup", lambda: order.append("local-deny"))
     monkeypatch.setattr(private_isolation, "install", lambda: order.append("confined"))
     monkeypatch.setattr(private_compute, "check_restrictions", lambda: None)
     reader = Reader.generate()
@@ -63,7 +64,7 @@ def test_private_handoff(monkeypatch, limit):
         except EOFError:
             worker.result()
             raise
-        assert order == ["warmup", "confined"]
+        assert order == ["local-deny", "warmup", "confined"]
         proof = dict(identity=h, google={}, gpu={})
         send(dst, proof)
         execution = session(proof, session_factory=Session)
@@ -81,7 +82,7 @@ def test_private_handoff(monkeypatch, limit):
         finally:
             worker.result(timeout=5)
         assert canary.encode() not in encode(frames)
-        assert order == ["warmup", "confined", "infer"]
+        assert order == ["local-deny", "warmup", "confined", "infer"]
         record = frames.pop()
         assert set(record) == {"envelope", "buyer", "meter"}
         frames.append({"envelope": record["envelope"]})
