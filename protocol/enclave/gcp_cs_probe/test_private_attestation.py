@@ -79,6 +79,26 @@ def test_google_tdx_and_container_claims_fail_closed(case):
         check(claims)
 
 
+@pytest.mark.parametrize("monitoring", [
+    None, {}, {"memory": True}, {"memory": 0}, {"memory": "false"},
+    {"memory": False, "future_monitor": False}, [{"memory": False}],
+])
+def test_signed_monitoring_policy_required_before_gpu_or_purchase(monkeypatch, monitoring):
+    import verify
+    claims = _claims()
+    cs = claims["submods"]["confidential_space"]
+    if monitoring is None:
+        cs.pop("monitoring_enabled", None)
+    else:
+        cs["monitoring_enabled"] = monitoring
+    bundle = _bundle(private.bound_settings(PROFILE, b"cert", "b" * 64))
+    monkeypatch.setattr(verify, "verify_google_token", lambda *args, **kw: claims)
+    monkeypatch.setattr("qwen_buyer.appraise", lambda *args, **kw: pytest.fail("reached GPU appraisal"))
+    with pytest.raises(ValueError, match="monitoring"):
+        private.appraise_private(bundle, b"c" * 32, "sha256:" + "d" * 64,
+                                 PROFILE, b"cert", {}, lambda *_: pytest.fail("reached GPU"))
+
+
 def test_appraise_private_derives_generation_from_identity_settings(monkeypatch):
     der = b"synthetic DER certificate"
     generation = "b" * 64
@@ -213,7 +233,8 @@ def _claims():
         "swname": "CONFIDENTIAL_SPACE", "dbgstat": "disabled-since-boot",
         "secboot": True, "hwmodel": "GCP_INTEL_TDX",
         "submods": {
-            "confidential_space": {"support_attributes": ["USABLE"]},
+            "confidential_space": {"support_attributes": ["USABLE"],
+                                   "monitoring_enabled": {"memory": False}},
             "gce": {"project_id": PROJECT},
             "container": {"image_digest": runtime, "image_reference": IMAGE + "@" + runtime,
                           "args": ["python3", "-I", "-B", "-u", "/opt/timp/private_worker.py"],

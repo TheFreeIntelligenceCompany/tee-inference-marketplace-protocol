@@ -168,6 +168,13 @@ def _check_private_container_claim(claims: Mapping[str, Any]) -> None:
     container = submods.get("container") if isinstance(submods, Mapping) else None
     if not isinstance(container, Mapping) or container.get("args") != _PRIVATE_WORKER_ARGS:
         raise ValueError("signed container arguments differ from the private worker entrypoint")
+    # Google signs this separately from the image identity. An omitted flag
+    # or a new monitoring feature is not an approval for private orders.
+    cs = submods.get("confidential_space")
+    monitoring = cs.get("monitoring_enabled") if isinstance(cs, Mapping) else None
+    if (not isinstance(monitoring, Mapping) or set(monitoring) != {"memory"}
+            or monitoring["memory"] is not False):
+        raise ValueError("private workload monitoring must be explicitly disabled")
 
 
 def _gpu_claim(claims: Mapping[str, Any]) -> Mapping[str, Any]:
