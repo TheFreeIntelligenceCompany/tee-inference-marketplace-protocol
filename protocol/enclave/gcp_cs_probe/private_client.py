@@ -130,11 +130,13 @@ def authorize(execution, chat, buyer, reader):
     return payload, terms, channel_salt
 
 
-def finish(peer, execution, payload, reader):
+def finish(peer, execution, payload, reader, *, frame_observer=None):
     voucher = voucher_from_dict(payload["voucher"])
     parts = []
     while True:
         frame = receive(peer)
+        if frame_observer is not None:
+            frame_observer.observe(frame)
         if set(frame) == {"envelope"}:
             env = envelope_from_dict(frame["envelope"])
             if not 0 < execution.check(payload, env) <= voucher.ceiling:
@@ -184,7 +186,8 @@ def _check_live_approval(peer, execution, auth, revoked):
                        identity["settings"]["generation"], revoked)
 
 
-def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete", revoked=()):
+def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete", revoked=(),
+             frame_observer=None):
     if action not in ("complete", "disconnect", "cancel"):
         raise ValueError("unsupported order action")
     execution, auth = approved
@@ -199,6 +202,8 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     request = seal_private_order(payload, h["box"])
     if len(encode(request)) > 65536:
         raise ValueError("order too large")
+    if frame_observer is not None:
+        frame_observer.observe(request)
     auth = dict(auth, payload=payload, start_block=chain.w3.eth.block_number)
     archive(root, auth, reader)
     voucher = voucher_from_dict(payload["voucher"])
@@ -214,7 +219,7 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     if action == "cancel":
         cancel(peer, execution, payload, reader)
         return None
-    return finish(peer, execution, payload, reader)
+    return finish(peer, execution, payload, reader, frame_observer=frame_observer)
 
 
 class SettledButUnverified(ValueError):

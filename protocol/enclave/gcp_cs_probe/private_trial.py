@@ -17,6 +17,7 @@ from private_client import SettledButUnverified, StartupError, connect, prove, p
 from private_attestation import _revoked_values
 from private_engine import validate_chat
 from private_receipt import SELLER
+from private_frame_scan import PrivateFrameScanner
 from private_transport import receive, send
 from qwen_chain import Chain
 from qwen_keeper import KEEPER
@@ -227,9 +228,21 @@ def buyer_case(args):
         root.mkdir(mode=0o700)
         def place(chat):
             action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
+            frame_observer = None
+            if case in ("one", "two", "tool") and action == "complete":
+                marker = chat["messages"][-1]["content"].split()[-1]
+                if not re.fullmatch(r"[0-9a-f]{32}", marker):
+                    raise ValueError("invalid synthetic observation input")
+                frame_observer = PrivateFrameScanner(marker)
+            purchase_options = {"action": action, "revoked": args.revoked}
+            if frame_observer is not None:
+                purchase_options["frame_observer"] = frame_observer
             received = purchase(peer, approved, chat, chain, buyer, reader, root,
-                                action=action, revoked=args.revoked)
-            report(funding=chain.open_tx, action=action)
+                                **purchase_options)
+            observation = (frame_observer.summary() if frame_observer is not None else None)
+            report(funding=chain.open_tx, action=action, **(
+                {"frame_observation": observation} if observation is not None else {}
+            ))
             if received is not None:
                 return verify_paid(chain, args.runtime, limit, reader, root, case, received,
                                    batch_size=batch_size)
