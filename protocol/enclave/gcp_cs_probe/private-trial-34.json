@@ -257,7 +257,19 @@
           "UDP"
         ]
       },
-      "conditional_prestart_icmpv6_supported": true
+      "conditional_prestart_icmpv6_supported": true,
+      "supplemental_diagnosis": {
+        "revision": "1156829043b8ad63e4795a57b80e9c209ec66eba",
+        "fresh_query": true,
+        "descriptors": 88,
+        "instance_types": 44,
+        "rejected_series": 2,
+        "points_before_private_start": 2,
+        "points_overlapping_private_window": 0,
+        "points_after_private_end": 0,
+        "points_unclassifiable": 0,
+        "changes_acceptance": false
+      }
     }
   },
   "post_shutdown_buyer_review": {

@@ -1,0 +1,163 @@
+{
+  "schema": "timp.private_cancellation_observation.v1",
+  "scope": "One synthetic Qwen2.5-7B-Instruct stream cancelled on a single H100 in Google Confidential Space. No buyer authorized a partial payment. The test did not disconnect the buyer or use a keeper.",
+  "worker_revision": "262e4074534157f0563be7917cef3e9475ae36f3",
+  "client_revision": "a2fb35ab1b8eebe2fc078ba4970df00c9e4726ad",
+  "runtime": "sha256:1f28d25068bbe8144f74b2d4dec63da19550eaf2f4f76697f6a71b40c08527e0",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "proof_before": {
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 13194,
+    "proof": "accepted",
+    "ref": "7c6646c902f9313997a3e1e705434960e5648eaad46b2c84a1c088e38461a77b"
+  },
+  "proof_after": {
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 12837,
+    "proof": "accepted",
+    "ref": "3bc1825c80a894a2fe47453043e6bd665ebbefa1da5d9e797c2731108c41884f"
+  },
+  "purchase_proof_accepted": true,
+  "negative_controls": [
+    "H02",
+    "H03",
+    "H04",
+    "H05",
+    "H06",
+    "H07",
+    "H08",
+    "H10",
+    "H11"
+  ],
+  "negative_control_scope": "H02 and H03 remove evidence from live proofs before full appraisal. The rest include local policy and time checks. No debug VM or alternate firmware was used.",
+  "requested_cancellation_after_authenticated_delta": 1,
+  "total_authenticated_deltas": 5,
+  "cancellation_acknowledged": true,
+  "empty_queue_poll": true,
+  "funding": {
+    "network": "Base Sepolia",
+    "chain_id": 84532,
+    "channel": "1379ce8d8fc740b8afa5013791b4907e34a8e11c138c0e61dad74b5452d5641f",
+    "transaction": "0x71dab10b5cc2788293abccd5f7af080ac09c1efa9d0494816e8cb7bd0de480d4",
+    "block": 71407590,
+    "amount_micro_test_usdc": 10000,
+    "funded_utc": "2026-12-13T23:09:46Z",
+    "deadline_utc": "2026-12-13T23:24:45Z",
+    "spent_before_expiry": 0
+  },
+  "observer": {
+    "observer_revision": "67dcf04c17d98a032f8de869621a3c9d2e31dd7e",
+    "project_sinks": 2,
+    "standard_buckets": 2,
+    "system_views": 3,
+    "links": 0,
+    "direct_iam_bindings": 6,
+    "direct_public_grants": 0,
+    "snapshots_equal": true,
+    "parent_scope_unassessed": true,
+    "broad_start": "2026-12-13T23:08:50Z",
+    "private_start": "2026-12-13T23:09:45Z",
+    "private_end": "2026-12-13T23:10:27Z",
+    "console_bytes_before_proof": [
+      76870,
+      714,
+      0,
+      0
+    ],
+    "console_bytes_before_go": [
+      77311,
+      714,
+      0,
+      0
+    ],
+    "console_bytes_after_order": [
+      77311,
+      714,
+      0,
+      0
+    ],
+    "unchanged_after_proof": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "console_marker_matches": 0,
+    "vm_deletion_confirmed_utc": "2026-12-13T23:12:26Z",
+    "metric_reviewer_revision": "1156829043b8ad63e4795a57b80e9c209ec66eba",
+    "logs": {
+      "start": "2026-12-13T22:59:00Z",
+      "end_exclusive": "2026-12-13T23:17:00Z",
+      "pages": 7,
+      "entries": 6154,
+      "before": 6139,
+      "overlap": 0,
+      "after": 15,
+      "bracketed": true,
+      "matches": 0,
+      "ordered_serial_matches": 0,
+      "prior_console": 5999,
+      "subsequent_console": 4,
+      "unknown_categories_before": 1,
+      "serial_counts": {
+        "1": 1087,
+        "2": 20,
+        "3": 0,
+        "4": 0,
+        "debug": 4896
+      },
+      "audit_activity": 17,
+      "integrity": 8,
+      "launcher": 125
+    },
+    "monitoring": {
+      "approved": true,
+      "descriptors": 88,
+      "instance_types": 44,
+      "observed_types": 38,
+      "agent_custom": 0,
+      "series": 68,
+      "points": 750,
+      "matches": 0,
+      "mirroring_samples": 52,
+      "mirroring_nonzero": 0,
+      "intercept_samples": 78,
+      "intercept_nonzero": 0,
+      "connection_samples": 11,
+      "connection_nonzero": 11
+    }
+  },
+  "limitations": [
+    "One empty queue response is an observation at one time. No claim was submitted by the test keeper.",
+    "The production image ran on a test VM. Restricted guest memory, external diagnostics and inherited access were not inspected independently.",
+    "An explicit acknowledgment is required for this cancellation flow. A disconnect may still allow an authorized job to complete."
+  ],
+  "refund": {
+    "settlement_tx": null,
+    "amount_micro_test_usdc": 10000,
+    "withdrawal_transaction": "0x997e2c0b00b5e02f673b1916f347b4c58e9a5020c50f9915ef26a2f007de2887",
+    "withdrawal_block": 71412175,
+    "close_transaction": "0x9a63c8bf97f6bfce2bd598da66c1258a9ce0f20614ac954781e52be6eda22992",
+    "close_block": 71412165
+  }
+}

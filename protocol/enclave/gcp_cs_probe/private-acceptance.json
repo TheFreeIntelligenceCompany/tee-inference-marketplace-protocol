@@ -393,11 +393,11 @@
     {
       "id": "S10",
       "result": "pass",
-      "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
-      "profile": "Private Qwen software checks, including local contracts and fixtures",
-      "evidence": "software",
-      "observed": "Interrupted and partial synthetic generations did not create a signed claim.",
-      "artifact": "test_private_receipt.py"
+      "revision": "a2fb35ab1b8eebe2fc078ba4970df00c9e4726ad",
+      "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
+      "evidence": "hardware",
+      "observed": "During trial 35 the buyer cancelled after verifying the first streamed delta and authenticated four additional in-flight fragments through the explicit acknowledgment. The queue poll returned no claim, no payment was recorded and the full 10,000 micro-unit deposit was withdrawn after expiry. Worker image built from 262e407.",
+      "artifact": "private-trial-35.json"
     },
     {
       "id": "S11",
