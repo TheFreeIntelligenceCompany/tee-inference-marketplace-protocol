@@ -86,7 +86,7 @@
     {
       "id": "H10",
       "result": "pass",
-      "observed": "A revoked synthetic GPU identifier prevented a new approval. A previously signed purchase remained recoverable from the sealed archive under its original policy, with a simulated initial appraisal and blockchain. The later live check rejected a newly revoked generation before ordering. Historical recovery under a changed policy was tested only in software.",
+      "observed": "A revoked synthetic GPU identifier prevented approval and historical recovery succeeded under the original policy. Separately, a live generation revocation at 161a3e9 stopped new work. At 38e9fa9 all five real deliveries passed reappraisal after the test buyer denied their runtime for new work. A single run with the same revoked identity and revision across both phases remains outstanding.",
       "revision": "c198291ed65e016699da00e0d7f69f00d380fd33",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",

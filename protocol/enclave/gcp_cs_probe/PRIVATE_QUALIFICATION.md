@@ -37,7 +37,7 @@ After all seven channels expired, the buyers withdrew 69,299 of the 70,000 depos
 ### Pinned identities and remaining qualification
 
 * The [Qwen2.5-7B-Instruct snapshot](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28) has TIMP manifest `sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7`.
-* The AMD64 runtime image was `sha256:e621c2469167c844b5ec4d99815e1172c7e26240d45bc68ec3e9edeee8a079cc`. Its 970-file TIMP layer was `sha256:811b766b212bc77e5892411efca7038f0b88ed1206df3df90cc11e30a7366fbb`. This image stayed fixed. Client and keeper improvements during the test are identified above.
+* The AMD64 runtime image was `sha256:e621c2469167c844b5ec4d99815e1172c7e26240d45bc68ec3e9edeee8a079cc`. Its 970-file TIMP layer was `sha256:811b766b212bc77e5892411efca7038f0b88ed1206df3df90cc11e30a7366fbb`. The [offline image reconstruction](STAGE_PRIVATE_LAYER.md#reconstruct-the-measured-h100-image-digest) matched that manifest from the worker revision, locked artifacts and raw vLLM base descriptors. The deployed worker stayed fixed while the client and keeper changed.
 * The [hardware checker](../../conformance/qualification/check_acceptance.py) returns incomplete. The matrix records the revision responsible for each observation. It does not combine different client revisions into a single qualifying run. The 25 software-only cases require direct qualification under an agreed hardware procedure or a documented change in the qualification standard. M12 needs a separately approved batching profile. P01 and P11 need wider observation of seller-accessible systems, including monitoring. An independent operator review and distinct administrative domains are also outstanding.
 
 ## What a buyer can verify
@@ -80,6 +80,20 @@ The collector must save the claim before the seller leaves. The worker queue is 
 4. Use new testnet accounts, a new empty collector directory, distinct reader keys and a separate keeper. Run `collect` concurrently with purchases. Start with the Typo arithmetic job and verify the terminal output against the recovered answer. Run two buyers with overlapping prompts, a tool request, an explicit cancellation and a disconnect after authorization. Record actual overlap before crediting a concurrency test. Check that a successful cancellation leaves no claim or payment.
 5. Run one keeper at a time against the durable outbox. For the offline seller test, wait for the collector's durable acknowledgment, take the worker offline, then settle and recover. Check a wrong reader, recipient, payment amount, transaction, marker scan and job commitment independently. For paid synthetic cases the buyer also scans public claim inputs, event data, topics and keeper status locally. A full privacy assessment must also cover VM diagnostics, logs, storage and network behavior.
 6. Reconcile remaining deposits after expiry and record the seller's credit separately from any withdrawal. Keep the seller, buyer and keeper accounting separate. Record an interrupted or failed case explicitly even if a retry succeeds.
+
+## Verify a past purchase after the seller goes offline
+
+The [historical verifier](private_history.py) reads the buyer's encrypted approval and reader key. It requires no key that can spend funds. Select the buyer, case, independently approved runtime, original funding transaction and claim transaction. Supply the restrictions in effect at purchase using repeated `--original-revoked` arguments and today's restrictions using `--revoked`. An omitted list means no local restrictions for that period. Trust the buyer's records for these inputs. The archive cannot choose its own validation policy.
+
+In an isolated test environment with the buyer modules, NVIDIA verifier and dependencies installed, the command takes the following form. The variables below refer to the buyer's own test records. Keep the reader key in its protected directory.
+
+```sh
+python3 -I -B -m private_history --keys "$BUYER_DIRECTORY" --case "$CASE" --buyer "$BUYER_ADDRESS" --runtime "$APPROVED_DIGEST" --funding "$FUNDING_TX" --claim "$CLAIM_TX" --revoked "runtime:$APPROVED_DIGEST"
+```
+
+This example deliberately places the original runtime on the current test buyer's denylist. It assumes no original local restrictions. It does not change anyone else's policy. The verifier authenticates the canonical funding event and uses its block timestamp for the original Google token check. It verifies the signed voucher, claim, reader-bound result and execution identity. It obtains Google signing keys independently and rechecks the original GPU evidence with the current NVIDIA verifier. It needs working RPC and vendor verification services even with the seller offline. A retired signing key or unavailable collateral can prevent reappraisal. This does not recreate the exact vendor collateral available at purchase.
+
+At `38e9fa9`, the buyer rechecked all five settled deliveries with the seller offline. The claim amounts again totaled 701 micro-units of test USDC. All five passed historical verification, matched the local runtime denial for new work, and were older than the buyer's 300-second freshness limit. At this check their issuer expiry times had not yet passed. The earlier live refusal used a revoked generation, while this retrospective test used a revoked runtime. They were separate checks. Historical success grants no permission to submit another job.
 
 ## Observed test history
 
