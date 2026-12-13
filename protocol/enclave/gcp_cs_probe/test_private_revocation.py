@@ -1,5 +1,6 @@
 """H10 software controls for revoked new work and sealed historical recovery."""
 
+import base64
 from types import SimpleNamespace
 
 import pytest
@@ -146,12 +147,18 @@ def test_h10_sealed_prior_purchase_recovers_under_its_original_policy(tmp_path, 
 
 
 def _bundle(challenge, settings):
+    proof_identity = identity(
+        challenge, RUNTIME, MODEL, settings, "55" * 32,
+        "0x" + "11" * 20, "0x" + "22" * 20,
+    )
+    from qwen_link import gpu_nonce
     return {
-        "identity": identity(
-            challenge, RUNTIME, MODEL, settings, "55" * 32,
-            "0x" + "11" * 20, "0x" + "22" * 20,
-        ),
-        "gpu": {"result_code": 0, "evidences": [{"synthetic": "report"}]},
+        "identity": proof_identity,
+        "gpu": {"result_code": 0, "evidences": [{
+            "arch": "Hopper", "nonce": gpu_nonce(proof_identity).hex(),
+            "evidence": base64.b64encode(b"synthetic raw GPU report").decode("ascii"),
+            "certificate": base64.b64encode(b"synthetic certificate").decode("ascii"),
+        }]},
         "google": {"token": "synthetic-token", "public_key": "11" * 32,
                     "signature": "22" * 64},
     }

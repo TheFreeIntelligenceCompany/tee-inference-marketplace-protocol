@@ -96,6 +96,21 @@ def _bundle_parts(bundle: Any) -> tuple[Mapping[str, Any], Mapping[str, Any], Ma
     return identity, evidence, proof
 
 
+def _require_private_evidence(identity: Mapping[str, Any], evidence: Mapping[str, Any],
+                              proof: Mapping[str, Any]) -> None:
+    """Reject absent buyer evidence before invoking any attestation verifier."""
+    if set(proof) != {"token", "public_key", "signature"}:
+        raise ValueError("Google proof fields")
+    if any(not isinstance(proof.get(name), str) or not proof[name]
+           for name in ("token", "public_key", "signature")):
+        raise ValueError("Google proof evidence is missing")
+
+    from qwen_gpu import _validated_evidences
+    from qwen_link import gpu_nonce
+
+    _validated_evidences(evidence, gpu_nonce(identity))
+
+
 def _validate_identity(identity: Mapping[str, Any], challenge: bytes, runtime: str,
                        profile: dict, tls_der: bytes) -> tuple[dict[str, Any], str]:
     if set(identity) != {"challenge", "runtime", "model", "settings", "box", "meter", "signer"}:
@@ -245,6 +260,7 @@ def appraise_private(bundle: dict, challenge: bytes, runtime: str, profile: dict
     """Validate a live private-profile proof and return its private receipt session."""
     identity, evidence, proof = _bundle_parts(bundle)
     settings, generation = _validate_identity(identity, challenge, runtime, profile, tls_der)
+    _require_private_evidence(identity, evidence, proof)
     claims = _verified_claims(bundle, jwks)
     gpu = _gpu_claim(claims)
     _check_revocations(identity, evidence, gpu, generation, revoked)
@@ -293,8 +309,9 @@ def run_private_negative_controls(bundle: dict, challenge: bytes, runtime: str, 
                                   tls_der: bytes, jwks: dict, local_appraisal: dict, *, revoked=()) -> list[str]:
     """Exercise offline H02-H11 policy failures on an authenticated proof.
 
-    This helper uses already-verified claims and local appraisal output. Mutated
-    copies are policy probes only; no altered token is represented as signed.
+    This helper uses an authentic bundle, its verified claims, and a local
+    appraisal. Missing-evidence cases run through the strict buyer entrypoint;
+    no altered token or claim is represented as signed.
     It returns case IDs only and never returns token contents or claims.
     """
     identity, evidence, _ = _bundle_parts(bundle)
@@ -305,19 +322,48 @@ def run_private_negative_controls(bundle: dict, challenge: bytes, runtime: str, 
     import verify
 
     def rejected_case(case: str, changed_claims=claims, changed_identity=identity,
-                      changed_local=local_appraisal, changed_tls=tls_der, changed_revoked=revoked):
+                      changed_local=local_appraisal, changed_tls=tls_der, changed_revoked=revoked,
+                      *, record=True):
         try:
             _private_policy_check(changed_claims, changed_identity, evidence, changed_tls,
                                   generation, changed_local, changed_revoked)
         except (KeyError, TypeError, ValueError, verify.VerificationError):
-            rejected.append(case)
+            if record:
+                rejected.append(case)
         else:
             raise ValueError("qualification negative control was accepted")
 
+    def missing_evidence_rejected(case: str, candidate: dict) -> None:
+        verifier_calls = []
+        try:
+            appraise_private(
+                candidate, challenge, runtime, profile, tls_der, jwks,
+                lambda *_args: verifier_calls.append(True) or local_appraisal,
+                revoked=revoked,
+            )
+        except ValueError:
+            if verifier_calls:
+                raise RuntimeError("missing-evidence control reached the local GPU verifier")
+            if case not in rejected:
+                rejected.append(case)
+        else:
+            raise ValueError("qualification negative control was accepted")
+
+    missing_cpu = _canonical_clone(bundle, "bundle")
+    missing_cpu["google"].pop("token", None)
+    missing_evidence_rejected("H02", missing_cpu)
+
+    missing_gpu = _canonical_clone(bundle, "bundle")
+    missing_gpu["gpu"] = {"result_code": 0, "evidences": []}
+    missing_evidence_rejected("H03", missing_gpu)
+    seller_flag_only = _canonical_clone(bundle, "bundle")
+    seller_flag_only["gpu"] = {"result_code": 0, "evidences": [], "verified": True}
+    missing_evidence_rejected("H03", seller_flag_only)
+
     no_tdx = dict(claims)
     no_tdx.pop("tdx", None)
-    rejected_case("H02", changed_claims=no_tdx)
-    rejected_case("H03", changed_local={"verified": False})
+    rejected_case("H02", changed_claims=no_tdx, record=False)
+    rejected_case("H03", changed_local={"verified": False}, record=False)
     exp = claims.get("exp")
     if type(exp) is not int:
         raise ValueError("verified token expiry is missing")

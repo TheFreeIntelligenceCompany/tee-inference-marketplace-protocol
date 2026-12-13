@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import re
@@ -209,9 +210,70 @@ def test_private_negative_controls_never_return_token_or_claims(monkeypatch):
     assert all(isinstance(item, str) and item.startswith("H") for item in result)
 
 
+@pytest.mark.parametrize("missing", ["cpu", "gpu", "seller-flag"])
+def test_strict_private_appraisal_rejects_absent_raw_evidence_before_verifiers(monkeypatch, missing):
+    der = b"synthetic DER certificate"
+    bundle = _bundle(private.bound_settings(PROFILE, der, "3" * 64))
+    local = _local_for(bundle)  # Simulate successful appraisal of the original fixture.
+    calls = {"claims": 0, "nvidia": 0, "session": 0}
+
+    def claims(*args, **kwargs):
+        calls["claims"] += 1
+        return _claims()
+
+    def nvidia(*args, **kwargs):
+        calls["nvidia"] += 1
+        return local
+
+    monkeypatch.setattr(private, "_verified_claims", claims)
+    monkeypatch.setattr(private, "_private_receipt_session", lambda: calls.__setitem__("session", calls["session"] + 1))
+    if missing == "cpu":
+        bundle["google"].pop("token")
+    elif missing == "gpu":
+        bundle["gpu"]["evidences"] = []
+    else:
+        bundle["gpu"] = {"result_code": 0, "evidences": [], "verified": True}
+
+    with pytest.raises(ValueError):
+        private.appraise_private(bundle, b"c" * 32, "sha256:" + "d" * 64,
+                                 PROFILE, der, {"keys": []}, nvidia)
+
+    assert calls == {"claims": 0, "nvidia": 0, "session": 0}
+
+
+def test_private_negative_controls_reject_missing_evidence_with_strict_appraisal(monkeypatch):
+    attempts = []
+    strict = private.appraise_private
+
+    def observe(candidate, *args, **kwargs):
+        attempts.append(("token" in candidate["google"], candidate["gpu"].get("verified"),
+                         len(candidate["gpu"]["evidences"])))
+        return strict(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(private, "appraise_private", observe)
+    claims = _claims()
+    bundle = _bundle(private.bound_settings(PROFILE, b"cert", "4" * 64))
+    monkeypatch.setattr(private, "_verified_claims", lambda *args, **kwargs: claims)
+    import verify
+    def verified_token(_token, *, jwks, now=None):
+        if now is not None and now > claims["exp"]:
+            raise verify.VerificationError("token_expired")
+        return claims
+    monkeypatch.setattr(verify, "verify_google_token", verified_token)
+
+    rejected = private.run_private_negative_controls(
+        bundle, b"c" * 32, "sha256:" + "d" * 64, PROFILE, b"cert", {"keys": []},
+        _local_for(bundle),
+    )
+
+    assert rejected == ["H02", "H03", "H04", "H05", "H06", "H07", "H08", "H10", "H11"]
+
+    assert attempts == [(False, None, 1), (True, None, 0), (True, True, 0)]
+
+
 def _bundle(settings):
     from qwen_buyer import MODEL
-    return {
+    bundle = {
         "identity": {
             "challenge": "63" * 32,
             "runtime": "sha256:" + "d" * 64,
@@ -224,6 +286,13 @@ def _bundle(settings):
         "gpu": {"result_code": 0, "evidences": []},
         "google": {"token": "synthetic.jwt.value", "public_key": "33" * 32, "signature": "44" * 64},
     }
+    from qwen_link import gpu_nonce
+    bundle["gpu"]["evidences"] = [{
+        "arch": "Hopper", "nonce": gpu_nonce(bundle["identity"]).hex(),
+        "evidence": base64.b64encode(b"synthetic raw GPU report").decode("ascii"),
+        "certificate": base64.b64encode(b"synthetic certificate").decode("ascii"),
+    }]
+    return bundle
 
 
 def _claims():
