@@ -9,15 +9,22 @@ from eth_utils import keccak
 from nacl.exceptions import CryptoError
 from nacl.public import PrivateKey as ReaderKey
 
+import private_receipt
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
+from timp.execution_evidence import encode_execution_package, sign_execution_statement
 from timp.wire import (
     AUTH_EOA_ONLY,
+    ClaimEnvelope,
+    FinalReceipt,
+    MeterCounts,
     ChannelTerms,
     JobVoucher,
     address_from_privkey,
     channel_id,
     domain_separator,
+    encrypt_delivery,
     sign_voucher,
+    sign_receipt,
     terms_to_dict,
     voucher_to_dict,
 )
@@ -204,3 +211,56 @@ def test_keeper_and_reader_reject_tampering_and_wrong_reader():
     with pytest.raises((CryptoError, ValueError)):
         session.recover(payload, envelope, ReaderKey.generate())
     assert session.recover(payload, envelope, reader)["content"] == _result(None)["content"]
+
+
+def test_recovery_rejects_signed_usage_over_approved_output_cap():
+    session, payload, reader, meter_key, signer_key = _setup()
+    _, _, _, terms, voucher, voucher_sig, _ = private_receipt._payload(payload)
+
+    # Construct a correctly signed and encrypted claim that a dishonest or
+    # incompatible meter could produce. Its price is below the buyer ceiling,
+    # but visible plus reasoning output exceeds the approved 32-token cap.
+    usage = {"uncached": 140, "cached": 0, "visible": 29, "reasoning": 4}
+    result = {
+        "status": "complete",
+        "model": "sha256:" + MODEL_ID.hex(),
+        "content": "synthetic over-cap output",
+        "finish_reason": "length",
+        "usage": usage,
+    }
+    statement = sign_execution_statement(
+        signer_key,
+        channel=voucher.channel,
+        job_id=voucher.job,
+        generation=session._generation,
+        model_id=MODEL_ID,
+        runtime_id=RUNTIME_ID,
+        settings_id=session._settings_id,
+        policy_id=session._policy_id,
+        attestation_ref=ATTESTATION_REF,
+        result=result,
+    )
+    encrypted, release_key = encrypt_delivery(
+        voucher.channel, voucher.job, terms.reader, encode_execution_package(statement)
+    )
+    receipt = FinalReceipt(
+        job=voucher.job,
+        counters=MeterCounts(**usage),
+        package_hash=keccak(encrypted),
+        release_hash=keccak(release_key),
+    )
+    envelope = ClaimEnvelope(
+        channel=voucher.channel,
+        ceiling=voucher.ceiling,
+        valid_until=voucher.valid_until,
+        voucher_sig=voucher_sig,
+        receipt=receipt,
+        witness_sig=sign_receipt(
+            meter_key, domain_separator(CHAIN_ID, CONTRACT), voucher.channel, receipt
+        ),
+        encrypted=encrypted,
+        release_key=release_key,
+    )
+    assert session.check(payload, envelope) < voucher.ceiling
+    with pytest.raises(ValueError, match="output usage|tokens"):
+        session.recover(payload, envelope, reader)

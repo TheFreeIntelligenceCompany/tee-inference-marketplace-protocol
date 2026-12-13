@@ -509,6 +509,18 @@ class Session:
             expected_context=context,
             receipt_usage=envelope.receipt.counters,
         )
+        usage = result["usage"]
+        input_tokens = usage["uncached"] + usage["cached"]
+        output_tokens = usage["visible"] + usage["reasoning"]
+        from timp.wire import estimate_prompt_tokens
+
+        prompt_tokens = estimate_prompt_tokens(chat["messages"], tools=chat["tools"])
+        if input_tokens <= 0 or input_tokens > prompt_tokens:
+            raise ValueError("signed input usage exceeds the conservative prompt bound")
+        if output_tokens > self.max_tokens:
+            raise ValueError("signed output usage exceeds negotiated max_tokens")
+        if input_tokens + output_tokens > self.max_model_len:
+            raise ValueError("signed usage exceeds the approved model context")
         if result["status"] != "complete":
             raise ValueError("buyer did not authorize an incomplete result")
         if result["model"] != "sha256:" + self.model_id.hex():

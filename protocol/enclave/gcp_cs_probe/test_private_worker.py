@@ -93,3 +93,22 @@ def test_cancellation_preempts_delivery():
     assert queue.next([], timeout=0) is None
     dst.seek(0)
     assert worker.receive(dst) == {"cancel": True}
+
+
+@pytest.mark.parametrize("case", ["first", "second", "lost"])
+def test_failed_setup_stops_controller_before_next_order(monkeypatch, case):
+    import io
+    import private_worker as worker
+    frames = iter(([{"stage": "warm"}] if case == "second" else [])
+                  + ([] if case == "lost" else [{"failure": "isolate"}]))
+    monkeypatch.setattr(worker, "waiting", lambda *args: next(frames))
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(worker.os, "_exit", stop)
+    peer = io.BytesIO()
+    with pytest.raises(SystemExit, match="1"):
+        worker.await_admission(peer, None)
+    if case != "lost":
+        peer.seek(0)
+        assert worker.receive(peer) == {"failure": "isolate"}

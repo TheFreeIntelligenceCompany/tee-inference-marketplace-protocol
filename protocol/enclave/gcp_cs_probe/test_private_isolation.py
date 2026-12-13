@@ -110,16 +110,18 @@ class PrivateIsolationTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(result, {"rejected": True})
 
-    def test_local_socket_denied_before_warmup_then_full_policy_applies(self):
+    def test_listeners_cannot_accept_before_warmup_then_full_policy_applies(self):
         def run():
             _use_studio_arm64_test_backend()
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
                 pass
             private_isolation.before_warmup()
-            with self.assertRaises(PermissionError):
-                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
-                pass
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+                tcp.bind(("127.0.0.1", 0))
+                tcp.listen()
+                tcp.settimeout(0)
+                with self.assertRaises(PermissionError):
+                    tcp.accept()
             # Anonymous connected pairs are distinct from a local service
             # socket. Setup may use them but must release both ends.
             left, right = socket.socketpair()
@@ -137,6 +139,90 @@ class PrivateIsolationTests(unittest.TestCase):
         status, result = _fork_report(run)
         self.assertEqual(status, 0, result)
         self.assertEqual(result, {"stacked": True})
+
+    def test_temporary_helper_must_exit_before_admission(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            private_isolation.before_warmup()
+            libc = ctypes.CDLL(None, use_errno=True)
+            self.assertEqual(libc.prctl(private_isolation.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0), -1)
+            self.assertEqual(ctypes.get_errno(), errno.EPERM)
+            read_end, write_end = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.close(write_end)
+                os.read(read_end, 1)
+                os._exit(0)
+            os.close(read_end)
+            try:
+                with self.assertRaisesRegex(private_isolation.IsolationError, "setup process"):
+                    private_isolation.install()
+            finally:
+                os.close(write_end)
+                os.waitpid(pid, 0)
+            return {"blocked": True}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result, {"blocked": True})
+
+    def test_unaccepted_cuda_listener_and_full_policy(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            private_isolation.before_warmup()
+            name = ("\0cuda-uvmfd-%d-%d\0" %
+                    (os.stat("/proc/self/ns/pid").st_ino, os.getpid())).encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+                listener.bind(name)
+                listener.listen()
+                listener.settimeout(0)
+                private_isolation.note_sockets("cuda")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                    client.connect(name)
+                    with self.assertRaises(PermissionError):
+                        listener.accept()
+                    with self.assertRaises(private_isolation.IsolationError):
+                        private_isolation.install()
+                with listener.dup():
+                    with self.assertRaises(private_isolation.IsolationError):
+                        private_isolation.install()
+                private_isolation.install()
+                with self.assertRaises(PermissionError):
+                    listener.accept()
+                with self.assertRaises(PermissionError):
+                    listener.send(b"test")
+                with self.assertRaises(PermissionError):
+                    listener.recv(1)
+                with self.assertRaises(PermissionError):
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            return {"locked": True}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result, {"locked": True})
+
+    def test_rejects_other_unix_listeners_and_wrong_phase(self):
+        def run():
+            _use_studio_arm64_test_backend()
+            private_isolation.before_warmup()
+            name = ("\0cuda-uvmfd-%d-%d\0" %
+                    (os.stat("/proc/self/ns/pid").st_ino, os.getpid())).encode()
+            for kind, address, phase in (
+                (socket.SOCK_SEQPACKET, name + b"x", "cuda"),
+                (socket.SOCK_STREAM, name, "cuda"),
+                (socket.SOCK_SEQPACKET, name, "runtime"),
+            ):
+                with socket.socket(socket.AF_UNIX, kind) as listener:
+                    listener.bind(address)
+                    listener.listen()
+                    private_isolation.note_sockets(phase)
+                    with self.assertRaises(private_isolation.IsolationError):
+                        private_isolation.install()
+            return {"refused": True}
+
+        status, result = _fork_report(run)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result, {"refused": True})
 
     def test_real_crypto_works_after_confinement(self):
         def run():

@@ -81,6 +81,34 @@ def _validate_https_url(value: str) -> None:
         raise StageError("download endpoint is not trusted")
 
 
+def _artifact_descriptor(descriptor: dict[str, Any]) -> tuple[int, str]:
+    size = descriptor.get("size")
+    digest = descriptor.get("digest")
+    if (not isinstance(size, int) or isinstance(size, bool) or size < 0
+            or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)):
+        raise StageError("invalid approved artifact descriptor")
+    return size, digest
+
+
+def _verify_download_stream(stream: Any, descriptor: dict[str, Any], *, output: Any = None) -> int:
+    """Hash one streamed artifact pass, optionally copying those same bytes to output."""
+    size, digest = _artifact_descriptor(descriptor)
+    received = 0
+    hasher = hashlib.sha256()
+    while block := stream.read(1024 * 1024):
+        received += len(block)
+        if received > size:
+            raise StageError("downloaded artifact exceeded approved length")
+        if output is not None:
+            output.write(block)
+        hasher.update(block)
+    if received != size:
+        raise StageError("downloaded artifact length mismatch")
+    if "sha256:" + hasher.hexdigest() != digest:
+        raise StageError("downloaded artifact digest mismatch")
+    return received
+
+
 class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = MAX_REDIRECTS
     max_repeats = MAX_REDIRECTS
@@ -100,31 +128,21 @@ def _new_opener() -> urllib.request.OpenerDirector:
 
 def _verify_download(path: Path, descriptor: dict[str, Any]) -> None:
     try:
-        size = descriptor.get("size")
-        digest = descriptor.get("digest")
-        if (not isinstance(size, int) or isinstance(size, bool) or size < 0
-                or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)):
-            raise StageError("invalid approved artifact descriptor")
+        size, _ = _artifact_descriptor(descriptor)
         status = path.lstat()
         if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
             raise StageError("downloaded artifact is not a regular file")
         if status.st_size != size:
             raise StageError("downloaded artifact length mismatch")
-        hasher = hashlib.sha256()
         with path.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                hasher.update(block)
-        if "sha256:" + hasher.hexdigest() != digest:
-            raise StageError("downloaded artifact digest mismatch")
+            _verify_download_stream(stream, descriptor)
     except OSError:
         raise StageError("cannot inspect downloaded artifact") from None
 
 
 def _download_file(url: str, destination: Path, descriptor: dict[str, Any]) -> None:
     _validate_https_url(url)
-    expected_size = descriptor.get("size")
-    if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
-        raise StageError("invalid approved artifact descriptor")
+    _artifact_descriptor(descriptor)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     failure: StageError | None = None
     for _ in range(DOWNLOAD_ATTEMPTS):
@@ -138,20 +156,9 @@ def _download_file(url: str, destination: Path, descriptor: dict[str, Any]) -> N
             ) as response:
                 final_url = response.geturl()
                 _validate_https_url(final_url)
-                received = 0
-                hasher = hashlib.sha256()
-                while block := response.read(1024 * 1024):
-                    received += len(block)
-                    if received > expected_size:
-                        raise StageError("downloaded artifact exceeded approved length")
-                    output.write(block)
-                    hasher.update(block)
+                _verify_download_stream(response, descriptor, output=output)
                 output.flush()
                 os.fsync(output.fileno())
-            if received != expected_size:
-                raise StageError("downloaded artifact length mismatch")
-            if "sha256:" + hasher.hexdigest() != descriptor.get("digest"):
-                raise StageError("downloaded artifact digest mismatch")
             os.chmod(partial, 0o600)
             os.replace(partial, destination)
             partial = None

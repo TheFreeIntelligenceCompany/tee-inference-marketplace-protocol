@@ -15,7 +15,8 @@ ISOLATION = {
     "max_processes": 2,
     "jobs_per_process": 1,
     "shared_cache": False,
-    "seccomp": "TSYNC-after-warmup-before-keys",
+    "seccomp": "TSYNC-deny-accept-before-CUDA-full-before-keys",
+    "local_listener": "at-most-one-unaccepted-cuda-uvmfd-pidns-pid-seqpacket",
 }
 PRIVACY = {
     "prompt_logging": False,

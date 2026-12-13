@@ -359,6 +359,8 @@ def _parse_output(raw: str, chat: dict[str, Any]) -> tuple[str, list[dict[str, A
         end = raw.find(close, start + len(marker))
         if end < 0:
             raise ValueError("model returned an incomplete private markup block")
+        if kind == "think":
+            raise ValueError("model generated suppressed reasoning under the nonreasoning profile")
         block = raw[start + len(marker):end].strip()
         if kind == "tool":
             def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

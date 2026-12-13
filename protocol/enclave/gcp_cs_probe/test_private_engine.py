@@ -238,6 +238,31 @@ class PrivateEngineContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _parse_output(duplicate, chat)
 
+    def test_parser_rejects_reasoning_for_the_nonreasoning_profile(self):
+        chat = {"messages": [{"role": "user", "content": "private"}], "tools": []}
+        with self.assertRaisesRegex(ValueError, "reasoning"):
+            _parse_output("Visible <think>private thoughts</think> answer", chat)
+
+    def test_generation_rejects_split_reasoning_without_leaking_it(self):
+        outputs = [
+            request_output("job-1", "Before ", [601]),
+            request_output("job-1", "<thi", [602]),
+            request_output("job-1", "nk>private thoughts</thi", [603]),
+            request_output("job-1", "nk> after", [604], finished=True, reason="stop"),
+        ]
+        engine = self._engine(outputs)
+        deltas = []
+        with self.assertRaisesRegex(ValueError, "reasoning"):
+            engine.generate_chat(
+                {"messages": [{"role": "user", "content": "private"}], "tools": []},
+                32,
+                deltas.append,
+                lambda: False,
+            )
+        self.assertEqual("".join(deltas), "Before  after")
+        self.assertNotIn("private thoughts", "".join(deltas))
+        self.assertIsNone(engine.last_finish_reason)
+
     def _engine(self, outputs, *, add_error=False):
         directory = TemporaryDirectory()
         model_dir = Path(directory.name)

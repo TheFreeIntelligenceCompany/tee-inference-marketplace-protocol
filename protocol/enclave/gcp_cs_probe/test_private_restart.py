@@ -32,6 +32,9 @@ def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
         def __init__(self, path):
             events.append("warm")
 
+        def _warmup(self):
+            events.append("confined-warmup")
+
         def generate_chat(self, chat, cap, emit, cancelled):
             generations.append(chat)
             raise AssertionError("stale request reached generation")
@@ -114,5 +117,5 @@ def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
         # previous warmup's key cannot produce a funding frame.
         third.reject(stale_request, CryptoError)
 
-    assert events == ["warm", "warm", "warm"]
+    assert events == ["warm", "confined-warmup"] * 3
     assert generations == []

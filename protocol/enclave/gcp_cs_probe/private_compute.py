@@ -78,7 +78,13 @@ def run_child(source, sink, path):
         raise
     send(sink, {"stage": "warm"})
     try:
-        box, meter, signer = admit(install, keys)
+        def ready_keys():
+            # Prove a second public generation can run under the final
+            # restrictions. A failure must precede creation of any job key.
+            engine._warmup()
+            return keys()
+
+        box, meter, signer = admit(install, ready_keys)
     except Exception as exc:
         stage = "isolate"
         trace = exc.__traceback__
@@ -86,7 +92,7 @@ def run_child(source, sink, path):
             name = trace.tb_frame.f_code.co_name
             if name in {"_require_child_identity", "_audit_inherited_fds", "_audit_shared_file_mappings",
                         "_install_filter", "_load_libseccomp", "_resolve_syscall", "_add_rule",
-                        "check_restrictions", "keys"}:
+                        "check_restrictions", "keys", "_warmup"}:
                 stage = name.strip("_")
             trace = trace.tb_next
         # Classify fixed, pre-key policy denials only. Never emit a file
@@ -150,6 +156,8 @@ if __name__ == "__main__":
     try:
         with os.fdopen(int(sys.argv[1]), "rb", buffering=0) as src, \
                 os.fdopen(int(sys.argv[2]), "wb", buffering=0) as dst:
+            os.set_inheritable(src.fileno(), False)
+            os.set_inheritable(dst.fileno(), False)
             run_child(src, dst, sys.argv[3])
     except BaseException:
         os._exit(1)

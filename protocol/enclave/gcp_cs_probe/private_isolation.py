@@ -35,11 +35,15 @@ SCMP_CMP_MASKED_EQ = 7
 PR_SET_NO_NEW_PRIVS = 38
 PR_GET_NO_NEW_PRIVS = 39
 CLONE_THREAD = 0x00010000
+CLONE_PARENT = 0x00008000
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
+WAIT_ALL_CHILDREN = 0x40000000  # Linux __WALL, including clone children
 
 _DENIED_SYSCALLS = (
     # No socket creation, connection, or outbound datagram/message APIs.
     "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
-    "sendto", "sendmsg", "sendmmsg",
+    "sendto", "sendmsg", "sendmmsg", "recvfrom", "recvmsg", "recvmmsg", "setsockopt",
     # No child process, replacement image, or alternate asynchronous syscall path.
     "execve", "execveat", "fork", "vfork",
     "io_uring_setup", "io_uring_enter", "io_uring_register",
@@ -194,7 +198,32 @@ def socket_kind(fd: int) -> str:
         return "socket_other"
 
 
-def _audit_inherited_fds() -> None:
+_early_pid = None
+
+
+def _cuda_listener(fd: int, phase: str | None) -> bool:
+    """Identify the one local UVM listener, never a connected peer."""
+    if _early_pid != os.getpid() or phase != "cuda" or os.get_inheritable(fd):
+        return False
+    handle = socket.socket(fileno=fd)
+    try:
+        if (handle.family != socket.AF_UNIX or handle.type != socket.SOCK_SEQPACKET
+                or handle.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1):
+            return False
+        ns = os.stat("/proc/self/ns/pid").st_ino
+        expected = f"\0cuda-uvmfd-{ns}-{os.getpid()}".encode("ascii")
+        if handle.getsockname() not in (expected, expected + b"\0"):
+            return False
+        try:
+            handle.getpeername()
+        except OSError as exc:
+            return exc.errno == errno.ENOTCONN
+        return False
+    finally:
+        handle.detach()
+
+
+def _audit_inherited_fds() -> tuple[int, int, int] | None:
     """Reject network sockets and writable persistent descriptors before filtering."""
     if any(_fd_target(fd) != "/dev/null" for fd in (0, 1, 2)):
         raise IsolationError("inference child standard descriptors must use /dev/null")
@@ -202,6 +231,7 @@ def _audit_inherited_fds() -> None:
         descriptors = sorted(int(name) for name in os.listdir("/proc/self/fd") if name.isdecimal())
     except OSError:
         raise IsolationError("cannot enumerate inherited file descriptors") from None
+    listener = None
     for fd in descriptors:
         try:
             mode = os.fstat(fd).st_mode
@@ -213,6 +243,9 @@ def _audit_inherited_fds() -> None:
         if stat.S_ISSOCK(mode):
             info = os.fstat(fd)
             phase = _first_seen.get((info.st_dev, info.st_ino))
+            if listener is None and _cuda_listener(fd, phase):
+                listener = (fd, info.st_dev, info.st_ino)
+                continue
             kind = socket_kind(fd)
             raise IsolationError(phase + "_" + kind if phase else kind)
         target = _fd_target(fd)
@@ -226,6 +259,8 @@ def _audit_inherited_fds() -> None:
         if stat.S_ISCHR(mode) and access != os.O_RDONLY:
             if target != "/dev/null" and not _SOCKET_DEVICE_RE.fullmatch(target):
                 raise IsolationError("inference child inherited a writable non-GPU device")
+
+    return listener
 
 
 def _audit_shared_file_mappings() -> None:
@@ -319,23 +354,49 @@ def _build_filter(library: Any, context: Any) -> None:
     _add_rule(library, context, "clone3", action=SCMP_ACT_ERRNO | errno.ENOSYS)
 
 
-def _deny_local_sockets(library: Any, context: Any) -> None:
-    # Linux takes an int domain. Match the low 32 bits of the syscall argument.
-    _add_rule(library, context, "socket", (_masked_eq(0, 0xFFFFFFFF, socket.AF_UNIX),))
+def _deny_accept(library: Any, context: Any) -> None:
+    for name in ("accept", "accept4", "io_uring_setup", "io_uring_enter", "io_uring_register"):
+        _add_rule(library, context, name)
+    _add_rule(library, context, "prctl", (_masked_eq(0, 0xFFFFFFFF, PR_SET_CHILD_SUBREAPER),))
+    # vLLM inspects models in a short-lived subprocess. Disallow helpers
+    # that would be parented outside the monitored process tree.
+    _add_rule(library, context, "clone", (_masked_eq(0, CLONE_PARENT, CLONE_PARENT),))
+    _add_rule(library, context, "clone3", action=SCMP_ACT_ERRNO | errno.ENOSYS)
+
+
+def _require_no_helpers() -> None:
+    state = ctypes.c_int()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(state), 0, 0, 0) or state.value != 1:
+        raise IsolationError("cannot verify setup process supervision")
+    try:
+        os.waitpid(-1, os.WNOHANG | WAIT_ALL_CHILDREN)
+    except ChildProcessError as exc:
+        if exc.errno == errno.ECHILD:
+            return
+    # A zero result means a live helper. A pid means an unreaped helper.
+    raise IsolationError("setup process remains after isolation")
 
 
 def before_warmup() -> None:
-    """Prevent local service sockets during CUDA setup, before any secrets."""
+    """Block accepting peers on all threads before CUDA creates its listener."""
+    global _early_pid
     _require_amd64()
     _require_child_identity()
+    if _early_pid is not None:
+        raise IsolationError("initial isolation already attempted")
     _audit_inherited_fds()
-    _install_filter(_deny_local_sockets)
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
-            raise IsolationError("local socket creation allowed before warmup")
-    except PermissionError as exc:
-        if exc.errno != errno.EPERM:
-            raise
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise IsolationError("cannot supervise setup processes")
+    _require_no_helpers()
+    _install_filter(_deny_accept)
+    # A bad descriptor normally gives EBADF. Require the earlier kernel denial.
+    for name in ("accept", "accept4"):
+        ctypes.set_errno(0)
+        if getattr(libc, name)(-1, None, None, 0) != -1 or ctypes.get_errno() != errno.EPERM:
+            raise IsolationError("kernel allowed accept before warmup")
+    _early_pid = os.getpid()
 
 
 def _install_filter(build=_build_filter) -> None:
@@ -379,12 +440,15 @@ def install() -> None:
     """
     _require_amd64()
     _require_child_identity()
-    _audit_inherited_fds()
+    listener = _audit_inherited_fds()
     _audit_shared_file_mappings()
     _install_filter()
+    if _early_pid is not None:
+        _require_no_helpers()
     # A racing thread may have opened a descriptor immediately before TSYNC.
     # Re-audit after the filter is active; failure leaves the filter in place.
-    _audit_inherited_fds()
+    if _audit_inherited_fds() != listener:
+        raise IsolationError("CUDA listener changed during confinement")
     _audit_shared_file_mappings()
 
 

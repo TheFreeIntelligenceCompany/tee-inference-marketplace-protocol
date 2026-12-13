@@ -95,6 +95,112 @@ class DownloadValidationTests(unittest.TestCase):
                     qwen_stage._stage_candidate(candidate, parent / "stages", downloader=qwen_stage._download_file)
             self.assertEqual(list((parent / "stages").glob("*")), [])
 
+    def test_download_file_uses_shared_stream_verifier_for_good_download(self) -> None:
+        payload = b"synthetic pinned weights\n" * 97
+        url = "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/pinned/weights.bin"
+        descriptor = {
+            "path": "weights.bin",
+            "role": "weights",
+            "size": len(payload),
+            "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "weights.bin"
+            response = _InMemoryResponse(payload, url)
+            opener = _SingleResponseOpener(response)
+            stream_verifier = qwen_stage._verify_download_stream
+            with (
+                mock.patch.object(qwen_stage, "_new_opener", return_value=opener),
+                mock.patch.object(qwen_stage, "_verify_download_stream", wraps=stream_verifier) as verify,
+            ):
+                qwen_stage._download_file(url, destination, descriptor)
+
+            self.assertEqual(destination.read_bytes(), payload)
+            self.assertEqual(response.delivered, payload)
+            self.assertEqual(response.bytes_returned, len(payload))
+            self.assertEqual(opener.open_calls, 1)
+            self.assertEqual(verify.call_count, 1)
+            self.assertEqual(verify.call_args.args[0], response)
+            self.assertEqual(verify.call_args.kwargs["output"].closed, True)
+
+    def test_download_file_rejects_one_bit_corruption_and_removes_partial(self) -> None:
+        payload = b"synthetic pinned weights\n" * 97
+        url = "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/pinned/weights.bin"
+        descriptor = {
+            "path": "weights.bin",
+            "role": "weights",
+            "size": len(payload),
+            "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            destination = parent / "weights.bin"
+            response = _InMemoryResponse(payload, url, flip_first_bit=True)
+            opener = _SingleResponseOpener(response)
+            stream_verifier = qwen_stage._verify_download_stream
+            with (
+                mock.patch.object(qwen_stage, "_new_opener", return_value=opener),
+                mock.patch.object(qwen_stage, "_verify_download_stream", wraps=stream_verifier) as verify,
+                self.assertRaisesRegex(qwen_stage.StageError, "unable to fetch approved model artifact"),
+            ):
+                qwen_stage._download_file(url, destination, descriptor)
+
+            expected_altered = bytes((payload[0] ^ 1,)) + payload[1:]
+            self.assertEqual(response.delivered, expected_altered)
+            self.assertEqual(response.bytes_returned, len(payload))
+            self.assertEqual(opener.open_calls, 1)
+            self.assertEqual(verify.call_count, 1)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(parent.glob(".timp-download-*")), [])
+
+
+class _InMemoryResponse:
+    def __init__(self, payload: bytes, url: str, *, flip_first_bit: bool = False) -> None:
+        self._payload = payload
+        self._url = url
+        self._offset = 0
+        self._flip = flip_first_bit
+        self._flipped = False
+        self.delivered = bytearray()
+        self.bytes_returned = 0
+        self.closed = False
+
+    def geturl(self) -> str:
+        return self._url
+
+    def read(self, size: int = -1) -> bytes:
+        if self._offset >= len(self._payload):
+            return b""
+        end = len(self._payload) if size < 0 else min(len(self._payload), self._offset + size)
+        block = self._payload[self._offset:end]
+        self._offset = end
+        if self._flip and not self._flipped:
+            block = bytes((block[0] ^ 1,)) + block[1:]
+            self._flipped = True
+        self.delivered.extend(block)
+        self.bytes_returned += len(block)
+        return block
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.closed = True
+
+
+class _SingleResponseOpener:
+    def __init__(self, response: _InMemoryResponse) -> None:
+        self.response = response
+        self.open_calls = 0
+
+    def open(self, request, *, timeout: float):
+        self.open_calls += 1
+        if self.open_calls != 1:
+            raise AssertionError("deterministic artifact verification failure was retried")
+        if request.full_url != self.response.geturl() or timeout != qwen_stage.DOWNLOAD_TIMEOUT_SECONDS:
+            raise AssertionError("unexpected synthetic download request")
+        return self.response
+
 
 class SyntheticStageTests(unittest.TestCase):
     def test_stages_verified_candidate_read_only_and_detects_later_change(self) -> None:

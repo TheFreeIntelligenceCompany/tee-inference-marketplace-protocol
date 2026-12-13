@@ -192,6 +192,31 @@ def relay(peer, src, dst, deliveries, meter, buyer):
             return False
 
 
+def await_admission(peer, src):
+    """Never reuse this workload if a setup process may have survived."""
+    admitted = False
+    try:
+        first = waiting(src, 300)
+        if "failure" in first:
+            send(peer, first)
+            return
+        if first != {"stage": "warm"}:
+            raise ValueError("engine not ready")
+        second = waiting(src, 30)
+        if "failure" in second:
+            send(peer, second)
+            return
+        if set(second) != {"identity"} or not isinstance(second["identity"], dict):
+            raise ValueError("missing identity")
+        admitted = True
+        return second["identity"]
+    finally:
+        # The controller is the container entrypoint. Exiting terminates
+        # the workload, including any residual setup helpers.
+        if not admitted:
+            os._exit(1)
+
+
 def order(server, peer, hello):
     from qwen_gpu import collect
     from qwen_worker import google
@@ -206,18 +231,7 @@ def order(server, peer, hello):
             with WARMUP:
                 src, dst = scope.enter_context(child(server.model_path))
                 send(dst, dict(hello, der=server.der.hex()))
-                first = waiting(src, 300)
-                if "failure" in first:
-                    send(peer, first)
-                    return
-                if first != {"stage": "warm"}:
-                    raise ValueError("engine not ready")
-                stage = "isolate"
-                second = waiting(src, 30)
-                if "failure" in second:
-                    send(peer, second)
-                    return
-                h = second["identity"]
+                h = await_admission(peer, src)
             stage = "attest"
             with ATTEST:
                 evidence = collect(gpu_nonce(h))
