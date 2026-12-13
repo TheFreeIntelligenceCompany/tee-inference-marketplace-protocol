@@ -27,7 +27,7 @@ Run the synthetic loader checks from `protocol/` in a disposable Linux Docker en
 docker run --rm --pull never --network none --ipc private --read-only \
   --cap-drop ALL --cap-add SETUID --cap-add SETGID \
   --security-opt no-new-privileges --ulimit core=0:0 \
-  --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
   --tmpfs /run/timp-compiler:rw,nosuid,nodev,exec,size=64m,mode=0700,uid=10001,gid=10001 \
   -v "$PWD/../D/fixtures:/model-snapshot:ro" \
   -e TIMP_TEST_LOADER_CONTAINER=1 \

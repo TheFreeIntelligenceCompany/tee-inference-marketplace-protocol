@@ -1,7 +1,7 @@
 """Provisional versioned job commitments and offline execution evidence.
 
-The local synthetic provider and buyer recovery verifier exercise these records.
-No hardware attestation producer issues them for live inference.
+The synthetic provider and the single-use Confidential Space Qwen experiment
+issue these records. Hardware appraisal is a separate buyer responsibility.
 """
 
 from __future__ import annotations

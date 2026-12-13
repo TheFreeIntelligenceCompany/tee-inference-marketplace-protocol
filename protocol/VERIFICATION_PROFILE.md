@@ -107,7 +107,7 @@ uv run --project protocol pytest -q \
 
 ## Qualification still required
 
-1. Measure the workload and bind the verified GPU session, worker identity, TLS and signing keys to a fresh buyer challenge. Exercise this binding with a synthetic request.
+1. Extend the [single-use GCP binding](enclave/gcp_cs_probe/QWEN_DEMO.md) to the normal provider. Verify the protected connection across restart and rotation, including the production transport and signing keys. The test used a sealed request and an IAP tunnel.
 2. Reproduce the guest and workload, verify the effective configuration and block unapproved outbound traffic. Exercise the immutable model loader, final engine settings, private logging and cross-buyer isolation.
 3. Bind fresh evidence to real jobs across all clients, streaming, retries and recovery. Verify key rotation, interruption, cancellation and post-restart behavior. Check that no private data reaches the seller, keeper or public recovery metadata.
 4. Run the hardware acceptance cases and obtain independent review before qualifying this deployment. Larger GPU topologies need separate evidence.
@@ -120,13 +120,13 @@ The [participant contract](https://github.com/TheFreeIntelligenceCompany/tee-inf
 | --- | --- | --- |
 | T01–T02 | [H100 trial results](enclave/H100_TRIAL_RESULTS.md) cover two captures, engine startup, streaming and restart. | Measure the deployment and prove the protected device connection to the worker. |
 | T03–T05 | [Merged participant responsibilities, acceptance cases and model fixtures](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/pull/1) | Finalize interoperability rules and publish shared vectors for valid, invalid and interrupted requests. |
-| T06 | [Python](timp/hf_manifest.py) and [JavaScript](conformance/check_qwen_candidate.mjs) derived the same Qwen identity. All 11 files matched, and altered weights and tokenizer files prevented startup. | Prove the measured engine consumed the verified snapshot for the buyer's job. |
+| T06 | [Python](timp/hf_manifest.py) and [JavaScript](conformance/check_qwen_candidate.mjs) derived the same Qwen identity. The measured worker loaded the verified 11-file snapshot for the two testnet jobs. | Repeat substitution tests on the actual deployed profile, including adapters and defaults. |
 | T07–T08 | [Local NVIDIA verification](timp/gpu_verification.py) and independent TDX checks rejected stale evidence. | Pin an independently approved device identity and bind the protected GPU session to the assigned worker and signer. |
 | T09–T11 | Fixed trial configuration, pinned base and [loader](enclave/verified_loader.py) exercised with real weights on one H100. | Measure and reproduce the whole deployment and bind readiness and key lifetimes to the verified worker. |
-| T12–T14 | [Strict backend request normalization](timp/settings.py) and [versioned execution records](timp/execution_evidence.py) | Compare actual engine parameters before generation. Finalize formats and enforce a live-engine delivery size budget before accepting work. |
+| T12–T14 | [Strict backend request normalization](timp/settings.py), [versioned execution records](timp/execution_evidence.py) and [live scheduler admission checks](enclave/gcp_cs_probe/qwen_engine.py) | Generalize beyond the fixed profile. Finalize formats and enforce a live-engine delivery size budget before accepting work. |
 | T15–T16 | Selected registry GPU policy, wallet retry checks and atomic synthetic approval storage | Enforce an approved deployment on every entry point. Retain complete historical approvals, collateral and evidence in the buyer wallet. |
 | T17–T18 | Opt-in synthetic provider, delivery size checks, signed non-streaming responses and encrypted outbox | Wire measured inference to production signing. Reconcile stream content, reasoning, tools, incomplete work, cancellations and charges. |
 | T19–T21 | Unchanged contract, direct and batch Anvil settlement, historical buyer verification, lost replies, reorganization and duplicate tests | Qualify gas and batch limits with representative workloads, meter rotation, finality, uncertain transactions and keeper acknowledgement failures. |
 | T22–T25 | Offline single-engine restrictions, synthetic separation and retry tests | Enforce measured provider egress, restricted administration and diagnostics, build reproduction, memory cleanup, leases, revocation and in-flight key changes. |
-| T26–T28 | Local integration tests and an offline coverage checker | Complete cross-participant and live H100 qualification, preserve sanitized evidence and obtain independent review. |
+| T26–T28 | Local integration, a [Typo order through buyer, GCP provider and separate keeper](enclave/gcp_cs_probe/QWEN_DEMO.md) and a [partial qualification record](enclave/gcp_cs_probe/typo-acceptance.json) | Complete the 49 cases, test independent operators and obtain independent review. |
 | T29–T32 | Deferred until single-GPU qualification | Separately qualify larger topologies, interconnects and models, measure comparable cost and performance, and complete independent review. |

@@ -1,0 +1,248 @@
+{
+  "matrix_revision": "2a844906b90417dfd3854b45a46d7e6cbac91130",
+  "scope": "One Typo order. This is a partial test record. No production qualification.",
+  "records": [
+    {
+      "id": "H01",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "hardware",
+      "observed": "Buyer verified Google production TDX and single H100 CC claims, locally appraised fresh NVIDIA evidence and matched the device, driver and VBIOS.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "H02",
+      "result": "untested"
+    },
+    {
+      "id": "H03",
+      "result": "untested"
+    },
+    {
+      "id": "H04",
+      "result": "untested"
+    },
+    {
+      "id": "H05",
+      "result": "untested"
+    },
+    {
+      "id": "H06",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "software",
+      "observed": "The buyer rejected a different expected container digest against the live signed proof before opening the channel.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "H07",
+      "result": "untested"
+    },
+    {
+      "id": "H08",
+      "result": "untested"
+    },
+    {
+      "id": "H09",
+      "result": "untested"
+    },
+    {
+      "id": "H10",
+      "result": "untested"
+    },
+    {
+      "id": "H11",
+      "result": "untested"
+    },
+    {
+      "id": "M01",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "hardware",
+      "observed": "The measured worker verified 11 pinned files and the buyer matched the approved identity against the signed Qwen result.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "M02",
+      "result": "untested"
+    },
+    {
+      "id": "M03",
+      "result": "untested"
+    },
+    {
+      "id": "M04",
+      "result": "untested"
+    },
+    {
+      "id": "M05",
+      "result": "untested"
+    },
+    {
+      "id": "M06",
+      "result": "untested"
+    },
+    {
+      "id": "M07",
+      "result": "untested"
+    },
+    {
+      "id": "M08",
+      "result": "untested"
+    },
+    {
+      "id": "M09",
+      "result": "untested"
+    },
+    {
+      "id": "M10",
+      "result": "untested"
+    },
+    {
+      "id": "M11",
+      "result": "untested"
+    },
+    {
+      "id": "M12",
+      "result": "blocked",
+      "reason": "This worker runs one sequence at a time."
+    },
+    {
+      "id": "P01",
+      "result": "untested"
+    },
+    {
+      "id": "P02",
+      "result": "blocked",
+      "reason": "Typo receives buffered events after settlement. No deltas are exposed during generation."
+    },
+    {
+      "id": "P03",
+      "result": "blocked",
+      "reason": "Tools and reasoning arguments are outside this fixed text profile."
+    },
+    {
+      "id": "P04",
+      "result": "untested"
+    },
+    {
+      "id": "P05",
+      "result": "untested"
+    },
+    {
+      "id": "P06",
+      "result": "blocked",
+      "reason": "Each worker exits after one successful request."
+    },
+    {
+      "id": "P07",
+      "result": "blocked",
+      "reason": "No second tenant shares this single-use worker."
+    },
+    {
+      "id": "P08",
+      "result": "blocked",
+      "reason": "No concurrent requests are accepted."
+    },
+    {
+      "id": "P09",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "software",
+      "observed": "The buyer recovered the on-chain delivery. A new unrelated reader key failed authenticated decryption on that same delivery.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "P10",
+      "result": "untested"
+    },
+    {
+      "id": "P11",
+      "result": "untested"
+    },
+    {
+      "id": "P12",
+      "result": "blocked",
+      "reason": "The worker retains outbound network access. There is no attested network enforcement in this profile."
+    },
+    {
+      "id": "S01",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "hardware",
+      "observed": "The distinct keeper submitted the claim and the seller credit increased by exactly 56 micro test USDC.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "S02",
+      "result": "untested"
+    },
+    {
+      "id": "S03",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "software",
+      "observed": "A read-only replay of the same claim before expiry reverted with InvalidOrPaidJob. No second transaction was broadcast.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "S04",
+      "result": "blocked",
+      "reason": "The experimental buyer still hands the envelope to the keeper after generation."
+    },
+    {
+      "id": "S05",
+      "result": "untested"
+    },
+    {
+      "id": "S06",
+      "result": "blocked",
+      "reason": "The one-shot keeper has no durable reconciliation service."
+    },
+    {
+      "id": "S07",
+      "result": "untested"
+    },
+    {
+      "id": "S08",
+      "result": "untested"
+    },
+    {
+      "id": "S09",
+      "result": "untested"
+    },
+    {
+      "id": "S10",
+      "result": "blocked",
+      "reason": "Streaming partial delivery is disabled."
+    },
+    {
+      "id": "S11",
+      "result": "pass",
+      "revision": "7fc4721",
+      "profile": "Google Confidential Space TDX H100 Typo Qwen Base Sepolia single order",
+      "evidence": "software",
+      "observed": "After the worker tunnel was closed a fresh process used the saved proof and buyer state to recover and verify the delivery from the chain.",
+      "artifact": "QWEN_DEMO.md#typo-order-on-13-december-2026-utc"
+    },
+    {
+      "id": "S12",
+      "result": "untested"
+    },
+    {
+      "id": "S13",
+      "result": "untested"
+    },
+    {
+      "id": "S14",
+      "result": "blocked",
+      "reason": "The keeper submits a single direct claim."
+    }
+  ]
+}
