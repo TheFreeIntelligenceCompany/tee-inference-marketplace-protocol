@@ -56,6 +56,17 @@ def test_reviews_complete_four_port_export_without_returning_raw_data():
     assert INSTANCE not in repr(result)
 
 
+def test_returned_resource_link_differs_from_request_path():
+    responses = make_responses({1: "boot", 2: "secondary"})
+    for response in responses.values():
+        # Real Compute v1 response on all four ports, including the empty ones.
+        response["selfLink"] = response["selfLink"].split("?", 1)[0] + "Output"
+    assert review(responses)["total_bytes"] == 13
+    responses[3]["selfLink"] += "/unexpected"
+    with pytest.raises(ValueError):
+        review(responses)
+
+
 def test_counts_documented_byte_offsets_when_contents_are_ch_escape_text():
     responses = make_responses({1: r"\xFF"})
     responses[1]["next"] = "1"

@@ -138,7 +138,9 @@ def _check_self_link(value, path, port):
     if (parsed.scheme != "https" or parsed.hostname not in _SELF_LINK_HOSTS
             or parsed.username is not None or parsed.password is not None
             or port_value not in (None, 443) or parsed.fragment
-            or parsed.path != path):
+            # The GET endpoint is /serialPort. The returned selfLink on
+            # Compute v1 uses /serialPortOutput without a port query.
+            or parsed.path not in (path, path + "Output")):
         raise ValueError("serial response scope is invalid")
     query = {}
     for key, item in pairs:
