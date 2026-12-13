@@ -163,9 +163,10 @@ def relay(peer, src, dst, deliveries, meter, buyer):
                  select.select([src, peer] if connected else [src], [], [], remaining)[0])
         if connected and peer in ready:
             try:
-                if receive(peer, 128) == {"cancel": True}:
-                    send(dst, {"cancel": True})
-                    return
+                if encode(receive(peer, 128)) == encode({"cancel": True}):
+                    with contextlib.suppress(BrokenPipeError):
+                        send(dst, {"cancel": True})
+                    return True
                 raise ValueError("unexpected control frame")
             except (EOFError, OSError):
                 connected = False
@@ -188,7 +189,7 @@ def relay(peer, src, dst, deliveries, meter, buyer):
             except OSError:
                 connected = False
         if final:
-            return
+            return False
 
 
 def order(server, peer, hello):
@@ -234,7 +235,10 @@ def order(server, peer, hello):
             confirm_funding(funding)
             send(dst, {"authorized": True})
             stage = "inference"
-            relay(peer, src, dst, server.deliveries, h["meter"], funding["buyer"])
+            cancelled = relay(peer, src, dst, server.deliveries, h["meter"], funding["buyer"])
+        if cancelled:
+            # Child has exited and no claim was queued for this one-use job.
+            send(peer, {"cancelled": True})
     except Exception:
         with contextlib.suppress(OSError):
             send(peer, {"rejected": stage})

@@ -135,6 +135,14 @@ def finish(peer, execution, payload, reader):
         parts.append(decrypt_delta(frame, voucher.job, len(parts), reader, execution.signer))
 
 
+def cancel(peer):
+    send(peer, {"cancel": True})
+    # A close or an in-flight result leaves settlement uncertain. The buyer
+    # must reconcile that job on chain, never assume it was cancelled.
+    if encode(receive(peer)) != encode({"cancelled": True}):
+        raise ValueError("cancellation unconfirmed")
+
+
 def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete"):
     if action not in ("complete", "disconnect", "cancel"):
         raise ValueError("unsupported order action")
@@ -165,12 +173,8 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     if action == "disconnect":
         return None
     if action == "cancel":
-        send(peer, {"cancel": True})
-        try:
-            receive(peer)
-        except EOFError:
-            return None
-        raise ValueError("cancellation was not acknowledged by close")
+        cancel(peer)
+        return None
     return finish(peer, execution, payload, reader)
 
 

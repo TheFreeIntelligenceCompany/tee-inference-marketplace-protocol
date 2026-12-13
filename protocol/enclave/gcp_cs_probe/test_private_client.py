@@ -73,3 +73,13 @@ def test_stream_finishes_only_if_signed_result_matches():
         client.finish(messages("wrong"), session, payload, reader)
     with pytest.raises(EOFError):
         client.finish(Peer(), session, payload, reader)
+
+
+def test_cancel_requires_positive_acknowledgment():
+    for replies in ((), ({"envelope": {}},), ({"delta": {}},), ({"cancelled": 1},)):
+        with pytest.raises((EOFError, ValueError)):
+            client.cancel(Peer(*replies))
+    peer = Peer({"cancelled": True})
+    client.cancel(peer)
+    peer.outs.seek(0)
+    assert receive(peer.outs) == {"cancel": True}

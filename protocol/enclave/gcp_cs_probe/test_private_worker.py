@@ -77,3 +77,19 @@ def test_require_effective_denial_before_key_creation(monkeypatch):
         check_restrictions()
     monkeypatch.setattr("private_compute.os.open", blocked)
     check_restrictions()
+
+
+def test_cancellation_preempts_delivery():
+    import io
+    import private_worker as worker
+    class Pending(io.BytesIO):
+        def pending(self):
+            return True
+    peer, src, dst = Pending(), io.BytesIO(), io.BytesIO()
+    worker.send(peer, {"cancel": True})
+    peer.seek(0)
+    queue = DeliveryQueue()
+    assert worker.relay(peer, src, dst, queue, TERMS.meter, BUYER) is True
+    assert queue.next([], timeout=0) is None
+    dst.seek(0)
+    assert worker.receive(dst) == {"cancel": True}

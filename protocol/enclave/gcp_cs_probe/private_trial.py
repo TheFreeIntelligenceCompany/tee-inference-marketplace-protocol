@@ -1,0 +1,223 @@
+"""Synthetic-only driver for the IAP testbed. No production traffic or mainnet."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+import time
+
+from coincurve import PrivateKey
+from nacl.public import PrivateKey as Reader
+from nacl.exceptions import CryptoError
+
+from private_client import StartupError, connect, prove, purchase, recover, restore
+from private_engine import validate_chat
+from private_receipt import SELLER
+from private_transport import receive, send
+from qwen_chain import Chain
+from qwen_keeper import KEEPER
+from qwen_link import digest, encode
+from timp.wire import address_from_privkey, envelope_from_dict, envelope_to_dict, voucher_from_dict
+
+
+def report(**observations):
+    print(json.dumps(observations, sort_keys=True), flush=True)
+
+
+def synthetic(case):
+    if case not in ("one", "two", "leave", "cancel", "tool"):
+        raise ValueError("unknown synthetic case")
+    marker = secrets.token_hex(16)
+    chat = {"messages": [
+        {"role": "system", "content": "Follow the requested format precisely. Answer concisely."},
+        {"role": "user", "content": "Repeat only this code, without extra words. " + marker}
+    ], "tools": []}
+    if case == "tool":
+        chat["messages"][-1]["content"] = "Call lookup with code " + marker
+        chat["tools"].append({"type": "function", "function": {
+            "name": "lookup", "description": "Look up the entry for one code.",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string"}},
+                           "required": ["code"], "additionalProperties": False}}})
+    return validate_chat(chat, 128)
+
+
+def flags(root, markers):
+    """Run locally as a test observer, never send a search term to the seller."""
+    required = [m.encode() for m in markers if m]
+    if not required or not root.is_dir() or root.is_symlink():
+        raise ValueError("missing observation inputs")
+    checked = 0
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("unsafe observation path")
+        raw = path.read_bytes()
+        if any(marker in raw for marker in required):
+            raise ValueError("private marker observed")
+        checked += 1
+    if not checked:
+        raise ValueError("no observable files")
+    return {"files_checked": checked, "markers": 0}
+
+
+def accept_record(path, record):
+    from private_relay import store
+    if set(record) != {"envelope", "meter", "buyer"}:
+        raise ValueError("unexpected relay data")
+    env = envelope_from_dict(record["envelope"])
+    if encode(envelope_to_dict(env)) != encode(record["envelope"]):
+        raise ValueError("unapproved envelope fields")
+    store(path, env, buyer=record["buyer"], meter=record["meter"])
+    return env
+
+
+def collect(path, count):
+    if not 1 <= count <= 8:
+        raise ValueError("invalid order count")
+    seen = []
+    deadline = time.monotonic() + 900
+    while len(seen) < count and time.monotonic() < deadline:
+        with connect() as peer:
+            peer.settimeout(25)
+            send(peer, {"pull": seen})
+            record = receive(peer)["record"]
+        if record is None:
+            continue
+        env = accept_record(path, record)
+        seen.append(digest(b"public-claim", record).hex())
+        report(durable=True, channel=env.channel.hex(), job=env.receipt.job.hex())
+    if len(seen) != count:
+        raise TimeoutError("missing orders")
+
+
+def read_key(root, name):
+    directory = root.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+            or directory.st_mode & 0o077):
+        raise ValueError("untrusted test directory")
+    with os.fdopen(os.open(root/name, os.O_RDONLY | os.O_NOFOLLOW), "rb") as key:
+        info = os.fstat(key.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != 32 or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("untrusted test credential")
+        return key.read()
+
+
+def accounts(root, expected):
+    buyer, reader = PrivateKey(read_key(root, "buyer")), Reader(read_key(root, "reader"))
+    if address_from_privkey(buyer) != expected or expected in (SELLER, KEEPER):
+        raise ValueError("wrong test account")
+    return buyer, reader
+
+
+def verify_paid(chain, runtime, limit, reader, root, case, observed=None):
+    result, env, public = recover(chain, runtime, limit, reader, root, keeper=KEEPER)
+    if observed is not None and observed != (result, env):
+        raise ValueError("chain package differs from streamed delivery")
+    auth = restore(root, reader)
+    chat = auth["payload"]["chat"]
+    if case != "typo":
+        marker = chat["messages"][-1]["content"].split()[-1]
+        if case == "tool":
+            calls = result.get("tool_calls", [])
+            if len(calls) != 1 or calls[0]["function"] != {"name": "lookup", "arguments": {"code": marker}}:
+                raise ValueError("tool result did not match authorized call")
+        elif marker not in result["content"]:
+            raise ValueError("synthetic test answer did not include marker")
+    try:
+        from timp.wire import decrypt_delivery
+        decrypt_delivery(env.encrypted, env.release_key, env.channel, env.receipt.job, Reader.generate())
+    except (CryptoError, ValueError):
+        pass
+    else:
+        raise ValueError("wrong reader accepted")
+    report(**public, verified=True, wrong_reader_rejected=True, counters=env.receipt.counters.as_tuple())
+    return {key: result[key] for key in ("content", "finish_reason", "usage")}
+
+
+def buyer_case(args):
+    case = args.case
+    limit = 32 if case == "typo" else 128
+    buyer, reader = accounts(args.keys, args.buyer)
+    chain = Chain(buyer, SELLER)
+    root = args.keys / case
+    if args.action == "recover":
+        verify_paid(chain, args.runtime, limit, reader, root, case)
+        return
+    if args.action == "scan":
+        auth = restore(root, reader)
+        voucher = voucher_from_dict(auth["payload"]["voucher"])
+        marker = auth["payload"]["chat"]["messages"][-1]["content"].split()[-1]
+        if not re.fullmatch("[0-9a-f]{32}", marker):
+            raise ValueError("expected synthetic marker")
+        report(**flags(args.outbox.parent, [marker]), paid=int(
+            chain.contract.functions.paidJob(voucher.channel, voucher.job).call()))
+        return
+    if root.exists():
+        raise ValueError("case already started")
+    with connect() as peer:
+        approved = prove(peer, args.runtime, limit, controls=True)
+        report(proof="accepted", controls=approved[1]["rejected"])
+        root.mkdir(mode=0o700)
+        def place(chat):
+            action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
+            received = purchase(peer, approved, chat, chain, buyer, reader, root, action=action)
+            report(funding=chain.open_tx, action=action)
+            if received is not None:
+                return verify_paid(chain, args.runtime, limit, reader, root, case, received)
+        if case == "typo":
+            from private_typo import exercise
+            exercise(args.typo, place)
+            report(typo_output_matched=True)
+        else:
+            place(synthetic(case))
+
+
+def main():
+    os.umask(0o077)
+    p = argparse.ArgumentParser()
+    p.add_argument("action", choices=("health", "prove", "collect", "buy", "recover", "scan"))
+    p.add_argument("--runtime")
+    p.add_argument("--keys", type=Path)
+    p.add_argument("--buyer")
+    p.add_argument("--typo", type=Path)
+    p.add_argument("--outbox", type=Path)
+    p.add_argument("--count", type=int, default=1)
+    p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool"))
+    args = p.parse_args()
+    if args.action == "collect":
+        collect(args.outbox, args.count)
+    elif args.action == "health":
+        with connect() as peer:
+            send(peer, {"health": True})
+            if receive(peer) != {"ready": True}:
+                raise ValueError("not ready")
+            report(ready=True)
+    elif args.action == "prove":
+        with connect() as peer:
+            try:
+                execution, auth = prove(peer, args.runtime, 32, controls=True)
+            except StartupError as exc:
+                report(stage=str(exc))
+                raise
+            except RuntimeError as exc:
+                # Only fixed, pre-order failure names are public diagnostics.
+                if str(exc) in ("worker rejected launch", "worker rejected isolate", "worker rejected attest"):
+                    report(stage=str(exc))
+                raise
+            report(proof="accepted", controls=auth["rejected"], ref=execution.attestation_ref.hex())
+    else:
+        if (not args.keys or not args.case or not args.buyer or not args.runtime
+                or (args.action == "buy" and args.case == "typo" and not args.typo)):
+            p.error("missing test identity, runtime, case or Typo binary")
+        buyer_case(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        report(failed=type(exc).__name__)
+        sys.exit(1)
