@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
-from timp.execution_evidence import decode_execution_package, verify_execution_statement
+from timp.execution_evidence import verify_execution_statement
 from timp.wire import decrypt_delivery
 
 import private_receipt
@@ -45,7 +45,7 @@ def run_paid_private_delivery_controls(
         voucher.job,
         reader_key,
     )
-    statement = decode_execution_package(plaintext)
+    statement = execution._decode_package(plaintext)
     approved_context = {
         "channel": voucher.channel,
         "job_id": voucher.job,

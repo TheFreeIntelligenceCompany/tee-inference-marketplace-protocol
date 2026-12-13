@@ -22,8 +22,11 @@ from eth_utils import keccak, to_checksum_address
 from timp.execution_evidence import (
     SignedExecutionStatement,
     create_job_commitment,
+    decode_fixed_execution_package_v2,
     decode_execution_package,
+    encode_fixed_execution_package_v2,
     encode_execution_package,
+    encrypted_fixed_execution_package_v2_size,
     encrypted_execution_package_size,
     sign_execution_statement,
     verify_execution_statement,
@@ -77,6 +80,7 @@ _TLS_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _UINT32_MAX = (1 << 32) - 1
 _POLICY_DOMAIN = b"TIMP/PrivateChatReceiptPolicy/v1\x00"
 _JOB_DOMAIN = b"TIMP/PrivateChatJob/v1\x00"
+_FIXED_DELIVERY_V2 = {"format": "fixed-v2", "encrypted_bytes": 16_384}
 
 
 def _now() -> int:
@@ -163,6 +167,13 @@ def _settings(value: Any) -> tuple[dict[str, Any], bytes, bytes, int]:
     max_tokens = sampling.get("max_tokens")
     if type(max_tokens) is not int or max_tokens not in (32, 128):
         raise ValueError("sampling max_tokens must be exactly 32 or 128")
+    if "delivery" in profile:
+        delivery = profile["delivery"]
+        if (not isinstance(delivery, dict) or set(delivery) != set(_FIXED_DELIVERY_V2)
+                or delivery.get("format") != _FIXED_DELIVERY_V2["format"]
+                or type(delivery.get("encrypted_bytes")) is not int
+                or delivery["encrypted_bytes"] != _FIXED_DELIVERY_V2["encrypted_bytes"]):
+            raise ValueError("profile delivery must exactly select fixed-v2 at 16384 encrypted bytes")
     return copied, encoded, hashlib.sha256(encoded).digest(), generation_number
 
 
@@ -272,6 +283,10 @@ class Session:
         self._settings_json = settings_json
         self._settings_id = settings_id
         self._generation = generation
+        delivery = copied_settings["profile"].get("delivery")
+        self._fixed_delivery_bytes = (
+            _FIXED_DELIVERY_V2["encrypted_bytes"] if delivery is not None else None
+        )
         self._policy_id = keccak(_POLICY_DOMAIN + settings_id + model_id + runtime_id + attestation_ref)
         self.attestation_ref = attestation_ref
         self.meter = meter_address
@@ -293,6 +308,11 @@ class Session:
                 if type(declared_len) is not int or not 1 <= declared_len <= MAX_CONTEXT_TOKENS:
                     raise ValueError("profile model max_model_len must be between 1 and 4096")
                 self.max_model_len = declared_len
+
+    def _decode_package(self, plaintext: bytes) -> SignedExecutionStatement:
+        if self._fixed_delivery_bytes is not None:
+            return decode_fixed_execution_package_v2(plaintext)
+        return decode_execution_package(plaintext)
 
     def job(self, chat: dict[str, Any], salt: bytes) -> bytes:
         """Derive the opaque job identifier without retaining private chat data."""
@@ -431,14 +451,20 @@ class Session:
         unsigned_size_probe = SignedExecutionStatement(
             **statement_args, signer=self.signer, signature=b"\x00" * 65
         )
-        if encrypted_execution_package_size(unsigned_size_probe) > MAX_PACKAGE:
-            raise ValueError("private execution package exceeds on-chain package limit")
+        if self._fixed_delivery_bytes is None:
+            if encrypted_execution_package_size(unsigned_size_probe) > MAX_PACKAGE:
+                raise ValueError("private execution package exceeds on-chain package limit")
+        else:
+            encrypted_fixed_execution_package_v2_size(unsigned_size_probe)
 
         statement = sign_execution_statement(signing_key, **statement_args)
-        package = encode_execution_package(statement)
+        package = (encode_execution_package(statement) if self._fixed_delivery_bytes is None
+                   else encode_fixed_execution_package_v2(statement))
         encrypted, release_key = encrypt_delivery(
             voucher.channel, voucher.job, terms.reader, package
         )
+        if self._fixed_delivery_bytes is not None and len(encrypted) != self._fixed_delivery_bytes:
+            raise ValueError("encrypted package does not match fixed-v2 delivery size")
         receipt = FinalReceipt(
             job=voucher.job,
             counters=counters,
@@ -479,6 +505,9 @@ class Session:
             raise ValueError("claim receipt job differs from buyer voucher")
         if (not allow_expired and envelope.valid_until <= _now()):
             raise ValueError("claim is expired")
+        if (self._fixed_delivery_bytes is not None
+                and len(envelope.encrypted) != self._fixed_delivery_bytes):
+            raise ValueError("claim encrypted length differs from approved fixed-v2 delivery size")
         if keccak(envelope.encrypted) != envelope.receipt.package_hash:
             raise ValueError("claim package hash does not match encrypted delivery")
         if keccak(envelope.release_key) != envelope.receipt.release_hash:
@@ -505,7 +534,7 @@ class Session:
         plaintext = decrypt_delivery(
             envelope.encrypted, envelope.release_key, voucher.channel, voucher.job, reader_key
         )
-        statement = decode_execution_package(plaintext)
+        statement = self._decode_package(plaintext)
         context = {
             "channel": voucher.channel,
             "job_id": voucher.job,
