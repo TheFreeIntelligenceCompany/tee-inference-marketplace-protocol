@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Trial 24 found no marker in 32 encrypted frames, three seller files, two receipt events, the submitted transaction, four live console snapshots before and after the order, 6,137 retained records or 70 metric series. Port 1 grew by 441 bytes. Coverage of diagnostic storage and output after shutdown is incomplete."
+      "observed": "Trial 24 checked a normal stream but its first console grew by 441 bytes. Trial 31 isolated a 441-byte increase before marker creation and saw no further change on any console or matches in 6,173 retained entries. The new observation covers a buffered tool response. Normal streaming and wider diagnostic coverage remain open."
     },
     {
       "id": "P02",
@@ -229,7 +229,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "The synthetic tests cover tools and reasoning. Trial 20 confirmed an exact authorized tool argument and no marker on inspected outputs. Reasoning was suppressed and the diagnostic scope remains partial.",
+      "observed": "Software tests cover tools and reasoning. Trial 31 verified the exact encrypted tool argument and no marker in the inspected operational outputs. This model did not emit reasoning and no tool executed.",
       "artifact": "test_private_receipt.py"
     },
     {
@@ -247,7 +247,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "Trial 24 required a synthetic crash after a signed delta, an empty swap table, process dump restrictions and scratch watches. No fixed label was observed. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
+      "observed": "Trial 31 required a synthetic crash after an authenticated delta, an empty swap table, process dump restrictions and scratch watches. No fixed label was observed. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
       "artifact": "test_private_lifecycle.py"
     },
     {
@@ -289,16 +289,16 @@
     {
       "id": "P10",
       "result": "pass",
-      "revision": "b9f55079f0a46284c51663ede55315410f781f88",
+      "revision": "bbe43192166490722792469364d0dded1509341a",
       "profile": "Private Qwen single H100, Google Confidential Space and Base Sepolia",
       "evidence": "hardware",
-      "observed": "For all four synthetic marker deliveries, the buyer locally scanned the three collector directory files, canonical keeper status, direct claim input, and all eight receipt events and topics. No marker was found. Operational cloud monitoring was outside this check.",
-      "artifact": "PRIVATE_QUALIFICATION.md"
+      "observed": "After the live handoff the buyer checked two collector files, three keeper files, the submitted claim, keeper status and two public receipt events. No scanned marker was present. The two outboxes had a common administrator.",
+      "artifact": "private-trial-31.json"
     },
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 24 had 11 records overlapping the broad order interval. The observer rejected the remote country label on one connection series. Zero marker matches cannot establish metadata-only logging."
+      "observed": "Trial 31 passed the metadata review of 68 VM time series and had no project log entry overlapping the private interval. Trial 24 rejected one remote country label. Provider-visible diagnostics outside the checked project view and the source of network traffic remain unverified."
     },
     {
       "id": "P12",
