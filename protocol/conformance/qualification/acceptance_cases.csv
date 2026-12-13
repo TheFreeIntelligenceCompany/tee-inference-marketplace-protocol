@@ -1,0 +1,50 @@
+id,case,expected
+H01,Approved TDX and H100,Accept only the validated configuration.
+H02,Missing CPU evidence,Reject before private disclosure.
+H03,Missing GPU evidence or status flags alone,Reject before private disclosure.
+H04,Expired evidence,Reject and require new evidence.
+H05,Unapproved firmware or device state,Reject.
+H06,Unapproved software measurement,Reject.
+H07,"Inconsistent device, session or worker inventory",Reject.
+H08,Wrong live connection identity,Send no private request.
+H09,Workload restart,Reverify before a new job.
+H10,Revoked identity,Reject new work and apply historical policy to older jobs.
+H11,Development evidence on strict path,Reject without downgrade.
+M01,Approved pinned model,Accept and verify identity.
+M02,Different weight shard,Reject.
+M03,Changed tokenizer,Reject.
+M04,Changed template,Reject.
+M05,Changed quantization,Reject.
+M06,Unapproved adapter,Reject.
+M07,Changed defaults,Reject or explicitly renegotiate before authorization.
+M08,Unsupported sampling field,Reject clearly.
+M09,Reduced effective token limit,Require new agreement.
+M10,Model replacement,Prevent substitution and invalidate prior approval for a new load.
+M11,Two manifest implementations,Produce identical IDs for the same approved contents.
+M12,Different GPU batch sizes,Validate execution commitments without assuming identical text.
+P01,Normal completion,No synthetic conversation marker in seller-accessible outputs.
+P02,Streaming,Same protection for all deltas and intermediate state.
+P03,Tool calls and reasoning,No private arguments or reasoning in operational outputs.
+P04,Cancellation,Release private state under the declared policy.
+P05,"Crash","No plaintext in diagnostics, temporary storage or persistent journal."
+P06,Restart,No previous conversation visible to a subsequent buyer.
+P07,Overlapping buyer prompts,Confirm disabled shared prefix reuse and inspect isolation observations.
+P08,Concurrent buyers,Independent contexts and no cross-delivery.
+P09,Public recovery,Intended reader decrypts. A different reader cannot.
+P10,Keeper,"No plaintext in outbox, transaction state or reports."
+P11,Monitoring,Approved metadata only.
+P12,Unapproved outbound policy,Reject the environment.
+S01,Valid claim,Correct amount credited to the agreed seller.
+S02,Above ceiling,Rejected.
+S03,Duplicate claim,No duplicate payment.
+S04,Buyer leaves after authorization,Valid completed work remains claimable and recoverable.
+S05,Seller leaves after durable delivery,Available claim remains recoverable through the defined submission path.
+S06,Keeper restarts,Pending transaction reconciled.
+S07,Ambiguous transaction result,No additional unauthorized charge.
+S08,Altered completion,Buyer rejects it.
+S09,Incorrect execution evidence,Buyer reports verification failure separately from payment state.
+S10,Interrupted stream,Only explicitly authorized partial delivery may be charged.
+S11,Seller unavailable during recovery,Verify the recovered package using previously saved evidence.
+S12,Near-limit answer,Enforce byte budget including the proof.
+S13,Existing v1 channel,Preserve legacy behavior with an explicit assurance level.
+S14,Mixed batch,Other valid jobs settle independently.

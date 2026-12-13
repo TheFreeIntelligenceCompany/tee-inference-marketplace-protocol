@@ -1,0 +1,7 @@
+{# SYNTHETIC TIMP T06 conformance fixture - not a real chat template - DO NOT LOAD #}
+{%- for message in messages -%}
+{{- '<|' + message['role'] + '|>\n' + message['content'] + '<|end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|assistant|>\n' -}}
+{%- endif -%}

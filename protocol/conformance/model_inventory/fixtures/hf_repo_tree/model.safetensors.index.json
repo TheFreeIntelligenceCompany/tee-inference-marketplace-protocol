@@ -1,0 +1,12 @@
+{
+  "_fixture": "SYNTHETIC TIMP T06 conformance fixture - shard index over fake .txt stand-ins - DO NOT LOAD",
+  "metadata": {
+    "total_size": 1606
+  },
+  "weight_map": {
+    "fake.embedding.weight": "model-00001-of-00002.safetensors.txt",
+    "fake.layer0.weight": "model-00001-of-00002.safetensors.txt",
+    "fake.layer1.weight": "model-00002-of-00002.safetensors.txt",
+    "fake.lm_head.weight": "model-00002-of-00002.safetensors.txt"
+  }
+}
