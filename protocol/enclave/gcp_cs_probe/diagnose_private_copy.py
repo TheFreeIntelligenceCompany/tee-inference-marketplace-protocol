@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 
 _HELPER_PATH = "/opt/timp/qwen_worker.py"
@@ -298,9 +299,10 @@ def _diagnose(stage_model, artifact_controls, child_environment, run_helper, *,
     try:
         if scratch is None:
             with tempfile.TemporaryDirectory(prefix="copy-check-") as root:
-                env = child_environment(root)
-                return run_helper(model_path, root, env)
-        root = scratch
+                scratch_root = Path(root)
+                env = child_environment(scratch_root)
+                return run_helper(model_path, scratch_root, env)
+        root = Path(scratch)
         env = child_environment(root)
         return run_helper(model_path, root, env)
     except subprocess.TimeoutExpired:
@@ -396,6 +398,8 @@ def main() -> None:
             os.close(output_fd)
         except OSError:
             pass
+    if helper_mode:
+        os._exit(0)
 
 
 if __name__ == "__main__":

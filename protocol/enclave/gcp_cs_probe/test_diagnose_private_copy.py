@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -155,7 +156,7 @@ def test_parent_stages_once_and_stops_on_fixed_failure_without_raw_details():
 
     def environment(root):
         events.append(("env", root))
-        return {"HOME": root, "TMPDIR": root}
+        return {"HOME": str(root), "TMPDIR": str(root)}
 
     def helper(path, root, env):
         events.append(("helper", path, root, env))
@@ -169,10 +170,61 @@ def test_parent_stages_once_and_stops_on_fixed_failure_without_raw_details():
     assert result == (85, None)
     assert events[0:2] == ["stage", ("controls", "/synthetic/model")]
     assert events[2:] == [
-        ("env", "/synthetic/scratch"),
-        ("helper", "/synthetic/model", "/synthetic/scratch",
+        ("env", Path("/synthetic/scratch")),
+        ("helper", "/synthetic/model", Path("/synthetic/scratch"),
          {"HOME": "/synthetic/scratch", "TMPDIR": "/synthetic/scratch"}),
     ]
+
+
+def test_actual_child_environment_receives_path_root_and_uses_only_parent_scratch():
+    import diagnose_private_copy as diagnostic
+    import private_worker
+
+    counts = ((12, 0, 0, 0, 0),) * 4
+    observed = []
+
+    def helper(model_path, root, env):
+        observed.append((model_path, root, env))
+        assert model_path == "/synthetic/model"
+        assert isinstance(root, Path)
+        assert root.exists() and root.is_dir()
+        assert env["HOME"] == str(root)
+        assert env["TMPDIR"] == str(root)
+        for key in ("HF_HOME", "XDG_CACHE_HOME", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
+                    "TORCHINDUCTOR_CACHE_DIR", "CUDA_CACHE_PATH"):
+            assert env[key] == str(root / key)
+        return (0, counts)
+
+    result = diagnostic._diagnose(
+        lambda: "/synthetic/model",
+        lambda _path: list(diagnostic._EXPECTED_ARTIFACT_CONTROLS),
+        private_worker.child_env,
+        helper,
+        argv=(), euid=0, getresuid=lambda: (10001, 10001, 10001),
+    )
+
+    assert result == (0, counts)
+    assert len(observed) == 1
+    root = observed[0][1]
+    assert isinstance(root, Path)
+
+
+def test_real_subprocess_pipe_path_with_synthetic_helper_only(monkeypatch, tmp_path):
+    import diagnose_private_copy as diagnostic
+
+    counts = ((12, 0, 0, 0, 0),) * 4
+    helper = tmp_path / "synthetic_helper.py"
+    helper.write_text(
+        "import os, sys\n"
+        "fd = int(sys.argv[-1])\n"
+        f"os.write(fd, {diagnostic._encode_helper_record(0, counts)!r})\n",
+        encoding="ascii",
+    )
+    monkeypatch.setattr(diagnostic, "_HELPER_PATH", str(helper))
+
+    result = diagnostic._run_helper("/synthetic/model", str(tmp_path),
+                                    {"PATH": "/usr/bin", "TMPDIR": str(tmp_path)})
+    assert result == (0, counts)
 
 
 def test_parent_rejects_stale_uid_and_helper_timeout():
