@@ -46,6 +46,24 @@ MAX_CLAIM_BYTES = 32 * 1024 * 1024
 OBSERVER_WAIT_SECONDS = 90
 _HEX_TEXT = re.compile(rb"[0-9a-fA-F]+\Z")
 _BASE64_TEXT = re.compile(rb"[A-Za-z0-9+/_-]*={0,2}\Z")
+_TRIAL_ID = re.compile(r"[1-9][0-9]{0,7}\Z", re.ASCII)
+_TRIAL_CASES = ("typo", "one", "two", "leave", "cancel", "tool", "single", "paired")
+
+
+def validate_trial_id(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or _TRIAL_ID.fullmatch(value) is None:
+        raise ValueError("invalid trial id")
+    return value
+
+
+def trial_archive_path(keys, case, trial_id=None):
+    if not isinstance(case, str) or case not in _TRIAL_CASES:
+        raise ValueError("unknown synthetic trial case")
+    trial_id = validate_trial_id(trial_id)
+    name = case if trial_id is None else f"trial-{trial_id}-{case}"
+    return Path(keys) / name
 
 
 def report(**observations):
@@ -472,7 +490,7 @@ def buyer_case(args):
     batch_size = batch_size_for_case(case)
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
-    root = args.keys / case
+    root = trial_archive_path(args.keys, case, getattr(args, "trial_id", None))
     if args.action == "refund":
         from private_refund import refund_trial
         report(**refund_trial(chain, args.runtime, limit, reader, root, case,
@@ -542,6 +560,7 @@ def main():
     p.add_argument("--count", type=int, default=1)
     p.add_argument("--wait-for-observer", action="store_true",
                    help="wait for a local GO line after proof and before starting a synthetic order")
+    p.add_argument("--trial-id", help="select a separate synthetic trial archive (canonical positive decimal)")
     p.add_argument("--case", choices=("typo", "one", "two", "leave", "cancel", "tool", "single", "paired"))
     p.add_argument("--revoked", action="append", default=[], metavar="IDENTIFIER",
                    help="deny an exact local attestation identifier (repeatable)")
@@ -549,6 +568,15 @@ def main():
     if (args.wait_for_observer
             and (args.action != "buy" or args.case not in ("one", "two", "tool"))):
         p.error("--wait-for-observer supports only buy cases one, two and tool")
+    try:
+        args.trial_id = validate_trial_id(args.trial_id)
+    except ValueError as exc:
+        p.error(str(exc))
+    if args.trial_id is not None:
+        if args.action not in ("buy", "scan", "recover", "refund"):
+            p.error("--trial-id supports only buyer buy, scan, recover and refund actions")
+        if args.case not in _TRIAL_CASES:
+            p.error("--trial-id requires a supported synthetic buyer case")
     try:
         args.revoked = tuple(sorted(_revoked_values(args.revoked)))
     except ValueError as exc:

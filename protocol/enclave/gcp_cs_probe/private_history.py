@@ -21,7 +21,8 @@ from private_attestation import (
 from private_client import _recover_approved, restore
 from private_engine import profile
 from private_receipt import CONTRACT, DEPOSIT, SELLER
-from private_trial import read_key, synthetic, batch_size_for_case, limit_for_case
+from private_trial import (read_key, synthetic, batch_size_for_case, limit_for_case,
+                           trial_archive_path, validate_trial_id)
 from qwen_buyer import IMAGE, PROJECT
 from qwen_chain import DeliveryReader
 from qwen_gpu import verify as verify_nvidia
@@ -126,6 +127,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keys", type=Path, required=True)
     parser.add_argument("--case", choices=("typo", "one", "two", "tool", "leave", "single", "paired"), required=True)
+    parser.add_argument("--trial-id", help="select a separate synthetic trial archive (canonical positive decimal)")
     for field in ("buyer", "runtime", "funding", "claim"):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--original-revoked", action="append", default=[])
@@ -134,8 +136,13 @@ def main():
                         help="Check altered results and wrong approval on local copies only")
     args = parser.parse_args()
     try:
+        args.trial_id = validate_trial_id(args.trial_id)
+        approval_root = trial_archive_path(args.keys, args.case, args.trial_id)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
         reader = Reader(read_key(args.keys, "reader"))
-        auth = restore(args.keys / args.case, reader)
+        auth = restore(approval_root, reader)
         if args.case in ("single", "paired"):
             if auth.get("payload", {}).get("chat") != synthetic(args.case):
                 raise ValueError("approval chat differs from the fixed batch trial")
