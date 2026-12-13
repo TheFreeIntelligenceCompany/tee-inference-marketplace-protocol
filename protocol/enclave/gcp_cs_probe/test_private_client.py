@@ -256,7 +256,7 @@ def test_settled_delivery_fails_private_verification_without_hiding_payment(tmp_
     chain = SimpleNamespace(
         buyer=payload["buyer"], provider=client.SELLER, amount=execution.check(payload, envelope),
         block=12, contract=SimpleNamespace(events=SimpleNamespace(Delivered=Delivered)),
-        w3=SimpleNamespace(eth=SimpleNamespace(get_transaction=lambda _: {"from": keeper})),
+        w3=SimpleNamespace(eth=SimpleNamespace(block_number=12, get_transaction=lambda _: {"from": keeper})),
         recover=lambda *_: envelope,
     )
     def invalid_evidence(*args):

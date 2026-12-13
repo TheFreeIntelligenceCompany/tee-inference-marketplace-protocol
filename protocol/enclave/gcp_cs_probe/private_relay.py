@@ -23,6 +23,8 @@ from coincurve import PrivateKey
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
+from private_events import read_logs
+
 from qwen_chain import (
     CHAIN_ID,
     DELIVERY_CHANNEL_ADDRESS,
@@ -351,12 +353,9 @@ def _canonical_delivery(
             start, end = max(0, head - RECONCILIATION_BLOCK_WINDOW), head
         else:
             start = end = int(from_block)
-        delivered = contract.events.Delivered().get_logs(
-            from_block=start, to_block=end, argument_filters={"channel": channel, "job": job}
-        )
-        recovered = contract.events.RecoveryData().get_logs(
-            from_block=start, to_block=end, argument_filters={"channel": channel, "job": job}
-        )
+        filters = {"channel": channel, "job": job}
+        delivered = read_logs(contract.events.Delivered(), start, end, filters)
+        recovered = read_logs(contract.events.RecoveryData(), start, end, filters)
     except Exception as exc:
         raise RelayError("settlement_reconciliation_failed") from exc
     if not delivered and not recovered:

@@ -19,6 +19,8 @@ from typing import Any, Callable
 from eth_utils import to_checksum_address
 from web3 import Web3
 
+from private_events import read_logs
+
 from private_client import SettledButUnverified, recover as recover_private_claim
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER
 from qwen_chain import DELIVERY_CHANNEL_ADDRESS, TEST_USDC_ADDRESS
@@ -36,8 +38,6 @@ from timp.wire import (
 
 STATE_FILE = "refund.state.json"
 _MAX_APPROVAL_BYTES = 4 * 1024 * 1024
-_LOG_PAGE_BLOCKS = 2_000
-_MAX_LOG_SCAN_BLOCKS = 5_000_000
 
 
 def _directory(path: Path) -> None:
@@ -130,17 +130,7 @@ def _check_transaction(chain: Any, tx_hash: Any, block_number: int) -> Any:
 
 
 def _paged_logs(chain: Any, event: Any, start_block: int, filters: dict[str, Any]) -> list[Any]:
-    end_block = int(chain.w3.eth.block_number)
-    if start_block < 0 or end_block < start_block:
-        raise ValueError("invalid historical event range")
-    if end_block - start_block + 1 > _MAX_LOG_SCAN_BLOCKS:
-        raise RuntimeError("historical event search exceeds the configured safety bound")
-    result = []
-    for page_start in range(start_block, end_block + 1, _LOG_PAGE_BLOCKS):
-        page_end = min(end_block, page_start + _LOG_PAGE_BLOCKS - 1)
-        result.extend(event.get_logs(from_block=page_start, to_block=page_end,
-                                     argument_filters=filters))
-    return result
+    return read_logs(event, start_block, int(chain.w3.eth.block_number), filters)
 
 
 def _find_channel_close(chain: Any, start_block: int, channel: bytes, amount: int) -> tuple[str, int]:

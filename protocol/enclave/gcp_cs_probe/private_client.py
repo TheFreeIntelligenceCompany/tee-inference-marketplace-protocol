@@ -14,6 +14,8 @@ import time
 from nacl.public import SealedBox
 from web3 import Web3
 
+from private_events import read_logs
+
 from private_attestation import appraise_private, bound_settings, run_private_negative_controls
 from private_engine import profile, validate_chat
 from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
@@ -228,9 +230,9 @@ def recover(chain, runtime, limit, reader, root, *, keeper, tx_hash=None, timeou
     if not tx_hash:
         end = time.monotonic() + timeout
         while True:
-            logs = chain.contract.events.Delivered().get_logs(
-                from_block=auth["start_block"], to_block="latest",
-                argument_filters={"channel": voucher.channel, "job": voucher.job})
+            logs = read_logs(chain.contract.events.Delivered(), auth["start_block"],
+                             int(chain.w3.eth.block_number),
+                             {"channel": voucher.channel, "job": voucher.job})
             if len(logs) == 1:
                 tx_hash = Web3.to_hex(logs[0]["transactionHash"])
                 break

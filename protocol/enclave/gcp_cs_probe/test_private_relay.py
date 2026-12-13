@@ -543,3 +543,19 @@ def test_cli_only_uses_keeper_accepted_by_trial_buyer(monkeypatch, tmp_path):
     assert not called
     assert private_relay.main([*args, expected]) == 0
     assert called == [expected]
+
+
+def test_reconciliation_limits_each_log_query_and_preserves_both_edges(monkeypatch):
+    scanned = []
+    def page(**kw):
+        low, high = kw["from_block"], kw["to_block"]
+        if high - low + 1 > 180:
+            raise RuntimeError("RPC rejected range")
+        scanned.append((low, high))
+        return []
+    monkeypatch.setattr(_FakeWeb3.eth, "block_number", 2000)
+    for event in (_FakeContract.events.Delivered, _FakeContract.events.RecoveryData):
+        monkeypatch.setattr(event, "get_logs", staticmethod(page))
+    order = {"channel": "0x" + CHANNEL.hex(), "job": "0x" + JOB.hex()}
+    assert private_relay._canonical_delivery(_FakeWeb3(), _FakeContract(), order, claim()) is None
+    assert sorted(i for a, b in scanned for i in range(a, b+1)) == sorted(list(range(1000, 2001))*2)
