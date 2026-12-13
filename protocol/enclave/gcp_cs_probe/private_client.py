@@ -142,12 +142,20 @@ def finish(peer, execution, payload, reader):
         parts.append(decrypt_delta(frame, voucher.job, len(parts), reader, execution.signer))
 
 
-def cancel(peer):
+def cancel(peer, execution=None, payload=None, reader=None):
     send(peer, {"cancel": True})
-    # A close or an in-flight result leaves settlement uncertain. The buyer
-    # must reconcile that job on chain, never assume it was cancelled.
-    if encode(receive(peer)) != encode({"cancelled": True}):
-        raise ValueError("cancellation unconfirmed")
+    # Authenticated fragments may already be in flight. Discard their
+    # contents and require the controller's explicit post-exit acknowledgment.
+    # A final result or a close still requires chain reconciliation.
+    for index in range(513):
+        frame = receive(peer)
+        if encode(frame) == encode({"cancelled": True}):
+            return
+        if index == 512 or execution is None or set(frame) != {"delta"}:
+            raise ValueError("cancellation unconfirmed")
+        job = voucher_from_dict(payload["voucher"]).job
+        decrypt_delta(frame, job, index, reader, execution.signer)
+    raise ValueError("cancellation unconfirmed")
 
 
 def _check_live_approval(peer, execution, auth, revoked):
@@ -198,7 +206,7 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     if action == "disconnect":
         return None
     if action == "cancel":
-        cancel(peer)
+        cancel(peer, execution, payload, reader)
         return None
     return finish(peer, execution, payload, reader)
 

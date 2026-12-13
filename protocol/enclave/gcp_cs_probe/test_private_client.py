@@ -78,6 +78,21 @@ def test_stream_finishes_only_if_signed_result_matches():
         client.finish(Peer(), session, payload, reader)
 
 
+def test_cancel_waits_for_ack_across_verified_inflight_deltas():
+    session, payload, reader, _, signer = _setup()
+    job = client.voucher_from_dict(payload["voucher"]).job
+    def delta(index):
+        return encrypt_delta(job, index, "test", bytes(reader.public_key), signer)
+    ack = {"cancelled": True}
+    client.cancel(Peer(delta(0), delta(1), ack), session, payload, reader)
+    with pytest.raises(ValueError):
+        client.cancel(Peer(delta(1), ack), session, payload, reader)
+    with pytest.raises(EOFError):
+        client.cancel(Peer(delta(0)), session, payload, reader)
+    with pytest.raises(ValueError):
+        client.cancel(Peer(delta(0), {"envelope": {}}), session, payload, reader)
+
+
 def test_cancel_requires_positive_acknowledgment():
     for replies in ((), ({"envelope": {}},), ({"delta": {}},), ({"cancelled": 1},)):
         with pytest.raises((EOFError, ValueError)):
