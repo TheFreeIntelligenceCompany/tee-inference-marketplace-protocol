@@ -208,7 +208,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Four live canaries were absent from collector files, keeper status, claim inputs and receipt logs. The broader seller-visible environment, including operational monitoring and VM diagnostics, remains unverified."
+      "observed": "Four live canaries were absent from collector files, keeper status, claim inputs, receipt logs and 199 returned project log entries under the tested representations. Unretained VM diagnostics, temporary storage and other seller-visible systems remain unverified."
     },
     {
       "id": "P02",
@@ -294,7 +294,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Audit the complete seller-visible monitoring data, including launcher and network metadata."
+      "observed": "The four-marker scan covered 199 returned project log entries. A full audit of permitted metadata across monitoring, launcher and network outputs remains outstanding."
     },
     {
       "id": "P12",
