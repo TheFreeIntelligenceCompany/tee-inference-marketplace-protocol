@@ -67,6 +67,11 @@ jobs:
   build-gpu-enclave:
     runs-on: ubuntu-latest
     steps:
+      - name: Free runner disk space for vLLM base image
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache /usr/local/share/boost
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
