@@ -177,13 +177,190 @@ def test_buy_timeout_stops_before_case_folder_marker_and_purchase(tmp_path, monk
 
 
 @pytest.mark.parametrize("action,case", [
-    ("prove", "one"), ("buy", "leave"), ("buy", "single"), ("recover", "tool"),
+    ("prove", "one"), ("recover", "tool"),
 ])
 def test_wait_flag_rejects_unsupported_cli_action_or_case(monkeypatch, action, case):
     monkeypatch.setattr(sys, "argv", ["trial", action, "--case", case, "--wait-for-observer"])
     with pytest.raises(SystemExit) as failure:
         private_trial.main()
     assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("case", ["leave", "single", "paired"])
+@pytest.mark.parametrize("pin_args", [
+    [],
+    ["--expected-instance", "timp-test:12345"],
+    ["--require-boot-fingerprints"],
+])
+def test_wait_flag_requires_both_instance_and_boot_pins_for_additional_cases(
+        monkeypatch, case, pin_args):
+    monkeypatch.setattr(sys, "argv", ["trial", "buy", "--case", case,
+                                      "--wait-for-observer", *pin_args])
+    with pytest.raises(SystemExit) as failure:
+        private_trial.main()
+    assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("case", ["leave", "single", "paired"])
+def test_wait_flag_allows_additional_cases_with_both_pins(tmp_path, monkeypatch, case):
+    seen = []
+    monkeypatch.setattr(private_trial, "buyer_case", lambda args: seen.append(
+        (args.wait_for_observer, args.require_boot_fingerprints, args.expected_instance)))
+    monkeypatch.setattr(sys, "argv", [
+        "trial", "buy", "--case", case, "--wait-for-observer",
+        "--expected-instance", "timp-test:12345", "--require-boot-fingerprints",
+        "--runtime", "runtime", "--keys", str(tmp_path), "--buyer", "buyer",
+    ])
+    private_trial.main()
+    assert seen == [(True, True, "timp-test:12345")]
+
+
+@pytest.mark.parametrize("case,instance,require_boot", [
+    ("leave", None, False),
+    ("leave", "timp-test:12345", False),
+    ("single", None, False),
+    ("single", "timp-test:12345", False),
+    ("paired", "timp-test:12345", False),
+])
+def test_direct_buyer_case_rejects_unpinned_observer_gate_before_keys(
+        monkeypatch, tmp_path, case, instance, require_boot):
+    monkeypatch.setattr(private_trial, "accounts", lambda *_: pytest.fail("keys read before pin check"))
+    args = SimpleNamespace(action="buy", case=case, keys=tmp_path, buyer="buyer",
+                           runtime="runtime", revoked=(), outbox=None, typo=None,
+                           wait_for_observer=True, expected_instance=instance,
+                           require_boot_fingerprints=require_boot)
+    with pytest.raises(ValueError, match="observer-gated case requires instance and boot fingerprints"):
+        private_trial.buyer_case(args)
+
+
+@pytest.mark.parametrize("case", ["leave", "single", "paired"])
+def test_controlled_observer_cases_wait_before_synthetic_work_or_purchase(
+        tmp_path, monkeypatch, capsys, case):
+    read_fd, write_fd = _pipe()
+    peer = object()
+    chain = SimpleNamespace(open_tx="0xsynthetic")
+    events = []
+    proved = threading.Event()
+    markers = []
+
+    @contextmanager
+    def connect():
+        yield peer
+
+    def prove(*_args, **_kwargs):
+        events.append("proof")
+        proved.set()
+        return object(), {"rejected": []}
+
+    def boot_fingerprints(*_args, **_kwargs):
+        events.append("boot-fingerprints")
+        return {"P05": "0" * 64, "P06": "1" * 64, "P07": "2" * 64}
+
+    original_synthetic = private_trial.synthetic
+
+    def make_chat(selected_case):
+        events.append("synthetic")
+        chat = original_synthetic(selected_case)
+        if selected_case == "leave":
+            markers.append(chat["messages"][-1]["content"].split()[-1])
+        else:
+            assert chat == original_synthetic(selected_case)
+            assert chat["messages"][-1]["content"] == "Reply with the first five prime numbers."
+        return chat
+
+    class RequestScanner:
+        def __init__(self, marker):
+            assert case == "leave"
+            assert re.fullmatch(r"[0-9a-f]{32}", marker)
+            markers.append(marker)
+            events.append("scanner")
+
+        def observe(self, frame):
+            assert set(frame) == {"sealed"}
+            events.append("sealed-request")
+
+        def request_summary(self):
+            events.append("request-summary")
+            return {"sealed_frames": 1, "frames_checked": 1, "marker_matches": 0}
+
+        def summary(self):
+            pytest.fail("leave must not claim that it observed an answer")
+
+    def purchase(*_args, **options):
+        events.append("purchase")
+        assert options["expected_instance"] == "timp-test:12345"
+        if case == "leave":
+            assert options["action"] == "disconnect"
+            observer = options["frame_observer"]
+            observer.observe({"sealed": "synthetic-ciphertext"})
+        else:
+            assert options["action"] == "complete"
+            assert "frame_observer" not in options
+        return None
+
+    monkeypatch.setattr(private_trial, "accounts", lambda *_: (object(), object()))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_: (events.append("chain") or chain))
+    monkeypatch.setattr(private_trial, "connect", connect)
+    monkeypatch.setattr(private_trial, "prove", prove)
+    monkeypatch.setattr(private_trial, "_required_boot_fingerprints", boot_fingerprints)
+    monkeypatch.setattr(private_trial, "synthetic", make_chat)
+    monkeypatch.setattr(private_trial, "PrivateFrameScanner", RequestScanner)
+    monkeypatch.setattr(private_trial, "purchase", purchase)
+    monkeypatch.setattr(sys, "stdin", _PipeInput(read_fd))
+    args = SimpleNamespace(action="buy", case=case, keys=tmp_path, buyer="buyer",
+                           runtime="runtime", revoked=(), outbox=None, typo=None,
+                           wait_for_observer=True, expected_instance="timp-test:12345",
+                           require_boot_fingerprints=True, expected_ueid=None, trial_id=None,
+                           cancel_after_first_delta=False)
+    failures = []
+
+    def run():
+        try:
+            private_trial.buyer_case(args)
+        except BaseException as exc:
+            failures.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert proved.wait(1)
+        worker.join(0.05)
+        assert worker.is_alive()
+        assert not (tmp_path / case).exists()
+        assert "synthetic" not in events and "purchase" not in events
+        os.write(write_fd, b"GO\n")
+        worker.join(2)
+        assert not worker.is_alive()
+        assert not failures
+        if case == "leave":
+            assert events == ["chain", "proof", "boot-fingerprints", "synthetic",
+                              "scanner", "purchase", "sealed-request", "request-summary"]
+            assert len(set(markers)) == 1
+        else:
+            assert events == ["chain", "proof", "boot-fingerprints", "synthetic", "purchase"]
+        assert (tmp_path / case).is_dir()
+        output = capsys.readouterr().out
+        rows = [json.loads(line) for line in output.splitlines()]
+        ready = next(row for row in rows if row.get("observer_ready"))
+        assert ready["observer_ready"] is True
+        if case == "leave":
+            outcome = rows[-1]
+            assert outcome["action"] == "disconnect"
+            assert outcome["frame_observation"] == {
+                "sealed_frames": 1, "frames_checked": 1, "marker_matches": 0,
+            }
+            assert "delta_frames" not in outcome["frame_observation"]
+            assert "final_claims" not in outcome["frame_observation"]
+            assert markers[0] not in output
+        else:
+            assert all("frame_observation" not in row for row in rows)
+    finally:
+        if worker.is_alive():
+            os.close(write_fd)
+            worker.join(1)
+        else:
+            os.close(write_fd)
+        os.close(read_fd)
 
 
 def test_wait_flag_is_available_for_supported_buy_case(tmp_path, monkeypatch):

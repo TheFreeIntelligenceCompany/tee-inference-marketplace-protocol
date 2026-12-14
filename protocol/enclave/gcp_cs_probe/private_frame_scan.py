@@ -142,3 +142,15 @@ class PrivateFrameScanner:
             "frames_checked": self._frames_checked,
             "marker_matches": 0,
         }
+
+    def request_summary(self) -> dict[str, int]:
+        """Summarize exactly one sealed request without implying a result was seen."""
+        if (not self._started or self._finished or self._counts["sealed"] != 1
+                or self._counts["delta"] != 0 or self._counts["final"] != 0
+                or self._frames_checked != 1):
+            self._reject("request observation incomplete")
+        return {
+            "sealed_frames": 1,
+            "frames_checked": 1,
+            "marker_matches": 0,
+        }

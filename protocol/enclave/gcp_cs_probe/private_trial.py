@@ -521,7 +521,12 @@ def buyer_case(args):
     require_boot = getattr(args, "require_boot_fingerprints", False)
     if require_boot and expected_instance is None:
         raise ValueError("boot fingerprints require --expected-instance")
+    wait_for_observer = bool(getattr(args, "wait_for_observer", False))
+    observer_pinned_case = wait_for_observer and case in ("leave", "single", "paired")
+    if observer_pinned_case and (args.action != "buy" or expected_instance is None or not require_boot):
+        raise ValueError("observer-gated case requires instance and boot fingerprints")
     observed_typo = case == "typo" and getattr(args, "wait_for_observer", False)
+    observed_leave = observer_pinned_case and case == "leave"
     if observed_typo and (args.action != "buy" or expected_instance is None):
         raise ValueError("observed Typo purchase requires a buyer-selected VM")
     buyer, reader = accounts(args.keys, args.buyer)
@@ -560,7 +565,7 @@ def buyer_case(args):
         if require_boot:
             proof_report["boot_fingerprints"] = _required_boot_fingerprints(peer, approved[1])
         report(**proof_report)
-        if getattr(args, "wait_for_observer", False):
+        if wait_for_observer:
             private_start = _wait_for_observer()
             report(observer_ready=True, private_start=private_start)
         root.mkdir(mode=0o700)
@@ -568,6 +573,7 @@ def buyer_case(args):
             action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
             frame_observer = None
             if (((case in ("one", "two", "tool") or observed_typo) and action == "complete")
+                    or (observed_leave and action == "disconnect")
                     or (case == "cancel" and cancel_after_first_delta)):
                 marker = chat["messages"][-1]["content"].split()[-1]
                 if not re.fullmatch(r"[0-9a-f]{32}", marker):
@@ -589,7 +595,12 @@ def buyer_case(args):
                 # report only the confirmed worker acknowledgment and count.
                 report(funding=chain.open_tx, action=action, **received)
             else:
-                observation = (frame_observer.summary() if frame_observer is not None else None)
+                if frame_observer is None:
+                    observation = None
+                elif observed_leave:
+                    observation = frame_observer.request_summary()
+                else:
+                    observation = frame_observer.summary()
                 report(funding=chain.open_tx, action=action, **(
                     {"frame_observation": observation} if observation is not None else {}
                 ))
@@ -657,9 +668,13 @@ def main():
     if args.wait_for_observer:
         if args.case == "typo" and args.expected_instance is None:
             p.error("observed Typo purchases require --expected-instance")
+        pinned_observer_cases = ("leave", "single", "paired")
+        if (args.case in pinned_observer_cases
+                and (args.expected_instance is None or not args.require_boot_fingerprints)):
+            p.error("observer-gated leave, single and paired cases require --expected-instance and --require-boot-fingerprints")
         supported_observer_case = (
             args.action == "buy"
-            and (args.case in ("one", "two", "tool", "typo")
+            and (args.case in ("one", "two", "tool", "typo", *pinned_observer_cases)
                  or (args.case == "cancel" and args.cancel_after_first_delta))
         )
         if not supported_observer_case:

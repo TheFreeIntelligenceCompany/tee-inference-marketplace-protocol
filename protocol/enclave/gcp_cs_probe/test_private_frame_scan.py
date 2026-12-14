@@ -95,6 +95,26 @@ def test_real_complete_stream_scans_sealed_request_fragments_and_final_before_re
     }
 
 
+def test_request_only_summary_counts_one_sealed_frame_without_claiming_a_result():
+    scanner = PrivateFrameScanner(MARKER)
+    scanner.observe(_ciphertext_frame("sealed"))
+    assert scanner.request_summary() == {
+        "sealed_frames": 1,
+        "frames_checked": 1,
+        "marker_matches": 0,
+    }
+    with pytest.raises(ValueError, match="observation is incomplete"):
+        scanner.summary()
+
+
+def test_request_only_summary_rejects_any_frame_after_the_request():
+    scanner = PrivateFrameScanner(MARKER)
+    scanner.observe(_ciphertext_frame("sealed"))
+    scanner.observe(_ciphertext_frame("delta"))
+    with pytest.raises(ValueError, match="request observation incomplete"):
+        scanner.request_summary()
+
+
 def test_changed_delta_marker_is_rejected_before_delta_decryption(monkeypatch):
     execution, payload, reader, _meter, _signer = _setup()
     scanner = PrivateFrameScanner(MARKER)
@@ -143,6 +163,35 @@ def test_matching_sealed_request_marker_stops_purchase_before_funding(tmp_path, 
     assert MARKER not in str(failure.value)
     assert chain.opens == 0
     assert not (tmp_path / "approval.sealed").exists()
+
+
+def test_disconnect_scans_only_sealed_request_before_funding(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(private_client, "seal_private_order", lambda *_a: _ciphertext_frame("sealed"))
+    scanner = PrivateFrameScanner(MARKER)
+    events = []
+    open_channel = chain.open
+
+    def open_after_request_scan(*args, **kwargs):
+        assert scanner.request_summary() == {
+            "sealed_frames": 1, "frames_checked": 1, "marker_matches": 0,
+        }
+        events.append("funding")
+        return open_channel(*args, **kwargs)
+
+    chain.open = open_after_request_scan
+
+    result = private_client.purchase(
+        peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+        action="disconnect", frame_observer=scanner,
+    )
+
+    assert result is None
+    assert events == ["funding"]
+    assert chain.opens == 1
+    assert scanner.request_summary() == {
+        "sealed_frames": 1, "frames_checked": 1, "marker_matches": 0,
+    }
 
 
 def test_scanner_rejects_bad_frame_shapes_without_disclosing_marker():
