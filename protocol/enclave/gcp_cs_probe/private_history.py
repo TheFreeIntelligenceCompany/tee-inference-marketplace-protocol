@@ -19,6 +19,7 @@ from private_attestation import (
     _check_local_gpu, _require_expected_ueid, _validate_expected_ueid,
 )
 from private_client import _recover_approved, restore
+from private_instance_pin import require_signed_instance, validate_expected_instance
 from private_engine import historical_profile
 from private_receipt import CONTRACT, DEPOSIT, SELLER
 from private_trial import (read_key, synthetic, batch_size_for_case, limit_for_case,
@@ -53,7 +54,8 @@ def _funding_time(chain, tx_hash, channel, claim_block):
 
 
 def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revoked=(), revoked=(),
-          batch_size=1, delivery_controls=False, expected_ueid=None):
+          batch_size=1, delivery_controls=False, expected_ueid=None,
+          expected_instance=None):
     """Verify actual seller credit evidence and reappraise the historical hardware.
 
     The caller supplies trusted policy inputs, including any restrictions in
@@ -61,6 +63,7 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
     honor an archive's own timestamp, signing keys or cached NVIDIA appraisal.
     """
     expected_ueid = _validate_expected_ueid(expected_ueid)
+    expected_instance = validate_expected_instance(expected_instance)
     for tx in (funding, claim):
         if not re.fullmatch("0x[0-9a-f]{64}", tx):
             raise ValueError("invalid transaction reference")
@@ -84,6 +87,7 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
         historical=True)
     keys = verify.fetch_google_jwks()
     claims = _verified_claims(bundle, keys, now=at)
+    instance_pin_match = require_signed_instance(claims, expected_instance)
     verify.verify_proof(bundle["google"], challenge=bound_challenge(h, evidence),
                         expected_project=PROJECT, expected_image=IMAGE+"@"+runtime,
                         expected_digest=runtime, jwks=keys, now=at)
@@ -113,6 +117,8 @@ def audit(chain, auth, reader, runtime, limit, funding, claim, *, original_revok
               "delivery_verified": True, "historical_evidence_verified": True,
               "revoked_now": denied, "stale_for_new_work": stale,
               "expired_now": claims["exp"] <= now}
+    if expected_instance is not None:
+        report["instance_pin_match"] = instance_pin_match
     if delivery_controls:
         from private_delivery_controls import run_paid_private_delivery_controls
         from private_receipt import Session
@@ -140,6 +146,8 @@ def main():
     parser.add_argument("--revoked", action="append", default=[])
     parser.add_argument("--expected-ueid",
                         help="pin historical appraisal to an independently approved H100 UEID")
+    parser.add_argument("--expected-instance", metavar="NAME:ID",
+                        help="pin historical appraisal to a signed GCE instance name and ID")
     parser.add_argument("--delivery-controls", action="store_true",
                         help="Check altered results and wrong approval on local copies only")
     args = parser.parse_args()
@@ -147,6 +155,10 @@ def main():
         args.expected_ueid = _validate_expected_ueid(args.expected_ueid)
     except ValueError:
         parser.error("--expected-ueid must be a nonzero 0x-prefixed 20-byte hexadecimal identifier")
+    try:
+        args.expected_instance = validate_expected_instance(args.expected_instance)
+    except ValueError:
+        parser.error("--expected-instance must be a valid GCE NAME:ID pin")
     try:
         args.trial_id = validate_trial_id(args.trial_id)
         approval_root = trial_archive_path(args.keys, args.case, args.trial_id)
@@ -165,6 +177,8 @@ def main():
                              batch_size=batch_size, delivery_controls=args.delivery_controls)
         if args.expected_ueid is not None:
             audit_options["expected_ueid"] = args.expected_ueid
+        if args.expected_instance is not None:
+            audit_options["expected_instance"] = args.expected_instance
         result = audit(chain, auth, reader, args.runtime, limit, args.funding, args.claim,
                        **audit_options)
         print(json.dumps(result, sort_keys=True))

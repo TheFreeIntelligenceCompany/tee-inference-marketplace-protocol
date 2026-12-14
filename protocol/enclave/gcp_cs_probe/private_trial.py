@@ -21,6 +21,7 @@ from nacl.exceptions import CryptoError
 
 from private_client import SettledButUnverified, StartupError, connect, prove, purchase, recover, restore
 from private_attestation import _revoked_values, _validate_expected_ueid
+from private_instance_pin import validate_expected_instance
 from private_engine import validate_chat
 from private_receipt import SELLER
 from private_frame_scan import PrivateFrameScanner
@@ -490,6 +491,7 @@ def buyer_case(args):
     limit = limit_for_case(case)
     batch_size = batch_size_for_case(case)
     expected_ueid = getattr(args, "expected_ueid", None)
+    expected_instance = validate_expected_instance(getattr(args, "expected_instance", None))
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
     root = trial_archive_path(args.keys, case, getattr(args, "trial_id", None))
@@ -519,6 +521,8 @@ def buyer_case(args):
                          "batch_size": batch_size}
         if expected_ueid is not None:
             proof_options["expected_ueid"] = expected_ueid
+        if expected_instance is not None:
+            proof_options["expected_instance"] = expected_instance
         approved = prove(peer, args.runtime, limit, **proof_options)
         report(proof="accepted", controls=approved[1]["rejected"])
         if getattr(args, "wait_for_observer", False):
@@ -537,6 +541,8 @@ def buyer_case(args):
             purchase_options = {"action": action, "revoked": args.revoked}
             if expected_ueid is not None:
                 purchase_options["expected_ueid"] = expected_ueid
+            if expected_instance is not None:
+                purchase_options["expected_instance"] = expected_instance
             if cancel_after_first_delta:
                 purchase_options["cancel_after_first_delta"] = True
             if frame_observer is not None:
@@ -581,6 +587,8 @@ def main():
                    help="deny an exact local attestation identifier (repeatable)")
     p.add_argument("--expected-ueid",
                    help="pin the independently approved nonzero H100 UEID (0x followed by 40 hex digits)")
+    p.add_argument("--expected-instance", metavar="NAME:ID",
+                   help="pin the signed GCE instance name and canonical numeric ID")
     p.add_argument("--cancel-after-first-delta", action="store_true",
                    help="for buy --case cancel, wait for and verify one synthetic encrypted delta before canceling")
     args = p.parse_args()
@@ -591,6 +599,13 @@ def main():
             args.expected_ueid = _validate_expected_ueid(args.expected_ueid)
         except ValueError:
             p.error("--expected-ueid must be a nonzero 0x-prefixed 20-byte hexadecimal identifier")
+    if args.expected_instance is not None:
+        if args.action not in ("buy", "prove"):
+            p.error("--expected-instance supports only buyer buy and prove actions")
+        try:
+            args.expected_instance = validate_expected_instance(args.expected_instance)
+        except ValueError:
+            p.error("--expected-instance must be a valid GCE NAME:ID pin")
     if (args.cancel_after_first_delta
             and (args.action != "buy" or args.case != "cancel")):
         p.error("--cancel-after-first-delta supports only buy --case cancel")
@@ -632,7 +647,9 @@ def main():
                 execution, auth = prove(peer, args.runtime, 32, controls=True,
                                         revoked=args.revoked, batch_size=batch_size,
                                         **({"expected_ueid": args.expected_ueid}
-                                           if args.expected_ueid is not None else {}))
+                                           if args.expected_ueid is not None else {}),
+                                        **({"expected_instance": args.expected_instance}
+                                           if args.expected_instance is not None else {}))
             except StartupError as exc:
                 report(stage=str(exc))
                 raise

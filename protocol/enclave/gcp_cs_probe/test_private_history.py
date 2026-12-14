@@ -47,6 +47,9 @@ def sale(monkeypatch):
                  address_from_privkey(meter), address_from_privkey(execution_key))
     gpu = {"result_code": 0, "evidences": [{"synthetic": True}]}
     claims = _claims()
+    claims["submods"]["gce"].update(
+        instance_name="gpu-job-19", instance_id="123456789"
+    )
     claims.update(iss=ISSUER, aud=AUDIENCE, iat=at-10, exp=at+300,
                   eat_nonce=_nonce(bound_challenge(h, gpu), signer.public_key))
     proof = {"identity": h, "google": signer.make_proof(claims=claims), "gpu": gpu}
@@ -135,6 +138,37 @@ def test_historical_appraisal_rejects_wrong_buyer_ueid_without_echo(sale):
         sale.audit(expected_ueid=expected)
     assert expected not in str(exc.value)
     assert len(sale.calls) == 1
+
+
+def test_historical_appraisal_independently_matches_signed_instance_pin(sale):
+    pin = "gpu-job-19:123456789"
+    result = sale.audit(expected_instance=pin)
+    assert result["instance_pin_match"] is True
+    assert pin not in encode(result).decode("utf-8")
+    assert "gpu-job-19" not in encode(result).decode("utf-8")
+    assert "123456789" not in encode(result).decode("utf-8")
+
+
+@pytest.mark.parametrize("pin", ["other-vm:123456789", "gpu-job-19:987654321"])
+def test_historical_appraisal_rejects_changed_signed_instance_name_or_id(sale, pin):
+    with pytest.raises(ValueError, match="instance pin"):
+        sale.audit(expected_instance=pin)
+    assert not sale.calls
+
+
+@pytest.mark.parametrize("field,value", [
+    ("instance_name", "other-vm"),
+    ("instance_id", "987654321"),
+])
+def test_historical_appraisal_rejects_changed_signed_claim_name_or_id(sale, field, value):
+    claims = deepcopy(sale.claims)
+    claims["submods"]["gce"][field] = value
+    sale.proof["google"] = sale.signer.make_proof(claims=claims)
+    sale.auth["proof"] = sale.proof
+
+    with pytest.raises(ValueError, match="instance pin"):
+        sale.audit(expected_instance="gpu-job-19:123456789")
+    assert not sale.calls
 
 
 def test_historical_buyer_ueid_pin_does_not_override_revocation(sale):
@@ -226,6 +260,23 @@ def test_history_cli_passes_only_explicit_buyer_ueid_to_appraisal(tmp_path, monk
     history.main()
     assert calls[0]["expected_ueid"] == expected
     assert capsys.readouterr().out.strip() == '{"ok": true}'
+
+
+def test_history_cli_passes_explicit_buyer_instance_pin(tmp_path, monkeypatch, capsys):
+    import sys
+    monkeypatch.setattr(history, "read_key", lambda *_a: b"r" * 32)
+    monkeypatch.setattr(history, "restore", lambda *_a: {"proof": {}, "payload": {}})
+    monkeypatch.setattr(history, "DeliveryReader", lambda *_a: object())
+    calls = []
+    monkeypatch.setattr(history, "audit", lambda *args, **kwargs: calls.append(kwargs) or {"ok": True})
+    pin = "gpu-job-19:123456789"
+    monkeypatch.setattr(sys, "argv", ["history", "--keys", str(tmp_path), "--case", "one",
+                                      "--buyer", "buyer", "--runtime", RUNTIME,
+                                      "--funding", FUNDING, "--claim", CLAIM,
+                                      "--expected-instance", pin])
+    history.main()
+    assert calls[0]["expected_instance"] == pin
+    assert pin not in capsys.readouterr().out
 
 
 def test_history_cli_rejects_malformed_buyer_ueid_without_echo(tmp_path, monkeypatch, capsys):

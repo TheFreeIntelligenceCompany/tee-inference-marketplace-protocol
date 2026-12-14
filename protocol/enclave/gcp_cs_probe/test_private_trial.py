@@ -68,6 +68,90 @@ def test_paired_buy_uses_32_tokens_and_explicit_batch_two(tmp_path, monkeypatch)
                                "expected_ueid": args.expected_ueid}
 
 
+def test_buyer_case_carries_instance_pin_from_prove_to_purchase(tmp_path, monkeypatch):
+    import private_trial
+    from contextlib import contextmanager
+
+    buyer, reader, chain, peer = object(), object(), SimpleNamespace(open_tx="0xtx"), object()
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: (buyer, reader))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_a: chain)
+
+    @contextmanager
+    def connect():
+        yield peer
+
+    monkeypatch.setattr(private_trial, "connect", connect)
+    calls = {}
+
+    def prove(_peer, _runtime, _limit, **kwargs):
+        calls["prove"] = kwargs
+        return object(), {"rejected": []}
+
+    monkeypatch.setattr(private_trial, "prove", prove)
+
+    def purchase(_peer, _approved, _chat, _chain, _buyer, _reader, _root, **kwargs):
+        calls["purchase"] = kwargs
+        return None
+
+    monkeypatch.setattr(private_trial, "purchase", purchase)
+    pin = "gpu-job-19:123456789"
+    args = SimpleNamespace(
+        action="buy", case="paired", keys=tmp_path, buyer="buyer",
+        runtime="sha256:" + "01" * 32, revoked=(), outbox=None,
+        expected_ueid=None, expected_instance=pin,
+    )
+    private_trial.buyer_case(args)
+    assert calls["prove"]["expected_instance"] == pin
+    assert calls["purchase"]["expected_instance"] == pin
+
+
+def test_expected_instance_flag_rejects_unsupported_actions_before_credentials(
+        monkeypatch, capsys):
+    import private_trial
+    import sys
+
+    pin = "gpu-job-19:123456789"
+    monkeypatch.setattr(private_trial, "accounts", lambda *_a: pytest.fail("credentials loaded"))
+    monkeypatch.setattr(sys, "argv", ["trial", "health", "--expected-instance", pin])
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+    assert exc.value.code == 2
+    output = capsys.readouterr().err
+    assert pin not in output
+    assert "buy" in output or "prove" in output
+
+
+def test_expected_instance_flag_is_accepted_and_passed_to_buyer_case(
+        tmp_path, monkeypatch):
+    import private_trial
+    import sys
+
+    calls = []
+    monkeypatch.setattr(private_trial, "buyer_case", lambda args: calls.append(args))
+    pin = "gpu-job-19:123456789"
+    monkeypatch.setattr(sys, "argv", [
+        "trial", "buy", "--case", "one", "--keys", str(tmp_path),
+        "--buyer", "buyer", "--runtime", "sha256:" + "01" * 32,
+        "--expected-instance", pin,
+    ])
+    private_trial.main()
+    assert calls[0].expected_instance == pin
+
+
+def test_expected_instance_flag_rejects_malformed_value_without_echo(
+        monkeypatch, capsys):
+    import private_trial
+    import sys
+
+    pin = "gpu-job-19:01"
+    monkeypatch.setattr(private_trial, "connect", lambda: pytest.fail("connected"))
+    monkeypatch.setattr(sys, "argv", ["trial", "prove", "--expected-instance", pin])
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+    assert exc.value.code == 2
+    assert pin not in capsys.readouterr().err
+
+
 def test_expected_ueid_flag_is_rejected_on_unsupported_trial_actions(monkeypatch, capsys):
     import private_trial
     import sys

@@ -19,8 +19,9 @@ from private_events import read_logs
 
 from private_attestation import (
     appraise_private, bound_settings, run_private_negative_controls,
-    _require_expected_ueid, _validate_expected_ueid,
+    _require_expected_ueid, _validate_expected_ueid, _verified_claims,
 )
+from private_instance_pin import require_signed_instance, validate_expected_instance
 from private_engine import historical_profile, profile, validate_chat
 from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
 from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
@@ -76,8 +77,9 @@ class StartupError(RuntimeError):
 
 
 def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
-          expected_ueid=None):
+          expected_ueid=None, expected_instance=None):
     expected_ueid = _validate_expected_ueid(expected_ueid)
+    expected_instance = validate_expected_instance(expected_instance)
     challenge = secrets.token_bytes(32)
     tls = peer.getpeercert(binary_form=True)
     approved = profile(limit, batch_size=batch_size)
@@ -111,6 +113,9 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
                                  appraise_nvidia, revoked=revoked,
                                  expected_ueid=expected_ueid)
     execution._expected_gpu_ueid = expected_ueid
+    if expected_instance is not None:
+        require_signed_instance(_verified_claims(bundle, jwks), expected_instance)
+    execution._expected_instance = expected_instance
     # Keep the socket only on the in-memory approved execution. The sealed
     # archive contains public proof data, never a live socket or descriptor.
     execution._approval_peer = peer
@@ -208,7 +213,8 @@ def cancel_after_first_delta_stream(peer, execution, payload, reader, *, frame_o
         raise ValueError("cancellation unconfirmed") from exc
 
 
-def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None):
+def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None,
+                         expected_instance=None):
     if getattr(execution, "_approval_peer", None) is not peer:
         raise ValueError("purchase must use the same TLS connection as approval")
     remote = peer.getpeercert(binary_form=True)
@@ -218,13 +224,18 @@ def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None):
     if not 0 <= now - auth["checked_at"] < 210:
         raise ValueError("approval expired")
     requested_ueid = _validate_expected_ueid(expected_ueid)
+    requested_instance = validate_expected_instance(expected_instance)
     approved_ueid = getattr(execution, "_expected_gpu_ueid", None)
     if requested_ueid != approved_ueid:
         raise ValueError("buyer GPU UEID policy does not match the approved proof")
+    approved_instance = getattr(execution, "_expected_instance", None)
+    if requested_instance != approved_instance:
+        raise ValueError("buyer GCE instance pin does not match the approved proof")
     if approved_ueid is not None:
         _require_expected_ueid(auth.get("gpu_appraisal"), approved_ueid)
     claims = verify.verify_google_token(auth["proof"]["google"]["token"],
                                         jwks=auth["google_public_keys"])
+    require_signed_instance(claims, approved_instance)
     # Reapply the supplied local denylist against the already appraised signed
     # evidence. NVAT has run once during prove; purchase does not repeat it.
     from private_attestation import _check_revocations, _gpu_claim
@@ -236,7 +247,8 @@ def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None):
 
 
 def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="complete", revoked=(),
-             frame_observer=None, expected_ueid=None, cancel_after_first_delta=False):
+             frame_observer=None, expected_ueid=None, expected_instance=None,
+             cancel_after_first_delta=False):
     if action not in ("complete", "disconnect", "cancel"):
         raise ValueError("unsupported order action")
     if cancel_after_first_delta and action != "cancel":
@@ -252,7 +264,8 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     if chain.buyer != address_from_privkey(buyer) or chain.provider != SELLER:
         raise ValueError("unexpected participant")
     expected_ueid = _validate_expected_ueid(expected_ueid)
-    _check_live_approval(peer, execution, auth, revoked, expected_ueid)
+    expected_instance = validate_expected_instance(expected_instance)
+    _check_live_approval(peer, execution, auth, revoked, expected_ueid, expected_instance)
     payload, terms, salt = authorize(execution, chat, buyer, reader)
     h = auth["proof"]["identity"]
     request = seal_private_order(payload, h["box"])
@@ -263,12 +276,12 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     auth = dict(auth, payload=payload, start_block=chain.w3.eth.block_number)
     archive(root, auth, reader)
     voucher = voucher_from_dict(payload["voucher"])
-    _check_live_approval(peer, execution, auth, revoked, expected_ueid)
+    _check_live_approval(peer, execution, auth, revoked, expected_ueid, expected_instance)
     if chain.open(terms, salt, deposit=DEPOSIT) != voucher.channel:
         raise ValueError("channel mismatch")
     # Funding can take time; require the same live peer and current approval
     # immediately before disclosing the sealed order.
-    _check_live_approval(peer, execution, auth, revoked, expected_ueid)
+    _check_live_approval(peer, execution, auth, revoked, expected_ueid, expected_instance)
     send(peer, request)
     if action == "disconnect":
         return None

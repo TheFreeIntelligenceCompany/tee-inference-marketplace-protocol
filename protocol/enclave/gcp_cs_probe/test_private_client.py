@@ -114,6 +114,23 @@ def test_prove_validates_and_passes_buyer_ueid_before_prompt(monkeypatch):
     assert "expected_ueid" not in approved[1]
 
 
+def test_prove_binds_buyer_instance_pin_to_signed_claims(monkeypatch):
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    jwks = {"keys": []}
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: jwks)
+    monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
+    monkeypatch.setattr(client, "_verified_claims", lambda *_a, **_k: _signed_claims())
+    pin = "gpu-job-19:123456789"
+
+    approved = client.prove(
+        peer, "sha256:" + "01" * 32, 32, expected_instance=pin
+    )
+
+    assert execution._expected_instance == pin
+    assert "expected_instance" not in approved[1]
+
+
 def test_prove_rejects_invalid_buyer_ueid_before_sending_prompt(monkeypatch):
     peer = Peer({"synthetic": "proof"})
     with pytest.raises(ValueError):
@@ -443,6 +460,48 @@ def test_purchase_rechecks_pinned_device_before_order_disclosure(tmp_path, monke
     assert sent == []
 
 
+@pytest.mark.parametrize("provided", [None, "other-vm:123456789"])
+def test_purchase_cannot_drop_or_change_instance_pin_before_funding(
+        tmp_path, monkeypatch, provided):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    approved[0]._expected_instance = "gpu-job-19:123456789"
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+
+    with pytest.raises(ValueError, match="instance pin"):
+        client.purchase(
+            peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+            action="disconnect", expected_instance=provided,
+        )
+
+    assert chain.opens == 0
+    assert sent == []
+
+
+def test_purchase_rechecks_signed_instance_pin_before_order_disclosure(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    approved[0]._expected_instance = "gpu-job-19:123456789"
+    calls = {"claims": 0}
+    sent = []
+
+    def changing_claims(*_args, **_kwargs):
+        calls["claims"] += 1
+        claims = _signed_claims()
+        if calls["claims"] == 3:
+            claims["submods"]["gce"]["instance_id"] = "987654321"
+        return claims
+
+    monkeypatch.setattr(client.verify, "verify_google_token", changing_claims)
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+    with pytest.raises(ValueError, match="instance pin"):
+        client.purchase(
+            peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+            action="disconnect", expected_instance="gpu-job-19:123456789",
+        )
+    assert chain.opens == 1
+    assert sent == []
+
+
 def _purchase_fixture(tmp_path, monkeypatch):
     from test_private_receipt import _setup
     from timp.wire import address_from_privkey
@@ -494,7 +553,7 @@ def _signed_claims():
             "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
             "driver_version": "550.90", "vbios_version": "96.00.00.00.01",
         }],
-    }}}
+    }, "gce": {"instance_name": "gpu-job-19", "instance_id": "123456789"}}}
 
 
 def test_settled_delivery_fails_private_verification_without_hiding_payment(tmp_path, monkeypatch, capsys):
