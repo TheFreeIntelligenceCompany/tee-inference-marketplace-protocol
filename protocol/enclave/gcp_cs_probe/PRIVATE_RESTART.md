@@ -1,6 +1,6 @@
 # Buyer checks across a replacement worker
 
-**Predeclared experiment for H09 and P06.** Apply this plan to the single H100, Qwen2.5-7B-Instruct, 128-token, one-sequence worker in [the frozen release](private-plan-41.json). This is a separate, proof-only check. It does not change the [single-order plan](private-plan-43.json) or qualify a case by itself.
+**Release 44 experiment for H09 and P06.** Apply these checks to the single H100, Qwen2.5-7B-Instruct, 128-token, one-sequence worker in [the frozen release](private-plan-44.json). Record the baseline on the no-order VM. Compare it on the separate conditional purchase VM before opening a channel. Keep each proof-only check separate from the unfunded-channel diagnostic and any purchase. No proof-only result can qualify a paid case.
 
 ## Question and scope
 

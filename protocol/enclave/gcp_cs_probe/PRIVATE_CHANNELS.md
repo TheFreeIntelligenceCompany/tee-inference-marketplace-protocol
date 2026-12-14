@@ -6,7 +6,13 @@ The [outbound decision rules](PRIVATE_OUTBOUND.md) separate software identity, p
 
 ## Candidate and scope
 
-### Restricted controller on the trial 41 image
+### Current candidate, release 44
+
+The [new release](private-plan-44.json) uses the same Qwen2.5-7B model and the primary 128-token, single-sequence profile. The worker and buyer now agree on the public payment channel before the buyer sends the encrypted conversation. The buyer checks an acknowledgment signed by the attested execution key for this exact proof and channel. The worker checks those public fields again against the decrypted order before generation. The previous image cannot authorize new orders.
+
+No launch or purchase on this image is recorded here. The [source and observation inventory](PRIVATE_OUTBOUND.md) applies from boot through shutdown. The [review worksheet](PRIVATE_REVIEW.md) lists the missing platform and independent evidence. An earlier image’s observations stay attached to that image. They cannot count toward this release.
+
+### Historical controller on the trial 41 image
 
 The [frozen plan](private-plan-41.json) starts all 49 cases untested. It pins the [worker and buyer at `76196da6`](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/76196da6c8a5aaf9ece9c776cf8c060e4d1894e5/protocol/enclave/gcp_cs_probe), the reconstructed image, the model manifest and separate hashes for each execution profile. Only the 128-token single-sequence request is primary. A successful 32-token Typo order or paired control has a different settings commitment. Record it separately.
 
@@ -20,7 +26,7 @@ For any subsequent synthetic order, require public control hits in the actual VM
 
 ### What a buyer approves before a new request
 
-The private Qwen test buyer ships with a [local release policy](private_release.py). It accepts one reviewed worker digest, one model manifest and three exact combinations of execution profile and isolation policy from [the frozen release record](private-plan-41.json). The 128-token single-sequence profile is the primary test. Both 32-token profiles remain supplemental. Changing the batch size, token limit, caching policy or model requires a matching local approval. A seller cannot supply the buyer's list. The `--runtime` argument selects an expected value within that list.
+The private Qwen test buyer ships with a [local release policy](private_release.py). It accepts one reviewed worker digest, one model manifest and three exact combinations of execution profile and isolation policy from [the frozen release record](private-plan-44.json). The 128-token single-sequence profile is the primary test. Both 32-token profiles remain supplemental. Changing the batch size, token limit, caching policy or model requires a matching local approval. A seller cannot supply the buyer's list. The `--runtime` argument selects an expected value within that list.
 
 The [buyer client](private_client.py) checks this policy before sending a public challenge, after the attestation appraisal, before signing an order, before funding and before sending the sealed request. It reopens the record at each step. A changed or missing record stops new work. A withdrawal after funding can leave a deposit awaiting the channel refund deadline. [Historical recovery](private_history.py) uses evidence saved at the time of authorization and cannot authorize another order.
 
@@ -30,7 +36,7 @@ The source revision in the record identifies the worker. Subsequent buyer and ob
 
 ### How the buyer checks an outbound policy change
 
-The [offline comparison](private-policy-image-41-result.json) rebuilt the approved worker, then changed only the fixed funding service hostname to `example.invalid` in a temporary source copy. The [test](test_private_policy_image.py) checked that exactly one file changed in the layer. The rebuilt image matched the buyer’s release pin. The variant had a different image digest, failed the original digest check and was refused by the buyer before it created a challenge or contacted a peer. The test never ran either image. A live buyer still has to verify that the signed launch matches this pin. A build comparison cannot show which connections the running machine made.
+The [offline comparison](private-policy-image-44-result.json) rebuilt the approved worker, then changed only the fixed funding service hostname to `example.invalid` in a temporary source copy. The [test](test_private_policy_image.py) checked that exactly one file changed in the layer. The rebuilt image matched the buyer’s release pin. The variant had a different image digest, failed the original digest check and was refused by the buyer before it created a challenge or contacted a peer. The test never ran either image. A live buyer still has to verify that the signed launch matches this pin. A build comparison cannot show which connections the running machine made.
 
 ### What padding hides
 
@@ -123,9 +129,11 @@ The seller should be assumed able to access every log and every public claim. A 
 
 ### Local operator separation
 
-The [recorded Linux run](private-local-roles-41-result.json) used [four processes under separate Linux accounts](test_private_linux_roles.py) with [synthetic role fixtures](private_linux_role_fixture.py). The trial 41 protocol code ran against local Anvil. Inference and hardware appraisal were simulated. The worker generated an output marker independent of the buyer’s input. All 24 cross-user file access checks returned permission denied. The keeper submitted one encrypted claim, the seller received 24 test micro-units and a fresh buyer process recovered the completion after the worker exited. A different reader could not open the buyer’s archive. Neither role access checks nor marker scans establish protection from the administrator of that machine.
+In the [release 44 Linux run](private-local-roles-44-result.json), the worker fixture read the local contract state, checked escrow and signed the acknowledgment. The buyer sent three frames and received four, including the additional funding exchange. All 24 cross-user access checks were denied. The keeper settled one claim and the seller received 24 test micro-USDC. A new buyer process recovered the result. Another reader could not open the approval. The scanner detected its positive controls and reported zero matches for markers or private keys in the inspected outputs. Inference and attestation were simulated, and one administrator controlled all four accounts.
 
-To reproduce, use the base revision and two file hashes in the record. Supply the two compiled local contract artifacts, an arm64 Python 3.12.16 image, Linux arm64 Anvil and the listed packages in a read-only site-packages tree. Build the dependencies outside the runner. Pin the image, executable, source and dependencies before starting. For the recorded run, uv compiled the project requirements for Python 3.12 and `aarch64-manylinux_2_28` with hashes and installed only wheels. The test directory and inputs must contain no operator credentials or other data.
+The [earlier Linux run](private-local-roles-41-result.json) used [four processes under separate Linux accounts](test_private_linux_roles.py) with [synthetic role fixtures](private_linux_role_fixture.py). The trial 41 protocol code ran against local Anvil. Inference and hardware appraisal were simulated. The worker generated an output marker independent of the buyer’s input. All 24 cross-user file access checks returned permission denied. The keeper submitted one encrypted claim, the seller received 24 test micro-units and a fresh buyer process recovered the completion after the worker exited. A different reader could not open the buyer’s archive. Neither role access checks nor marker scans establish protection from the administrator of that machine.
+
+To reproduce release 44, archive the protocol directory at the recorded revision using the timestamp and format in the record. Check the archive digest. For the historical run use its base revision and the two additional file hashes. Supply the two compiled local contract artifacts, an arm64 Python 3.12.16 image, Linux arm64 Anvil and the listed packages in a read-only site-packages tree. Build the dependencies outside the runner. Pin the image, executable, source and dependencies before starting. For the recorded run, uv compiled the project requirements for Python 3.12 and `aarch64-manylinux_2_28` with hashes and installed only wheels. The test directory and inputs must contain no operator credentials or other data.
 
 Start a disposable Linux container with no external network, a read-only filesystem, no new privileges, core dumps off, and all capabilities removed except SETUID and SETGID. Give it 256 MiB of writable tmpfs at `/tmp` with mode 1777 and the nosuid, nodev and noexec flags. Mount the protocol tree at `/work/protocol` read-only and set the Python search path to that directory and its `enclave` and `enclave/gcp_cs_probe` directories. Set `TIMP_TEST_LINUX_ROLES=1` only in this disposable container. Make the following command the only process at PID 1. The container exits after this single test. Do not run it in a shared PID namespace.
 

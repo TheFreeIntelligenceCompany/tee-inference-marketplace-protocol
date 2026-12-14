@@ -20,6 +20,10 @@ A complete match prints a JSON record of public identifiers. The optional `--run
 
 The release record is a buyer-controlled reference, with no automated signing or distribution service. The test client enforces the record before a new order. Live approval additionally requires fresh signed platform evidence, a matching TLS certificate, job keys and model-load generation. A reproducible build alone cannot establish the behavior of the reviewed software, the safety of the base OS or the confidentiality of a specific conversation.
 
+### Release 44 on December 14, 2026
+
+The [Linux build](private-rebuild-44-linux.json) and [macOS buyer preflight](private-reference-44-result.json) matched the frozen worker layer and image. They used different operating systems on the same Studio with the same administrator, Git source and cached input files. The [single-hostname change](private-policy-image-44-result.json) changed the image digest and stopped the buyer before it issued a challenge. The [review worksheet](PRIVATE_REVIEW.md) describes the separate reproduction required before admission.
+
 ### Historical Linux reconstruction of the trial 41 image on December 14, 2026
 
 The [recorded Linux build](private-rebuild-41-linux.json) used fresh downloads of all 21 dependency artifacts and both base descriptors. The build ran offline as an unprivileged user in an ARM64 Linux container with a read-only root and no host mounts. It staged 950 files and reconstructed the AMD64 worker image manifest. Its digest matched the [image appraised on the H100 in trial 41](private-trial-41.json). The Go tool reported a shared default workspace and installation path. The build used its local standard library with modules and network disabled.

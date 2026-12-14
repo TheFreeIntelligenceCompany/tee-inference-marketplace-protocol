@@ -1,0 +1,35 @@
+{
+  "schema": "timp.offline_policy_image.v1",
+  "date_utc": "2026-12-14",
+  "scope": "Controlled offline comparison of the release and a single fixed hostname change. Neither image was run or pushed. No hardware attestation or network behavior was observed.",
+  "source_revision": "e77aa7e9535fdc0ac2546924f224c3a4b16c12ac",
+  "worker_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0",
+  "source_base": "Git archive of protocol at the buyer source revision. The worker layer inputs were the same as in private-rebuild-44-linux.json.",
+  "test": "test_private_policy_image.py",
+  "test_sha256": "1345241d04e624cbfa9b7737b7ef0a3b4c99857d610fa54cd1aeed34a4d66812",
+  "platform": "Mac Studio, macOS arm64, pinned Go 1.26.4 image verifier",
+  "release": "private-plan-44.json",
+  "change": {
+    "file": "opt/timp/private_fixed_services.py",
+    "field": "FUNDING_HOST",
+    "from": "sepolia.base.org",
+    "to": "example.invalid"
+  },
+  "observation": {
+    "approved_baseline_image": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b",
+    "approved_baseline_layer": "sha256:de9f21fe8b2b555f1f387de2e45422b41840a14ac798b8cd68fa16fe23a12261",
+    "baseline_image_matches_release": true,
+    "baseline_layer_matches_release": true,
+    "buyer_rejects_variant_before_challenge": true,
+    "changed_archive_members": 1,
+    "original_image_pin_rejects_variant": true,
+    "variant_image": "sha256:14803cde0b6233173db8151601286c6577bf87972ae41d07bb47b0dcbe2b94e2",
+    "variant_layer": "sha256:dafc47a3494f166a1f3083fa6d39decdbd6d62694db416fc82b638e877965e09",
+    "variant_layer_differs": true
+  },
+  "limits": [
+    "Unchanged member names, modes and file contents were compared across the two worker layers, except for the one expected hostname substitution.",
+    "A peer cannot be accepted merely by supplying a digest. The live buyer must also verify the launch token, challenge and NVIDIA evidence.",
+    "This result does not establish enforcement of the outbound restrictions, application correctness or absence of other communication channels."
+  ]
+}
