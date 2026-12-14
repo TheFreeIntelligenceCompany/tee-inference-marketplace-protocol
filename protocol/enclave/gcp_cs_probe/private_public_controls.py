@@ -47,7 +47,7 @@ def _log_rows(entries: object, *, project: str, zone: str, name: str,
     if type(entries) is not list or len(entries) > _MAX_LOG_ENTRIES:
         _invalid()
     selected = []
-    seen_insert_ids = set()
+    seen_insert_keys = set()
     total_bytes = 0
     for entry in entries:
         if type(entry) is not dict or not entry:
@@ -59,7 +59,18 @@ def _log_rows(entries: object, *, project: str, zone: str, name: str,
         if total_bytes > _MAX_LOG_EXPORT_BYTES:
             _invalid()
         _log_category(entry.get("logName"), project)
-        _timestamp(entry.get("timestamp"))
+        timestamp_ns = _timestamp(entry.get("timestamp"))
+        insert_id = entry.get("insertId")
+        if insert_id is not None:
+            if type(insert_id) is not str or not insert_id:
+                _invalid()
+            # Cloud Logging defines duplicates by project, timestamp and insertId;
+            # logName is not part of the key. Normalize timestamps before comparing.
+            # https://docs.cloud.google.com/logging/docs/reference/v2/rest/v2/LogEntry
+            insert_key = (timestamp_ns, insert_id)
+            if insert_key in seen_insert_keys:
+                _invalid()
+            seen_insert_keys.add(insert_key)
         resource = entry.get("resource")
         if resource is None:
             continue
@@ -81,11 +92,6 @@ def _log_rows(entries: object, *, project: str, zone: str, name: str,
             _invalid()
         if "instance_name" in labels and labels["instance_name"] != name:
             _invalid()
-        insert_id = entry.get("insertId")
-        if insert_id is not None:
-            if type(insert_id) is not str or not insert_id or insert_id in seen_insert_ids:
-                _invalid()
-            seen_insert_ids.add(insert_id)
         selected.append(entry)
     return selected
 

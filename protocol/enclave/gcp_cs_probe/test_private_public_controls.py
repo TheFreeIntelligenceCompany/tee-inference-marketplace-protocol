@@ -18,14 +18,16 @@ METRIC = "compute.googleapis.com/instance/cpu/utilization"
 OTHER_INSTANCE = "2234567890123456"
 
 
-def _entry(*, instance=INSTANCE, payload=NAME_SUFFIX, resource_type="gce_instance"):
+def _entry(*, instance=INSTANCE, payload=NAME_SUFFIX, resource_type="gce_instance",
+           timestamp="2026-12-13T14:10:00Z", log_name=None, insert_id=None):
     return {
-        "logName": f"projects/{PROJECT}/logs/compute.googleapis.com%2Finstance",
-        "timestamp": "2026-12-13T14:10:00Z",
+        "logName": log_name or f"projects/{PROJECT}/logs/compute.googleapis.com%2Finstance",
+        "timestamp": timestamp,
         "resource": {"type": resource_type, "labels": {
             "project_id": PROJECT, "zone": ZONE, "instance_id": instance,
         }},
         "textPayload": payload,
+        **({} if insert_id is None else {"insertId": insert_id}),
     }
 
 
@@ -205,6 +207,41 @@ def test_metric_series_without_a_label_map_remains_well_formed_when_unlabeled():
     assert result["metric_points"] == 1
     assert result["metric_suffix_hits"] == 0
     assert result["complete"] is False
+
+
+def test_same_project_timestamp_and_insert_id_are_duplicate_across_log_names_and_formats():
+    data = _data()
+    data["entries"] = [
+        _entry(insert_id="reused", payload=NAME_SUFFIX),
+        _entry(insert_id="reused", timestamp="2026-12-13T14:10:00.000000000Z",
+               log_name=f"projects/{PROJECT}/logs/other", payload=NAME_SUFFIX),
+    ]
+
+    with pytest.raises(ValueError, match="^public control observation incomplete$"):
+        controls.check_controls(**data)
+
+
+def test_same_insert_id_at_distinct_timestamps_counts_both_valid_rows():
+    data = _data()
+    data["entries"] = [
+        _entry(insert_id="reused", payload=NAME_SUFFIX),
+        _entry(insert_id="reused", timestamp="2026-12-13T14:10:01Z",
+               log_name=f"projects/{PROJECT}/logs/other", payload=NAME_SUFFIX),
+    ]
+
+    result = controls.check_controls(**data)
+
+    assert result["log_rows"] == 2
+    assert result["log_suffix_hits"] == 2
+    assert result["complete"] is True
+
+
+def test_foreign_project_log_name_stays_refused():
+    data = _data()
+    data["entries"] = [_entry(log_name="projects/other-project/logs/compute.googleapis.com%2Finstance")]
+
+    with pytest.raises(ValueError, match="^public control observation incomplete$"):
+        controls.check_controls(**data)
 
 
 def test_channel_diagnostics_keep_positive_channels_when_logs_are_refused():
