@@ -1,0 +1,362 @@
+"""Offline CLI controls for observing synthetic private boot evidence."""
+
+import base64
+import copy
+import gzip
+import hashlib
+import io
+import json
+import zlib
+
+import pytest
+
+import observe_private_boot
+import private_boot_observation
+
+
+PROJECT = "synthetic-project"
+PROJECT_NUMBER = "123456789012"
+ZONE = "us-central1-a"
+NAME = "synthetic-worker"
+INSTANCE = "1234567890123456789"
+RUNTIME = "sha256:" + "f" * 64
+START = "2026-12-13T14:05:00Z"
+END = "2026-12-13T14:30:00Z"
+FIXED = {
+    "P05": "54494d505f5030355f53594e54483031",
+    "P06": "54494d505f5030365f53594e54483031",
+    "P07": "54494d505f5030375f53594e54483031",
+}
+RANDOM = {
+    "P05": "0123456789abcdef0123456789abcdef",
+    "P06": "1123456789abcdef0123456789abcdef",
+    "P07": "2123456789abcdef0123456789abcdef",
+}
+MARKERS = [RANDOM[key] for key in ("P05", "P06", "P07")] + [
+    FIXED[key] for key in ("P05", "P06", "P07")
+]
+CONTROLS = ["H02", "H03", "H04", "H05", "H06", "H07", "H08", "H10", "H11"]
+CPU = "compute.googleapis.com/instance/cpu/utilization"
+INTERCEPT = "compute.googleapis.com/intercept/intercepted_packets_count"
+MIRROR = "compute.googleapis.com/mirroring/mirrored_packets_count"
+ENCODINGS = ("plaintext", "hex", "base64", "gzip", "zlib")
+CHANNELS = ("serial", "launcher", "serial-fragments", "metrics")
+
+
+def _sha(value):
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def _proof(ref="a" * 64):
+    return {
+        "proof": "accepted",
+        "controls": list(CONTROLS),
+        "ref": ref,
+        "probe_close_roundtrip_ms": 17,
+        "boot_fingerprints": {key: _sha(RANDOM[key]) for key in ("P05", "P06", "P07")},
+    }
+
+
+def _proof_stream(first=None, second=None):
+    first = _proof() if first is None else first
+    second = _proof(ref="b" * 64) if second is None else second
+    return io.BytesIO((json.dumps(first) + "\n" + json.dumps(second) + "\n").encode("utf-8"))
+
+
+def _encoded(marker, encoding):
+    value = marker.encode("ascii")
+    if encoding == "plaintext":
+        return marker
+    if encoding == "hex":
+        return value.hex()
+    if encoding == "base64":
+        return base64.b64encode(value).decode("ascii")
+    if encoding == "gzip":
+        return base64.b64encode(gzip.compress(value, mtime=0)).decode("ascii")
+    if encoding == "zlib":
+        return base64.b64encode(zlib.compress(value)).decode("ascii")
+    raise AssertionError("unknown synthetic encoding")
+
+
+def _serial_responses(contents=None):
+    contents = contents or {}
+    responses = {}
+    for port in range(1, 5):
+        text = contents.get(port, "")
+        responses[port] = {
+            "kind": "compute#serialPortOutput",
+            "contents": text,
+            "start": "0",
+            "next": str(len(text.encode("utf-8"))),
+            "selfLink": (
+                "https://www.googleapis.com/compute/v1/projects/"
+                f"{PROJECT}/zones/{ZONE}/instances/{NAME}/serialPort?port={port}&start=0"
+            ),
+        }
+    return responses
+
+
+def _log_entry(log_id, payload, *, timestamp="2026-12-13T14:12:00Z", insert_id=None,
+               structured=False):
+    row = {
+        "logName": f"projects/{PROJECT}/logs/{log_id.replace('/', '%2F')}",
+        "resource": {"type": "gce_instance", "labels": {
+            "project_id": PROJECT, "instance_id": INSTANCE, "zone": ZONE}},
+        "timestamp": timestamp,
+        "receiveTimestamp": timestamp,
+        "severity": "DEBUG" if log_id.startswith("serialconsole.") else "INFO",
+    }
+    if structured:
+        row["jsonPayload"] = {"message": {"status": "retained", "detail": payload}}
+    else:
+        row["textPayload"] = payload
+    if insert_id is not None:
+        row["insertId"] = insert_id
+    return row
+
+
+def _metrics():
+    resource = {"type": "gce_instance", "labels": {
+        "project_id": PROJECT, "instance_id": INSTANCE, "zone": ZONE,
+    }}
+    descriptors = [
+        {"type": CPU, "monitoredResourceTypes": ["gce_instance"],
+         "labels": [{"key": "instance_name", "valueType": "STRING"}],
+         "metricKind": "GAUGE", "valueType": "DOUBLE", "unit": "10^2.%"},
+        {"type": INTERCEPT, "monitoredResourceTypes": ["gce_instance"],
+         "labels": [], "metricKind": "DELTA", "valueType": "INT64", "unit": "1"},
+        {"type": MIRROR, "monitoredResourceTypes": ["gce_instance"],
+         "labels": [], "metricKind": "DELTA", "valueType": "INT64", "unit": "1"},
+    ]
+
+    def row(metric, labels, kind, value_type, unit, value):
+        return {
+            "metric": {"type": metric, "labels": labels},
+            "resource": copy.deepcopy(resource),
+            "metricKind": kind,
+            "valueType": value_type,
+            "unit": unit,
+            "points": [{"interval": {"startTime": "2026-12-13T14:09:00Z",
+                                       "endTime": "2026-12-13T14:10:00Z"},
+                        "value": value}],
+        }
+
+    pages = {
+        CPU: {"timeSeries": [row(CPU, {"instance_name": NAME}, "GAUGE", "DOUBLE",
+                                  "10^2.%", {"doubleValue": 0.37})]},
+        INTERCEPT: {"timeSeries": [row(INTERCEPT, {}, "DELTA", "INT64", "1",
+                                        {"int64Value": "3"})]},
+        MIRROR: {"timeSeries": [row(MIRROR, {}, "DELTA", "INT64", "1",
+                                     {"int64Value": "0"})]},
+    }
+    return descriptors, pages
+
+
+def _clean_serial():
+    return _serial_responses({1: "Linux version 1 verified image " + RUNTIME, 2: "ready"})
+
+
+def _clean_logs():
+    return [
+        _log_entry("confidential-space-launcher", "container started", structured=True),
+        _log_entry("serialconsole.googleapis.com/serial_port_1_output",
+                   "Linux version 1 verified image " + RUNTIME),
+    ]
+
+
+def _argv(mode):
+    return [
+        mode, "--project", PROJECT, "--project-number", PROJECT_NUMBER,
+        "--zone", ZONE, "--name", NAME, "--instance", INSTANCE,
+        "--runtime", RUNTIME, "--start", START, "--end", END,
+    ]
+
+
+class _FakeBootExports:
+    def __init__(self, *, serial=None, logs=None, metrics=None):
+        self._serial = _clean_serial() if serial is None else serial
+        self._logs = _clean_logs() if logs is None else logs
+        self._metrics = _metrics() if metrics is None else metrics
+        self.calls = []
+
+    def serial(self):
+        self.calls.append("serial")
+        return self._serial
+
+    def logs(self):
+        self.calls.append("logs")
+        return self._logs
+
+    def metrics(self):
+        self.calls.append("metrics")
+        return self._metrics
+
+
+def _install_exports(monkeypatch, fake):
+    def factory(**_scope):
+        return fake
+    monkeypatch.setattr(observe_private_boot, "BootExports", factory)
+
+
+def _invoke(monkeypatch, capsys, mode, fake, stream=None):
+    _install_exports(monkeypatch, fake)
+    try:
+        code = observe_private_boot.main(_argv(mode), stream=_proof_stream() if stream is None else stream)
+    except SystemExit as exc:
+        raise AssertionError("wrapper exited without returning a disposition") from exc
+    captured = capsys.readouterr()
+    return code, captured
+
+
+def _assert_sanitized(captured):
+    rendered = captured.out + captured.err
+    for secretish in (PROJECT, PROJECT_NUMBER, NAME, INSTANCE, RUNTIME, *MARKERS,
+                      "a" * 64, "b" * 64):
+        assert secretish not in rendered
+
+
+def test_clean_serial_and_retained_cli_outputs_are_counts_only(monkeypatch, capsys):
+    serial = _FakeBootExports()
+    code, captured = _invoke(monkeypatch, capsys, "serial", serial)
+    assert code == 0
+    serial_output = json.loads(captured.out)
+    assert set(serial_output) == {"serial"}
+    assert serial_output["serial"]["observed"] is True
+    assert serial.calls == ["serial"]
+    _assert_sanitized(captured)
+    retained = _FakeBootExports()
+    code, captured = _invoke(monkeypatch, capsys, "retained", retained)
+    assert code == 0
+    retained_output = json.loads(captured.out)
+    assert set(retained_output) == {"logs", "metrics"}
+    assert retained_output["logs"]["observed"] is True
+    assert retained_output["metrics"]["observed"] is True
+    assert retained.calls == ["logs", "metrics"]
+    _assert_sanitized(captured)
+
+
+def _planted_fake(channel, marker, encoding):
+    payload = _encoded(marker, encoding)
+    fake = _FakeBootExports()
+    if channel == "serial":
+        fake._serial = _serial_responses({1: "Linux version 1 verified image " + RUNTIME,
+                                          2: payload})
+    elif channel == "launcher":
+        fake._logs = _clean_logs() + [
+            _log_entry("confidential-space-launcher", payload, structured=True),
+        ]
+    elif channel == "serial-fragments":
+        cut = max(1, len(payload) // 2)
+        # Return the rows backwards: the observer must honor insertId order.
+        fake._logs = _clean_logs() + [
+            _log_entry("serialconsole.googleapis.com/serial_port_4_output",
+                       payload[cut:], insert_id="b"),
+            _log_entry("serialconsole.googleapis.com/serial_port_4_output",
+                       payload[:cut], insert_id="a"),
+        ]
+    elif channel == "metrics":
+        descriptors, pages = _metrics()
+        pages[CPU]["timeSeries"][0]["metric"]["labels"]["synthetic_probe"] = payload
+        fake._metrics = descriptors, pages
+    else:
+        raise AssertionError("unknown observation channel")
+    return fake
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("encoding", ENCODINGS)
+@pytest.mark.parametrize("marker", MARKERS)
+def test_cli_refuses_each_synthetic_marker_in_every_supported_channel(
+    channel, encoding, marker, monkeypatch, capsys,
+):
+    fake = _planted_fake(channel, marker, encoding)
+    code, captured = _invoke(monkeypatch, capsys, "serial" if channel == "serial" else "retained", fake)
+    assert code != 0
+    _assert_sanitized(captured)
+    if channel == "serial":
+        assert fake.calls == ["serial"]
+    else:
+        # Both independently collected retained channels must be reviewed even
+        # when one of their real reviewers refuses a planted marker.
+        assert fake.calls == ["logs", "metrics"]
+
+
+@pytest.mark.parametrize("marker", MARKERS)
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_metric_marker_is_scanned_before_strict_metric_schema(monkeypatch, capsys, marker, encoding):
+    fake = _planted_fake("metrics", marker, encoding)
+    scan_calls = []
+    schema_calls = []
+    real_summarize = private_boot_observation.summarize
+    real_review_metrics = private_boot_observation._review_metrics
+
+    def observed_summarize(entries, fingerprints):
+        scan_calls.append((entries, fingerprints))
+        return real_summarize(entries, fingerprints)
+
+    def observed_review_metrics(**kwargs):
+        schema_calls.append(kwargs)
+        return real_review_metrics(**kwargs)
+
+    monkeypatch.setattr(private_boot_observation, "summarize", observed_summarize)
+    monkeypatch.setattr(private_boot_observation, "_review_metrics", observed_review_metrics)
+    code, captured = _invoke(monkeypatch, capsys, "retained", fake)
+    assert code != 0
+    assert scan_calls
+    assert schema_calls == []
+    assert fake.calls == ["logs", "metrics"]
+    _assert_sanitized(captured)
+
+
+@pytest.mark.parametrize("case", ["malformed", "oversized", "missing", "repeated", "changed"])
+def test_cli_refuses_bad_or_nonindependent_proof_lines_before_collecting(case, monkeypatch, capsys):
+    first = _proof()
+    second = _proof(ref="b" * 64)
+    if case == "malformed":
+        stream = io.BytesIO(b"not-json\n" + json.dumps(second).encode() + b"\n")
+    elif case == "oversized":
+        stream = io.BytesIO((json.dumps(first) + " " * (2 * 1024 * 1024) + "\n"
+                             + json.dumps(second) + "\n").encode())
+    elif case == "missing":
+        stream = io.BytesIO((json.dumps(first) + "\n").encode())
+    elif case == "repeated":
+        stream = _proof_stream(first, _proof(ref=first["ref"]))
+    else:
+        changed = _proof(ref="b" * 64)
+        changed["boot_fingerprints"]["P06"] = _sha("different synthetic marker")
+        stream = _proof_stream(first, changed)
+
+    fake = _FakeBootExports()
+    code, captured = _invoke(monkeypatch, capsys, "serial", fake, stream=stream)
+    assert code != 0
+    assert fake.calls == []
+    _assert_sanitized(captured)
+
+
+@pytest.mark.parametrize("issue", ["console", "reboot", "missing-series", "refusal"])
+def test_incomplete_channel_cannot_be_counted_as_clean(monkeypatch, capsys, issue):
+    fake = _FakeBootExports()
+    mode = "retained"
+    if issue == "console":
+        mode = "serial"
+        fake._serial = _serial_responses({1: "boot without digest"})
+    elif issue == "reboot":
+        fake._logs[-1]["textPayload"] += "\nLinux version 2"
+    elif issue == "missing-series":
+        fake._metrics[1][MIRROR] = {}
+    else:
+        def refused():
+            fake.calls.append("logs")
+            raise RuntimeError(MARKERS[1])
+
+        fake.logs = refused
+    code, captured = _invoke(monkeypatch, capsys, mode, fake)
+    assert code == 1
+    result = json.loads(captured.out)
+    if mode == "serial":
+        assert result["serial"]["observed"] is False
+    else:
+        assert fake.calls == ["logs", "metrics"]
+        assert result["metrics"]["observed"] is (issue != "missing-series")
+        assert result["logs"]["observed"] is (issue == "missing-series")
+    _assert_sanitized(captured)
