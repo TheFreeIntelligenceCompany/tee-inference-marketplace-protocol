@@ -12,6 +12,16 @@ class StartupRefusal(Exception):
         super().__init__("startup refused")
 
 
+def validate_fingerprints(value):
+    """Accept only the fixed public boot-marker fingerprint record."""
+    from private_transport import validate_boot_fingerprints
+
+    try:
+        return validate_boot_fingerprints(value)
+    except ValueError:
+        raise ValueError("invalid lifecycle fingerprints") from None
+
+
 def check_unrestricted_process_is_rejected():
     """P12. This supervisor can open a socket but must never get inference keys."""
     from private_compute import admit
@@ -35,8 +45,7 @@ def check(path):
 
     try:
         check_unrestricted_process_is_rejected()
-        if run(path) != ["P05", "P06", "P07"]:
-            raise StartupRefusal(89)
+        return validate_fingerprints(run(path))
     except StartupRefusal:
         raise
     except BaseException as exc:
@@ -50,12 +59,13 @@ def main():
     if len(sys.argv) != 2:
         raise SystemExit(89)
     try:
-        check(sys.argv[1])
+        fingerprints = validate_fingerprints(check(sys.argv[1]))
     except StartupRefusal as exc:
         raise SystemExit(exc.code) from None
     except BaseException:
         raise SystemExit(89) from None
-    print("passed", flush=True)
+    print("passed " + " ".join(fingerprints[label] for label in ("P05", "P06", "P07")),
+          flush=True)
 
 
 if __name__ == "__main__":

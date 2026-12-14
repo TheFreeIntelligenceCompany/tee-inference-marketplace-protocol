@@ -147,7 +147,7 @@ def _diagnose(worker):
     reached_tls_boundary = False
     original_server_context = worker.server_context
 
-    def stop_before_tls():
+    def stop_before_tls(*, boot_fingerprints):
         nonlocal reached_tls_boundary
         reached_tls_boundary = True
         raise _StopBeforeServing

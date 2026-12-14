@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 from pathlib import Path
 import subprocess
@@ -153,7 +154,15 @@ def test_run_requests_literal_echo_and_returns_only_controls(monkeypatch, tmp_pa
         for chat in chats
     ), "each lifecycle request must match diagnostic presentation D with its own fresh codes"
 
-    assert result == ["P05", "P06", "P07"]
+    expected_fingerprints = {
+        chat["messages"][-1]["content"].split()[0]: hashlib.sha256(
+            chat["messages"][-1]["content"].split()[1].encode("ascii")
+        ).hexdigest()
+        for chat in chats
+    }
+    assert result == {"P05": expected_fingerprints["54494d505f5030355f53594e54483031"],
+                      "P06": expected_fingerprints["54494d505f5030365f53594e54483031"],
+                      "P07": expected_fingerprints["54494d505f5030375f53594e54483031"]}
     assert capsys.readouterr() == ("", "")
     _assert_fixture_roots_empty(tmp_path)
 
@@ -231,6 +240,28 @@ def test_overlap_control_failure_has_fixed_code(monkeypatch):
         controls.run("/private/model/path")
     assert failure.value.code == 88
     assert str(failure.value) == "startup refused"
+
+
+@pytest.mark.parametrize("mode", ["wrong_label", "malformed", "duplicate", "fixed_collision"])
+def test_run_rejects_invalid_marker_identity_before_return(monkeypatch, mode):
+    import private_lifecycle_controls as controls
+
+    p05 = [controls._MARKERS["P05"], "a" * 32]
+    later = [controls._MARKERS["P06"], controls._MARKERS["P07"], "b" * 32, "c" * 32]
+    if mode == "wrong_label":
+        p05[0] = controls._MARKERS["P06"]
+    elif mode == "malformed":
+        p05[1] = "not-a-random-marker"
+    elif mode == "duplicate":
+        later[-1] = p05[1]
+    else:
+        p05[1] = controls._MARKERS["P07"]
+    monkeypatch.setattr(controls, "_run_crash_control",
+                        lambda *_: (b"fingerprint", {"identity": True}, p05))
+    monkeypatch.setattr(controls, "_run_restart_and_overlap", lambda *_: later)
+
+    with pytest.raises(controls.StartupFailure):
+        controls.run("/synthetic-model")
 
 
 def test_run_hides_order_preparation_errors_after_checkpoint(monkeypatch, tmp_path):

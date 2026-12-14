@@ -491,10 +491,21 @@ def start(server):
         raise SystemExit(code if code is not None else _STARTUP_HELPER) from None
     except BaseException:
         raise SystemExit(_STARTUP_HELPER) from None
-    if result.stdout != b"passed\n":
-        raise SystemExit(_STARTUP_HELPER)
     try:
-        server.context, server.der = server_context()
+        from private_boot import validate_fingerprints
+
+        match = re.fullmatch(rb"passed ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})\n",
+                             result.stdout)
+        if match is None:
+            raise ValueError
+        fingerprints = validate_fingerprints({
+            case: value.decode("ascii")
+            for case, value in zip(("P05", "P06", "P07"), match.groups(), strict=True)
+        })
+    except BaseException:
+        raise SystemExit(_STARTUP_HELPER) from None
+    try:
+        server.context, server.der = server_context(boot_fingerprints=fingerprints)
         server.deliveries = DeliveryQueue()
         server.server_activate()
     except BaseException:

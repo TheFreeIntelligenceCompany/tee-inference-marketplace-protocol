@@ -8,6 +8,7 @@ import binascii
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 import ssl
 
 from nacl.public import PrivateKey, PublicKey, SealedBox
@@ -23,6 +24,12 @@ PRIVATE_TRANSPORT_VERSION = "padded-v1"
 PRIVATE_DELTA_PLAINTEXT_BYTES = 4_096
 PRIVATE_DELTA_SIGNATURE_BYTES = 65
 PRIVATE_DELTA_MAX_FRAGMENTS = 512
+# Private UUID OID. The extension value is a DER OCTET STRING of three SHA-256 digests.
+_BOOT_FINGERPRINT_OID = "2.25.275340345035633482625176392504610736686"
+_BOOT_FINGERPRINTS = ("P05", "P06", "P07")
+_BOOT_FINGERPRINT_BYTES = 32
+_BOOT_FINGERPRINT_PAYLOAD_BYTES = 2 + len(_BOOT_FINGERPRINTS) * _BOOT_FINGERPRINT_BYTES
+_LOWER_SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _PRIVATE_CIPHERTEXT_BYTES = {
     "sealed": PRIVATE_ORDER_PLAINTEXT_BYTES + SEALED_BOX_OVERHEAD_BYTES,
     "delta": PRIVATE_DELTA_PLAINTEXT_BYTES + SEALED_BOX_OVERHEAD_BYTES,
@@ -218,7 +225,63 @@ def client_context():
     return ctx
 
 
-def server_context():
+def validate_boot_fingerprints(fingerprints):
+    if type(fingerprints) is not dict or set(fingerprints) != set(_BOOT_FINGERPRINTS):
+        raise ValueError("invalid boot fingerprints")
+    values = []
+    for marker in _BOOT_FINGERPRINTS:
+        value = fingerprints[marker]
+        if (type(value) is not str or _LOWER_SHA256.fullmatch(value) is None
+                or value == "0" * 64):
+            raise ValueError("invalid boot fingerprints")
+        values.append(value)
+    if len(set(values)) != len(_BOOT_FINGERPRINTS):
+        raise ValueError("invalid boot fingerprints")
+    return {marker: fingerprints[marker] for marker in _BOOT_FINGERPRINTS}
+
+
+def _boot_fingerprint_extension(fingerprints):
+    from cryptography import x509
+    from cryptography.x509.oid import ObjectIdentifier
+
+    normalized = validate_boot_fingerprints(fingerprints)
+    payload = b"\x04\x60" + b"".join(
+        bytes.fromhex(normalized[marker]) for marker in _BOOT_FINGERPRINTS
+    )
+    return x509.UnrecognizedExtension(ObjectIdentifier(_BOOT_FINGERPRINT_OID), payload)
+
+
+def read_boot_fingerprints(tls_der: bytes) -> dict[str, str]:
+    """Read the strict optional startup fingerprint extension from certificate DER."""
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import ObjectIdentifier
+
+        if type(tls_der) is not bytes or not tls_der or len(tls_der) > 1_048_576:
+            raise ValueError
+        cert = x509.load_der_x509_certificate(tls_der)
+        oid = ObjectIdentifier(_BOOT_FINGERPRINT_OID)
+        matches = [extension for extension in cert.extensions if extension.oid == oid]
+        if len(matches) != 1:
+            raise ValueError
+        extension = matches[0]
+        if extension.critical or not isinstance(extension.value, x509.UnrecognizedExtension):
+            raise ValueError
+        payload = extension.value.value
+        if (type(payload) is not bytes or len(payload) != _BOOT_FINGERPRINT_PAYLOAD_BYTES
+                or payload[:2] != b"\x04\x60"):
+            raise ValueError
+        raw = payload[2:]
+        fingerprints = {
+            marker: raw[index * _BOOT_FINGERPRINT_BYTES:(index + 1) * _BOOT_FINGERPRINT_BYTES].hex()
+            for index, marker in enumerate(_BOOT_FINGERPRINTS)
+        }
+        return validate_boot_fingerprints(fingerprints)
+    except Exception:
+        raise ValueError("invalid TLS boot fingerprint certificate") from None
+
+
+def server_context(*, boot_fingerprints=None):
     """Keep the ephemeral TLS key off persistent storage and out of argv."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization as ser
@@ -227,10 +290,14 @@ def server_context():
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "timp.invalid")])
     now = datetime.now(timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-            .public_key(key.public_key()).serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(minutes=1))
-            .not_valid_after(now + timedelta(hours=1)).sign(key, hashes.SHA256()))
+    builder = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+               .public_key(key.public_key()).serial_number(x509.random_serial_number())
+               .not_valid_before(now - timedelta(minutes=1))
+               .not_valid_after(now + timedelta(hours=1)))
+    if boot_fingerprints is not None:
+        extension = _boot_fingerprint_extension(boot_fingerprints)
+        builder = builder.add_extension(extension, critical=False)
+    cert = builder.sign(key, hashes.SHA256())
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.num_tickets = 0

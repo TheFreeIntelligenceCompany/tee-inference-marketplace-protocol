@@ -11,8 +11,11 @@ from types import SimpleNamespace
 import pytest
 
 
+_BOOT_OK = b"passed " + b" ".join(bytes([c]) * 64 for c in b"abc") + b"\n"
+
+
 def _controller(monkeypatch, *, model_error=None, controls_error=None,
-                helper_error=None, helper_stdout=b"passed\n"):
+                helper_error=None, helper_stdout=_BOOT_OK):
     import private_worker as worker
     import diagnose_private_boot as diagnostic
 

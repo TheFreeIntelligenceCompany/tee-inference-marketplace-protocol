@@ -2,6 +2,7 @@
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import math
 import os
@@ -49,6 +50,8 @@ _HEX_TEXT = re.compile(rb"[0-9a-fA-F]+\Z")
 _BASE64_TEXT = re.compile(rb"[A-Za-z0-9+/_-]*={0,2}\Z")
 _TRIAL_ID = re.compile(r"[1-9][0-9]{0,7}\Z", re.ASCII)
 _TRIAL_CASES = ("typo", "one", "two", "leave", "cancel", "tool", "single", "paired")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+MAX_TLS_CERTIFICATE_BYTES = 1024 * 1024
 
 
 def validate_trial_id(value):
@@ -69,6 +72,29 @@ def trial_archive_path(keys, case, trial_id=None):
 
 def report(**observations):
     print(json.dumps(observations, sort_keys=True), flush=True)
+
+
+def _required_boot_fingerprints(peer, auth):
+    """Read validated boot digests only from the certificate approved by prove()."""
+    try:
+        certificate = peer.getpeercert(binary_form=True)
+        if (type(certificate) is not bytes or not 0 < len(certificate)
+                <= MAX_TLS_CERTIFICATE_BYTES):
+            raise ValueError
+        approved_tls = auth["tls"]
+        if (type(approved_tls) is not str or len(approved_tls) != len(certificate) * 2
+                or re.fullmatch(r"[0-9a-f]+", approved_tls, re.ASCII) is None
+                or certificate.hex() != approved_tls):
+            raise ValueError
+        approved_hash = auth["proof"]["identity"]["settings"]["tls_sha256"]
+        actual_hash = hashlib.sha256(certificate).hexdigest()
+        if (type(approved_hash) is not str or _SHA256_HEX.fullmatch(approved_hash) is None
+                or not secrets.compare_digest(actual_hash, approved_hash)):
+            raise ValueError
+        from private_transport import read_boot_fingerprints, validate_boot_fingerprints
+        return validate_boot_fingerprints(read_boot_fingerprints(certificate))
+    except Exception:
+        raise ValueError("boot fingerprints rejected") from None
 
 
 def _wait_for_observer(timeout=OBSERVER_WAIT_SECONDS, *, fd=None):
@@ -492,6 +518,9 @@ def buyer_case(args):
     batch_size = batch_size_for_case(case)
     expected_ueid = getattr(args, "expected_ueid", None)
     expected_instance = validate_expected_instance(getattr(args, "expected_instance", None))
+    require_boot = getattr(args, "require_boot_fingerprints", False)
+    if require_boot and expected_instance is None:
+        raise ValueError("boot fingerprints require --expected-instance")
     observed_typo = case == "typo" and getattr(args, "wait_for_observer", False)
     if observed_typo and (args.action != "buy" or expected_instance is None):
         raise ValueError("observed Typo purchase requires a buyer-selected VM")
@@ -527,7 +556,10 @@ def buyer_case(args):
         if expected_instance is not None:
             proof_options["expected_instance"] = expected_instance
         approved = prove(peer, args.runtime, limit, **proof_options)
-        report(proof="accepted", controls=approved[1]["rejected"])
+        proof_report = {"proof": "accepted", "controls": approved[1]["rejected"]}
+        if require_boot:
+            proof_report["boot_fingerprints"] = _required_boot_fingerprints(peer, approved[1])
+        report(**proof_report)
         if getattr(args, "wait_for_observer", False):
             private_start = _wait_for_observer()
             report(observer_ready=True, private_start=private_start)
@@ -595,6 +627,8 @@ def main():
                    help="pin the independently approved nonzero H100 UEID (0x followed by 40 hex digits)")
     p.add_argument("--expected-instance", metavar="NAME:ID",
                    help="pin the signed GCE instance name and canonical numeric ID")
+    p.add_argument("--require-boot-fingerprints", action="store_true",
+                   help="require boot digests from the exact pinned live TLS certificate")
     p.add_argument("--cancel-after-first-delta", action="store_true",
                    help="for buy --case cancel, wait for and verify one synthetic encrypted delta before canceling")
     args = p.parse_args()
@@ -612,6 +646,11 @@ def main():
             args.expected_instance = validate_expected_instance(args.expected_instance)
         except ValueError:
             p.error("--expected-instance must be a valid GCE NAME:ID pin")
+    if args.require_boot_fingerprints:
+        if args.action not in ("buy", "prove"):
+            p.error("--require-boot-fingerprints supports only buyer buy and prove actions")
+        if args.expected_instance is None:
+            p.error("--require-boot-fingerprints requires --expected-instance")
     if (args.cancel_after_first_delta
             and (args.action != "buy" or args.case != "cancel")):
         p.error("--cancel-after-first-delta supports only buy --case cancel")
@@ -666,6 +705,13 @@ def main():
                 if str(exc) in ("worker rejected launch", "worker rejected isolate", "worker rejected attest"):
                     report(stage=str(exc))
                 raise
+            boot_fingerprints = None
+            boot_failed = False
+            if args.require_boot_fingerprints:
+                try:
+                    boot_fingerprints = _required_boot_fingerprints(peer, auth)
+                except ValueError:
+                    boot_failed = True
             started = time.monotonic()
             send(peer, {"probe": "finish"})
             response = receive(peer, 128)
@@ -674,8 +720,14 @@ def main():
                     if response == {"probe": reason}:
                         report(stage=reason)
                 raise ValueError("probe cleanup unconfirmed")
-            report(proof="accepted", controls=auth["rejected"], ref=execution.attestation_ref.hex(),
-                   probe_close_roundtrip_ms=round((time.monotonic() - started) * 1000))
+            if boot_failed:
+                raise ValueError("boot fingerprints rejected")
+            proof_report = {"proof": "accepted", "controls": auth["rejected"],
+                            "ref": execution.attestation_ref.hex(),
+                            "probe_close_roundtrip_ms": round((time.monotonic() - started) * 1000)}
+            if boot_fingerprints is not None:
+                proof_report["boot_fingerprints"] = boot_fingerprints
+            report(**proof_report)
     else:
         if (not args.keys or not args.case or not args.buyer or not args.runtime
                 or (args.action == "buy" and args.case == "typo" and not args.typo)):

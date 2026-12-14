@@ -2,7 +2,7 @@
 
 This module has no service, cloud, chain, or wallet interface. The controls
 exercise the production inference child over its anonymous pipe protocol and
-return only fixed qualification case IDs.
+return only fixed qualification labels with hashes of random markers.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import contextlib
 from dataclasses import dataclass
 import hashlib
 import os
+import re
 import select
 import secrets
 import signal
@@ -75,6 +76,27 @@ def _scratch_failure_code(reason: Any) -> int:
     if reason == "cleanup":
         return 87
     return 80
+
+
+def _fingerprint_boot_markers(crash_markers: Any, overlap_markers: Any) -> dict[str, str]:
+    """Validate the three labelled random markers and return only their hashes."""
+    fixed = [_MARKERS[label] for label in ("P05", "P06", "P07")]
+    if (len(set(fixed)) != 3
+            or type(crash_markers) is not list or len(crash_markers) != 2
+            or crash_markers[0] != _MARKERS["P05"]
+            or type(overlap_markers) is not list or len(overlap_markers) != 4
+            or overlap_markers[:2] != [_MARKERS["P06"], _MARKERS["P07"]]):
+        raise RuntimeError("synthetic lifecycle marker identity is invalid")
+    random_markers = [crash_markers[1], *overlap_markers[2:]]
+    if (any(type(marker) is not str or re.fullmatch(r"[0-9a-f]{32}", marker) is None
+            for marker in random_markers)
+            or len(set(random_markers)) != 3
+            or set(random_markers).intersection(fixed)):
+        raise RuntimeError("synthetic lifecycle marker identity is invalid")
+    hashes = [hashlib.sha256(marker.encode("ascii")).hexdigest() for marker in random_markers]
+    if len(set(hashes)) != 3 or "0" * 64 in hashes:
+        raise RuntimeError("synthetic lifecycle marker identity is invalid")
+    return {"P05": hashes[0], "P06": hashes[1], "P07": hashes[2]}
 
 
 @dataclass
@@ -490,8 +512,8 @@ def _run_restart_and_overlap(
     return markers + random_markers
 
 
-def run(model_path: str) -> list[str]:
-    """Run bounded internal synthetic checks; return case IDs only on success."""
+def run(model_path: str) -> dict[str, str]:
+    """Run bounded synthetic checks and return only random marker fingerprints."""
     phase = 80
     try:
         import private_worker
@@ -508,7 +530,7 @@ def run(model_path: str) -> list[str]:
         )
         if any(marker in second_markers for marker in first_markers):
             raise RuntimeError("synthetic lifecycle marker was reused")
-        return ["P05", "P06", "P07"]
+        return _fingerprint_boot_markers(first_markers, second_markers)
     except StartupFailure:
         raise
     except Exception:
