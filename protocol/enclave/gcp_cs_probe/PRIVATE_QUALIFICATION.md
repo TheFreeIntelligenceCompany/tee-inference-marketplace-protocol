@@ -614,6 +614,14 @@ At `9aca8214`, the protocol suite passed 1,887 tests, skipped 52 and reported th
 
 The [49-case matrix](private-candidate-41.json) remains unchanged. Two cases have passing hardware evidence, 15 have software evidence only, six are blocked and 26 are untested. No private customer traffic is approved.
 
+### Next synthetic purchase
+
+The [next test plan](private-plan-43.json) keeps the worker that passed the two unpaid checks in [trial 41](private-trial-41.json). It uses the verified 128-token, single-sequence profile for one Typo purchase. The [buyer adapter](private_trial.py) now requires the expected instance, startup fingerprints and an explicit observer release for that path. It generates its test marker only after those checks and sends the marker to Typo through standard input. The existing 32-token Typo option remains a separate profile.
+
+On the Studio, 52 focused checks passed. The real Typo executable also completed a 128-token synthetic purchase, recovery and refund on a local Anvil chain. Both legacy settlement cases passed separately. The chain, model and hardware evidence in this test are local fixtures. Live execution on the restricted worker remains outstanding.
+
+Before another lease, confirm cleanup of trial 42. Bound each new workload permission to a maximum of 40 minutes and the Spot VM to 35 minutes. Verify the precise conditions and deadlines, then remove the permissions explicitly after testing. Stop if the platform cannot enforce the limits.
+
 ## Trial 41 checked the restricted controller on a live H100
 
 **Decision on December 14 UTC.** Both buyer verifications succeeded. The observation requirements for customer traffic remain unmet. This run had no external purchase, payment or customer input. The [frozen plan](private-plan-41.json), [observations](private-trial-41.json) and [49 cases for this image](private-candidate-41.json) are separate records.

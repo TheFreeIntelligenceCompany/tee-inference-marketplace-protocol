@@ -1,0 +1,149 @@
+{
+  "schema": "timp.synthetic_precommitment.v1",
+  "scope": "One spot H100 on Google Confidential Space for synthetic observation. No production release, private customer data, mainnet funding or change to the TIMP settlement contracts.",
+  "inherits": "private-plan-41.json",
+  "source_revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+  "expected_runtime": "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a",
+  "layer_sha256": "52902970ebf0fc5d740f8860b4e85c19c8196ed180f70c1df8c7a72f70ea268e",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "model": "Qwen2.5-7B-Instruct BF16",
+  "profiles": {
+    "128x1": {
+      "profile_sha256": "sha256:0bc3efbbb68c2fa5ba3a9acc79b698dfc70dc3b518bf179c97d3984263608804",
+      "static_policy_sha256": "sha256:c5af881df9671516ee1f5cad6d6967a04356f9cfc879cf1a0759711bb812060b",
+      "purpose": "Only permitted order for this run. Use Typo with a 128-token cap and one sequence.",
+      "qualifies_primary_profile": true
+    },
+    "32x1": {
+      "profile_sha256": "sha256:0f361ae21ed93c4a97ddc893465a69bc6bb8c7b38d7580f32676ed9cffb48983",
+      "static_policy_sha256": "sha256:c3bdf9fa8308e11d41b35fc0630df9267f05721acab071115ad44fb01be2ba4d",
+      "purpose": "Supplemental 32-token reference only. Do not use for this order.",
+      "qualifies_primary_profile": false
+    },
+    "32x2": {
+      "profile_sha256": "sha256:3b40eb217b4ef5879a6c7b1f7c86cf859191a141e6fb455d23dbd48bd13f9b09",
+      "static_policy_sha256": "sha256:16b67a34ef0e312c3d02d5aa8c92a52b120c695d8990d2ff37649f53bb4d70f9",
+      "purpose": "Supplemental paired reference only. Do not use for this order.",
+      "qualifies_primary_profile": false
+    }
+  },
+  "primary": "128x1",
+  "name": "timp-priv-4afe-43-2f8e221cbde2908ac5de2c88849f9b50",
+  "location": "us-central1-a",
+  "maximum_lifetime_minutes": 35,
+  "service_limit": "One normal synthetic Typo purchase on Base Sepolia, with at most one deposit of 10,000 micro-units of test USDC. The buyer, seller collector and keeper use different processes and folders on one Studio account. No separate administration is claimed.",
+  "detector_policy": {
+    "test_before_start": "Keep the successful retained trial 41 calibration recorded in private-plan-42-calibration.json. The observer uses the same archive and rules. Do not change any classifier after inspecting this trial, and retain all stricter verdicts. Use separate positive controls on live serial, project logs and metric series.",
+    "serial": "Require all four direct serial ports from offset zero. Use the first 32 hexadecimal characters of the pinned image digest in port 1 as the public positive control. Require both marker groups to return zero hits.",
+    "logs": "The public, 32-character random suffix of this VM name must be detected in project logs scoped to that instance. Require one kernel startup and one verified image. Refuse unclassified records except at most one Go diagnostic of the exact fixed shape declared by private_h100_scope. Count it under the original strict decision as well.",
+    "metrics": "Require the same public suffix on the target VM's metric series. Require 43 instance descriptors and 43 queried results. All 38 approved types must be present with points. The five named extra types must be queried and empty for this VM. Any unexpected data, missing response, type or label prevents a purchase.",
+    "empty_only": [
+      "compute.googleapis.com/instance/cpu/scheduler_wait_time",
+      "compute.googleapis.com/instance/memory/balloon/ram_size",
+      "compute.googleapis.com/instance/memory/balloon/ram_used",
+      "compute.googleapis.com/instance/memory/balloon/swap_in_bytes_count",
+      "compute.googleapis.com/instance/memory/balloon/swap_out_bytes_count"
+    ],
+    "network": "No positive flagged connection, packet or byte point in the inspected window, including before, during or after startup. In the pinned worker the kernel must deny prohibited operations before it listens. VM counters lack process attribution and do not capture all traffic. Neither mechanism establishes a VM-wide policy.",
+    "strict": "Keep every original strict verdict. The bounded diagnostic only decides whether to proceed with one synthetic test. Never convert its result to a strict privacy pass.",
+    "coverage_test": "Exercise the live H100 detector on the new instance. Use a bounded test-only rule for the five explicitly queried types without VM data. A second diagnostic, malformed record, missing type, absent suffix, unclassified traffic or missing console review stops the experiment. In production, lack of independent evidence always blocks assurance."
+  },
+  "sequence": [
+    "Confirm the fixed hardware, hard deletion deadline, single approved workload digest, direct project routes, permissions, ingress and startup config. Stop on a change to the declared configuration.",
+    "Use two distinct no-order sessions on the verified instance. Require all specified buyer refusals, full 128-token policy, same three startup fingerprints and a different evidence reference in each session.",
+    "Observe the live no-order console and retained interval. Require both synthetic decision checks before opening the buyer session. Late arrivals can invalidate a clean observation. Every missing or ambiguous observation remains unresolved.",
+    "Obtain a fresh proof pinned to the same VM, compare the startup fingerprints and negative controls, and observe the public console control again. Release the local observer wait only on success. Then generate a new 32-hex marker and give it to the pinned Typo binary on stdin. Require only the approved 128-token single-turn request, never another profile or a fallback order.",
+    "Require the authorized job and channel to match a new durable collector record. Import that one encrypted claim to a separate keeper outbox. Require canonical payment, streaming and recovered delivery agreement, intended-reader success, wrong-reader refusal, and exact profile and charge. Require the Typo output to equal the verified response and the response text to equal the private synthetic marker.",
+    "Require a post-order proof, then scan the buyer-generated marker against direct serial before deletion, both operator directories, public transaction artifacts and delayed project logs and metrics. The normal response must contain this marker. A marker match fails the case even if another observation is incomplete.",
+    "Confirm unchanged startup fingerprints and route snapshots. Close the tunnel, confirm temporary VM and disks are gone, revoke both temporary grants. Collect the delayed interval after shutdown, recheck recovery and historical approval without the seller, and reconcile the expired test deposit. Never initiate a replacement purchase if a transaction is uncertain.",
+    "Record an inconclusive or failed result for missing or inconsistent evidence. Neither a successful purchase nor a marker scan upgrades other profiles, earlier builds or customer eligibility."
+  ],
+  "limits": [
+    "The operator observation tools do not provide a buyer-verifiable source of negative evidence. Noise-free captures cannot rule out previously unknown storage, logging, processing, timing or other side channels.",
+    "A pinned image and working payment do not establish software correctness, full input confidentiality, physical co-location, independent operator isolation or erasure. The earlier unidentified traffic is still unresolved.",
+    "The original 49 cases require independent evidence per case and a consistent configuration. Supplemental 32-token cases do not satisfy primary 128-token coverage."
+  ],
+  "buyer_revision": "7f1b50e577d555684651655470babd53b144656b",
+  "buyer_archive": {
+    "git_tree": "protocol",
+    "files": 319,
+    "digest": "sha256:81e3b3e37ebe9647d56818d8a87f4eef0020ccf2070c89a523bdd0295b9e2af9",
+    "method": "SHA-256 of the concatenation in path order of each UTF-8 archive path followed by one NUL byte and the 32 raw SHA-256 bytes of that file. Symlinks refused. Checked before each actor command."
+  },
+  "role_command_sha256": "e655e650decee18146713ae815dd9a708dad294820ecad8952d2dbd8f6736dd7",
+  "control_sha256": {
+    "private_trial.py": "22622f82fce424e6cf1d082ee1473c5698de0437f6dba020a55cb81035bc120b",
+    "private_frame_scan.py": "c9a88bc9db41948b2260d8046627a75fa507d490e778678ae2cd2ab2966fa358",
+    "private_serving_filter.py": "222f1f4d648c17bb4029695b6b8774c96f72b73e3c5e1c605872de276e9dcd82",
+    "private_service_filter.py": "3ee7dd4ca0f139c66695b9354f4ed4394027f431093ec6cb282731fe6894ffad",
+    "private_broker.py": "4e8f25cfb22cd1008d9b04607a82d31957298500885263abd7cf8ddeb71e5981",
+    "private_fixed_services.py": "24e480424bab17863b8f18f741fa1c1b56a33ecd5e98f0f6e5f87a8877f7052a",
+    "private_transport.py": "bc558f4a7ddc2aeb54336ac76df070a7599c65d38d2b9a3eaf6cb20139d7fb3f",
+    "private_worker.py": "5cb3fa68a355f4b48a2cbde07d001eb0f5c01ba2ea80c357fd69657d1ced7466",
+    "private_engine.py": "30450f227696dd81667ecf434e9bbf42e5f11a12a4e27e73a8001200ad0715d9",
+    "private_client.py": "a777beb6dd9cd7afdfd32472145a9f27aa4483f929f42918c86f8258c6ecf83a",
+    "private_receipt.py": "cf6ecec2d29527a2b27c49437fd3b98a8920bd345390c876b78cb346292de66d",
+    "private_relay.py": "2cc8b4ed591e272d7ae95e9805093c23a857353ca17909019f57ccba0d819fe4",
+    "private_handoff.py": "d5801fa6fc200b13a8f3d564b14539e844ba3d53d0a9bad373f5a1eb70510ea1",
+    "private_history.py": "106de2cabf65552c50ad68d86580541e0f447ef8be3188b8da9c05889d001654",
+    "private_refund.py": "2fe91750e843608fb144ad29bd5d66566d0f7b18d0b57fc0884e1d5d131f0513",
+    "private_attestation.py": "38d36d69b973b0288eed546230f11b8bb0de50f6fc6b42f2bf88317dd9e8d1fc",
+    "private_log_scan.py": "ec7b2cc2b4fce61004cfc79aaf44b3104899b1eda28765960586b3d28385f948",
+    "private_boot_exports.py": "c22ffd2436ba7216e32f262675719a1c0dcb59a71ce00e28b4a75d53718c64cc",
+    "private_public_controls.py": "059a91d2f4b1eb4d91092967ae33c09034a6b1154c2c56742913e3c7bdfaedb2",
+    "private_boot_observation.py": "22779e57c96f3e631e121a0b468833d992b8558a37804ade9ce6b8de027fa0ec",
+    "private_boot_logs.py": "098fa9a37a80832440a3f8f306481a2666ee7ee78ce010dc366a6d6cc99cd56a",
+    "private_monitoring.py": "849ee29ea44eb01f94c8c6c7770662c04a0b6ba5c83d06ac3fd6fb36260a7a65",
+    "private_observation_details.py": "c594c847f0ec5d73f6dd0b890cc67061617abe4697427f8c0a533d88c0a5de05",
+    "private_boot_timing.py": "f5b31a71516dfddf7d26751b92ffd0bb455324f8b3c042de07a7e1626f36d785",
+    "private_order_observation.py": "4735db5e3aad09a664c9cb85a0e6c9e3a0efcdaf1b338239a3a2d5b9b68a0b4c",
+    "private_serial.py": "05aef3d569e6d5b4c85f724a19ca6875cc9b351e998c39fcc1d7f29177ff2b37",
+    "private_h100_scope.py": "e00c7d8a3b2da4612bcd882062aa81a7fb7d380ba3998378ae426d9b17158c78",
+    "observe_private_boot.py": "80f7173a1eab8a1136361456f7aeaff89297d9f7dec21e05cda50edf0354cd6f",
+    "../../conformance/qualification/acceptance_cases.csv": "68ba6fac2eb9ab87f4c257c9d5d767db658ad78e935b4d6778935873e17c4061",
+    "private_synthetic_gate.py": "56c5a3ed920d723aad408e694c93eb1d2cde2bdcdf71223e8fb439c8c2e76af0",
+    "private_typo.py": "6dfc82a74635dd8925b3405bddb1e1ba2bbdd648790eed9bddd5c7e940f38dd3",
+    "qwen_typo.py": "421c80dadf0db9a5772b703fdd0f35be11db4f2d27968b8297558a67a5962e09",
+    "private_release.py": "13644cbd4620516d03ea7171db03c081ed7f88e45bb0fdac242468a1c88e8b11",
+    "private-plan-41.json": "fe212a2d141d064deb63e5253ef80769006fef6b8e8c2556a026aeeb8bc7b92b",
+    "private-plan-42-calibration.json": "168daf1d042bcfda61bbf03567d1d77cfaffef94cf04ebf4e1bf49a794fb852a",
+    "private_isolation.py": "dce075b520811964ec0fec9f47ecf498d0317499453c3c200675c878fe91a55e",
+    "private_compute.py": "14803274af6c4732e237ce766a7f0c8482e3527263d3072e109a4b90709a2291"
+  },
+  "decision": "The original requirements for hardware acceptance remain unchanged. The diagnostic permits a synthetic experiment only. Use the real per-channel outputs, keep each strict observation result and keep failed cases in the record. Do not use any of the operator reports for real buyer admission.",
+  "observer_revision": "16ba3d1ce2274281b2f6d2ec4bf4fa60d2ee385a",
+  "observer_archive_sha256": "dc53400c740c5fc2e3e516b79dbbd507b8b54304eb65128acf3e377d779637d7",
+  "observer_wrapper_sha256": "73cb0dd769c205693a02a1eca734236297d33e714b14307669ecedcc1be22b81",
+  "application_boundary": "The paid path uses the same measured worker as trial 41. Buyer, test harness, observations and documentation are outside the measured layer. Pin and compare those independently.",
+  "buyer_preflight": {
+    "reference": "private-reference-41-result.json",
+    "requirement": "Compare the independently derived worker, image, model and 128-token policy to the buyer release pin. Require the exact release before the challenge and before signing, depositing or disclosing.",
+    "typo_sha256": "0c3e871fac1f8ce78340dff75260adce0a39ca050e6ecc721c210ae40c3538c7",
+    "attestation": "Require a fresh Google production TDX token, local verification of NVIDIA evidence, matching TLS, job keys, GPU identity, VM name and ID. Verify every profile setting and all three boot fingerprints. A seller's verdict cannot replace these checks."
+  },
+  "operator_preflight": {
+    "previous": "private-trial-42.json",
+    "required": "Confirm removal of the previous VM, disks and both temporary permissions with authenticated reads. Check for a working operator session, no remaining resources in scope and no conflicting test account grant immediately before provisioning. Abort if the remaining budget or time cannot cover the run.",
+    "grants": "Only workloadUser on the dedicated project and reader on the private repository, bound to this workload account with the same request.time expiry within 40 minutes. Require at least 90 seconds between forced VM deletion and role expiry. Require explicit removal and verification afterward. Do not retry with unrestricted permissions.",
+    "login_failure": "Stop before funding or sending any new buyer input if control is lost. Reconcile an uncertain transaction without repeating it. Confirm resource and permission cleanup on recovery. A scheduled deletion alone is insufficient.",
+    "maximum_grant_minutes": 40
+  },
+  "private_operator_checks": {
+    "scope": "SHA-256 of the local qualification helpers only. These do not participate in worker attestation. The grant command separately verifies this file before granting permissions.",
+    "files": {
+      "gpuCreate43.sh": "f6ae58e32dc4aa9b45da253de768dda67696fd073b1508866cd3310d91df0869",
+      "gpuRevoke43.sh": "8debd473c506f0d4301c71c17a842589fed7029dbe9986b4f8816b178f3b9d6c",
+      "gpuDelete43.sh": "f5577e0d39cbdf4f56b9571095e217cf4d2bc82afab7e0d386cd2ba7afb909f8",
+      "gpuCheck43.sh": "0f52aaf49b0a1fda351708ee966403df81531b37497397f5e4bf2b6eedefb096",
+      "gpuStatus43.sh": "cb12caaa1838c276b1ad6fac926761399adfa89ebe229ed9a424483ad09d6788",
+      "gpuTunnel43.sh": "d0dcac15fdd27a943286b26878a8f2e52172cf24c5de0e41f519bb2a98b0500c",
+      "gpuSignal43.sh": "7de5a495c56852815501aae23814e5fadd30df78e3dc99b53380325d6a1321a4",
+      "gpuRouting43.py": "88d7576b7c5b90bc85d4391c282e1ee9008b1a803a99e9741fe2b665cdc76ff8",
+      "gpuVisibility43.py": "70385b3919c87ed847d5856477f55a52c504b80fde55dec793e4301496686d1c",
+      "routingRun43.sh": "b61d0f310eca66b792d0104baacde9149d26e120ad0cedd7ae305845eb812719",
+      "visibilityRun43.sh": "336424d0bf5b9f7ff8956595db95a27fe54adc6785c75913e9e4f6b9ca711b8e",
+      "readiness43.sh": "4e1b5d2ac9e7149af9ae327c894a0b4d8d2c6396c639f2463c80547705988d49",
+      "buyerStage43.sh": "e90923fdea9a46dd26a74d7e7704058d57624226fa5524d97b199b5d050e6fb8"
+    }
+  }
+}
