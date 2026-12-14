@@ -1,7 +1,5 @@
 """IAP-only Confidential Space controller. Only the child holds inference keys."""
 import contextlib
-import http.client
-import json
 import os
 from pathlib import Path
 import re
@@ -18,13 +16,12 @@ if __name__ == "__main__":
     sys.path.insert(1, "/opt/timp/libs")
 
 from eth_abi import encode as abi
-from eth_utils import keccak, to_checksum_address
+from eth_utils import to_checksum_address
 
 from private_scratch import ScratchMutationGuard, TmpEntryMutationGuard, scratch_digest
 from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
                                validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
-from qwen_receipt import CONTRACT
 from timp.execution_evidence import FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES
 from timp.wire import envelope_from_dict, envelope_to_dict, terms_from_dict, terms_to_dict
 
@@ -40,6 +37,7 @@ _STARTUP_ARTIFACTS = 71
 _STARTUP_HELPER_TIMEOUT = 72
 _STARTUP_HELPER = 73
 _STARTUP_SETUP = 74
+_STARTUP_EGRESS = 75
 _LIFECYCLE_CODES = frozenset(range(80, 90))
 GUEST_WATCH_ROOTS = (Path("/var/tmp"), Path("/dev/shm"))
 TMP_ENTRY_WATCH_ROOT = Path("/tmp")
@@ -187,7 +185,7 @@ def check_funding(raw, terms, buyer):
         raise ValueError("unfunded or inactive channel")
 
 
-def confirm_funding(request):
+def confirm_funding(request, broker, lease):
     if type(request) is not dict or set(request) != {"funding", "terms", "buyer"}:
         raise ValueError("invalid public funding request")
     try:
@@ -198,25 +196,16 @@ def confirm_funding(request):
         _terms, terms = _canonical_terms(request["terms"])
     except Exception:
         raise ValueError("invalid public funding request") from None
-    data = "0x" + keccak(text="state(bytes32)")[:4].hex() + funding
-    body = encode(dict(jsonrpc="2.0", id=1, method="eth_call",
-                       params=[{"to": CONTRACT, "data": data}, "latest"]))
-    # No redirects, caller-selected destinations, inherited proxies or request contents.
-    with contextlib.closing(http.client.HTTPSConnection("sepolia.base.org", timeout=15)) as conn:
-        conn.request("POST", "/", body, {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        raw = response.read(4097)
-        if response.status != 200 or len(raw) > 4096:
-            raise ValueError("channel check unavailable")
-        reply = json.loads(raw)
-        if reply.get("id") != 1 or "error" in reply or not reply["result"].startswith("0x"):
-            raise ValueError("invalid channel response")
-        check_funding(bytes.fromhex(reply["result"][2:]), terms, buyer)
+    # Only the public channel identifier crosses the fixed service boundary.
+    raw = broker.funding(lease, bytes.fromhex(funding))
+    check_funding(raw, terms, buyer)
 
 
 def child_env(root):
     env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH") if key in os.environ}
     env.update(HOME=str(root), TMPDIR=str(root), VLLM_USE_V1="0", CUDA_VISIBLE_DEVICES="0",
+               GLOO_SOCKET_IFNAME="lo", VLLM_HOST_IP="127.0.0.1",
+               NCCL_SOCKET_IFNAME="=lo", NCCL_IB_DISABLE="1",
                HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1",
                VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1", TOKENIZERS_PARALLELISM="false")
     for key in ("HF_HOME", "XDG_CACHE_HOME", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -453,12 +442,14 @@ def await_admission(peer, src):
 
 def order(server, peer, hello):
     from qwen_gpu import collect
-    from qwen_worker import google
 
     try:
         validate_hello(hello)
     except (ValueError, TypeError):
         send(peer, {"rejected": "unsupported_profile"})
+        return
+    if not server.broker.available():
+        send(peer, {"rejected": "launch"})
         return
     if not SLOTS.acquire(blocking=False):
         raise RuntimeError("capacity")
@@ -481,7 +472,7 @@ def order(server, peer, hello):
             stage = "attest"
             with ATTEST:
                 evidence = collect(gpu_nonce(h))
-                proof = google(bound_challenge(h, evidence))
+                lease, proof = server.broker.google(bound_challenge(h, evidence))
             bundle = dict(identity=h, gpu=evidence, google=proof)
             send(dst, bundle)
             send(peer, bundle)
@@ -500,7 +491,7 @@ def order(server, peer, hello):
             send(dst, request)
             funding = waiting(src, 30)
             stage = "funding"
-            confirm_funding(funding)
+            confirm_funding(funding, server.broker, lease)
             send(dst, {"authorized": True})
             stage = "inference"
             record = relay(peer, src, dst, h["meter"], funding["buyer"])
@@ -527,7 +518,7 @@ class Handler(socketserver.BaseRequestHandler):
             req = receive(peer, 8192)
             peer.settimeout(240)
             if req == {"health": True}:
-                send(peer, {"ready": True})
+                send(peer, {"ready": self.server.broker.available()})
             elif set(req) == {"pull"}:
                 send(peer, {"record": self.server.deliveries.next(req["pull"])})
             else:
@@ -562,6 +553,21 @@ def start(server):
             raise ValueError("missing boot controls")
     except BaseException:
         raise SystemExit(_STARTUP_ARTIFACTS) from None
+    # A single helper owns a finite pool of unused service sockets. It starts
+    # before TLS keys or inference children exist and is never respawned.
+    try:
+        from private_broker import launch
+        from private_serving_filter import install_serving_policy
+        with launch() as broker:
+            install_serving_policy(server.socket)
+            broker.require_alive()
+            server.broker = broker
+            _start_locked(server)
+    except Exception:
+        raise SystemExit(_STARTUP_EGRESS) from None
+
+
+def _start_locked(server):
     # Keep synthetic authorizations and test keys out of the serving process.
     # The bound socket is neither listening nor inherited by the rehearsal.
     try:
@@ -590,6 +596,7 @@ def start(server):
     except BaseException:
         raise SystemExit(_STARTUP_HELPER) from None
     try:
+        server.broker.require_alive()
         server.context, server.der = server_context(boot_fingerprints=fingerprints)
         server.deliveries = DeliveryQueue()
         server.server_activate()

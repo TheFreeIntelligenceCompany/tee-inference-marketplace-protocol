@@ -83,8 +83,14 @@ def test_unapproved_transport_is_rejected_before_setup(monkeypatch, transport):
 
 def test_no_inherited_proxy_or_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "invalid")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+    monkeypatch.setenv("VLLM_HOST_IP", "192.0.2.1")
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "eth0")
+    monkeypatch.setenv("NCCL_IB_DISABLE", "0")
     a, b = child_env(tmp_path/"a"), child_env(tmp_path/"b")
     assert "HTTP_PROXY" not in a
+    assert a["GLOO_SOCKET_IFNAME"] == "lo" and a["VLLM_HOST_IP"] == "127.0.0.1"
+    assert a["NCCL_SOCKET_IFNAME"] == "=lo" and a["NCCL_IB_DISABLE"] == "1"
     for key in ("HOME", "TMPDIR", "HF_HOME", "VLLM_CACHE_ROOT", "TORCHINDUCTOR_CACHE_DIR"):
         assert a[key] != b[key] and str(tmp_path/"a") in a[key]
     assert a["VLLM_USE_V1"] == "0" and a["HF_HUB_OFFLINE"] == "1"
@@ -152,9 +158,9 @@ def test_invalid_funding_rejected_before_http(monkeypatch, mutate):
         connections.append((args, kwargs))
         raise AssertionError("HTTP was reached before input validation")
 
-    monkeypatch.setattr(worker.http.client, "HTTPSConnection", forbidden_connection)
+    from types import SimpleNamespace
     with pytest.raises(ValueError):
-        worker.confirm_funding(request)
+        worker.confirm_funding(request, SimpleNamespace(funding=forbidden_connection), 0)
     assert connections == []
 
 
@@ -260,6 +266,14 @@ def test_prelisten_failures_exit_with_fixed_codes_without_serving(monkeypatch, s
         monkeypatch.setitem(sys.modules, "private_model_controls", type("Controls", (), {
             "run": staticmethod(lambda _: ["M02", "M03", "M04", "M05", "M06", "M07", "M10"]),
         }))
+    import contextlib
+    from types import SimpleNamespace
+    server.socket = object()
+    broker = SimpleNamespace(require_alive=lambda: None)
+    monkeypatch.setitem(sys.modules, "private_broker", SimpleNamespace(
+        launch=lambda: contextlib.nullcontext(broker)))
+    monkeypatch.setitem(sys.modules, "private_serving_filter", SimpleNamespace(
+        install_serving_policy=lambda _: None))
     if stage in ("helper_timeout", "helper_failure"):
         def rehearse(*_args, **_kwargs):
             if stage == "helper_timeout":
@@ -357,13 +371,14 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     from types import SimpleNamespace
     import private_worker as worker
     import qwen_gpu
-    import qwen_worker
 
     events = []
     proc = SimpleNamespace(returncode=None)
     src, dst, peer = object(), object(), SimpleNamespace(settimeout=lambda _: None)
     record = public_record()
-    server = SimpleNamespace(deliveries=DeliveryQueue(), model_path="unused", der=b"synthetic")
+    broker = SimpleNamespace(available=lambda: True, google=lambda _: (3, {}))
+    server = SimpleNamespace(deliveries=DeliveryQueue(), model_path="unused", der=b"synthetic",
+                             broker=broker)
 
     @contextlib.contextmanager
     def process(_, **kwargs):
@@ -389,7 +404,6 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     monkeypatch.setattr(worker, "gpu_nonce", lambda *_: b"")
     monkeypatch.setattr(worker, "bound_challenge", lambda *_: b"")
     monkeypatch.setattr(qwen_gpu, "collect", lambda *_: {})
-    monkeypatch.setattr(qwen_worker, "google", lambda *_: {})
     monkeypatch.setattr(worker, "send", deliver)
     request = {"probe": "finish"} if outcome.endswith("probe") else {"sealed": ""}
     monkeypatch.setattr(worker, "receive", lambda *_: request)

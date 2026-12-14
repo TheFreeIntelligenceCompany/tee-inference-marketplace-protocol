@@ -505,26 +505,32 @@ def test_purchase_rechecks_signed_instance_pin_before_order_disclosure(tmp_path,
 def _purchase_fixture(tmp_path, monkeypatch):
     from test_private_receipt import _setup
     from timp.wire import address_from_privkey
+    from private_attestation import bound_settings
+    from private_engine import profile
 
     tmp_path.chmod(0o700)
-    execution, initial, reader, _meter, _signer = _setup()
+    tls = b"actual peer"
+    generation = "66" * 32
+    settings = bound_settings(profile(32), tls, generation)
+    execution, initial, reader, _meter, _signer = _setup(settings=settings)
     monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
     buyer = PrivateKey()
     payload = {"chat": initial["chat"], "settings": execution.settings,
                "voucher": {"channel": "00" * 32, "job": "11" * 32,
                            "ceiling": 10000, "valid_until": 9999999999}}
     proof = {
-        "identity": {"box": "55" * 32, "runtime": "sha256:" + "11" * 32,
+        "identity": {"challenge": "22" * 32, "box": "55" * 32,
+                     "runtime": "sha256:" + "11" * 32,
                      "model": "sha256:" + "22" * 32, "meter": "0x" + "33" * 20,
                      "signer": "0x" + "44" * 20,
-                     "settings": {"generation": "66" * 32, "tls_sha256": "77" * 32}},
+                     "settings": settings},
         "gpu": {}, "google": {"token": "synthetic-token"},
     }
     execution.attestation_ref = digest(b"proof", proof)
     peer = Peer()
     execution._approval_peer = peer
     approved = (execution, {
-        "proof": proof, "tls": b"actual peer".hex(), "checked_at": int(client.time.time()),
+        "proof": proof, "tls": tls.hex(), "checked_at": int(client.time.time()),
         "google_public_keys": {"keys": []}, "challenge": "22" * 32,
         "gpu_appraisal": {"verified": True},
         "rejected": [],
@@ -561,20 +567,22 @@ def test_settled_delivery_fails_private_verification_without_hiding_payment(tmp_
     import json
     from types import SimpleNamespace
     import private_trial
-    from test_private_receipt import SETTINGS, _result
+    from test_private_receipt import _result
     from timp.wire import voucher_from_dict
 
     from private_engine import profile
-    execution, payload, reader, meter, signer = _setup(
-        settings={**SETTINGS, "profile": profile(32)})
+    from private_attestation import bound_settings
+    tls = bytes.fromhex("34")
+    settings = bound_settings(profile(32), tls, "11" * 32)
+    execution, payload, reader, meter, signer = _setup(settings=settings)
     envelope = execution.execute(payload, meter, signer, _result)
     amount = execution.check(payload, envelope)
     voucher = voucher_from_dict(payload["voucher"])
     tx = "0x" + "ab" * 32
     keeper = private_trial.KEEPER
-    dummy = {"identity": {"settings": {"generation": "11" * 32,
-                                         "profile": profile(32)}}}
-    auth = dict(payload=payload, proof=dummy, challenge="22" * 32, tls="34", start_block=2)
+    dummy = {"identity": {"settings": settings}}
+    auth = dict(payload=payload, proof=dummy, challenge="22" * 32,
+                tls=tls.hex(), start_block=2)
     monkeypatch.setattr(client, "restore", lambda *_: auth)
     monkeypatch.setattr(client, "check_policy", lambda *_: None)
     monkeypatch.setattr(client, "session", lambda *a, **k: execution)

@@ -51,6 +51,12 @@ def _controller(monkeypatch, *, model_error=None, controls_error=None,
     monkeypatch.setitem(sys.modules, "qwen_stage", SimpleNamespace(stage_model=stage_model))
     monkeypatch.setitem(sys.modules, "private_model_controls", SimpleNamespace(run=controls))
     monkeypatch.setattr(worker.os, "getresuid", lambda: (10001,) * 3, raising=False)
+    import contextlib
+    broker = SimpleNamespace(require_alive=lambda: None)
+    monkeypatch.setitem(sys.modules, "private_broker", SimpleNamespace(
+        launch=lambda: contextlib.nullcontext(broker)))
+    monkeypatch.setitem(sys.modules, "private_serving_filter", SimpleNamespace(
+        install_serving_policy=lambda _: None))
     monkeypatch.setattr(worker.subprocess, "run", helper)
     monkeypatch.setattr(diagnostic, "_swap_status_code", lambda: 90)
     return diagnostic, worker, events
@@ -154,7 +160,18 @@ def test_diagnostic_main_redirects_before_import_and_emits_only_sentinel(monkeyp
         events.append("redirect")
         return write_fd
     monkeypatch.setattr(diagnostic, "_redirect_standard_streams", redirect)
-    monkeypatch.setattr(diagnostic, "_diagnose", lambda _worker: 70)
+    import socket
+    class NoListener:
+        def __enter__(self):
+            return self
+        def bind(self, address):
+            assert address == ("", 22)
+            events.append("bound")
+        def __exit__(self, *args):
+            events.append("closed")
+
+    monkeypatch.setattr(socket, "socket", lambda *_: NoListener())
+    monkeypatch.setattr(diagnostic, "_diagnose", lambda _worker, fd: 70 if isinstance(fd, NoListener) else 99)
     monkeypatch.setattr(sys, "argv", ["diagnose_private_boot.py", "ignored", "arguments"])
     real_import = builtins.__import__
 
@@ -169,7 +186,7 @@ def test_diagnostic_main_redirects_before_import_and_emits_only_sentinel(monkeyp
     output = os.read(read_fd, 100)
     os.close(read_fd)
     assert output == b"TIMP_BOOT_DIAGNOSTIC_70\n"
-    assert import_seen == [True] and events == ["redirect", "import"]
+    assert import_seen == [True] and events == ["redirect", "import", "bound", "closed"]
     assert capsys.readouterr() == ("", "")
 
 

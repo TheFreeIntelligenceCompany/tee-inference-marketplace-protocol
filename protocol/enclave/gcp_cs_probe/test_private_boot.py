@@ -104,7 +104,13 @@ _PASS = ("passed " + " ".join(_DIGESTS.values()) + "\n").encode()
                                      "extra", "missing_lf", "trailing", "non_ascii"])
 def test_serve_only_after_separate_successful_rehearsal(monkeypatch, outcome, tmp_path, capsys):
     events = []
-    server = SimpleNamespace(server_activate=lambda: events.append("activate"),
+    import contextlib
+    broker = SimpleNamespace(require_alive=lambda: events.append("check"))
+    monkeypatch.setitem(sys.modules, "private_broker", SimpleNamespace(
+        launch=lambda: contextlib.nullcontext(broker)))
+    monkeypatch.setitem(sys.modules, "private_serving_filter", SimpleNamespace(
+        install_serving_policy=lambda _: events.append("lock")))
+    server = SimpleNamespace(socket=object(), server_activate=lambda: events.append("activate"),
                              serve_forever=lambda: events.append("serve"))
     monkeypatch.setattr(worker.os, "getresuid", lambda: (10001,) * 3, raising=False)
     monkeypatch.setitem(sys.modules, "qwen_stage", SimpleNamespace(stage_model=lambda: "/model"))
@@ -143,12 +149,12 @@ def test_serve_only_after_separate_successful_rehearsal(monkeypatch, outcome, tm
     monkeypatch.setattr(subprocess, "run", rehearse)
     if outcome == "ok":
         worker.start(server)
-        assert events == ["rehearse", "tls", "activate", "serve"]
+        assert events == ["lock", "check", "rehearse", "check", "tls", "activate", "serve"]
     else:
         with pytest.raises(SystemExit) as exit_info:
             worker.start(server)
         assert exit_info.value.code == (72 if outcome == "timeout" else 73)
-        assert events == ["rehearse"]
+        assert events == ["lock", "check", "rehearse"]
     assert capsys.readouterr() == ("", "")
 
 

@@ -28,6 +28,22 @@ PRIVACY = {
     "streaming": "encrypted-signed-visible-text-deltas",
     "reasoning": "suppressed",
     "tools": "validated-but-never-executed",
+    # Declaration bound into the signed settings: after staging, the measured
+    # controller makes no outgoing connects and uses only its two fixed broker
+    # operations. The identifier records buyer policy; it does not prove the
+    # controller enforces that policy by itself.
+    "serving_egress": "isolated-controller-fixed-services-v1",
+}
+_HISTORICAL_PRIVACY = {
+    "prompt_logging": False,
+    "log_redirect": "never",
+    "child_network": "deny-after-warmup",
+    "child_writable_opens": "deny-after-warmup",
+    "boot_rejections": ["M02", "M03", "M04", "M05", "M06", "M07", "M10"],
+    "vllm_logging": False,
+    "streaming": "encrypted-signed-visible-text-deltas",
+    "reasoning": "suppressed",
+    "tools": "validated-but-never-executed",
 }
 _HEX_32 = re.compile(r"[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -124,8 +140,42 @@ def bound_settings(profile: dict, tls_der: bytes, generation: str, *, historical
         "generation": generation,
         "tls_sha256": hashlib.sha256(tls_der).hexdigest(),
         "isolation": dict(ISOLATION),
-        "privacy": _canonical_clone(PRIVACY, "privacy"),
+        # Keep the historical=True output stable for callers that construct
+        # old archived approvals. Historical recovery separately recognizes
+        # the current policy only when the entire profile is fixed-v2.
+        "privacy": _canonical_clone(_HISTORICAL_PRIVACY if historical else PRIVACY, "privacy"),
     }
+
+
+def _historical_settings_candidates(profile: dict, tls_der: bytes, generation: str) -> list[dict]:
+    """Return exact historical settings versions permitted for this profile."""
+    legacy = bound_settings(profile, tls_der, generation, historical=True)
+    candidates = [legacy]
+    # _approved_profile(... historical=True) has already required the complete
+    # local profile. Only that exact fixed-v2 profile may carry the new policy.
+    if "delivery" in legacy["profile"]:
+        candidates.append(bound_settings(profile, tls_der, generation))
+    return candidates
+
+
+def _select_historical_settings(identity: Mapping[str, Any], payload_settings: Any,
+                                profile: dict, tls_der: bytes) -> dict:
+    """Select a complete old or current settings object shared by both records."""
+    if not isinstance(identity, Mapping):
+        raise ValueError("historical identity settings are missing")
+    supplied = identity.get("settings")
+    if not isinstance(supplied, Mapping):
+        raise ValueError("historical identity settings are missing")
+    generation = supplied.get("generation")
+    candidates = _historical_settings_candidates(profile, tls_der, generation)
+    matches = [candidate for candidate in candidates
+               if _canonical_bytes(supplied, "historical identity settings")
+               == _canonical_bytes(candidate, "expected historical settings")
+               and _canonical_bytes(payload_settings, "historical payload settings")
+               == _canonical_bytes(candidate, "expected historical settings")]
+    if len(matches) != 1:
+        raise ValueError("historical identity and payload settings do not match an approved version")
+    return matches[0]
 
 
 def _bundle_parts(bundle: Any) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
@@ -180,9 +230,18 @@ def _validate_identity(identity: Mapping[str, Any], challenge: bytes, runtime: s
         raise ValueError("private settings fields")
     # Generation is deliberately sourced only from the challenge-bound identity.
     generation = supplied.get("generation")
-    expected = bound_settings(profile, tls_der, generation, historical=historical)
-    if _canonical_bytes(supplied, "identity settings") != _canonical_bytes(expected, "expected settings"):
-        raise ValueError("private settings or TLS certificate mismatch")
+    if historical:
+        candidates = _historical_settings_candidates(profile, tls_der, generation)
+        matches = [expected for expected in candidates
+                   if _canonical_bytes(supplied, "identity settings")
+                   == _canonical_bytes(expected, "expected settings")]
+        if len(matches) != 1:
+            raise ValueError("private settings or TLS certificate mismatch")
+        expected = matches[0]
+    else:
+        expected = bound_settings(profile, tls_der, generation)
+        if _canonical_bytes(supplied, "identity settings") != _canonical_bytes(expected, "expected settings"):
+            raise ValueError("private settings or TLS certificate mismatch")
     return expected, generation
 
 

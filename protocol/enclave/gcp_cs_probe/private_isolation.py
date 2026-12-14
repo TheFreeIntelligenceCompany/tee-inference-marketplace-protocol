@@ -409,7 +409,12 @@ def _masked_eq(argument: int, mask: int, value: int) -> _ScmpArgCmp:
 
 
 def _build_filter(library: Any, context: Any) -> None:
-    for name in _DENIED_SYSCALLS:
+    _restrict_process(library, context, _DENIED_SYSCALLS)
+
+
+def _restrict_process(library: Any, context: Any, denied: tuple[str, ...]) -> None:
+    """Apply common filesystem and process controls plus a role's syscall denials."""
+    for name in denied:
         _add_rule(library, context, name, action=SCMP_ACT_ERRNO | errno.EPERM)
 
     # open/openat remain available for Python imports and read-only model files.

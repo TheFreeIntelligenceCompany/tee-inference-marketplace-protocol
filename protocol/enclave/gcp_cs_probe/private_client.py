@@ -19,6 +19,7 @@ from private_events import read_logs
 
 from private_attestation import (
     appraise_private, bound_settings, run_private_negative_controls,
+    _select_historical_settings,
     _require_expected_ueid, _validate_expected_ueid, _verified_claims,
 )
 from private_instance_pin import require_signed_instance, validate_expected_instance
@@ -215,6 +216,19 @@ def cancel_after_first_delta_stream(peer, execution, payload, reader, *, frame_o
 
 def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None,
                          expected_instance=None):
+    identity = auth["proof"]["identity"]
+    identity_settings = identity.get("settings")
+    if not isinstance(identity_settings, dict):
+        raise ValueError("live approval settings are missing")
+    try:
+        expected_settings = bound_settings(
+            identity_settings["profile"], bytes.fromhex(auth["tls"]),
+            identity_settings["generation"])
+        if (encode(identity_settings) != encode(expected_settings)
+                or encode(execution.settings) != encode(expected_settings)):
+            raise ValueError("live approval settings differ from current buyer policy")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("live approval settings differ from current buyer policy") from exc
     if getattr(execution, "_approval_peer", None) is not peer:
         raise ValueError("purchase must use the same TLS connection as approval")
     remote = peer.getpeercert(binary_form=True)
@@ -239,7 +253,6 @@ def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None,
     # Reapply the supplied local denylist against the already appraised signed
     # evidence. NVAT has run once during prove; purchase does not repeat it.
     from private_attestation import _check_revocations, _gpu_claim
-    identity = auth["proof"]["identity"]
     signed_gpu = _gpu_claim(claims)
     _require_expected_ueid(signed_gpu, approved_ueid)
     _check_revocations(identity, auth["proof"]["gpu"], signed_gpu,
@@ -326,8 +339,8 @@ def _recover_approved(chain, runtime, limit, reader, auth, *, keeper, tx_hash, t
             batch_size=batch_size)
     except (KeyError, TypeError) as exc:
         raise ValueError("historical approval is missing its profile binding") from exc
-    settings = bound_settings(
-        selected, bytes.fromhex(auth["tls"]), h["settings"]["generation"], historical=True)
+    settings = _select_historical_settings(
+        h, payload.get("settings"), selected, bytes.fromhex(auth["tls"]))
     check_policy(h, bytes.fromhex(auth["challenge"]), runtime, MODEL, settings)
     execution = session(bundle, session_factory=Session)
     voucher = voucher_from_dict(payload["voucher"])

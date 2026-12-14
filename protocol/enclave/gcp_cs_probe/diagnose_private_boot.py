@@ -12,6 +12,7 @@ _SENTINELS = {
     72: b"TIMP_BOOT_DIAGNOSTIC_72\n",
     73: b"TIMP_BOOT_DIAGNOSTIC_73\n",
     74: b"TIMP_BOOT_DIAGNOSTIC_74\n",
+    75: b"TIMP_BOOT_DIAGNOSTIC_75\n",
     80: b"TIMP_BOOT_DIAGNOSTIC_80\n",
     81: b"TIMP_BOOT_DIAGNOSTIC_81\n",
     82: b"TIMP_BOOT_DIAGNOSTIC_82\n",
@@ -142,7 +143,7 @@ def _phase_code(code):
     return code if code in _SENTINELS and code not in (0, 90, 91, 92, 93, 99) else 99
 
 
-def _diagnose(worker):
+def _diagnose(worker, bound_socket=None):
     """Run the controller's exact pre-listen path with TLS replaced by a stop."""
     reached_tls_boundary = False
     original_server_context = worker.server_context
@@ -154,7 +155,9 @@ def _diagnose(worker):
 
     worker.server_context = stop_before_tls
     try:
-        worker.start(_ServerStub())
+        server = _ServerStub()
+        server.socket = bound_socket
+        worker.start(server)
     except _StopBeforeServing:
         return 0 if reached_tls_boundary else 99
     except SystemExit as exc:
@@ -210,7 +213,11 @@ def main():
         sys.path.insert(1, "/opt/timp/libs")
         import private_worker
 
-        code = _diagnose(private_worker)
+        # Bind the same descriptor as production, but never call listen().
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("", 22))
+            code = _diagnose(private_worker, probe)
     except BaseException:
         code = 99
     finally:
