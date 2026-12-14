@@ -15,7 +15,7 @@ from qwen_link import encode
 
 
 PLAN_PATH = Path(__file__).with_name("private-plan-46.json")
-_PLAN_SHA256 = "5f72ec8e8070c52f109c618fd573a4d46e08f69101172c80c93d75a2711707c2"
+_PLAN_SHA256 = "a7e6d8abd524a1b2ff3ec30fab05476850f5e7391afa3ebcf23f1fcae8d7f14f"
 _APPROVED_GUEST_OS_VERSION = "261200"
 
 

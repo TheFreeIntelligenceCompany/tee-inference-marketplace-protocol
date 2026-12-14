@@ -29,8 +29,7 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _session(pin, review):
-    summary, report = private_restart._observe_details(pin, _gpu_review=review)
+def _session(pin, review, summary, report):
     private_restart._validate_summary(summary)
     name, instance_id = pin.split(":")
     if (report["proof"] != "accepted" or report["controls"] != private_restart._CONTROLS
@@ -48,11 +47,12 @@ def _session(pin, review):
 def _observe(pin, criteria):
     review = private_gpu_policy.GPUReview()
     try:
-        session = _session(pin, review)
+        details = private_restart._observe_details(pin, _gpu_review=review)
+        session = _session(pin, review, *details)
     except Exception:
         # A refusal, an unavailable verifier and a missing close are each
         # incomplete. Never serialize exception text or any raw vendor fields.
-        session = None
+        session = details = None
 
     for value in (review.proof_sha256, review.evidence_sha256, review.nonce_sha256):
         if value is not None and (type(value) is not str or not _DIGEST.fullmatch(value)):
@@ -75,7 +75,7 @@ def _observe(pin, criteria):
         "shared_claim_checks": review.shared_claim_checks,
         "strict_claim_checks": review.strict_claim_checks,
         "session": session,
-    }
+    }, details
 
 
 def _write_review(path, pin, criteria):
@@ -90,7 +90,7 @@ def _write_review(path, pin, criteria):
         fd = os.open(path.name, flags, 0o600, dir_fd=directory)
         try:
             os.fchmod(fd, 0o600)
-            record = _observe(pin, criteria)
+            record, details = _observe(pin, criteria)
             raw = encode(record)
             view = memoryview(raw)
             while view:
@@ -109,7 +109,18 @@ def _write_review(path, pin, criteria):
         os.fsync(directory)
     finally:
         os.close(directory)
-    return record["outcome"], _sha(raw)
+    return record["outcome"], _sha(raw), details
+
+
+def record_baseline_proof(pin: str, output: Path):
+    """Persist the first closed probe and retain its full identity for replacement."""
+    import private_release
+
+    private_release.release_plan()
+    outcome, _, details = _write_review(output, pin, private_release._PLAN_SHA256)
+    if outcome != "observed" or details is None:
+        raise ValueError("incomplete first proof")
+    return details
 
 
 class _Parser(argparse.ArgumentParser):
@@ -127,7 +138,7 @@ def main(argv=None):
         pin = private_restart._required_pin(args.expected_instance)
         if not _DIGEST.fullmatch(args.criteria_sha256):
             raise ValueError("invalid criteria digest")
-        outcome, checksum = _write_review(args.output, pin, args.criteria_sha256)
+        outcome, checksum, _ = _write_review(args.output, pin, args.criteria_sha256)
     except Exception:
         print("No complete GPU review record. Preserve any partial file.", file=sys.stderr)
         return 1

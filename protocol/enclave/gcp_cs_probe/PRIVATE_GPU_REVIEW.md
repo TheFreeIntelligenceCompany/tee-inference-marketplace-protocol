@@ -4,6 +4,12 @@ This December 14, 2026 addendum implements the record format for a **future, sep
 
 An independent reviewer may use [the reference command](private_gpu_review.py) or implement the format below. Record which implementation, source revision, verifier, trust inputs and clock you used. The reviewer must control the host, the policy, the challenge and the original evidence. Running our software under our administration cannot establish that independence.
 
+## How the buyer records the first baseline proof
+
+The [strict trial plan](private-plan-46.json) records the first of the buyer’s three sessions on the initial H100. Calling [collect_for_buyer](private_trial_gate.py) with `record_gpu=True` writes the reduced review in the buyer’s private directory under a filename derived from the approved VM name. The criteria digest identifies the buyer’s pinned trial plan. The complete public identity from that same closed proof becomes the first baseline entry. The [replacement check](private_baseline.py) compares the next machine with this entry and with the other two sessions. It checks signer, meter and encryption key fingerprints even though the reduced review omits them.
+
+An incomplete appraisal, a missing close or failure to persist the record prevents the baseline from being accepted. Preserve the original review file, including an incomplete record. Do not launch a separate reviewer session as part of this three-session test. The standalone command below is for an independent observation outside the trial.
+
 ## Prepare the reviewer’s machine
 
 Use a reviewed buyer checkout with its dependencies, the pinned local NVIDIA verifier and a checked loopback tunnel. The buyer uses Google’s verification keys and verifies the GPU report locally. One run handles one proof. It sends only public challenge and close frames to the worker. It never opens a wallet, funds a channel or submits a conversation.

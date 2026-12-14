@@ -1,14 +1,19 @@
 """Cross-module buyer checks. All four peers and the trust responses are synthetic."""
 from contextlib import nullcontext
+import hashlib
+import json
+import stat
 from types import SimpleNamespace
 
 import pytest
 
 import private_baseline
 import private_client as client
+import private_gpu_policy
 import private_restart as restart
 import private_trial as trial
 import private_trial_gate as gate
+import private_release
 from private_transport import receive, send
 from qwen_link import digest, encode
 from test_private_baseline import EXPECTED, REPLACEMENT
@@ -16,7 +21,7 @@ from test_private_boot_replacement import _Peer, _synthetic_observation, _trust_
 from test_private_trial_gate import _case, _digest, _RUNTIME, _START
 
 
-def _boot_pair(monkeypatch):
+def _boot_pair(monkeypatch, *, gpu_signals_ok=True):
     observations = [_synthetic_observation(i) for i in range(1, 5)]
     peers = []
     for i, item in enumerate(observations):
@@ -58,17 +63,38 @@ def _boot_pair(monkeypatch):
     monkeypatch.setattr(client.verify, "verify_google_token",
                         lambda token, jwks: observations[jwks["synthetic"]].claims)
 
-    def prove(peer, runtime, limit, *, controls, batch_size, expected_instance):
+    def prove(peer, runtime, limit, *, controls, batch_size, expected_instance,
+              _gpu_review=None):
         assert (runtime, limit, controls, batch_size, expected_instance) == (
             _RUNTIME, 128, True, 1, EXPECTED)
         item = observations[peers.index(peer)]
+        if _gpu_review is not None:
+            assert peer is peers[0]
+            assert type(_gpu_review) is private_gpu_policy.GPUReview
+            _gpu_review.proof_sha256 = digest(b"proof", item.auth["proof"]).hex()
+            _gpu_review.evidence_sha256 = hashlib.sha256(b"synthetic GPU evidence").hexdigest()
+            _gpu_review.nonce_sha256 = hashlib.sha256(b"synthetic GPU nonce").hexdigest()
+            _gpu_review.signals = {
+                key: True for key in private_gpu_policy._signals({})
+            }
+            if not gpu_signals_ok:
+                _gpu_review.signals["x-nvidia-gpu-vbios-rim-version-match"] = False
+            _gpu_review.shared_claim_checks = True
+            _gpu_review.strict_claim_checks = gpu_signals_ok
         return item.execution, item.auth
 
     sockets = iter(peers[:3])
+    connections = []
+
+    def connect():
+        peer = next(sockets)
+        connections.append(peer)
+        return nullcontext(peer)
+
     for module in (client, restart):
-        monkeypatch.setattr(module, "connect", lambda: nullcontext(next(sockets)))
+        monkeypatch.setattr(module, "connect", connect)
         monkeypatch.setattr(module, "prove", prove)
-    return observations, peers
+    return observations, peers, connections
 
 
 def _operator_record(baseline, chain_result):
@@ -83,7 +109,7 @@ def _operator_record(baseline, chain_result):
 
 
 def test_buyer_anchors_live_baseline_and_rechecks_exact_peer_after_observer(monkeypatch, tmp_path):
-    observations, peers = _boot_pair(monkeypatch)
+    observations, peers, _connections = _boot_pair(monkeypatch)
     clock = SimpleNamespace(time=lambda: _START + 900)
     for module in (private_baseline, private_baseline.private_unfunded_probe, client, gate):
         monkeypatch.setattr(module, "time", clock)
@@ -161,3 +187,81 @@ def test_buyer_anchors_live_baseline_and_rechecks_exact_peer_after_observer(monk
     with pytest.raises(ValueError, match="no-order replacement rejected"):
         trial._recheck_primary_clearance(primary, args, peer, approved, (), None)
     assert not peer.outgoing.getvalue()
+
+
+def _buyer_with_checkpoint(monkeypatch, tmp_path, *, gpu_signals_ok=True):
+    observations, peers, connections = _boot_pair(
+        monkeypatch, gpu_signals_ok=gpu_signals_ok,
+    )
+    clock = SimpleNamespace(time=lambda: _START + 900)
+    for module in (private_baseline, private_baseline.private_unfunded_probe,
+                   client, gate):
+        monkeypatch.setattr(module, "time", clock)
+    buyer = tmp_path / "gpu-review-buyer"
+    buyer.mkdir(mode=0o700)
+    checkpoint = {
+        "schema": "timp.private.unfunded.chain-checkpoint.v1",
+        "chain_id": 84532,
+        "block": 100,
+        "block_hash": "0x" + f"{100:064x}",
+        "timestamp": _START - 1,
+    }
+    monkeypatch.setattr(gate.private_unfunded_chain, "checkpoint", lambda: checkpoint)
+    assert gate.begin_unfunded_chain(buyer) == checkpoint
+    return buyer, observations, peers, connections
+
+
+def test_record_gpu_uses_first_baseline_proof_and_no_fourth_session(monkeypatch, tmp_path):
+    buyer, _observations, peers, connections = _buyer_with_checkpoint(
+        monkeypatch, tmp_path,
+    )
+
+    baseline = gate.collect_for_buyer(buyer, EXPECTED, record_gpu=True)
+
+    review_path = buyer / gate.gpu_review_name()
+    raw = review_path.read_bytes()
+    review = json.loads(raw)
+    first = baseline["first"]["identity"]
+    assert raw == encode(review)
+    assert stat.S_IMODE(review_path.stat().st_mode) == 0o600
+    assert review["schema"] == "timp.private.gpu-review.v1"
+    assert review["criteria_sha256"] == hashlib.sha256(
+        private_release.PLAN_PATH.read_bytes()).hexdigest()
+    assert review["outcome"] == "observed"
+    assert review["proof_sha256"] == first["proof_sha256"]
+    assert review["signals"] == {
+        key: True for key in private_gpu_policy._signals({})
+    }
+    assert len(review["signals"]) == 8
+    assert review["shared_claim_checks"] is True
+    assert review["strict_claim_checks"] is True
+    assert review["session"] == {
+        key: first[key] for key in (
+            "runtime", "model", "profile_sha256", "policy_sha256", "settings_sha256",
+            "challenge_sha256", "certificate_sha256", "instance_name_sha256",
+            "instance_id_sha256",
+        )
+    }
+    assert connections == peers[:3]
+    assert not peers[3].outgoing.getvalue()
+
+
+def test_false_first_session_gpu_signal_prevents_usable_baseline(monkeypatch, tmp_path):
+    buyer, _observations, peers, connections = _buyer_with_checkpoint(
+        monkeypatch, tmp_path, gpu_signals_ok=False,
+    )
+
+    with pytest.raises(ValueError):
+        gate.collect_for_buyer(buyer, EXPECTED, record_gpu=True)
+
+    assert connections == peers[:1]
+    review_path = buyer / gate.gpu_review_name()
+    raw = review_path.read_bytes()
+    review = json.loads(raw)
+    assert raw == encode(review)
+    assert review["outcome"] == "incomplete"
+    assert review["session"] is None
+    assert review["strict_claim_checks"] is False
+    assert review["signals"]["x-nvidia-gpu-vbios-rim-version-match"] is False
+    assert not (buyer / gate._local_name()).exists()
+    assert all(not peer.outgoing.getvalue() for peer in peers[1:])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import sys
 import time
@@ -161,7 +162,7 @@ def validate_baseline(value: object) -> dict:
         raise ValueError("baseline record is invalid") from None
 
 
-def collect_baseline(expected_instance: str) -> dict:
+def collect_baseline(expected_instance: str, *, review_path: Path | None = None) -> dict:
     """Collect two closed proof sessions around the confirmed no-funds probe."""
     try:
         expected_instance = validate_expected_instance(expected_instance)
@@ -169,7 +170,11 @@ def collect_baseline(expected_instance: str) -> dict:
                 or expected_instance.split(":", 1)[0] != _release_name("h100")):
             raise ValueError
         started = int(time.time())
-        first_identity, first_proof = private_restart.record_observation_details(expected_instance)
+        if review_path is None:
+            first_identity, first_proof = private_restart.record_observation_details(expected_instance)
+        else:
+            from private_gpu_review import record_baseline_proof
+            first_identity, first_proof = record_baseline_proof(expected_instance, review_path)
         refusal_result, refusal_identity = private_unfunded_probe.run_with_summary(expected_instance)
         second_identity, second_proof = private_restart.record_observation_details(expected_instance)
         value = {

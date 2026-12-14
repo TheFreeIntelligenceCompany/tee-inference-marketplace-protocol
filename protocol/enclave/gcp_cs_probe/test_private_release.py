@@ -162,7 +162,17 @@ def test_strict_pair_rebinds_machines_but_keeps_the_frozen_release(tmp_path, mon
     stale = derived("unfunded-before-", prior)
     own = tmp_path / "buyer"
     own.mkdir(mode=0o700)
-    (own / stale).write_bytes(b"previous buyer checkpoint")
+    previous = gate.encode({"schema": gate._CHECKPOINT_LOCAL_SCHEMA,
+                            "instance_name": prior,
+                            "checkpoint": _checkpoint(99, now - 2)})
+    gate._write_private_exclusive(own, stale, previous)
+    with pytest.raises(FileNotFoundError):
+        gate._read_checkpoint(own)
+    copied = tmp_path / "misnamed"
+    copied.mkdir(mode=0o700)
+    gate._write_private_exclusive(copied, gate._checkpoint_name(), previous)
+    with pytest.raises(ValueError):
+        gate._read_checkpoint(copied)
     assert gate.begin_unfunded_chain(own) == _checkpoint(100, now - 1)
     assert gate._read_checkpoint(own) == _checkpoint(100, now - 1)
-    assert (own / stale).read_bytes() == b"previous buyer checkpoint"
+    assert (own / stale).read_bytes() == previous

@@ -169,6 +169,10 @@ def _h100_name():
     return name
 
 
+def gpu_review_name() -> str:
+    return "gpu-review-" + _digest(_h100_name().encode("ascii")) + ".json"
+
+
 def _checkpoint_name():
     return "unfunded-before-" + _digest(_h100_name().encode("ascii")) + ".json"
 
@@ -325,7 +329,7 @@ def load_chain_result(buyer_root: Path, expected_instance: str, baseline: dict) 
         raise ValueError(_ERROR) from None
 
 
-def collect_for_buyer(buyer_root: Path, expected_instance: str) -> dict:
+def collect_for_buyer(buyer_root: Path, expected_instance: str, *, record_gpu: bool = False) -> dict:
     """Anchor the buyer's own live probes before accepting any operator file."""
     from private_baseline import collect_baseline, validate_baseline
 
@@ -346,7 +350,9 @@ def collect_for_buyer(buyer_root: Path, expected_instance: str) -> dict:
                 pass
             else:
                 raise ValueError(_ERROR)
-            captured = validate_baseline(collect_baseline(expected_instance))
+            _need(type(record_gpu) is bool)
+            kwargs = {"review_path": buyer_root / gpu_review_name()} if record_gpu else {}
+            captured = validate_baseline(collect_baseline(expected_instance, **kwargs))
             _need(captured["instance"] == expected_instance)
             raw = encode(captured)
             _need(0 < len(raw) <= _LIMIT)
