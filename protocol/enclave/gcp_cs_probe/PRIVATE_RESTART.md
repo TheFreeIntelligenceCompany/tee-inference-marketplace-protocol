@@ -14,6 +14,26 @@ After successful verification and cleanup, keep only a versioned, canonical summ
 
 The previous summary can disqualify an observation. It can never make a new proof acceptable. The post-replacement buyer must apply the full live policy even if the summary is present. There is no import into the approval cache or payment path.
 
+## Running the buyer check
+
+Run [the restart client](private_restart.py) from the buyer’s reviewed checkout in the same environment as the private trial buyer. Use an independently established tunnel and a fresh name and numeric ID from the deployment observer for each connection. The variables below denote the two independent pins, the buyer’s own output path and the digest the buyer retained separately. Do not obtain the digest from the seller.
+
+After the first instance is ready, run the following proof-only command.
+
+```sh
+python3 -B private_restart.py record --expected-instance "$FIRST_NAME:$FIRST_ID" --output "$BASELINE"
+```
+
+Retain the returned `summary_sha256` separately. The client writes a new file with mode 0600 after the peer acknowledges cleanup. It refuses an existing path. Never treat an output from a failed invocation as a baseline.
+
+Confirm removal of the first instance and its disks independently. Connect the buyer to the replacement and compare its verified identity with the original record.
+
+```sh
+python3 -B private_restart.py compare --previous "$BASELINE" --previous-sha256 "$BASELINE_SHA256" --expected-instance "$SECOND_NAME:$SECOND_ID"
+```
+
+A `fresh_identity` result refers only to the two verified observations. The separate lifecycle record must establish the replacement order. The client never sends a conversation or issues a voucher. Its [software tests](test_private_boot_replacement.py) use synthetic identities. They include an exact file round trip, output refusal on a missing cleanup acknowledgment, stale key and role exchange checks, and refusal to compare a reused VM ID. No two-machine result has been recorded.
+
 ## Tests agreed before a live run
 
 In software fixtures, vary one field at a time while leaving the rest eligible. For two valid observations, require all stable values to match and every listed fresh value to change. Treat a missing field, malformed value, absent acknowledgment or missing observation as inconclusive or failed. Do not infer a pass from an exception unrelated to the intended check.
