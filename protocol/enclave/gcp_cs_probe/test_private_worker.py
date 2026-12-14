@@ -9,11 +9,34 @@ import pytest
 
 from private_worker import (DeliveryQueue, check_funding, validate_hello, child_env)
 from private_compute import admit, check_restrictions
-from timp.wire import ChannelTerms, address_from_privkey, terms_to_dict
+from timp.execution_evidence import FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES
+from timp.wire import (ChannelTerms, ClaimEnvelope, FinalReceipt, MeterCounts,
+                       address_from_privkey, envelope_to_dict, terms_to_dict)
 
 BUYER = address_from_privkey(PrivateKey())
 TERMS = ChannelTerms(address_from_privkey(PrivateKey()), address_from_privkey(PrivateKey()),
                      bytes(range(32)), int(time.time())+300, (1, 0, 2, 0))
+
+
+def public_record(*, buyer=BUYER, meter=TERMS.meter, encrypted_bytes=None):
+    size = (FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES
+            if encrypted_bytes is None else encrypted_bytes)
+    envelope = ClaimEnvelope(
+        channel=bytes.fromhex("11" * 32),
+        ceiling=100,
+        valid_until=int(time.time()) + 30,
+        voucher_sig=bytes.fromhex("22" * 65),
+        receipt=FinalReceipt(
+            job=bytes.fromhex("33" * 32),
+            counters=MeterCounts(uncached=1, cached=0, visible=1, reasoning=0),
+            package_hash=bytes.fromhex("44" * 32),
+            release_hash=bytes.fromhex("55" * 32),
+        ),
+        witness_sig=bytes.fromhex("66" * 65),
+        encrypted=bytes.fromhex("77") * size,
+        release_key=bytes.fromhex("88" * 32),
+    )
+    return {"buyer": buyer, "meter": meter, "envelope": envelope_to_dict(envelope)}
 
 
 def test_refuse_key_setup_on_isolation_failure():
@@ -69,12 +92,143 @@ def test_no_inherited_proxy_or_cache(tmp_path, monkeypatch):
 
 def test_public_queue_replay_until_expiry():
     queue = DeliveryQueue()
-    record = {"envelope": {"valid_until": int(time.time())+30}, "buyer": BUYER, "meter": TERMS.meter}
+    record = public_record()
     queue.put(record)
-    assert queue.next([], timeout=0) == record == queue.next([], timeout=0)
+    retained = queue.next([], timeout=0)
+    assert retained == record == queue.next([], timeout=0)
+    assert retained is not record and retained["envelope"] is not record["envelope"]
+    record["envelope"]["receipt"]["counters"]["visible"] = 999
+    assert queue.next([], timeout=0)["envelope"]["receipt"]["counters"]["visible"] == 1
     with pytest.raises(ValueError):
         queue.put(dict(record, chat={}))
     assert queue.next([], timeout=0, now=int(time.time())+31) is None
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r["envelope"].update(debug="synthetic-canary"),
+    lambda r: r["envelope"]["receipt"].update(debug="synthetic-canary"),
+    lambda r: r["envelope"].update(encrypted="0x" + "77" * (FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES - 1)),
+    lambda r: r.update(buyer="not-an-address"),
+    lambda r: r.update(meter=TERMS.meter.lower()),
+])
+def test_queue_rejects_noncanonical_claims(mutate):
+    queue = DeliveryQueue()
+    record = public_record()
+    mutate(record)
+    with pytest.raises(ValueError):
+        queue.put(record)
+    assert queue.records == {}
+
+
+@pytest.mark.parametrize("frame", [
+    {"failure": "private exception: synthetic-canary"},
+    {"failure": "isolate", "details": "synthetic-canary"},
+])
+def test_admission_never_forwards_unapproved_failure(monkeypatch, frame):
+    import io
+    import private_worker as worker
+
+    monkeypatch.setattr(worker, "waiting", lambda *_: frame)
+    monkeypatch.setattr(worker.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    peer = io.BytesIO()
+    with pytest.raises(SystemExit, match="1"):
+        worker.await_admission(peer, None)
+    assert peer.getvalue() == b""
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r.update(buyer="not-an-address"),
+    lambda r: r["terms"].update(extra="synthetic-canary"),
+    lambda r: r["terms"].update(deadline=float(r["terms"]["deadline"])),
+])
+def test_invalid_funding_rejected_before_http(monkeypatch, mutate):
+    import private_worker as worker
+
+    request = {"funding": "ab" * 32, "terms": terms_to_dict(TERMS), "buyer": BUYER}
+    mutate(request)
+    connections = []
+
+    def forbidden_connection(*args, **kwargs):
+        connections.append((args, kwargs))
+        raise AssertionError("HTTP was reached before input validation")
+
+    monkeypatch.setattr(worker.http.client, "HTTPSConnection", forbidden_connection)
+    with pytest.raises(ValueError):
+        worker.confirm_funding(request)
+    assert connections == []
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r["envelope"].update(debug="synthetic-canary"),
+    lambda r: r["envelope"]["receipt"].update(debug="synthetic-canary"),
+    lambda r: r["envelope"].update(encrypted="0x" + "77" * (FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES - 1)),
+    lambda r: r.update(buyer="not-an-address"),
+    lambda r: r.update(meter=BUYER),
+])
+def test_relay_rejects_noncanonical_claim_before_publication(monkeypatch, mutate):
+    import io
+    import private_worker as worker
+
+    class Peer(io.BytesIO):
+        def pending(self):
+            return False
+
+    peer, src, dst = Peer(), io.BytesIO(), io.BytesIO()
+    frame = public_record()
+    mutate(frame)
+    worker.send(src, frame)
+    src.seek(0)
+    monkeypatch.setattr(worker.select, "select", lambda *_: ([src], [], []))
+    real_send = worker.send
+    published = []
+
+    def observe(stream, value):
+        if stream is peer:
+            published.append(value)
+        real_send(stream, value)
+
+    monkeypatch.setattr(worker, "send", observe)
+    with pytest.raises(ValueError):
+        worker.relay(peer, src, dst, TERMS.meter, BUYER)
+    assert published == []
+
+
+def test_relay_returns_fresh_canonical_claim(monkeypatch):
+    import io
+    import private_worker as worker
+
+    class Peer(io.BytesIO):
+        def pending(self):
+            return False
+
+    frame = public_record()
+    peer, src, dst = Peer(), io.BytesIO(), io.BytesIO()
+    worker.send(src, frame)
+    src.seek(0)
+    monkeypatch.setattr(worker.select, "select", lambda *_: ([src], [], []))
+    result = worker.relay(peer, src, dst, TERMS.meter, BUYER)
+    assert result == frame
+    assert result is not frame and result["envelope"] is not frame["envelope"]
+
+
+def test_relay_checks_expected_buyer_and_meter(monkeypatch):
+    import io
+    import private_worker as worker
+
+    class Peer(io.BytesIO):
+        def pending(self):
+            return False
+
+    frame = public_record()
+    alternate = address_from_privkey(PrivateKey())
+    peer, src, dst = Peer(), io.BytesIO(), io.BytesIO()
+    worker.send(src, frame)
+    src.seek(0)
+    monkeypatch.setattr(worker.select, "select", lambda *_: ([src], [], []))
+    for meter, buyer in ((TERMS.meter, alternate), (alternate, BUYER)):
+        src.seek(0)
+        with pytest.raises(ValueError):
+            worker.relay(peer, src, dst, meter, buyer)
 
 
 @pytest.mark.parametrize(("stage", "code"), [("model", 70), ("artifacts", 71),
@@ -208,7 +362,7 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     events = []
     proc = SimpleNamespace(returncode=None)
     src, dst, peer = object(), object(), SimpleNamespace(settimeout=lambda _: None)
-    record = {"envelope": {"valid_until": int(time.time()) + 30}, "meter": TERMS.meter, "buyer": BUYER}
+    record = public_record()
     server = SimpleNamespace(deliveries=DeliveryQueue(), model_path="unused", der=b"synthetic")
 
     @contextlib.contextmanager

@@ -686,13 +686,13 @@ def main():
                 raise ValueError("not ready")
             report(ready=True)
     elif args.action == "prove":
-        if args.case not in (None, "single", "paired"):
-            p.error("prove supports only the single and paired 32-token profiles")
+        if args.case not in (None, "one", "single", "paired"):
+            p.error("prove supports the one 128-token and single or paired 32-token profiles")
         batch_size = batch_size_for_case(args.case or "single")
         with connect() as peer:
             try:
-                execution, auth = prove(peer, args.runtime, 32, controls=True,
-                                        revoked=args.revoked, batch_size=batch_size,
+                execution, auth = prove(peer, args.runtime, limit_for_case(args.case or "single"),
+                                        controls=True, revoked=args.revoked, batch_size=batch_size,
                                         **({"expected_ueid": args.expected_ueid}
                                            if args.expected_ueid is not None else {}),
                                         **({"expected_instance": args.expected_instance}

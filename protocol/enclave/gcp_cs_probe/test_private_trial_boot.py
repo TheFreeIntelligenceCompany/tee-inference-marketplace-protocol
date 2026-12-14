@@ -205,6 +205,86 @@ def test_prove_omits_boot_fingerprints_when_not_requested(monkeypatch, capsys):
     assert row["proof"] == "accepted"
 
 
+def test_prove_case_one_uses_128_token_single_sequence_profile_without_order_actions(
+        monkeypatch, capsys):
+    peer = Peer()
+    proof_calls = []
+
+    @contextmanager
+    def connect():
+        yield peer
+
+    def prove(_peer, runtime, limit, **options):
+        proof_calls.append((runtime, limit, options))
+        return SimpleNamespace(attestation_ref=b"r" * 32), _approved()
+
+    monkeypatch.setattr(private_trial, "connect", connect)
+    monkeypatch.setattr(private_trial, "prove", prove)
+
+    def send(_peer, message):
+        assert message == {"probe": "finish"}
+
+    monkeypatch.setattr(private_trial, "send", send)
+    monkeypatch.setattr(private_trial, "receive", lambda *_args: {"probe": "closed"})
+    monkeypatch.setattr(private_trial, "accounts", lambda *_args: pytest.fail("wallet loaded"))
+    monkeypatch.setattr(private_trial, "purchase", lambda *_args, **_kwargs: pytest.fail("order sent"))
+    monkeypatch.setattr(private_trial, "_wait_for_observer", lambda: pytest.fail("observer gate used"))
+    monkeypatch.setattr(sys, "argv", ["trial", "prove", "--runtime", "runtime", "--case", "one"])
+
+    private_trial.main()
+
+    row = json.loads(capsys.readouterr().out)
+    assert proof_calls == [("runtime", 128, {"controls": True, "revoked": (), "batch_size": 1})]
+    assert row["proof"] == "accepted"
+    assert row["ref"] == (b"r" * 32).hex()
+
+
+@pytest.mark.parametrize(("case", "expected_limit", "expected_batch"), [
+    (None, 32, 1),
+    ("single", 32, 1),
+    ("paired", 32, 2),
+])
+def test_prove_default_and_existing_profiles_keep_limits_and_batch_sizes(
+        case, expected_limit, expected_batch, monkeypatch, capsys):
+    proof_calls = []
+
+    @contextmanager
+    def connect():
+        yield Peer()
+
+    def prove(_peer, _runtime, limit, **options):
+        proof_calls.append((limit, options))
+        return SimpleNamespace(attestation_ref=b"r" * 32), _approved()
+
+    monkeypatch.setattr(private_trial, "connect", connect)
+    monkeypatch.setattr(private_trial, "prove", prove)
+    monkeypatch.setattr(private_trial, "send", lambda *_args: None)
+    monkeypatch.setattr(private_trial, "receive", lambda *_args: {"probe": "closed"})
+    argv = ["trial", "prove", "--runtime", "runtime"]
+    if case is not None:
+        argv.extend(("--case", case))
+    monkeypatch.setattr(sys, "argv", argv)
+
+    private_trial.main()
+
+    assert proof_calls == [(expected_limit, {
+        "controls": True, "revoked": (), "batch_size": expected_batch,
+    })]
+    assert json.loads(capsys.readouterr().out)["proof"] == "accepted"
+
+
+@pytest.mark.parametrize("argv", [
+    ["trial", "prove", "--runtime", "runtime", "--case", "two"],
+    ["trial", "prove", "--runtime", "runtime", "--case", "one", "--wait-for-observer"],
+])
+def test_prove_still_refuses_unsupported_cases_and_observer_wait(argv, monkeypatch):
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(private_trial, "connect", lambda: pytest.fail("connected"))
+    with pytest.raises(SystemExit) as failure:
+        private_trial.main()
+    assert failure.value.code == 2
+
+
 def test_buy_checks_fingerprints_before_accepting_observer_or_creating_order(
         tmp_path, monkeypatch, capsys):
     events = []

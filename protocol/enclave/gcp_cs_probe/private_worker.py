@@ -18,14 +18,15 @@ if __name__ == "__main__":
     sys.path.insert(1, "/opt/timp/libs")
 
 from eth_abi import encode as abi
-from eth_utils import keccak
+from eth_utils import keccak, to_checksum_address
 
 from private_scratch import ScratchMutationGuard, TmpEntryMutationGuard, scratch_digest
 from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
                                validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
 from qwen_receipt import CONTRACT
-from timp.wire import envelope_from_dict, envelope_to_dict, terms_from_dict
+from timp.execution_evidence import FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES
+from timp.wire import envelope_from_dict, envelope_to_dict, terms_from_dict, terms_to_dict
 
 HEX = re.compile("[0-9a-f]{64}")
 SLOTS = threading.BoundedSemaphore(2)
@@ -42,6 +43,75 @@ _STARTUP_SETUP = 74
 _LIFECYCLE_CODES = frozenset(range(80, 90))
 GUEST_WATCH_ROOTS = (Path("/var/tmp"), Path("/dev/shm"))
 TMP_ENTRY_WATCH_ROOT = Path("/tmp")
+_PREKEY_FAILURES = frozenset({
+    "before_warmup", "init_local_rank", "release_cpu_groups", "startup", "warmup",
+    "sampling_params", "validate_sampling", "guarded", "model_directory",
+    "generate_chat", "from_pretrained", "isolate", "require_child_identity",
+    "audit_inherited_fds", "audit_shared_file_mappings", "install_filter",
+    "load_libseccomp", "resolve_syscall", "add_rule", "check_restrictions", "keys",
+    "swap", "dumpability", "inherited_socket", "writable_file", "writable_device",
+    "standard_streams",
+})
+
+
+def _canonical_address(value):
+    if type(value) is not str:
+        raise ValueError("invalid public address")
+    try:
+        canonical = to_checksum_address(value)
+    except (TypeError, ValueError):
+        raise ValueError("invalid public address") from None
+    if value != canonical:
+        raise ValueError("invalid public address")
+    return canonical
+
+
+def _canonical_terms(value):
+    if type(value) is not dict:
+        raise ValueError("invalid public funding request")
+    try:
+        parsed = terms_from_dict(value)
+        canonical = terms_to_dict(parsed)
+        if encode(canonical) != encode(value):
+            raise ValueError("invalid public funding request")
+    except Exception:
+        raise ValueError("invalid public funding request") from None
+    return parsed, canonical
+
+
+def _canonical_public_record(value, *, expected_buyer=None, expected_meter=None):
+    """Validate and rebuild one exact public claim without retaining caller-owned objects."""
+    try:
+        if type(value) is not dict or set(value) != {"buyer", "meter", "envelope"}:
+            raise ValueError
+        buyer = _canonical_address(value["buyer"])
+        meter = _canonical_address(value["meter"])
+        if expected_buyer is not None and buyer != _canonical_address(expected_buyer):
+            raise ValueError
+        if expected_meter is not None and meter != _canonical_address(expected_meter):
+            raise ValueError
+        envelope_data = value["envelope"]
+        if type(envelope_data) is not dict:
+            raise ValueError
+        envelope = envelope_from_dict(envelope_data)
+        canonical_envelope = envelope_to_dict(envelope)
+        if (encode(canonical_envelope) != encode(envelope_data)
+                or len(envelope.encrypted) != FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES):
+            raise ValueError
+        canonical = {"buyer": buyer, "meter": meter, "envelope": canonical_envelope}
+        if encode(canonical) != encode(value):
+            raise ValueError
+        return canonical
+    except Exception:
+        raise ValueError("invalid public claim") from None
+
+
+def _prekey_failure_codes():
+    # These sets are finite categories emitted by the measured child. Keep the
+    # controller and buyer's accepted pre-key diagnostics aligned.
+    from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
+
+    return _PREKEY_FAILURES | MAPPING_FAILURES | SOCKET_FAILURES
 
 
 def _watch_paths(root):
@@ -108,17 +178,27 @@ def validate_hello(req):
 
 
 def check_funding(raw, terms, buyer):
+    terms, _canonical = _canonical_terms(terms)
+    buyer = _canonical_address(buyer)
     expected = abi(["(address,address,bytes32,uint64,uint32[4],uint8)",
                     "address", "uint128", "uint128", "bool"],
-                   [terms_from_dict(terms).as_tuple(), buyer, 10_000, 0, False])
+                   [terms.as_tuple(), buyer, 10_000, 0, False])
     if raw != expected:
         raise ValueError("unfunded or inactive channel")
 
 
 def confirm_funding(request):
-    if set(request) != {"funding", "terms", "buyer"} or not HEX.fullmatch(request["funding"]):
+    if type(request) is not dict or set(request) != {"funding", "terms", "buyer"}:
         raise ValueError("invalid public funding request")
-    data = "0x" + keccak(text="state(bytes32)")[:4].hex() + request["funding"]
+    try:
+        funding = request["funding"]
+        if type(funding) is not str or not HEX.fullmatch(funding):
+            raise ValueError
+        buyer = _canonical_address(request["buyer"])
+        _terms, terms = _canonical_terms(request["terms"])
+    except Exception:
+        raise ValueError("invalid public funding request") from None
+    data = "0x" + keccak(text="state(bytes32)")[:4].hex() + funding
     body = encode(dict(jsonrpc="2.0", id=1, method="eth_call",
                        params=[{"to": CONTRACT, "data": data}, "latest"]))
     # No redirects, caller-selected destinations, inherited proxies or request contents.
@@ -131,7 +211,7 @@ def confirm_funding(request):
         reply = json.loads(raw)
         if reply.get("id") != 1 or "error" in reply or not reply["result"].startswith("0x"):
             raise ValueError("invalid channel response")
-        check_funding(bytes.fromhex(reply["result"][2:]), request["terms"], request["buyer"])
+        check_funding(bytes.fromhex(reply["result"][2:]), terms, buyer)
 
 
 def child_env(root):
@@ -272,8 +352,7 @@ class DeliveryQueue:
                         if r["envelope"]["valid_until"] > now}
 
     def put(self, record):
-        if set(record) != {"buyer", "meter", "envelope"}:
-            raise ValueError("invalid public record")
+        record = _canonical_public_record(record)
         with self.condition:
             self._expire(time.time())
             if len(self.records) >= 64:
@@ -328,10 +407,8 @@ def relay(peer, src, dst, meter, buyer):
         frame = receive(src)
         final = "envelope" in frame
         if final:
-            env = envelope_from_dict(frame["envelope"])
-            canonical = {"envelope": envelope_to_dict(env), "buyer": buyer, "meter": meter}
-            if encode(canonical) != encode(frame):
-                raise ValueError("noncanonical public claim")
+            canonical = _canonical_public_record(
+                frame, expected_buyer=buyer, expected_meter=meter)
             return canonical
         validate_private_ciphertext(frame, "delta")
         if connected:
@@ -347,13 +424,21 @@ def await_admission(peer, src):
     try:
         first = waiting(src, 300)
         if "failure" in first:
-            send(peer, first)
+            if (type(first) is not dict or set(first) != {"failure"}
+                    or type(first["failure"]) is not str
+                    or first["failure"] not in _prekey_failure_codes()):
+                raise ValueError("invalid child failure frame")
+            send(peer, {"failure": first["failure"]})
             return
         if first != {"stage": "warm"}:
             raise ValueError("engine not ready")
         second = waiting(src, 30)
         if "failure" in second:
-            send(peer, second)
+            if (type(second) is not dict or set(second) != {"failure"}
+                    or type(second["failure"]) is not str
+                    or second["failure"] not in _prekey_failure_codes()):
+                raise ValueError("invalid child failure frame")
+            send(peer, {"failure": second["failure"]})
             return
         if set(second) != {"identity"} or not isinstance(second["identity"], dict):
             raise ValueError("missing identity")
