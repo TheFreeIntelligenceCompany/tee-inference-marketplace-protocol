@@ -1,0 +1,184 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "Synthetic startup crash, restart and overlapping streams on a single Google Confidential Space H100. Two buyer probes with no conversation, sale, wallet, external keeper or payment.",
+  "source_revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+  "observer_revision": "d1c8b81b7a5718a3d69884e4bafda54a845b47d5",
+  "runtime": "sha256:8e0a3075ee0827b3556418447cfa2152d06a223ae9ba985a4387d426552adb40",
+  "layer_sha256": "257cb4167885991b1ab7cb8c034ed04ce3b795c9b331e05d9e4a3da415999265",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+  "instance": {
+    "name": "timp-priv-4afe-40",
+    "id": "4809667680060765578",
+    "zone": "us-central1-a",
+    "created": "2026-12-14T01:50:29Z",
+    "deadline": "2026-12-14T02:20:26Z",
+    "deletion_confirmed": "2026-12-14T02:02:49Z",
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "temporary_roles_revoked": true,
+    "network": "One ephemeral external IPv4 NAT. IAP-only TCP 22 ingress. No destination-level VM egress restriction established."
+  },
+  "proof_only": {
+    "boot_fingerprints": {
+      "P05": "39051c5fa22d5517572589244fc4e4dcb11ebfbbf42001d14fe85c7bbda081a5",
+      "P06": "cbdd24856fd9dd735ff87be6c5568350b9b1daa25bff2f3e3b0f159e1970cb1a",
+      "P07": "7bfecd896b11f6f5c8e0ca857fc22298a57623395ee9fbcb0fb1d86c13d288a4"
+    },
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 14764,
+    "proof": "accepted",
+    "ref": "12dabcfa38f4a6f4aef5582713bf1362e9a83a3d5096bf38c093639e112f7984"
+  },
+  "closing_proof": {
+    "boot_fingerprints": {
+      "P05": "39051c5fa22d5517572589244fc4e4dcb11ebfbbf42001d14fe85c7bbda081a5",
+      "P06": "cbdd24856fd9dd735ff87be6c5568350b9b1daa25bff2f3e3b0f159e1970cb1a",
+      "P07": "7bfecd896b11f6f5c8e0ca857fc22298a57623395ee9fbcb0fb1d86c13d288a4"
+    },
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 13842,
+    "proof": "accepted",
+    "ref": "b9f5540298d662c86a91d91b948d0e0f81a6353aab28e546c42bb1ab291dad1e"
+  },
+  "controls_scope": "Each probe verified fresh evidence and then rejected modified or simulated inputs locally. The second probe did not repeat the startup jobs.",
+  "serial": {
+    "liveness_observed": true,
+    "matches": 0,
+    "observed": true,
+    "port1_bytes": 77405,
+    "ports": {
+      "1": {
+        "bytes": 77405
+      },
+      "2": {
+        "bytes": 714
+      },
+      "3": {
+        "bytes": 0
+      },
+      "4": {
+        "bytes": 0
+      }
+    },
+    "ports_with_output": 2,
+    "runtime_observed": true,
+    "scanner_groups_checked": 2,
+    "total_bytes": 78119
+  },
+  "direct_routing": {
+    "sinks": 2,
+    "buckets": 2,
+    "views": 3,
+    "links": 0,
+    "iam_bindings": 6,
+    "direct_public_grants": 0,
+    "two_snapshots_matched": true,
+    "parent_scope_assessed": false
+  },
+  "no_order": true,
+  "production_ready": false,
+  "retained_window": {
+    "start": "2026-12-14T01:50:00Z",
+    "end": "2026-12-14T02:08:00Z",
+    "observer_exit": 1,
+    "logs": {
+      "category_counts": {
+        "audit_activity": 15,
+        "audit_policy": 0,
+        "audit_system_event": 0,
+        "confidential_space_launcher": 121,
+        "serial_debug": 4896,
+        "serial_port_1": 1085,
+        "serial_port_2": 20,
+        "serial_port_3": 0,
+        "serial_port_4": 0,
+        "shielded_vm_integrity": 7,
+        "unknown": 1
+      },
+      "entries": 6145,
+      "image_verification_count": 1,
+      "kernel_boot_count": 1,
+      "log_coverage_complete": false,
+      "marker_checks": [
+        {
+          "entries": 6145,
+          "matches": 0
+        },
+        {
+          "entries": 6145,
+          "matches": 0
+        }
+      ],
+      "observed": false,
+      "runtime_liveness_matches": 10,
+      "serial_fragments": {
+        "1": 1085,
+        "2": 20,
+        "3": 0,
+        "4": 0,
+        "debug": 4896
+      },
+      "total_bytes": 3599440,
+      "unknown_categories": 1
+    },
+    "metrics": {
+      "observed": false,
+      "refused": true
+    }
+  },
+  "measured_startup": {
+    "basis": "Inferred from measured controller readiness. The buyer did not observe these internal steps separately.",
+    "required_model_controls": [
+      "M02",
+      "M03",
+      "M04",
+      "M05",
+      "M06",
+      "M07",
+      "M10"
+    ],
+    "source": "private_worker.py start() and private_model_controls.py run()",
+    "limits": "Controls applied to copies or streams. No live model replacement or approval invalidation."
+  },
+  "retained_assessment": "Inconclusive. One unclassified log and a refused metric observation. No release credit for P01, P05, P06, P07, P11 or P12.",
+  "secondary_diagnostic": {
+    "same_requested_interval": true,
+    "scope": "New, bounded, read-only diagnostic export, not the initial snapshot. No reclassification or change to acceptance.",
+    "entries": 6147,
+    "unknown": {
+      "other": 3,
+      "gce_instance": 3,
+      "target_vm_label": 3,
+      "structured": 3
+    },
+    "series": 70,
+    "matches": [
+      0,
+      0
+    ],
+    "icmp6_egress_series": 2,
+    "metric_condition": "label values"
+  }
+}

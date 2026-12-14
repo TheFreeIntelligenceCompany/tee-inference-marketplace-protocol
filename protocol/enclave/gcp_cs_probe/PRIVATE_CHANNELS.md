@@ -4,7 +4,7 @@
 
 ## Candidate and scope
 
-Use [the new worker and buyer](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/23566699915acfaaaa916dd474d6e3ad2ef26016/protocol/enclave/gcp_cs_probe) at `2356669` and the [observer](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/d1c8b81b7a5718a3d69884e4bafda54a845b47d5/protocol/enclave/gcp_cs_probe) at `d1c8b81`. The [candidate record](private-candidate.json) starts with all 49 cases untested. Keep [historical results](private-acceptance.json) separate. The previous worker at `3b797f0` was built but never ran on the H100.
+Use [the new worker and buyer](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/23566699915acfaaaa916dd474d6e3ad2ef26016/protocol/enclave/gcp_cs_probe) at `2356669` and the [observer](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/d1c8b81b7a5718a3d69884e4bafda54a845b47d5/protocol/enclave/gcp_cs_probe) at `d1c8b81`. The [candidate record](private-candidate.json) started with all 49 cases untested. See [the live rehearsal](PRIVATE_QUALIFICATION.md#trial-40-exercised-a-crash-and-overlapping-streams-on-the-revised-image). Keep [historical results](private-acceptance.json) separate. The previous worker at `3b797f0` was built but never ran on the H100.
 
 - The deployment uses Google Confidential Space production on Intel TDX with one H100. The buyer must pin the VM name and numeric ID from a separate control-plane read, require the boot fingerprints and verify fresh Google and NVIDIA evidence before disclosure.
 - The candidate image is `sha256:8e0a3075ee0827b3556418447cfa2152d06a223ae9ba985a4387d426552adb40`. Its added layer has SHA-256 `257cb4167885991b1ab7cb8c034ed04ce3b795c9b331e05d9e4a3da415999265`. The pinned Qwen2.5-7B-Instruct BF16 manifest is `sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7`.
@@ -87,3 +87,19 @@ On December 14 UTC the new collector read the old trial 39 window without creati
 At `2356669` the integrated protocol run on the Mac Studio passed 1,617 tests with 41 skips and three warnings. The run included the opt-in local Typo and Anvil settlement tests and the real layer input check. All 41 skips have corresponding successful runs. The restricted Linux group passed 44 tests including the 34 platform skips. Five loader tests passed in a separate container. The archived NVIDIA check and the pinned public weight test both passed. These counts overlap. The Studio built the layer and reconstructed the image digest locally. Both steps used the same machine. No separate organization reproduced it.
 
 In the controller regression run, the old code failed 12 checks and passed 32. All 44 passed after the changes. The proof-only test exercised the 128-token setting with a synthetic peer, including the close acknowledgment. The live 49-case checker reports 49 untested on this candidate before deployment, as intended.
+
+## Predeclared conditions for trial 40
+
+One Spot VM, 30-minute maximum. No rental retry after preemption, deadline or failed startup. No order, wallet or payment. If any required observation is missing, classify that portion as inconclusive. A confirmed content match overrides any clean check. Neither second proof nor synthetic calibration counts as another isolation run. Only retained data covers shutdown.
+
+The [marker groups](private_boot_observation.py) use SHA-256 of the exact 32 ASCII characters of each code. The first group holds fresh P05, P06, P07 and fixed P05. The second holds fixed P05, P06, P07 and fresh P05. The [scanner](private_log_scan.py) hashes candidate 32-character windows and compares the resulting digests. It searches for the code itself without requiring the operator to possess the fresh code. The hashes apply only to random synthetic startup data.
+
+Buyer inputs recorded before launch on the Mac Studio
+
+| Input | SHA-256 |
+| --- | --- |
+| Local NVIDIA verifier wrapper, `nvattest-trusted` | `983d01b4dd9a405611154a6e5f08b13e4ffc6a2a0c024699ab005b354a17820d` |
+| Python 3.12 executable | `b268d9eee13e33cbc544f2d39c2c1c1909606415e668a32952ef067bc2dbcdfd` |
+| Buyer dependency tree, 1,768 files | `c74ad16ca60808802b0629066f5add90fc3a6cf3638e51d2f8bb0114e2d1b68d` |
+
+The dependency digest covers sorted relative POSIX paths encoded in UTF-8, each followed by a zero byte and the 32 binary bytes of the file's SHA-256. These values identify local inputs. They do not establish their trustworthiness or the availability of vendor verification services.
