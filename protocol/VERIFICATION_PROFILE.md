@@ -115,6 +115,8 @@ uv run --project protocol pytest -q \
 
 ## Qualification still required
 
+The [frozen procedure for the guarded Qwen worker](enclave/gcp_cs_probe/private-plan-41.json) starts all 49 cases without credit. This build pins the original buyer approval through payment and separates the launcher's evidence request and public funding lookup from the controller and plaintext inference process. The [channel inventory](enclave/gcp_cs_probe/PRIVATE_CHANNELS.md) describes the remaining platform and monitoring assumptions. The [earlier retained export](enclave/gcp_cs_probe/private-trial-40-followup.json) contains unexplained network samples. A missing string in collected logs cannot establish that an operator lacked access to the plaintext.
+
 1. Extend the [private worker binding](enclave/gcp_cs_probe/PRIVATE_QUALIFICATION.md) to the normal provider. Verify the protected connection across VM restart and rotation, including the production transport and signing keys. The trials used a sealed request and an IAP tunnel.
 2. Reproduce the guest and workload, verify the effective configuration and block unapproved outbound traffic. Exercise the immutable model loader, final engine settings, private logging and cross-buyer isolation.
 3. Bind fresh evidence to real jobs across all clients, streaming, retries and recovery. Verify key rotation, interruption, cancellation and post-restart behavior. Check that no private data reaches the seller, keeper or public recovery metadata.
