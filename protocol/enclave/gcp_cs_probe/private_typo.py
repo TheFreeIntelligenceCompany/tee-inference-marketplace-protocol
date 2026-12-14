@@ -56,13 +56,15 @@ class Handler(qwen_typo.Handler):
             if not 0 < size <= 16384 or self.headers.get("Transfer-Encoding"):
                 raise ValueError("length")
             obj = qwen_typo.read_json(self.rfile.read(size))
-            qwen_typo.validate(obj)
+            qwen_typo.validate(obj, state.marker)
             state.accepted = True
             if state.purchase is None:
                 self.send_error(403, "preflight only")
                 return
             result = state.purchase(chat_of(obj))
             check_result(result)
+            if state.marker is not None and result["content"] != state.marker:
+                raise ValueError("verified result did not match synthetic marker")
             state.expected = result["content"].encode()
             data = qwen_typo.stream(result)
             self.send_response(200)
@@ -75,24 +77,34 @@ class Handler(qwen_typo.Handler):
             self.send_error(400, "rejected")
 
 
-def exercise(executable: Path, purchase: Callable | None) -> None:
+def exercise(executable: Path, purchase: Callable | None, *, marker: str | None = None) -> None:
     """Run the real Typo binary through exactly one approved request.
 
     With purchase=None the validated request is declined, matching the
     qwen_typo preflight. Otherwise purchase(chat) supplies the verified
-    result and Typo's printed output must equal its content exactly.
+    result and Typo's printed output must equal its content exactly. An
+    optional canonical synthetic marker is supplied to Typo over stdin.
     """
+    if marker is not None:
+        qwen_typo.marker_prompt(marker)
     os.umask(0o077)
     with (tempfile.TemporaryDirectory() as d,
           HTTPServer(("127.0.0.1", 0), Handler) as server):
         server.timeout = 15
         server.purchase = purchase
+        server.marker = marker
         server.token = secrets.token_hex(32)
         server.error, server.accepted, server.expected = None, False, None
         endpoint = "http://127.0.0.1:%d/v1" % server.server_port
-        with qwen_typo.launch(Path(executable).resolve(strict=True),
-                              Path(d), endpoint, server.token) as child:
+        with qwen_typo.launch(Path(executable).resolve(strict=True), Path(d), endpoint,
+                              server.token, prompt_on_stdin=marker is not None) as child:
             try:
+                if marker is not None:
+                    if child.stdin is None:
+                        raise RuntimeError("Typo input channel unavailable")
+                    child.stdin.write(qwen_typo.marker_prompt(marker).encode("utf-8"))
+                    child.stdin.close()
+                    child.stdin = None
                 server.handle_request()
                 out, err = child.communicate(timeout=15)
             finally:

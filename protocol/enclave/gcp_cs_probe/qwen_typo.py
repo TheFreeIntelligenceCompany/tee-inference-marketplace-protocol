@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -22,11 +23,24 @@ from timp.wire import envelope_to_dict
 BUYER = "0x23eF2E3C5887DB52a2549Ec9A30CeECc7b0859ef"
 
 
-def approved_request():
+_SYNTHETIC_MARKER = re.compile(r"[0-9a-f]{32}\Z")
+_MARKER_PROMPT_PREFIX = "Repeat only this code, without extra words. "
+
+
+def marker_prompt(marker):
+    if type(marker) is not str or not _SYNTHETIC_MARKER.fullmatch(marker):
+        raise ValueError("invalid synthetic marker")
+    return _MARKER_PROMPT_PREFIX + marker
+
+
+def approved_request(marker=None):
+    if marker is not None and MAX_TOKENS != 32:
+        raise ValueError("synthetic marker requires the approved 32-token profile")
+    user_text = PROMPT if marker is None else marker_prompt(marker)
     return dict(model=MODEL_ID, stream=True, stream_options={"include_usage": True},
                 max_tokens=MAX_TOKENS, messages=[
                     dict(role="system", content=TYPO_SETTINGS["tokenizer"]["system_message"]),
-                    dict(role="user", content=[dict(type="text", text=PROMPT)])])
+                    dict(role="user", content=[dict(type="text", text=user_text)])])
 
 
 def read_json(raw):
@@ -38,8 +52,8 @@ def read_json(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
-def validate(obj):
-    if encode(obj) != encode(approved_request()):
+def validate(obj, marker=None):
+    if encode(obj) != encode(approved_request(marker)):
         raise ValueError("unapproved Typo profile")
 
 
@@ -92,7 +106,7 @@ def order(runtime, prompt=None):
     return run(runtime, True, chain, key, reader, settings=TYPO_SETTINGS, relay=relay, prompt=prompt)
 
 
-def launch(executable, home, endpoint, token):
+def launch(executable, home, endpoint, token, *, prompt_on_stdin=False):
     # Typo reserves 4096 tokens before computing max_tokens. Zero means
     # unspecified locally. The worker enforces 4096 and we allow only one turn.
     model = dict(id=MODEL_ID, name=MODEL_ID, api="openai-completions",
@@ -104,11 +118,14 @@ def launch(executable, home, endpoint, token):
     (home / "models.json").write_bytes(encode(config))
     env = dict(HOME=str(home), TYPO_AGENT_DIR=str(home), PATH="/usr/bin:/bin:/opt/homebrew/bin",
                TIMP_PROXY_URL=endpoint, TIMP_API_KEY=token, NO_PROXY="127.0.0.1")
-    return subprocess.Popen([str(executable), "-p", "--provider", "timp", "--model", "timp/"+MODEL_ID,
+    cmd = [str(executable), "-p", "--provider", "timp", "--model", "timp/"+MODEL_ID,
                              "--thinking", "off", "--no-session", "--no-tools", "--offline",
                              "--no-context-files", "--no-extensions", "--no-skills",
-                             "--no-prompt-templates", "--system-prompt", TYPO_PREAMBLE, PROMPT],
-                            cwd="/", env=env, stdin=subprocess.DEVNULL,
+                             "--no-prompt-templates", "--system-prompt", TYPO_PREAMBLE]
+    if not prompt_on_stdin:
+        cmd.append(PROMPT)
+    return subprocess.Popen(cmd, cwd="/", env=env,
+                            stdin=subprocess.PIPE if prompt_on_stdin else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 

@@ -194,3 +194,68 @@ def test_wait_flag_is_available_for_supported_buy_case(tmp_path, monkeypatch):
                                       "--buyer", "buyer"])
     private_trial.main()
     assert seen == [True]
+
+
+def test_typo_observation_binds_the_vm_and_scans_only_after_the_gate(
+        tmp_path, monkeypatch, capsys):
+    import private_typo
+    from contextlib import nullcontext
+
+    pin = "timp-test:12345"
+    events = []
+    chain = SimpleNamespace(open_tx="0xsynthetic")
+    marker = "be" * 16
+
+    def prove(_peer, _runtime, limit, **options):
+        assert limit == 32 and options["expected_instance"] == pin
+        events.append("proof")
+        return object(), {"rejected": []}
+
+    def exercise(_executable, place, **options):
+        assert options == {"marker": marker}
+        events.append("typo")
+        place({"messages": [{"role": "user", "content": "repeat " + marker}], "tools": []})
+
+    def scan(value):
+        assert value == marker
+        events.append("scan")
+        return SimpleNamespace(summary=lambda: {"frames_checked": 3, "marker_matches": 0})
+
+    def purchase(*_args, **options):
+        assert options["expected_instance"] == pin
+        assert options["frame_observer"] is not None
+        events.append("purchase")
+
+    monkeypatch.setattr(private_trial, "accounts", lambda *_: (object(), object()))
+    monkeypatch.setattr(private_trial, "Chain", lambda *_: chain)
+    monkeypatch.setattr(private_trial, "connect", lambda: nullcontext(object()))
+    monkeypatch.setattr(private_trial, "prove", prove)
+    monkeypatch.setattr(private_trial, "_wait_for_observer", lambda: (
+        events.append("gate") or "2026-12-13T12:00:00Z"))
+    monkeypatch.setattr(private_trial.secrets, "token_hex", lambda n: (
+        events.append(("marker", n)) or marker))
+    monkeypatch.setattr(private_typo, "exercise", exercise)
+    monkeypatch.setattr(private_trial, "PrivateFrameScanner", scan)
+    monkeypatch.setattr(private_trial, "purchase", purchase)
+    monkeypatch.setattr(sys, "argv", [
+        "trial", "buy", "--case", "typo", "--typo", "/synthetic/typo", "--wait-for-observer",
+        "--runtime", "runtime", "--keys", str(tmp_path), "--buyer", "buyer",
+        "--expected-instance", pin, "--trial-id", "38"])
+    private_trial.main()
+    assert events == ["proof", "gate", ("marker", 16), "typo", "scan", "purchase"]
+    out = capsys.readouterr().out
+    assert marker not in out
+    rows = [json.loads(line) for line in out.splitlines()]
+    assert rows[-2]["frame_observation"] == {"frames_checked": 3, "marker_matches": 0}
+    assert rows[-1] == {"typo_output_matched": True}
+
+
+def test_observed_typo_requires_an_instance_before_loading_credentials(monkeypatch, capsys):
+    monkeypatch.setattr(private_trial, "accounts", lambda *_: pytest.fail("credentials loaded"))
+    monkeypatch.setattr(sys, "argv", [
+        "trial", "buy", "--case", "typo", "--typo", "/synthetic/typo", "--wait-for-observer",
+        "--runtime", "runtime", "--keys", "/synthetic", "--buyer", "buyer"])
+    with pytest.raises(SystemExit) as exc:
+        private_trial.main()
+    assert exc.value.code == 2
+    assert "--expected-instance" in capsys.readouterr().err

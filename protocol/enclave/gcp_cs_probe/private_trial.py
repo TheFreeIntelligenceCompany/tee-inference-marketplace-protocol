@@ -492,6 +492,9 @@ def buyer_case(args):
     batch_size = batch_size_for_case(case)
     expected_ueid = getattr(args, "expected_ueid", None)
     expected_instance = validate_expected_instance(getattr(args, "expected_instance", None))
+    observed_typo = case == "typo" and getattr(args, "wait_for_observer", False)
+    if observed_typo and (args.action != "buy" or expected_instance is None):
+        raise ValueError("observed Typo purchase requires a buyer-selected VM")
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
     root = trial_archive_path(args.keys, case, getattr(args, "trial_id", None))
@@ -532,7 +535,7 @@ def buyer_case(args):
         def place(chat):
             action = {"leave": "disconnect", "cancel": "cancel"}.get(case, "complete")
             frame_observer = None
-            if ((case in ("one", "two", "tool") and action == "complete")
+            if (((case in ("one", "two", "tool") or observed_typo) and action == "complete")
                     or (case == "cancel" and cancel_after_first_delta)):
                 marker = chat["messages"][-1]["content"].split()[-1]
                 if not re.fullmatch(r"[0-9a-f]{32}", marker):
@@ -563,7 +566,10 @@ def buyer_case(args):
                                    batch_size=batch_size)
         if case == "typo":
             from private_typo import exercise
-            exercise(args.typo, place)
+            if observed_typo:
+                exercise(args.typo, place, marker=secrets.token_hex(16))
+            else:
+                exercise(args.typo, place)
             report(typo_output_matched=True)
         else:
             place(synthetic(case))
@@ -610,13 +616,15 @@ def main():
             and (args.action != "buy" or args.case != "cancel")):
         p.error("--cancel-after-first-delta supports only buy --case cancel")
     if args.wait_for_observer:
+        if args.case == "typo" and args.expected_instance is None:
+            p.error("observed Typo purchases require --expected-instance")
         supported_observer_case = (
             args.action == "buy"
-            and (args.case in ("one", "two", "tool")
+            and (args.case in ("one", "two", "tool", "typo")
                  or (args.case == "cancel" and args.cancel_after_first_delta))
         )
         if not supported_observer_case:
-            p.error("--wait-for-observer supports buy cases one, two, tool, and opt-in cancel")
+            p.error("--wait-for-observer supports buy cases one, two, tool, pinned typo, and opt-in cancel")
     try:
         args.trial_id = validate_trial_id(args.trial_id)
     except ValueError as exc:

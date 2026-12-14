@@ -26,11 +26,12 @@ REAL = pytest.mark.skipif(not TYPO.is_file(),
 
 
 def one_request(body, *, purchase=None, path="/v1/chat/completions",
-                auth=None, headers=None):
+                auth=None, headers=None, marker=None):
     server = HTTPServer(("127.0.0.1", 0), Handler)
     server.timeout = 15
     server.token = secrets.token_hex(32)
     server.purchase = purchase
+    server.marker = marker
     server.error, server.accepted, server.expected = None, False, None
     worker = threading.Thread(target=server.handle_request, daemon=True)
     worker.start()
