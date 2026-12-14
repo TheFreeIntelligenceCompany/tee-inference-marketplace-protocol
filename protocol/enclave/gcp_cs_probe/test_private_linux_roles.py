@@ -481,8 +481,8 @@ def test_private_purchase_isolated_across_linux_roles():
                              [str(config_path)], timeout=ROLE_TIMEOUT)
         buyer_result = _role_result(buyer_proc)
         _require(buyer_result.get("address") == buyer
-                 and buyer_result.get("sent_frames", 0) >= 2
-                 and buyer_result.get("received_frames", 0) >= 2
+                 and buyer_result.get("sent_frames", 0) >= 3
+                 and buyer_result.get("received_frames", 0) >= 4
                  and buyer_result.get("frame_matches") == 0 and buyer_result.get("file_matches") == 0,
                  "buyer purchase or sealed-frame capture incomplete")
         _require(buyer_result.get("input_tags") == marker_tags["buyer"],
@@ -558,8 +558,8 @@ def test_private_purchase_isolated_across_linux_roles():
             raise AssertionError(_role_error_code(worker_stderr) or "worker capture incomplete") from None
         worker_status = _json_object(worker_stdout)
         _require(worker_status.get("role") == "worker"
-                 and worker_status.get("sent_frames", 0) >= 3
-                 and worker_status.get("received_frames", 0) >= 3
+                 and worker_status.get("sent_frames", 0) >= 5
+                 and worker_status.get("received_frames", 0) >= 4
                  and worker_status.get("frame_matches") == 0 and worker_status.get("file_matches") == 0
                  and worker_status.get("collector_records") == 1
                  and worker_status.get("input_tags") == marker_tags["buyer"],

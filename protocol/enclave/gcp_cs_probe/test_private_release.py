@@ -9,17 +9,20 @@ from private_engine import profile
 from test_private_client import Peer, _purchase_fixture
 
 
-RUNTIME = "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a"
+RUNTIME = "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b"
+PREVIOUS_RUNTIME = "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a"
 OTHER = "sha256:" + "42" * 32
 
 
-@pytest.mark.parametrize("change", ["runtime", "missing", "model", "settings", "isolation", "privacy"])
+@pytest.mark.parametrize("change", ["runtime", "previous", "missing", "model", "settings", "isolation", "privacy"])
 def test_unapproved_release_refused_before_public_challenge(monkeypatch, change):
     peer = Peer()
     chosen = profile(128)
     runtime = RUNTIME
     if change == "runtime":
         runtime = OTHER
+    elif change == "previous":
+        runtime = PREVIOUS_RUNTIME
     elif change == "missing":
         runtime = None
     elif change == "model":
@@ -51,7 +54,7 @@ def test_frozen_release_includes_only_matching_profile_pairs(cap, batch):
 def test_missing_or_changed_plan_cannot_be_used(tmp_path, monkeypatch):
     import private_release
     original = private_release.PLAN_PATH.read_bytes()
-    plan = tmp_path / "private-plan-41.json"
+    plan = tmp_path / "private-plan-44.json"
     monkeypatch.setattr(private_release, "PLAN_PATH", plan)
     with pytest.raises(ValueError, match="release"):
         private_release.release_plan()

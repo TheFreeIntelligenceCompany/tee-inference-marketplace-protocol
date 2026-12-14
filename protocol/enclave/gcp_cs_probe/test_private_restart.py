@@ -14,9 +14,10 @@ import private_compute
 import private_engine
 import private_isolation
 from private_client import authorize
+from private_funding import funding_request, verify_funding_ack
 from private_receipt import Session
 from private_transport import PRIVATE_TRANSPORT_VERSION, receive, seal_private_order, send
-from qwen_link import session
+from qwen_link import digest, session
 
 
 def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
@@ -113,9 +114,20 @@ def test_restart_requires_fresh_identity_and_rejects_stale_request(monkeypatch):
         assert h3["model"] == h1["model"]
         fresh_proof = {"identity": h3, "google": {}, "gpu": {}}
         send(third.parent_send, fresh_proof)
-        # Even with the fresh simulated proof, ciphertext addressed to the
-        # previous warmup's key cannot produce a funding frame.
-        third.reject(stale_request, CryptoError)
+        # Approve and acknowledge a fresh public channel first. A stale sealed
+        # order must then fail at decryption under the new execution key.
+        execution3 = session(fresh_proof, session_factory=Session)
+        fresh_payload, _, _ = authorize(execution3, chat, buyer, reader)
+        public = funding_request(fresh_payload)
+        send(third.parent_send, public)
+        acknowledgment = receive(third.parent_receive)
+        verify_funding_ack(acknowledgment, public, digest(b"proof", fresh_proof), h3["signer"])
+        send(third.parent_send, stale_request)
+        third.parent_send.close()
+        with pytest.raises(EOFError):
+            receive(third.parent_receive)
+        with pytest.raises(CryptoError):
+            third.future.result(timeout=5)
 
         probe = Child(executor, files)
         send(probe.parent_send, {"identity": probe.identity, "google": {}, "gpu": {}})

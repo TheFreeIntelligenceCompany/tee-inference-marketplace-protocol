@@ -2,7 +2,7 @@
 
 ## Buyer verification of the restricted Qwen release
 
-Use a checkout of the buyer you have reviewed. The [local release policy](private_release.py) pins the exact [release record](private-plan-41.json). That record identifies worker source `76196da6c8a5aaf9ece9c776cf8c060e4d1894e5`. The buyer and observer may have later revisions. The digest of the reconstructed layer covers the allowlisted files from that worker. An unrelated change to an observer outside the image leaves the layer unchanged.
+Use a checkout of the buyer you have reviewed. The [local release policy](private_release.py) pins the exact [release record](private-plan-44.json). That record identifies worker source `ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0`. The buyer and observer may have later revisions. The digest of the reconstructed layer covers the allowlisted files from that worker. An unrelated change to an observer outside the image leaves the layer unchanged.
 
 [The offline verifier](private_reference.py) checks the complete model identity, primary settings and privacy policy, stages the dependency files, builds the worker layer and reconstructs the image manifest. Start from the repository root, with the protocol Python environment installed and trusted Git, zstd and Go 1.26.4 available on the local path. Use a copy of the public inputs obtained independently of the seller.
 
@@ -20,7 +20,7 @@ A complete match prints a JSON record of public identifiers. The optional `--run
 
 The release record is a buyer-controlled reference, with no automated signing or distribution service. The test client enforces the record before a new order. Live approval additionally requires fresh signed platform evidence, a matching TLS certificate, job keys and model-load generation. A reproducible build alone cannot establish the behavior of the reviewed software, the safety of the base OS or the confidentiality of a specific conversation.
 
-### Linux reconstruction on December 14, 2026
+### Historical Linux reconstruction of the trial 41 image on December 14, 2026
 
 The [recorded Linux build](private-rebuild-41-linux.json) used fresh downloads of all 21 dependency artifacts and both base descriptors. The build ran offline as an unprivileged user in an ARM64 Linux container with a read-only root and no host mounts. It staged 950 files and reconstructed the AMD64 worker image manifest. Its digest matched the [image appraised on the H100 in trial 41](private-trial-41.json). The Go tool reported a shared default workspace and installation path. The build used its local standard library with modules and network disabled.
 

@@ -31,6 +31,9 @@ from private_receipt import CHAIN_ID, CONTRACT, DEPOSIT, RATES, SELLER, Session
 from private_transport import (PRIVATE_DELTA_MAX_FRAGMENTS, PRIVATE_TRANSPORT_VERSION,
                                client_context, decode,
                                decrypt_delta, receive, seal_private_order, send)
+from private_funding import (MAX_FUNDING_ACK_BYTES, MAX_FUNDING_REQUEST_BYTES,
+                             funding_request, validate_funding,
+                             verify_funding_ack)
 from qwen_buyer import MODEL
 from qwen_gpu import verify as verify_nvidia
 from qwen_link import check_policy, digest, encode, session
@@ -334,18 +337,66 @@ def purchase(peer, approved, chat, chain, buyer, reader, root, *, action="comple
     request = seal_private_order(payload, h["box"])
     if len(encode(request)) > 65536:
         raise ValueError("order too large")
+    sealed_frame = encode(request)
     if frame_observer is not None:
-        frame_observer.observe(request)
+        frame_observer.observe(decode(sealed_frame))
+
+    # Prepare a detached public funding request from the already preflighted
+    # order. The request has no chat, job, signature, salt or sealed payload.
+    public_funding = validate_funding(funding_request(payload), h["meter"])
+    funding_bytes = encode(public_funding)
+    if len(funding_bytes) > MAX_FUNDING_REQUEST_BYTES:
+        raise ValueError("funding request exceeds size limit")
+    proof_ref = bytes(execution.attestation_ref)
+    funding_meter = h["meter"]
+    funding_signer = h["signer"]
+    approval_context = execution._buyer_approval_context
+    if execution.meter != funding_meter or execution.signer != funding_signer:
+        raise ValueError("funding signer differs from the approved proof")
+
     auth = dict(auth, payload=payload, start_block=chain.w3.eth.block_number)
+    auth_snapshot = encode(auth)
+
+    def check_funding_context():
+        """Reject local approval or request mutations during public funding."""
+        try:
+            canonical = validate_funding(funding_request(payload), funding_meter)
+            unchanged = (
+                execution._buyer_approval_context is approval_context
+                and execution.attestation_ref == proof_ref
+                and execution.meter == funding_meter
+                and execution.signer == funding_signer
+                and encode(auth) == auth_snapshot
+                and encode(payload) == encode(auth["payload"])
+                and encode(public_funding) == funding_bytes
+                and encode(canonical) == funding_bytes
+            )
+        except Exception:
+            raise ValueError("buyer funding context changed") from None
+        if not unchanged:
+            raise ValueError("buyer funding context changed")
+
     archive(root, auth, reader)
     voucher = voucher_from_dict(payload["voucher"])
     _check_live_approval(peer, execution, auth, revoked, expected_ueid, expected_instance)
     if chain.open(terms, salt, deposit=DEPOSIT) != voucher.channel:
         raise ValueError("channel mismatch")
-    # Funding can take time; require the same live peer and current approval
-    # immediately before disclosing the sealed order.
+    # Recheck after opening and before asking the controller to confirm this
+    # exact public channel. Never retry an uncertain funding request.
     _check_live_approval(peer, execution, auth, revoked, expected_ueid, expected_instance)
-    send(peer, request)
+    check_funding_context()
+    send(peer, public_funding)
+    funding_ack = receive(peer, MAX_FUNDING_ACK_BYTES)
+    if encode(public_funding) != funding_bytes:
+        raise ValueError("funding request changed while awaiting acknowledgment")
+    verify_funding_ack(funding_ack, public_funding, proof_ref, funding_signer)
+
+    # The acknowledgment proves only that the measured signer confirmed this
+    # public funding tuple for this proof. Recheck the live approval and every
+    # local snapshot before the sole sealed-order disclosure.
+    _check_live_approval(peer, execution, auth, revoked, expected_ueid, expected_instance)
+    check_funding_context()
+    send(peer, decode(sealed_frame))
     if action == "disconnect":
         return None
     if action == "cancel":

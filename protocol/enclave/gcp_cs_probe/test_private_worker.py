@@ -400,17 +400,23 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
                 raise BrokenPipeError
 
     monkeypatch.setattr(worker, "child", process)
-    monkeypatch.setattr(worker, "await_admission", lambda *_: {"meter": TERMS.meter})
+    identity = {"meter": TERMS.meter, "signer": address_from_privkey(PrivateKey())}
+    monkeypatch.setattr(worker, "await_admission", lambda *_: identity)
     monkeypatch.setattr(worker, "gpu_nonce", lambda *_: b"")
     monkeypatch.setattr(worker, "bound_challenge", lambda *_: b"")
     monkeypatch.setattr(qwen_gpu, "collect", lambda *_: {})
     monkeypatch.setattr(worker, "send", deliver)
-    request = {"probe": "finish"} if outcome.endswith("probe") else {"sealed": ""}
-    monkeypatch.setattr(worker, "receive", lambda *_: request)
+    funding_request = {"funding": "11" * 32, "terms": terms_to_dict(TERMS), "buyer": BUYER}
+    sealed_request = {"sealed": ""}
+    requests = ([{"probe": "finish"}] if outcome.endswith("probe")
+                else [funding_request, sealed_request])
+    monkeypatch.setattr(worker, "receive", lambda *_: requests.pop(0))
     monkeypatch.setattr(worker, "validate_private_ciphertext", lambda *_: None)
-    monkeypatch.setattr(worker, "waiting", lambda *_: {"buyer": BUYER})
+    monkeypatch.setattr(worker, "waiting", lambda *_: {"funded": "a" * 130})
     monkeypatch.setattr(worker, "confirm_funding", lambda *_: None)
     monkeypatch.setattr(worker, "relay", lambda *_: None if outcome == "cancel" else record)
+    monkeypatch.setattr(worker, "validate_funding", lambda request, _meter: dict(request))
+    monkeypatch.setattr(worker, "verify_funding_ack", lambda *_: None)
     worker.order(server, peer, dict(challenge="ab"*32, runtime="sha256:"+"cd"*32,
                                     transport="padded-v1", max_tokens=32))
     paid = outcome in ("normal", "disconnect")
@@ -418,5 +424,9 @@ def test_order_defers_publication_until_after_cleanup(monkeypatch, outcome):
     if outcome == "probe":
         expected = "probe"
     # Neither a paid job nor a failed private cleanup may publish probe details.
-    assert events == ["baseline", "identity", "cleanup", expected]
+    if outcome.endswith("probe"):
+        expected_events = ["baseline", "identity", "cleanup", expected]
+    else:
+        expected_events = ["baseline", "identity", "funded", "cleanup", expected]
+    assert events == expected_events
     assert server.deliveries.next([], timeout=0) == (record if paid else None)

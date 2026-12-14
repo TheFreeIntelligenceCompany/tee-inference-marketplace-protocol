@@ -126,6 +126,7 @@ class PrivateLayerBuilderTests(unittest.TestCase):
             members = archive.getmembers()
             names = [member.name for member in members]
             self.assertEqual(names, sorted(names))
+            self.assertIn("opt/timp/private_funding.py", names)
             self.assertTrue(all(member.uid == 0 and member.gid == 0 for member in members))
             self.assertTrue(all(member.mtime == 0 for member in members))
             self.assertTrue(all(member.type == tarfile.REGTYPE for member in members))

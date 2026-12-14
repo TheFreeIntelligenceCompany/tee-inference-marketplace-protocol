@@ -32,7 +32,7 @@ PRIVACY = {
     # controller makes no outgoing connects and uses only its two fixed broker
     # operations. The identifier records buyer policy; it does not prove the
     # controller enforces that policy by itself.
-    "serving_egress": "isolated-controller-fixed-services-v1",
+    "serving_egress": "isolated-controller-fixed-services-v2-before-order",
 }
 _HISTORICAL_PRIVACY = {
     "prompt_logging": False,
@@ -44,6 +44,10 @@ _HISTORICAL_PRIVACY = {
     "streaming": "encrypted-signed-visible-text-deltas",
     "reasoning": "suppressed",
     "tools": "validated-but-never-executed",
+}
+_HISTORICAL_PRIVACY_V1 = {
+    **_HISTORICAL_PRIVACY,
+    "serving_egress": "isolated-controller-fixed-services-v1",
 }
 _HEX_32 = re.compile(r"[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -148,12 +152,17 @@ def bound_settings(profile: dict, tls_der: bytes, generation: str, *, historical
 
 
 def _historical_settings_candidates(profile: dict, tls_der: bytes, generation: str) -> list[dict]:
-    """Return exact historical settings versions permitted for this profile."""
+    """Return exact old and current settings versions allowed for recovery."""
     legacy = bound_settings(profile, tls_der, generation, historical=True)
     candidates = [legacy]
-    # _approved_profile(... historical=True) has already required the complete
-    # local profile. Only that exact fixed-v2 profile may carry the new policy.
+    # Profiles without fixed-v2 delivery retain only the historical policy
+    # that predates an egress declaration. Fixed-v2 history also includes the
+    # original v1 declaration and the current v2 policy; neither is live v1
+    # acceptance because fresh validation always compares with PRIVACY.
     if "delivery" in legacy["profile"]:
+        old_v1 = _canonical_clone(legacy, "historical settings")
+        old_v1["privacy"] = _canonical_clone(_HISTORICAL_PRIVACY_V1, "historical privacy")
+        candidates.append(old_v1)
         candidates.append(bound_settings(profile, tls_der, generation))
     return candidates
 

@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(
     reason="requires the explicit offline release-input opt-in",
 )
 
-_REVISION = "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5"
+_REVISION = "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0"
 _SOURCE_PATH = "protocol/enclave/gcp_cs_probe/private_fixed_services.py"
 _ARCHIVE_PATH = "opt/timp/private_fixed_services.py"
 _OLD_HOST = b'FUNDING_HOST = "sepolia.base.org"'

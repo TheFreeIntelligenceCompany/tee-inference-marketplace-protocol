@@ -43,7 +43,8 @@ from test_private_typo_settlement import (
     KEEPER_KEY,
     METER_KEY,
     SELLER,
-    SIGNER_KEY,
+    _assert_funding_matches_order,
+    _receive_and_ack_funding,
     _deploy,
     _ephemeral_tls_context,
     _free_loopback_port,
@@ -111,7 +112,7 @@ def test_buyer_seller_keeper_transfer_uses_only_public_envelope(tmp_path, monkey
     _write_private(buyer_keys / "reader", bytes(reader))
     _write_private(keeper_key_path, KEEPER_KEY.secret)
 
-    plan = json.loads((Path(__file__).with_name("private-plan-41.json")).read_text())
+    plan = private_release.release_plan()
     runtime = plan["expected_runtime"]
     buyer = address_from_privkey(BUYER_KEY)
     keeper = address_from_privkey(KEEPER_KEY)
@@ -157,6 +158,8 @@ def test_buyer_seller_keeper_transfer_uses_only_public_envelope(tmp_path, monkey
         monkeypatch.setattr(private_client, "CONTRACT", contract_address)
         monkeypatch.setattr(private_relay, "DELIVERY_CHANNEL_ADDRESS", contract_address)
         monkeypatch.setattr(private_relay, "TEST_USDC_ADDRESS", token_address)
+        import private_funding
+        monkeypatch.setattr(private_funding, "CONTRACT", contract_address)
         local_contract = rpc.eth.contract(
             address=contract_address, abi=private_relay.DELIVERY_CHANNEL_ABI
         )
@@ -170,6 +173,7 @@ def test_buyer_seller_keeper_transfer_uses_only_public_envelope(tmp_path, monkey
         monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
         monkeypatch.setattr(private_client, "appraise_private", lambda bundle, *a, **k:
                             qwen_link.session(bundle, session_factory=Session))
+        execution_signer = PrivateKey(os.urandom(32))
 
         from private_worker import DeliveryQueue
         delivery_queue = DeliveryQueue()
@@ -213,15 +217,23 @@ def test_buyer_seller_keeper_transfer_uses_only_public_envelope(tmp_path, monkey
                     identity = qwen_link.identity(
                         challenge, runtime, qwen_buyer.MODEL, settings,
                         bytes(server_box.public_key).hex(), meter,
-                        address_from_privkey(SIGNER_KEY),
+                        address_from_privkey(execution_signer),
                     )
                     proof["identity"] = identity
                     execution = qwen_link.session(proof, session_factory=Session)
                     worker_stage[0] = "send_proof"
                     send(peer, proof)
+                    worker_stage[0] = "funding_request"
+                    public_request = _receive_and_ack_funding(
+                        peer, chain, local_contract, token, execution, execution_signer,
+                        buyer, meter, DEPOSIT, private_markers=(canary,),
+                    )
                     worker_stage[0] = "open_order"
-                    request = receive(peer, 65536)
-                    payload = open_private_order(request, server_box)
+                    sealed = receive(peer, 65536)
+                    if set(sealed) != {"sealed"}:
+                        raise ValueError("unexpected sealed buyer request")
+                    payload = open_private_order(sealed, server_box)
+                    _assert_funding_matches_order(public_request, payload)
                     terms = private_receipt.terms_from_dict(payload["terms"])
                     voucher = private_receipt.voucher_from_dict(payload["voucher"])
                     engine = SyntheticEngine()
@@ -232,13 +244,13 @@ def test_buyer_seller_keeper_transfer_uses_only_public_envelope(tmp_path, monkey
                         def emit(text):
                             nonlocal on_delta_index
                             send(peer, encrypt_delta(voucher.job, on_delta_index, text,
-                                                     terms.reader, SIGNER_KEY))
+                                                     terms.reader, execution_signer))
                             on_delta_index += 1
 
                         return engine.generate_chat(chat, execution.max_tokens, emit, lambda: False)
 
                     worker_stage[0] = "execute"
-                    envelope = execution.execute(payload, METER_KEY, SIGNER_KEY, generate)
+                    envelope = execution.execute(payload, METER_KEY, execution_signer, generate)
                     delivery_queue.put({
                         "envelope": envelope_to_dict(envelope), "buyer": payload["buyer"],
                         "meter": meter,

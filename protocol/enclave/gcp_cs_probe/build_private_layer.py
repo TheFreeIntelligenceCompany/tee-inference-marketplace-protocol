@@ -95,6 +95,7 @@ def _source_map() -> dict[str, str]:
         "private_worker",
         "private_broker",
         "private_fixed_services",
+        "private_funding",
         "private_service_filter",
         "private_serving_filter",
         "private_scratch",

@@ -13,9 +13,10 @@ import private_compute
 import private_engine
 import private_isolation
 from private_client import authorize, finish
+from private_funding import funding_request, verify_funding_ack
 from private_receipt import Session
 from private_transport import PRIVATE_TRANSPORT_VERSION, receive, seal_private_order, send
-from qwen_link import encode, session
+from qwen_link import digest, encode, session
 
 
 @pytest.mark.parametrize("limit, width", [(32, 1), (128, 1), (32, 2)])
@@ -87,12 +88,14 @@ def test_private_handoff(monkeypatch, limit, width):
         payload, _, _ = authorize(execution, chat, PrivateKey(), reader)
         request = seal_private_order(payload, h["box"])
         assert canary.encode() not in encode(request)
+        public = funding_request(payload)
+        assert canary.encode() not in encode(public)
+        send(dst, public)
+        acknowledgment = receive(src)
+        verify_funding_ack(acknowledgment, public, digest(b"proof", proof), h["signer"])
+        assert canary.encode() not in encode(acknowledgment)
         send(dst, request)
         try:
-            funding = receive(src)
-            assert set(funding) == {"terms", "buyer", "funding"}
-            assert canary.encode() not in encode(funding)
-            send(dst, {"authorized": True})
             frames = [receive(src) for _ in range(3)]
         finally:
             worker.result(timeout=5)

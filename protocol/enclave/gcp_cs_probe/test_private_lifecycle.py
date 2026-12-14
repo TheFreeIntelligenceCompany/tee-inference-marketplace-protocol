@@ -550,3 +550,287 @@ def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_p
     assert all(0 < event[1] <= 60 for event in events if event != "kill")
     assert set(tmp_path.iterdir()) == set(guest_roots) | {tmp_watch_root}
     assert all(list(root.iterdir()) == [] for root in (*guest_roots, tmp_watch_root))
+
+
+def test_lifecycle_sends_sealed_order_only_after_signed_funding_ack(monkeypatch):
+    from types import SimpleNamespace
+
+    import private_attestation
+    import private_lifecycle_controls
+    import private_transport
+    import qwen_link
+
+    source, sink = object(), object()
+    events = []
+    model_id = "sha256:" + "a" * 64
+    frames = iter((
+        {"stage": "warm"},
+        {"identity": {
+            "model": model_id,
+            "settings": {"profile": {"sampling": {"max_tokens": 128}}},
+            "box": "box-key",
+            "meter": "0x" + "1" * 40,
+            "signer": "0x" + "2" * 40,
+        }},
+        {"funded": "f" * 130},
+    ))
+    sent = []
+    identity = None
+    execution = SimpleNamespace(
+        attestation_ref=b"p" * 32,
+        meter="0x" + "1" * 40,
+    )
+    terms = {"provider": "synthetic-provider"}
+    buyer = "0x" + "3" * 40
+    channel = b"x" * 32
+    request = {"funding": channel.hex(), "terms": terms, "buyer": buyer}
+    sealed = {"sealed": "synthetic-ciphertext"}
+
+    class Process:
+        pid = 101
+
+        @staticmethod
+        def poll():
+            return None
+
+    process = Process()
+
+    @contextlib.contextmanager
+    def child_factory(*_args, **_kwargs):
+        yield source, sink, lambda: process
+
+    def send(_sink, frame):
+        sent.append(frame)
+        events.append(("send", frame))
+
+    def funding_request(_payload):
+        events.append(("funding_request",))
+        return request
+
+    def validate_funding(candidate, meter):
+        events.append(("validate_funding", candidate, meter))
+        return dict(candidate)
+
+    def verify_funding_ack(reply, candidate, proof_ref, expected_signer):
+        assert reply == {"funded": "f" * 130}
+        assert candidate == request
+        assert proof_ref == execution.attestation_ref
+        assert expected_signer == identity["signer"]
+        events.append(("verify_funding_ack",))
+
+    funding = SimpleNamespace(
+        MAX_FUNDING_ACK_BYTES=256,
+        MAX_FUNDING_REQUEST_BYTES=4096,
+        funding_request=funding_request,
+        validate_funding=validate_funding,
+        verify_funding_ack=verify_funding_ack,
+    )
+    monkeypatch.setitem(sys.modules, "private_funding", funding)
+    monkeypatch.setattr(private_lifecycle_controls, "_scratch_snapshot", lambda: {})
+    monkeypatch.setattr(private_attestation, "_validate_identity",
+                        lambda value, *_args: (value["settings"], "a" * 64))
+    monkeypatch.setattr(private_engine, "profile", lambda _cap: {
+        "runtime": {"enable_prefix_caching": False, "max_num_seqs": 1},
+    })
+    monkeypatch.setitem(sys.modules, "qwen_stage", SimpleNamespace(MODEL_ID=model_id))
+    monkeypatch.setattr(qwen_link, "session", lambda *_args, **_kwargs: execution)
+    monkeypatch.setattr(private_lifecycle_controls, "_private_order",
+                        lambda *_args: (
+                            {"synthetic": "private payload", "terms": terms, "buyer": buyer},
+                            SimpleNamespace(channel=channel),
+                        ))
+    monkeypatch.setattr(private_transport, "send", send)
+    monkeypatch.setattr(private_transport, "seal_private_order", lambda *_args: sealed)
+    monkeypatch.setattr(private_lifecycle_controls.select, "select",
+                        lambda ready, *_args: (ready, [], []))
+
+    def next_frame(_source, *_args):
+        nonlocal identity
+        frame = next(frames)
+        if "identity" in frame:
+            identity = frame["identity"]
+        events.append(("receive", frame))
+        return frame
+
+    monkeypatch.setattr(private_transport, "receive", next_frame)
+    snapshots = iter(({}, {"compute-synthetic": b"scratch-fingerprint"}, {}))
+    monkeypatch.setattr(private_lifecycle_controls, "_scratch_snapshot",
+                        lambda: next(snapshots))
+
+    with private_lifecycle_controls._prepared_job(
+        child_factory, "/synthetic-model", "a" * 32, "b" * 32,
+        private_lifecycle_controls.time.monotonic() + 60,
+    ) as job:
+        assert len(sent) == 3
+        assert sent[0]["max_tokens"] == 128
+        assert sent[1]["identity"] == identity
+        assert sent[2] == request
+        assert "verify_funding_ack" in [event[0] for event in events]
+        assert sealed not in sent
+        assert job.sealed == sealed
+        private_transport.send(job.sink, job.sealed)
+        assert sent[-1] == sealed
+
+    labels = [event[0] for event in events]
+    assert labels.index("funding_request") < labels.index("validate_funding")
+    assert labels.index("validate_funding") < labels.index("send", labels.index("validate_funding"))
+    assert labels.index("verify_funding_ack") < labels.index("send", labels.index("verify_funding_ack"))
+    assert all(frame != {"authorized": True} for frame in sent)
+
+
+def test_lifecycle_rejects_invalid_funding_ack_before_releasing_order(monkeypatch):
+    from types import SimpleNamespace
+
+    import private_lifecycle_controls
+    import private_transport
+
+    source, sink = object(), object()
+    request = {"funding": "a" * 64, "terms": {}, "buyer": "buyer"}
+    sent = []
+    execution = SimpleNamespace(attestation_ref=b"p" * 32, meter="meter")
+
+    def verify_funding_ack(*_args):
+        raise ValueError("untrusted invalid detail")
+
+    monkeypatch.setitem(sys.modules, "private_funding", SimpleNamespace(
+        MAX_FUNDING_ACK_BYTES=256,
+        MAX_FUNDING_REQUEST_BYTES=4096,
+        funding_request=lambda _payload: request,
+        validate_funding=lambda value, _meter: dict(value),
+        verify_funding_ack=verify_funding_ack,
+    ))
+    monkeypatch.setattr(private_transport, "send", lambda _sink, frame: sent.append(frame))
+    monkeypatch.setattr(private_transport, "receive", lambda _source, limit: (
+        {"funded": "f" * 130} if limit == 256 else pytest.fail("ack size was not bounded")
+    ))
+    monkeypatch.setattr(private_lifecycle_controls.select, "select",
+                        lambda ready, *_args: (ready, [], []))
+
+    with pytest.raises(RuntimeError, match="synthetic lifecycle funding acknowledgment failed") as error:
+        private_lifecycle_controls._request_public_funding(
+            source, sink, {"synthetic": "public-only"}, execution,
+            {"signer": "signer"}, private_lifecycle_controls.time.monotonic() + 60,
+        )
+
+    assert str(error.value) == "synthetic lifecycle funding acknowledgment failed"
+    assert sent == [request]
+    assert {"sealed": "synthetic-ciphertext"} not in sent
+
+
+def test_lifecycle_preserves_fixed_child_refusal_during_funding_ack(monkeypatch):
+    from types import SimpleNamespace
+
+    import private_lifecycle_controls
+    import private_transport
+
+    source, sink = object(), object()
+    request = {"funding": "a" * 64, "terms": {}, "buyer": "buyer"}
+    sent = []
+    monkeypatch.setitem(sys.modules, "private_funding", SimpleNamespace(
+        MAX_FUNDING_ACK_BYTES=256,
+        MAX_FUNDING_REQUEST_BYTES=4096,
+        funding_request=lambda _payload: request,
+        validate_funding=lambda value, _meter: dict(value),
+        verify_funding_ack=lambda *_args: pytest.fail("startup refusal was verified"),
+    ))
+    monkeypatch.setattr(private_transport, "send", lambda _sink, frame: sent.append(frame))
+    monkeypatch.setattr(private_transport, "receive", lambda _source, _limit: {
+        "failure": "mapping_shm_deleted",
+    })
+    monkeypatch.setattr(private_lifecycle_controls.select, "select",
+                        lambda ready, *_args: (ready, [], []))
+
+    with pytest.raises(private_lifecycle_controls.StartupFailure) as failure:
+        private_lifecycle_controls._request_public_funding(
+            source, sink, {"synthetic": "public-only"},
+            SimpleNamespace(attestation_ref=b"p" * 32, meter="meter"),
+            {"signer": "signer"}, private_lifecycle_controls.time.monotonic() + 60,
+        )
+
+    assert failure.value.code == 84
+    assert sent == [request]
+
+
+def test_lifecycle_releases_overlapping_orders_only_after_both_acks(monkeypatch):
+    from types import SimpleNamespace
+
+    import private_lifecycle_controls
+    import private_transport
+
+    events = []
+    jobs = []
+    frames = {}
+
+    @contextlib.contextmanager
+    def prepared(*_args, **_kwargs):
+        index = len(jobs)
+        source, sink = object(), object()
+        process = SimpleNamespace(pid=index + 10, returncode=None, poll=lambda: None)
+        generation = chr(ord("a") + index) * 64
+        identity = {
+            "settings": {"generation": generation},
+            "box": f"box-{index}",
+            "meter": f"meter-{index}",
+            "signer": f"signer-{index}",
+        }
+        job = SimpleNamespace(
+            source=source, sink=sink, process=process, identity=identity,
+            scratch_fingerprint=f"scratch-{index}".encode(),
+            sealed={"sealed": f"synthetic-ciphertext-{index}"},
+            public_marker=f"public-{index}", random_marker=f"random-{index}",
+            first_delta=None, finished=None, result=None, parts=[], next_delta=0,
+        )
+        jobs.append(job)
+        events.append(("ack_verified", index))
+        frames[source] = iter((
+            {"delta": "synthetic"},
+            {"envelope": {}, "buyer": "buyer", "meter": "meter"},
+        ))
+        try:
+            yield job
+        finally:
+            process.returncode = 0
+
+    def send(_sink, frame):
+        events.append(("send", frame))
+
+    def receive(source):
+        return next(frames[source])
+
+    starts = {10: 10.0, 11: 11.0}
+    finishes = {10: 14.0, 11: 13.0}
+
+    def open_delta(job, _frame, _markers):
+        if job.first_delta is None:
+            job.first_delta = starts[job.process.pid]
+
+    def finish_job(job, _frame):
+        job.finished = finishes[job.process.pid]
+        job.result = {"content": f"{job.public_marker} {job.random_marker}", "status": "complete"}
+
+    monkeypatch.setattr(private_lifecycle_controls, "_prepared_locked", prepared)
+    monkeypatch.setattr(private_lifecycle_controls, "_open_delta", open_delta)
+    monkeypatch.setattr(private_lifecycle_controls, "_finish_job", finish_job)
+    monkeypatch.setattr(private_lifecycle_controls, "_ensure_no_marker_bytes", lambda *_args: None)
+    monkeypatch.setattr(private_lifecycle_controls.select, "select",
+                        lambda ready, *_args: (list(ready), [], []))
+    monkeypatch.setattr(private_transport, "send", send)
+    monkeypatch.setattr(private_transport, "receive", receive)
+    random_markers = iter(("c" * 32, "d" * 32))
+    monkeypatch.setattr(private_lifecycle_controls.secrets, "token_hex",
+                        lambda _size: next(random_markers))
+
+    private_lifecycle_controls._run_restart_and_overlap(
+        lambda: None, "/synthetic-model", private_lifecycle_controls.time.monotonic() + 60,
+        ["prior-marker"], [(b"prior-scratch", {
+            "settings": {"generation": "z" * 64}, "box": "prior-box",
+            "meter": "prior-meter", "signer": "prior-signer",
+        })],
+    )
+
+    ack_positions = [index for index, event in enumerate(events) if event[0] == "ack_verified"]
+    order_positions = [index for index, event in enumerate(events) if event[0] == "send"]
+    assert len(ack_positions) == 2 and len(order_positions) == 2
+    assert max(ack_positions) < min(order_positions)
+    assert [events[index][1] for index in order_positions] == [job.sealed for job in jobs]
+    assert all(events[index][1] != {"authorized": True} for index in order_positions)

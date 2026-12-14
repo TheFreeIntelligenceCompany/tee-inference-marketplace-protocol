@@ -411,6 +411,7 @@ def _patch_chain(config: dict[str, Any]) -> Any:
     import private_receipt
     import private_client
     import private_relay
+    import private_funding
     import qwen_chain
     session = requests.Session()
     session.trust_env = False
@@ -422,6 +423,8 @@ def _patch_chain(config: dict[str, Any]) -> Any:
     qwen_chain._deployment = lambda: (config["contract"], config["token"])
     private_receipt.CONTRACT = config["contract"]
     private_receipt.SELLER = config["seller"]
+    private_funding.CONTRACT = config["contract"]
+    private_funding.SELLER = config["seller"]
     private_client.CONTRACT = config["contract"]
     private_client.SELLER = config["seller"]
     private_relay.DELIVERY_CHANNEL_ADDRESS = config["contract"]
@@ -641,8 +644,11 @@ def _actor_buy(argv: list[str]) -> None:
 
 def _worker_main(config: dict[str, Any], home: Path, ready: bool = True) -> None:
     _check_boundaries("worker", config)
-    _patch_chain(config)
+    rpc = _patch_chain(config)
+    import private_relay
     import private_receipt
+    import private_funding
+    import private_worker
     import private_transport
     import private_trial
     import qwen_buyer
@@ -653,6 +659,7 @@ def _worker_main(config: dict[str, Any], home: Path, ready: bool = True) -> None
     from private_receipt import Session
     from private_transport import PRIVATE_TRANSPORT_VERSION, encrypt_delta, open_private_order
     from timp.wire import address_from_privkey, envelope_to_dict
+    from timp.recovery import ERC20_ABI
 
     meter_key = PrivateKey(_read_secret(home / "meter.key"))
     signer_key = PrivateKey(_read_secret(home / "signer.key"))
@@ -683,6 +690,10 @@ def _worker_main(config: dict[str, Any], home: Path, ready: bool = True) -> None
     generation = ("01" + "00" * 7) + os.urandom(24).hex()
     settings = bound_settings(private_client_profile(128), cert_der, generation)
     runtime = _prepare_runtime(config)
+    delivery_contract = rpc.eth.contract(
+        address=config["contract"], abi=private_relay.DELIVERY_CHANNEL_ABI,
+    )
+    token_contract = rpc.eth.contract(address=config["token"], abi=ERC20_ABI)
     server_box = box_key
     meter = address_from_privkey(meter_key)
     signer = address_from_privkey(signer_key)
@@ -708,8 +719,39 @@ def _worker_main(config: dict[str, Any], home: Path, ready: bool = True) -> None
                 ), "gpu": {}, "google": {"token": "synthetic-local-token"}}
                 execution = qwen_link.session(proof, session_factory=Session)
                 private_transport.send(peer, proof)
-                request = private_transport.receive(peer, 65536)
-                payload = open_private_order(request, server_box)
+                public_request = private_transport.receive(peer, private_funding.MAX_FUNDING_REQUEST_BYTES)
+                approved_public = private_funding.validate_funding(public_request, meter)
+                if qwen_link.encode(public_request) != qwen_link.encode(approved_public):
+                    _stop()
+                channel = bytes.fromhex(approved_public["funding"])
+                raw_state = delivery_contract.functions.state(channel).call()
+                from eth_abi import encode as abi_encode
+                state_bytes = abi_encode(
+                    ["(address,address,bytes32,uint64,uint32[4],uint8)", "address",
+                     "uint128", "uint128", "bool"], raw_state,
+                )
+                private_worker.check_funding(
+                    state_bytes, approved_public["terms"], approved_public["buyer"],
+                )
+                if (int(token_contract.functions.balanceOf(config["contract"]).call())
+                        != private_receipt.DEPOSIT):
+                    _stop()
+                proof_ref = qwen_link.digest(b"proof", proof)
+                if execution.attestation_ref != proof_ref:
+                    _stop()
+                acknowledgment = private_funding.sign_funding_ack(
+                    approved_public, proof_ref, signer_key,
+                )
+                private_funding.verify_funding_ack(
+                    acknowledgment, approved_public, proof_ref, signer,
+                )
+                private_transport.send(peer, acknowledgment)
+                sealed_request = private_transport.receive(peer, private_transport.PRIVATE_ORDER_FRAME_LIMIT)
+                if type(sealed_request) is not dict or set(sealed_request) != {"sealed"}:
+                    _stop()
+                payload = open_private_order(sealed_request, server_box)
+                if qwen_link.encode(private_funding.funding_request(payload)) != qwen_link.encode(approved_public):
+                    _stop()
                 input_text = payload["chat"]["messages"][-1]["content"]
                 tokens = re.findall(r"[0-9a-f]{32}", input_text)
                 if len(tokens) != 1:

@@ -15,11 +15,14 @@ if __name__ == "__main__":
 from coincurve import PrivateKey
 from nacl.public import PrivateKey as BoxKey
 
+from private_funding import (MAX_FUNDING_REQUEST_BYTES, funding_request,
+                             sign_funding_ack, validate_funding)
 from private_transport import (PRIVATE_TRANSPORT_VERSION, encrypt_delta, open_private_order,
-                               receive, send, split_delta_text)
-from qwen_link import identity, session
+                               PRIVATE_ORDER_FRAME_LIMIT, receive, send, split_delta_text,
+                               validate_private_ciphertext)
+from qwen_link import digest, encode, identity, session
 from timp.wire import (address_from_privkey, envelope_to_dict, terms_from_dict,
-                       terms_to_dict, voucher_from_dict)
+                       voucher_from_dict)
 
 
 def check_restrictions():
@@ -136,21 +139,30 @@ def run_child(source, sink, path):
         raise ValueError("identity mismatch")
     execution = session(bundle, session_factory=Session)
     started = time.monotonic()
-    request = receive(source, 65536)
-    if request == {"probe": "finish"}:
+    public_request = receive(source, MAX_FUNDING_REQUEST_BYTES)
+    if public_request == {"probe": "finish"}:
         return
-    if time.monotonic() - started > 240 or set(request) != {"sealed"}:
+    if time.monotonic() - started > 240:
         raise ValueError("stale request")
-    payload = open_private_order(request, box)
+    approved_public = validate_funding(public_request, h["meter"])
+    proof_ref = digest(b"proof", bundle)
+    acknowledgment = sign_funding_ack(approved_public, proof_ref, signer)
+    send(sink, acknowledgment)
+    sealed_request = receive(source, PRIVATE_ORDER_FRAME_LIMIT)
+    if (time.monotonic() - started > 240 or type(sealed_request) is not dict
+            or set(sealed_request) != {"sealed"}):
+        raise ValueError("stale request")
+    validate_private_ciphertext(sealed_request, "sealed")
+    payload = open_private_order(sealed_request, box)
     terms = terms_from_dict(payload["terms"])
     voucher = voucher_from_dict(payload["voucher"])
 
     def generate(chat):
-        # Session invokes this only after checking the voucher, channel and job.
-        send(sink, {"funding": voucher.channel.hex(), "terms": terms_to_dict(terms),
-                    "buyer": payload["buyer"]})
-        if receive(source, 128) != {"authorized": True}:
-            raise ValueError("funding not confirmed")
+        # Session invokes this only after checking the complete order preflight.
+        # The public state read already preceded sealed input; bind this exact
+        # order to that one acknowledged channel before opening the model.
+        if encode(funding_request(payload)) != encode(approved_public):
+            raise ValueError("funding request differs from approved order")
         index = 0
 
         def cancelled():

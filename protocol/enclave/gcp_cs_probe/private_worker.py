@@ -18,8 +18,11 @@ if __name__ == "__main__":
 from eth_abi import encode as abi
 from eth_utils import to_checksum_address
 
+from private_funding import (MAX_FUNDING_ACK_BYTES, MAX_FUNDING_REQUEST_BYTES,
+                             validate_funding, verify_funding_ack)
 from private_scratch import ScratchMutationGuard, TmpEntryMutationGuard, scratch_digest
-from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
+from private_transport import (MAX_FRAME, PRIVATE_ORDER_FRAME_LIMIT,
+                               PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
                                validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
 from timp.execution_evidence import FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES
@@ -185,6 +188,10 @@ def check_funding(raw, terms, buyer):
         raise ValueError("unfunded or inactive channel")
 
 
+class UnfundedChannel(ValueError):
+    """The fixed contract returned its exact all-zero state for this channel."""
+
+
 def confirm_funding(request, broker, lease):
     if type(request) is not dict or set(request) != {"funding", "terms", "buyer"}:
         raise ValueError("invalid public funding request")
@@ -198,6 +205,8 @@ def confirm_funding(request, broker, lease):
         raise ValueError("invalid public funding request") from None
     # Only the public channel identifier crosses the fixed service boundary.
     raw = broker.funding(lease, bytes.fromhex(funding))
+    if type(raw) is bytes and len(raw) == 416 and raw == bytes(416):
+        raise UnfundedChannel("unfunded or inactive channel")
     check_funding(raw, terms, buyer)
 
 
@@ -365,10 +374,10 @@ class DeliveryQueue:
                 self.condition.wait(remaining)
 
 
-def waiting(src, seconds):
+def waiting(src, seconds, limit=MAX_FRAME):
     if not select.select([src], [], [], seconds)[0]:
         raise TimeoutError
-    return receive(src)
+    return receive(src, limit)
 
 
 def relay(peer, src, dst, meter, buyer):
@@ -477,7 +486,7 @@ def order(server, peer, hello):
             send(dst, bundle)
             send(peer, bundle)
             stage = "order"
-            request = receive(peer, 65536)
+            request = receive(peer, MAX_FUNDING_REQUEST_BYTES)
             if request == {"probe": "finish"}:
                 # This branch is mutually exclusive with private order handling.
                 probe_only = True
@@ -487,12 +496,28 @@ def order(server, peer, hello):
                     raise RuntimeError("probe child did not exit cleanly")
                 send(peer, {"probe": "closed"})
                 return
+            stage = "funding"
+            funding = validate_funding(request, h["meter"])
+            try:
+                confirm_funding(funding, server.broker, lease)
+            except UnfundedChannel:
+                # Do not disclose even the public request to the child when
+                # the channel does not exist. Reuse only the no-order closing
+                # probe and expose the refusal after process/scratch cleanup.
+                send(dst, {"probe": "finish"})
+                scope.close()
+                if proc.returncode != 0:
+                    raise RuntimeError("unfunded channel child did not close cleanly")
+                send(peer, {"rejected": "unfunded_channel"})
+                return
+            send(dst, funding)
+            acknowledgment = waiting(src, 30, MAX_FUNDING_ACK_BYTES)
+            verify_funding_ack(acknowledgment, funding, digest(b"proof", bundle), h["signer"])
+            send(peer, acknowledgment)
+            stage = "order"
+            request = receive(peer, PRIVATE_ORDER_FRAME_LIMIT)
             validate_private_ciphertext(request, "sealed")
             send(dst, request)
-            funding = waiting(src, 30)
-            stage = "funding"
-            confirm_funding(funding, server.broker, lease)
-            send(dst, {"authorized": True})
             stage = "inference"
             record = relay(peer, src, dst, h["meter"], funding["buyer"])
         if record is None:

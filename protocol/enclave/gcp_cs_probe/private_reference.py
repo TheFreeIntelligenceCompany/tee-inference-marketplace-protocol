@@ -34,7 +34,7 @@ if str(_PROTOCOL_ROOT) not in sys.path:
 from timp.hf_manifest import derive_git_model_identity
 
 
-PLAN_SOURCE_REVISION = "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5"
+PLAN_SOURCE_REVISION = "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0"
 GO_VERIFIER_SHA256 = "ee18d37bb36cd64bb92b7563b4bec450458b02fcaf777b12b807afb5d8fe9c09"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _RUNTIME = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)

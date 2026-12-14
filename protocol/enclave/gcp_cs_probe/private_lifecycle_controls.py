@@ -112,6 +112,7 @@ class _Job:
     public_marker: str
     random_marker: str
     scratch_fingerprint: bytes
+    sealed: dict[str, str]
     parts: list[str]
     next_delta: int = 0
     first_delta: float | None = None
@@ -120,13 +121,14 @@ class _Job:
 
 
 def _receive(source: Any, deadline: float, phase_seconds: float,
-             code_out: list[int] | None = None) -> dict[str, Any]:
+             code_out: list[int] | None = None, *, frame_limit: int | None = None
+             ) -> dict[str, Any]:
     from private_transport import receive
 
     remaining = min(deadline - time.monotonic(), phase_seconds)
     if remaining <= 0 or not select.select([source], [], [], remaining)[0]:
         raise RuntimeError("synthetic lifecycle control timed out")
-    frame = receive(source)
+    frame = receive(source) if frame_limit is None else receive(source, frame_limit)
     if set(frame) == {"failure"}:
         _child_startup_failure(frame["failure"], code_out)
     return frame
@@ -205,6 +207,50 @@ def _private_order(execution: Any, chat: dict[str, Any], buyer: Any, reader: Any
     }
     execution._preflight(payload)
     return payload, voucher
+
+
+def _request_public_funding(
+    source: Any,
+    sink: Any,
+    payload: dict[str, Any],
+    execution: Any,
+    identity: dict[str, Any],
+    run_deadline: float,
+) -> None:
+    """Validate the public-only request and its proof-bound child ack over pipes."""
+    from private_funding import (
+        MAX_FUNDING_ACK_BYTES,
+        MAX_FUNDING_REQUEST_BYTES,
+        funding_request,
+        validate_funding,
+        verify_funding_ack,
+    )
+    from private_transport import send
+    from qwen_link import encode
+
+    try:
+        request = funding_request(payload)
+        request_bytes = encode(request)
+        if len(request_bytes) > MAX_FUNDING_REQUEST_BYTES:
+            raise ValueError
+        canonical = validate_funding(request, execution.meter)
+        if encode(canonical) != request_bytes:
+            raise ValueError
+        send(sink, canonical)
+
+        acknowledgment = _receive(
+            source, run_deadline, _ORDER_TIMEOUT,
+            frame_limit=MAX_FUNDING_ACK_BYTES,
+        )
+        if len(encode(acknowledgment)) > MAX_FUNDING_ACK_BYTES:
+            raise ValueError
+        verify_funding_ack(
+            acknowledgment, canonical, execution.attestation_ref, identity["signer"]
+        )
+    except StartupFailure:
+        raise
+    except Exception:
+        raise RuntimeError("synthetic lifecycle funding acknowledgment failed") from None
 
 
 @contextlib.contextmanager
@@ -295,17 +341,11 @@ def _prepared_job(
         send(sink, bundle)
         execution = session(bundle, session_factory=Session)
         buyer, reader = PrivateKey(), ReaderKey.generate()
-        payload, voucher = _private_order(execution, chat, buyer, reader)
+        payload, _ = _private_order(execution, chat, buyer, reader)
         sealed = seal_private_order(payload, identity["box"])
-        send(sink, sealed)
-        funding = _receive(source, run_deadline, _ORDER_TIMEOUT)
-        expected = {
-            "funding": voucher.channel.hex(),
-            "terms": payload["terms"],
-            "buyer": payload["buyer"],
-        }
-        if funding != expected:
-            raise RuntimeError("synthetic lifecycle authorization frame is invalid")
+        _request_public_funding(
+            source, sink, payload, execution, identity, run_deadline
+        )
         yield _Job(
             source=source,
             sink=sink,
@@ -318,6 +358,7 @@ def _prepared_job(
             public_marker=public_marker,
             random_marker=random_marker,
             scratch_fingerprint=scratch_fingerprint,
+            sealed=sealed,
             parts=[],
         )
     after_exit_scratch = _scratch_snapshot()
@@ -397,7 +438,7 @@ def _run_crash_control(
         child_factory, model_path, public_marker,
         random_marker, run_deadline,
     ) as job:
-        send(job.sink, {"authorized": True})
+        send(job.sink, job.sealed)
         first = _receive(job.source, run_deadline, _ORDER_TIMEOUT)
         _open_delta(job, first, markers)
         if job.process.poll() is not None:
@@ -468,10 +509,10 @@ def _run_restart_and_overlap(
         if any(job.process.poll() is not None for job in jobs):
             raise RuntimeError("synthetic lifecycle worker exited before authorization")
 
-        # Both engines are ready. Require overlapping observations of their
-        # authenticated streams, not merely overlapping request lifetimes.
+        # Both funding acknowledgments are verified. Release both sealed
+        # orders together so their authenticated generation intervals overlap.
         for job in jobs:
-            send(job.sink, {"authorized": True})
+            send(job.sink, job.sealed)
         active = {job.source: job for job in jobs}
         deadline = min(run_deadline, time.monotonic() + _ORDER_TIMEOUT)
         while active:
