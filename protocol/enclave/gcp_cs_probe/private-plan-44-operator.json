@@ -1,0 +1,172 @@
+{
+  "schema": "timp.synthetic_operator_precommitment.v2",
+  "status": "Planned. No execution, hardware pass or customer admission is recorded here.",
+  "scope": "Two distinct temporary Google Confidential Space Spot VMs at most. Use synthetic controls and Qwen2.5-7B-Instruct BF16 only. Keep every attempted run and its original outcome, including a failed boot or loss of capacity.",
+  "release": {
+    "file": "private-plan-44.json",
+    "sha256": "fcc6811526c31bca25e9025a794417451621a031f40bb3752b77e97d8d8c60c3",
+    "worker_source_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0",
+    "runtime": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b",
+    "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+    "primary_profile": "128x1",
+    "profile_sha256": "sha256:0bc3efbbb68c2fa5ba3a9acc79b698dfc70dc3b518bf179c97d3984263608804",
+    "static_policy_sha256": "sha256:94f3d0fc535a78a8990a70d091388faefa3c7210e13a4ab0c7786c6f30fa2add",
+    "scope": "No 32-token profile or previous worker supplies evidence."
+  },
+  "buyer_and_observer": {
+    "revision": "e194c74116ae6582b1bde0df94a7f77ee611c622",
+    "archive": "protocol",
+    "files": 357,
+    "inventory_sha256": "384b2540a1df3813bf1133b9357d441e11d8979cf337a1ee5607b0b4651e78dc",
+    "inventory_rule": "Sort regular files by UTF-8 archive path under protocol/. Feed each path, a zero byte and the 32-byte SHA-256 of the file into one SHA-256 digest. Reject links and special files.",
+    "platform": "Mac Studio buyer, macOS operator, Google production confidential-space-261200, TDX, single H100 CC. Match the signed guest version 261200. Require a fresh Google token, current TDX status and independent NVIDIA verification matching the signed device, boot, session, TLS and job keys.",
+    "nvattest_binary_sha256": "438c5da3f2dd4558986fe8df3d36b45bc8e8133566918b5e78c2f5ec0099ff80",
+    "libnvat_2_1_0_sha256": "5da9ad33058656e866ebb701c017399ad19f072733d6b6afb66af703b50e1f2f",
+    "typo_sha256": "0c3e871fac1f8ce78340dff75260adce0a39ca050e6ecc721c210ae40c3538c7",
+    "scope": "The buyer, seller collector and keeper are separate processes with distinct state directories under one Studio administrator. This arrangement can rehearse the workflow. Independent buyer verification requires separately administered evidence and reviewer-controlled challenges."
+  },
+  "limits": {
+    "total_project_test_compute_usd": 500,
+    "location": "us-central1-a",
+    "machine_type": "a3-highgpu-1g",
+    "max_minutes_per_vm": 35,
+    "auto_termination_action": "DELETE",
+    "new_boot_disk_gb": 350,
+    "max_temporary_grant_minutes_per_launch": 40,
+    "required_grant_margin_seconds": "More than 90 and at most 300 beyond scheduled deletion",
+    "new_hardware_names": [
+      "timp-priv-4afe-44-ba360ae749c967f8483fa9b335f8d1f5",
+      "timp-priv-4afe-45-6b617770dbd44d4cb10846037df6efc1"
+    ],
+    "test_chain": "Base Sepolia 84532",
+    "rpc": "https://sepolia.base.org",
+    "maximum_orders": 1,
+    "maximum_deposit_micro_test_usdc": 10000,
+    "observer_deadline_seconds": 90,
+    "minimum_after_cleanup_seconds": 360,
+    "maximum_baseline_age_seconds": 86400
+  },
+  "before_any_new_launch": [
+    "Verify the earlier trial 42 VM and test disks are gone and both temporary workload account grants are absent. Confirm credentials, supported image, current verifier roots, revocation inputs and budget against the dedicated project. Record the time and references before creating any VM. Unknowns stop launch.",
+    "Follow PRIVATE_REVIEW.md to distinguish independent measurements from the operator rehearsal. Keep the worker build fixed. Compare the actual private image and base layers to the buyer's offline reference. Match all local operator files by hash. Keep operator commands, credentials and raw evidence off the public record.",
+    "Require zero project instances, disks and reserved addresses and no existing direct permissions for the dedicated workload account on the project and repository. Use only the two timed conditional grants for the new VM. If either fails, revoke any partial grant. Never substitute an unconditional grant.",
+    "Require the integrated software checks and the interfaces between the exact staged buyer and observer to pass. Use the signed guest version only if the platform still supports it. Record required trust roots, verifier versions and the applicable revocation checks before the launch. Never infer their currency from an earlier trial."
+  ],
+  "first_attempt": [
+    "Before creating the first VM, record the current buyer-selected Base Sepolia checkpoint with exclusive creation. Use the first checked canonical block returned by the fixed reader. Store the number, hash and time on the buyer device. Do not open a wallet.",
+    "Record the independent VM ID, verify the exact grant deadline, machine, boot, image, permissions, metadata, routes and observer inventory. Keep the terminal restricted to the loopback tunnel. Refuse wrong or stale identity or unexpected operator access.",
+    "On one boot, close a public proof, require the specific unfunded-channel rejection in a separate bound session, then close a second proof. Require all nine control rejections and three distinct sessions. Save the original buyer result. No prompt, voucher, approval, sealed order or payment goes to the first VM.",
+    "Once the public chain advances beyond the final session, capture the first eligible second block. Recheck the two block hashes, synthetic account nonce and balances and channel absence at both. Keep the separate buyer record. Stop on a mismatch. Record any reader failure and do not choose replacement heights to change an observed result.",
+    "Collect all four serial ports before removal. Check observer inventory and routing again. Remove only this temporary VM and its auto-delete disks and revoke both grants even on failure. Verify zero instances, disks, addresses and direct grants. Collect the retained logs and metrics after the full delay. Bind the exact machine ID, runtime, timestamps and buyer digest. Admit a rehearsal on the second VM only with the buyer's own matching v2 record and every required synthetic control."
+  ],
+  "second_attempt": [
+    "Verify resources, balances, allowance, fee capacity and keeper readiness before creating a new VM. Repeat the independent deployment and visibility checks. Require a different numeric machine ID, certificate, boot fingerprints and job keys. Compare to every earlier session. Obtain two proof controls and inspect the serial and retained reports before ordering.",
+    "Use only the fixed primary Typo path. Start the seller collector. Require a fresh approval, matched startup fingerprints and all control refusals. Recheck live visibility, serial and timing before local observer approval. After approval reload the buyer files, compare the live peer, and stop before funding on any discrepancy or timeout.",
+    "Authorize a single test channel. No sealed input until the exact public request and active proof are acknowledged by the verified execution key. Require verified model, settings, metering, encrypted delivery and buyer decryption. No automatic retry after submission or an uncertain result.",
+    "Match the channel and job in the buyer archive and durable seller handoff. Have the keeper validate and relay that exact claim. Independently verify the canonical paid transition, amount, seller credit, counters and settlement. Reconcile any uncertain submission before further action. No real currency or customer traffic.",
+    "Check the actual order fingerprint and public controls in serial and retained exports. Run a final closing probe, compare inventory again, remove the second VM and disks and revoke both grants. Verify closure and delayed exports. Require intended recovery with the VM unavailable, refusal of a different reader and inspection of seller, keeper and public state. Return any remaining test deposit only through the existing authorized test refund path."
+  ],
+  "decision": [
+    "A missed control, incomplete mandatory diagnostic, malformed input, unexpected read, unapproved identity or inconsistent time stops the next step. Keep negative, inconclusive and aborted attempts. Do not replace them with later passes.",
+    "Synthetic observations have a separate result from the full-boot decision. Preserve the strict result even if limited diagnostics pass. The first hardware case to pass can only credit its own observation.",
+    "Any unexplained connection, packet, byte or blind period, incomplete vendor, reader or storage scope, missing GPU isolation evidence or lack of independent review continues to block a general privacy claim. Neither public RPC blocks nor the operator's timestamps prove the precise moment a kernel restriction took effect."
+  ],
+  "private_operator_files_sha256": {
+    "push44.sh": "706c4ff4408b962cf6aabe3989a41483230838ce521bc85264aee2d42fca0f14",
+    "actor44.sh": "6a8db645cd4f80aa52d23ecbf4b1c875dc0d59a41d7626e1629d47fac82ca6fb",
+    "buyerStage44.sh": "f9f9a26f79b73a6d1ba32872a1452728ce87e47b680690c8723a81cb14bd4e4b",
+    "callBuyer44.sh": "5a6e6d7a7d38f7750da05d6472acd4d75d51de6512b5d2fc57f64b3d41455753",
+    "observePair44.sh": "5737076360df35917624f9a8fea09bd256535368632f6ca451923624cd6edb4e",
+    "readiness45.sh": "bc4f4021ea6f6198d14a89e80daf600b2a70c871101c2a7ddb83024876b8f1dc",
+    "credit45.sh": "6852c828522c765f1ad79936b1cc617925168a7416f484c029c2a6f66a685094",
+    "gpuCreate44.sh": "c232b30709b92f604e80445eb6639aeeafad1afa5ba7a39a0ff0e083d26ce1fd",
+    "gpuRevoke44.sh": "babe1a6d882e3502963a6c6d627679f09b02a1da907a4a77c088a4b811ae09e5",
+    "gpuDelete44.sh": "38f4e3c5a659c13a2bbd32ebb4f0c237af4a81544a5382a4ca7ef50e29e31e4e",
+    "gpuCheck44.sh": "bab3016c411641edaeaf6d9776192aa20855bd1da47af2a08c6f3bf486af1d74",
+    "gpuStatus44.sh": "f230f5efba634bf06d0a98d2ebeb806e7e95ac4ff6090048a5de724989611531",
+    "gpuTunnel44.sh": "e5d843bf946a506dac1356541b8d24c209b95816727872b9e548e96540fbfc62",
+    "gpuSignal44.sh": "a35a5c35e6bceca68c32092831d247db2f9c93f1b67e03d6264d9e15cdd7d7cb",
+    "gpuVisibility44.py": "d5ba689ad5a43912879f05d9a5d98ee84195cb18ec3738ae96c02cb4274c68b2",
+    "gpuRouting44.py": "085f9a226821a0e3d20fc3328bec0b8c65db7d8339859ce0bb70f0525701120f",
+    "routingRun44.sh": "1283e5534f66f4ebbcea5a24f8dfd9cf57214923c991980ae4b8684fa63902d5",
+    "visibilityRun44.sh": "70909def0075ce8b5d6f7ffc9af5ec29efd037ae1feaab28f88ec2dba7e9e163",
+    "closure44.sh": "02393ce97ea539360c9ef5f10fee8da07c7ee9811af899b0bb674a46e8573f0f",
+    "gpuCreate45.sh": "4271ed48487377e9fc8a1b2cbaba32c9bbe5b7a63b39f51d7ab0481dfd704f44",
+    "gpuRevoke45.sh": "2980d6b7664c0c538e3fb0b725ae937212e8a70e46b05ba1cad0da1375c74dbc",
+    "gpuDelete45.sh": "f1c145640bb123f29f65ffda4a3dbbe915c25bfbf1ca9d7b86e8c8c48f7477b8",
+    "gpuCheck45.sh": "4cf3419e4cfb17304f8f9240e81c640231371a8ce2c89d0037591290da1b9597",
+    "gpuStatus45.sh": "c559c980d37e1a1c690cfe6f7767b1bc831f5e437b8617be8deac16cab977a41",
+    "gpuTunnel45.sh": "55c938d2ee97db5e5a0a26bf963f242dba039014897c83d43517e5b92321f84b",
+    "gpuSignal45.sh": "7309e3dcfc2d3bf4c14c75f4fcc173407eda509883d72ec46016684b04c86ebb",
+    "gpuVisibility45.py": "c576f3d8aaaac16c2d3a0f52ca57456bcb882eafd297758e97479843c3d95df3",
+    "gpuRouting45.py": "e8255f622d46dadcb90bcce4be2fee528762d14c6e83014e4eb72fcda64dba69",
+    "routingRun45.sh": "e5581616350c73ecd297211189e4fb1182b823cd9a0dfd8e9f9817ec1cbf1977",
+    "visibilityRun45.sh": "a36ddbe08ee2ea75906e7afe3fe86ccc7e95290325eec2f467c7a3743d4db973",
+    "closure45.sh": "2540c7711bc70bdd9702bbed9aba78dbc8a55990223ebe310b5b5d4b050a0da0",
+    "gpuGrant44.sh": "8c63e87b69c790ba8de5122149e8589b95b40996acefd8df3ad3277183f79570",
+    "gpuGrant45.sh": "53aee522793f632f7b3b02c47402982d2e65561d56efe7fedb227a5c0816e1d0",
+    "recoverID44.py": "b66b5bd0904421b8a9ca50016dc815b32fc9f7de0cb1009c3f3ccc02ab3b4504"
+  },
+  "command_sequence": {
+    "command_rule": "Run only the verified local files in a private directory. Bash wrappers start with /bin/bash. Invoke the two Studio public read scripts through an authenticated shell on the buyer machine. Take IDs from the project, never from an unverified peer. Match channel, job, amount and transaction IDs to the approved buyer and seller records before using them. No wildcard or alternate configuration.",
+    "order": [
+      "Stage the frozen source and empty local operator directories with buyerStage44.sh once. The separate push44.sh for the private image requires verified prior cleanup, project checks, budget and review.",
+      "callBuyer44.sh checkpoint before the trial 44 permission grant",
+      "For each approved trial N use gpuGrantN.sh, gpuCreateN.sh, gpuCheckN.sh, visibilityRunN.sh and routingRunN.sh. Use gpuStatusN.sh and gpuSignalN.sh for bounded startup status. Forward only the loopback test port through gpuTunnelN.sh to the Studio buyer.",
+      "callBuyer44.sh health44, baseline and refusal, then observePair44.sh serial no-order. Preserve the routing comparison before removal.",
+      "For each attempted VM use gpuDeleteN.sh, gpuRevokeN.sh independently and confirm the project inventory. Use closureN.sh to save the matched observation when a baseline exists. A failed startup without a baseline still requires direct cleanup verification.",
+      "observePair44.sh retained no-order after the delay, then callBuyer44.sh clear with the buyer's own matching baseline and chain observations",
+      "readiness45.sh, then trial 45 only if the prior controls passed. Use callBuyer44.sh health, opening and closing, then observePair44.sh serial before and retained before.",
+      "callBuyer44.sh collect and buy. Require the ready proof, controls, visibility, timing and observePair44.sh serial ready before one local GO. No fallback or resubmission.",
+      "callBuyer44.sh approved and handoff with matched channel and job, keeper with the same pair, credit45.sh with channel, job, claim transaction and approved amount. Check the single public transition before attempting recovery or refund.",
+      "callBuyer44.sh collector-scan, scan and last. Use observePair44.sh serial after, retained after and serial closing. Recheck inventory and routing. Repeat deletion, revocation, closure and delayed observePair44.sh retained closing. Close any local forwarding when the test VM stops.",
+      "callBuyer44.sh recover and audit with matched funding and claim transactions, then refund only as appropriate. Reconcile uncertain outcomes directly and never mark the trial complete without verified cleanup."
+    ]
+  },
+  "adjudication": {
+    "buyer": "The pinned buyer checks its own trusted references, new signed evidence and the exact local checkpoint, baseline and refusal result. A rejection, missing match or unexpected disclosure fails the corresponding step. Never use the operator's assertion to supply a missing buyer observation.",
+    "operator": "The operator independently checks the target, deadlines, route inventory and complete serial and retained diagnostics. An unauthorized destination, positive private marker, unexplained change to approved settings or new disallowed activity stops the test. Apply the fixed synthetic diagnostic rules in private_synthetic_gate.py without editing an observation. Preserve the original strict full-boot verdict.",
+    "cleanup": "Pass only with successful live inventory showing zero remaining VMs, disks, reserved addresses and both direct grants absent. A remaining resource or grant fails cleanup. An expired login, missing response or unconfirmed removal is inconclusive. Both failure and inconclusive status stop further rental.",
+    "independent_review": "A separate reviewer is required for independent reproduction. When the buyer and operator share an administrator, even a successful synthetic order counts only as a rehearsal. No operator or AI review can authorize customer use."
+  },
+  "local_verification": {
+    "tested_commit": "e194c74116ae6582b1bde0df94a7f77ee611c622",
+    "test_input": "Mac Studio macOS under an isolated HOME with a local Anvil chain, local contract artifacts and the installed Typo binary. No Google deployment or public testnet call.",
+    "passed": 2138,
+    "skipped": 59,
+    "warnings": 3,
+    "warning_notes": [
+      "One websockets.legacy deprecation warning",
+      "Two MismatchedABI warnings for discarded event logs in SDK and MCP tests"
+    ],
+    "skip_notes": "Opt-in Linux and container checks, archived NVIDIA collateral and the large Qwen shard. Earlier individual results have separate scope. Do not count them as passes on this revision.",
+    "log_sha256": "8205e94b142e5ddd90ad8914195c2064e592d7c3717ee51af089d1a657c4aff1",
+    "cleanup_identity_fixtures": {
+      "matching": 2,
+      "expected_refusals": 30,
+      "scope": "Synthetic operation and instance records for the two planned names. No live cloud access or deletion. The fallback only records a matched ID for cleanup."
+    },
+    "operator_format_check": {
+      "scope": "On the Studio, Bash syntax was checked without running cloud commands. The embedded buyer clearance and observer report code used synthetic peers and simulated RPC and cloud reads.",
+      "first_attempt": "The observer refused the four-digit VM IDs in the unit fixture. The revised fixture assigned two Google-format synthetic numeric IDs before constructing the sessions. The buyer and operator were unchanged.",
+      "revised_fixture_sha256": "b6cdc7a7f462670d4baeb3d1b6c6dd668dd4c9a48e7fa2433c9596284300b532",
+      "result": {
+        "baseline": "synthetic_three_session_accepted",
+        "clearance": "canonical_v2_accepted",
+        "external_calls": 0,
+        "mismatched_input": "refused_without_overwrite",
+        "observer_calls": 3,
+        "observer_reports": [
+          "serial44.json",
+          "retained44.json",
+          "serial45-ready.json"
+        ]
+      }
+    }
+  },
+  "uncertain_creation": [
+    "An uncertain launch ends that trial. Never replay VM creation after losing the response. Revoke both grants independently of any missing local VM ID. Preserve the operator start and termination timestamps.",
+    "If the new VM is present but the local numeric ID file is absent, use the pinned recoverID44.py with only the affected trial number. Read the exact zonal Google insertion operation and the current VM, require the same target ID, resource, project, zone, time window, labels, image, service account, termination policy, disks and configuration. Save a matching ID exclusively for the normal guarded deletion path. The helper sends no deletion or other mutation to Google.",
+    "A pending operation, duplicate, error, identity mismatch or missing evidence forbids deletion on a guess. Check the status and inventory explicitly. If a VM has already disappeared, require confirmed absence of resources and permissions. Until resolved, retain unverified cleanup status and make no new rental. Automatic deletion is a fallback only."
+  ]
+}
