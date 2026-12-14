@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Trial 37 used expanded guest storage watches. No marker appeared in the observed frames, files, public claim, four consoles or 6,153 retained records. The consoles did not change after proof through settlement. Wider diagnostic, crash and inherited routing coverage remains open."
+      "observed": "In trial 38 the Typo buyer required the signed identity of the observed VM. No marker appeared in the frames, files, public claim, four consoles or 6,153 retained records examined. The consoles did not change after proof through settlement. Wider diagnostic, crash and inherited routing coverage remains open."
     },
     {
       "id": "P02",
@@ -220,7 +220,7 @@
       "revision": "03d324278b07cf52624b07efa34c8ffd475ec0ca",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "A split synthetic marker was refused by the scanner. Trial 37 checked one sealed request, 32 encrypted deltas and one final claim. The buyer verified that the stream matched the signed result. Coverage of all intermediate state is incomplete.",
+      "observed": "A split synthetic marker was refused by the scanner. Trial 38 checked one sealed request, 29 encrypted deltas and one final claim. The buyer verified the stream against the signed result and recovered Typo output. Coverage of all intermediate state is incomplete.",
       "artifact": "test_private_frame_scan.py"
     },
     {
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 37 had no retained log event overlapping private input through settlement. Routing and direct access snapshots matched. Monitoring failed the label check. A subsequent export showed unexpected connection location labels after the private interval. Parent routing and process attribution remain unverified."
+      "observed": "Trial 38 passed the sampled monitoring policy on 853 points across 68 VM series. No retained log event overlapped the private interval. Routing and direct access snapshots matched. Prior monitoring refusals remain recorded. Parent routing, complete telemetry coverage and process attribution remain unverified."
     },
     {
       "id": "P12",
