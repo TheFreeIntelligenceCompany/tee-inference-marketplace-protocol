@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import time
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -39,6 +40,7 @@ _STATIC_FIELDS = ("runtime", "model", "profile_sha256", "policy_sha256")
 _SUMMARY_FIELDS = frozenset(("schema", "runtime", "model", *_DIGEST_FIELDS,
                              "boot_fingerprints"))
 _BOOT_FIELDS = ("P05", "P06", "P07")
+_CONTROLS = ["H02", "H03", "H04", "H05", "H06", "H07", "H08", "H10", "H11"]
 
 
 def _hash(raw: bytes) -> str:
@@ -259,7 +261,7 @@ def compare_summaries(previous, current):
     ]}
 
 
-def _observe(expected_instance):
+def _observe_details(expected_instance):
     expected_instance = _required_pin(expected_instance)
     runtime, _model, _selected, _profile_sha, _policy_sha = _release()
     try:
@@ -268,21 +270,42 @@ def _observe(expected_instance):
                 peer, runtime, 128, controls=True, batch_size=1,
                 expected_instance=expected_instance,
             )
+            controls = auth.get("rejected") if type(auth) is dict else None
+            if type(controls) is not list or controls != _CONTROLS:
+                raise ValueError
             _check_live_approval(
                 peer, execution, auth, (), expected_instance=expected_instance,
             )
             summary = summarize_observation(peer, execution, auth, expected_instance)
+            fingerprints = read_boot_fingerprints(peer.getpeercert(binary_form=True))
+            started = time.monotonic()
             send(peer, {"probe": "finish"})
             if receive(peer) != {"probe": "closed"}:
                 raise ValueError
-            return summary
+            proof_report = {
+                "proof": "accepted",
+                "controls": list(controls),
+                "ref": execution.attestation_ref.hex(),
+                "probe_close_roundtrip_ms": max(1, round((time.monotonic() - started) * 1000)),
+                "boot_fingerprints": fingerprints,
+            }
+            return summary, proof_report
     except Exception:
         raise ValueError("restart proof or cleanup was not confirmed") from None
+
+
+def _observe(expected_instance):
+    return _observe_details(expected_instance)[0]
 
 
 def record_observation(expected_instance):
     """Run a fresh proof-only check and return only after worker cleanup is acknowledged."""
     return _observe(expected_instance)
+
+
+def record_observation_details(expected_instance):
+    """Internal baseline API returning the verified summary and closed probe report."""
+    return _observe_details(expected_instance)
 
 
 def compare_observation(previous_path, previous_sha256, expected_instance):

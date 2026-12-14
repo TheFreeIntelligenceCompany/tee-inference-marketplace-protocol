@@ -91,7 +91,7 @@ def _validate_fingerprints(value) -> dict[str, str]:
     return result
 
 
-def run(expected_instance: str) -> dict:
+def _run(expected_instance: str, *, include_identity: bool) -> dict:
     """Run exactly one no-funds public funding request on the pinned worker."""
     expected_instance = validate_expected_instance(expected_instance)
     if expected_instance is None:
@@ -111,10 +111,16 @@ def run(expected_instance: str) -> dict:
                 or len(execution.attestation_ref) != 32):
             raise ValueError("probe failed")
         fingerprints = _validate_fingerprints(_required_boot_fingerprints(peer, auth))
-        request = _public_request(execution, execution.attestation_ref)
         client._check_live_approval(
             peer, execution, auth, (), expected_instance=expected_instance,
         )
+        identity = None
+        if include_identity:
+            import private_restart
+            identity = private_restart.summarize_observation(
+                peer, execution, auth, expected_instance,
+            )
+        request = _public_request(execution, execution.attestation_ref)
         send(peer, request)
         response = receive(peer, _RESPONSE_BYTES)
         if type(response) is not dict or response != _UNFUNDED_REPLY:
@@ -123,12 +129,25 @@ def run(expected_instance: str) -> dict:
     channel = request.get("funding")
     if type(channel) is not str or re.fullmatch(r"[0-9a-f]{64}", channel, re.ASCII) is None:
         raise ValueError("probe failed")
-    return {
+    result = {
         "status": "unfunded_channel_confirmed",
         "proof_digest": execution.attestation_ref.hex(),
         "boot_fingerprints": fingerprints,
         "channel": channel,
     }
+    if include_identity:
+        return result, identity
+    return result
+
+
+def run(expected_instance: str) -> dict:
+    """Run the existing CLI-compatible no-funds check."""
+    return _run(expected_instance, include_identity=False)
+
+
+def run_with_summary(expected_instance: str) -> tuple[dict, dict]:
+    """Internal baseline API returning the closed probe's validated identity."""
+    return _run(expected_instance, include_identity=True)
 
 
 def main(argv: list[str] | None = None) -> int:

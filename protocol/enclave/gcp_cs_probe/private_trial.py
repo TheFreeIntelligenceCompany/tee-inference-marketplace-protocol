@@ -97,6 +97,64 @@ def _required_boot_fingerprints(peer, auth):
         raise ValueError("boot fingerprints rejected") from None
 
 
+def _primary_clearance(args, expected_instance):
+    """Load the pinned no-order record before buyer accounts or network use."""
+    primary_typo = (getattr(args, "action", None) == "buy"
+                    and getattr(args, "case", None) == "one"
+                    and getattr(args, "typo", None) is not None)
+    record = getattr(args, "no_order_record", None)
+    record_sha256 = getattr(args, "no_order_sha256", None)
+    if not primary_typo:
+        if record is not None or record_sha256 is not None:
+            raise ValueError("no-order clearance flags require the primary Typo purchase")
+        return None
+    if (not getattr(args, "wait_for_observer", False)
+            or not getattr(args, "require_boot_fingerprints", False)
+            or expected_instance is None):
+        raise ValueError("primary Typo requires observer, boot-fingerprint and instance controls")
+    if (not isinstance(record, Path) or str(record) in ("", ".")
+            or type(record_sha256) is not str
+            or _SHA256_HEX.fullmatch(record_sha256) is None):
+        raise ValueError("primary Typo requires a valid no-order record and SHA-256 pin")
+    try:
+        from private_trial_gate import load_clearance, require_replacement
+        clearance = load_clearance(record, record_sha256, expected_instance, args.runtime,
+                                   buyer_root=args.keys)
+    except Exception:
+        raise ValueError("no-order clearance rejected") from None
+    return (clearance, record, record_sha256, expected_instance,
+            load_clearance, require_replacement)
+
+
+def _replacement_digest(require_replacement, clearance, peer, approved,
+                        expected_instance, runtime, revoked, expected_ueid):
+    try:
+        value = require_replacement(
+            clearance, peer, approved, expected_instance, runtime,
+            revoked=revoked, expected_ueid=expected_ueid,
+        )
+    except Exception:
+        raise ValueError("no-order replacement rejected") from None
+    if type(value) is not str or _SHA256_HEX.fullmatch(value) is None:
+        raise ValueError("no-order replacement rejected")
+    return value
+
+
+def _recheck_primary_clearance(primary, args, peer, approved, revoked, expected_ueid):
+    clearance, record, record_sha256, expected_instance, load_clearance, require_replacement = primary
+    if validate_expected_instance(getattr(args, "expected_instance", None)) != expected_instance:
+        raise ValueError("no-order replacement changed")
+    try:
+        latest = load_clearance(record, record_sha256, expected_instance, args.runtime,
+                                buyer_root=args.keys)
+        if encode(latest) != encode(clearance):
+            raise ValueError
+    except Exception:
+        raise ValueError("no-order clearance changed") from None
+    return _replacement_digest(require_replacement, latest, peer, approved,
+                               expected_instance, args.runtime, revoked, expected_ueid)
+
+
 def _wait_for_observer(timeout=OBSERVER_WAIT_SECONDS, *, fd=None):
     """Wait for the exact local synchronization line without echoing input."""
     try:
@@ -533,6 +591,8 @@ def buyer_case(args):
     observed_leave = observer_pinned_case and case == "leave"
     if observed_typo and (args.action != "buy" or expected_instance is None):
         raise ValueError("observed Typo purchase requires a buyer-selected VM")
+    primary = _primary_clearance(args, expected_instance)
+    baseline_sha256 = getattr(args, "no_order_sha256", None) if primary is not None else None
     buyer, reader = accounts(args.keys, args.buyer)
     chain = Chain(buyer, SELLER)
     root = trial_archive_path(args.keys, case, getattr(args, "trial_id", None))
@@ -568,9 +628,24 @@ def buyer_case(args):
         proof_report = {"proof": "accepted", "controls": approved[1]["rejected"]}
         if require_boot:
             proof_report["boot_fingerprints"] = _required_boot_fingerprints(peer, approved[1])
+        replacement_sha256 = None
+        if primary is not None:
+            clearance, _record, _record_sha256, clearance_instance, _load, require_replacement = primary
+            replacement_sha256 = _replacement_digest(
+                require_replacement, clearance, peer, approved, clearance_instance,
+                args.runtime, args.revoked, expected_ueid,
+            )
+            proof_report["replacement_sha256"] = replacement_sha256
+            proof_report["baseline_sha256"] = baseline_sha256
         report(**proof_report)
         if wait_for_observer:
             private_start = _wait_for_observer()
+            if primary is not None:
+                after_go = _recheck_primary_clearance(
+                    primary, args, peer, approved, args.revoked, expected_ueid,
+                )
+                if after_go != replacement_sha256:
+                    raise ValueError("no-order replacement changed")
             report(observer_ready=True, private_start=private_start)
         root.mkdir(mode=0o700)
         def place(chat):
@@ -648,6 +723,10 @@ def main():
                    help="pin the signed GCE instance name and canonical numeric ID")
     p.add_argument("--require-boot-fingerprints", action="store_true",
                    help="require boot digests from the exact pinned live TLS certificate")
+    p.add_argument("--no-order-record", type=Path,
+                   help="buyer-local verified no-order baseline record for the primary Typo purchase")
+    p.add_argument("--no-order-sha256",
+                   help="lowercase SHA-256 pin for the buyer-local no-order baseline record")
     p.add_argument("--cancel-after-first-delta", action="store_true",
                    help="for buy --case cancel, wait for and verify one synthetic encrypted delta before canceling")
     args = p.parse_args()
@@ -665,6 +744,16 @@ def main():
             args.expected_instance = validate_expected_instance(args.expected_instance)
         except ValueError:
             p.error("--expected-instance must be a valid GCE NAME:ID pin")
+    primary_typo = (args.action == "buy" and args.case == "one" and args.typo is not None)
+    has_clearance_flag = args.no_order_record is not None or args.no_order_sha256 is not None
+    if primary_typo:
+        if args.no_order_record is None or args.no_order_sha256 is None:
+            p.error("primary Typo requires --no-order-record and --no-order-sha256")
+        if (str(args.no_order_record) in ("", ".")
+                or _SHA256_HEX.fullmatch(args.no_order_sha256) is None):
+            p.error("primary Typo requires a nonempty record path and lowercase SHA-256")
+    elif has_clearance_flag:
+        p.error("no-order clearance flags are only valid for the primary Typo purchase")
     if args.require_boot_fingerprints:
         if args.action not in ("buy", "prove"):
             p.error("--require-boot-fingerprints supports only buyer buy and prove actions")

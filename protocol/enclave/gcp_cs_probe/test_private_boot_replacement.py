@@ -19,6 +19,7 @@ import pytest
 
 import private_restart as restart
 from private_attestation import bound_settings
+from private_boot_observation import _CONTROLS
 from private_engine import profile
 from private_release import release_plan
 from private_transport import _boot_fingerprint_extension, receive, send
@@ -112,6 +113,7 @@ def _synthetic_observation(sequence, instance_id=None):
         "tls": der.hex(),
         "checked_at": 1_800_000_000,
         "google_public_keys": {"synthetic": True},
+        "rejected": list(_CONTROLS),
     }
     return SimpleNamespace(der=der, execution=execution, auth=auth, claims=claims,
                            expected_instance=f"{name_value}:{numeric_id}", boot=boot)
@@ -173,6 +175,20 @@ def test_record_uses_fresh_128x1_controls_and_emits_only_after_close(monkeypatch
     assert sent.read() == b""
     assert "token" not in json.dumps(summary)
     assert observation.auth["tls"] not in json.dumps(summary)
+
+
+@pytest.mark.parametrize("controls", [None, ["H02"]])
+def test_record_rejects_missing_or_incomplete_control_results(monkeypatch, controls):
+    observation = _synthetic_observation(1)
+    if controls is None:
+        observation.auth.pop("rejected")
+    else:
+        observation.auth["rejected"] = controls
+    peer = _Peer(observation.der)
+    _install_synthetic_live(monkeypatch, [observation], iter([peer]))
+
+    with pytest.raises(ValueError, match="restart proof or cleanup was not confirmed"):
+        restart.record_observation_details(observation.expected_instance)
 
 
 def test_compare_rejects_one_reused_field_at_a_time_and_role_exchange(monkeypatch):
