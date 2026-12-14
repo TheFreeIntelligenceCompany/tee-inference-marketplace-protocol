@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import zlib
 
 
 MAX_JSON_BYTES = 32 * 1024 * 1024
@@ -17,8 +18,12 @@ MAX_TEXT_BYTES = 32 * 1024 * 1024
 MAX_FRAGMENT_BYTES = 2 * 1024 * 1024
 MAX_BASE64_BYTES = 4 * 1024 * 1024
 MAX_DECODED_BYTES = 8 * 1024 * 1024
+MAX_COMPRESSED_BYTES = 8 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024
+_DECOMPRESS_CHUNK_BYTES = 64 * 1024
 MAX_HASH_WINDOWS = 250_000
 MAX_NODES = 100_000
+MAX_COMPRESSION_PROBE_BYTES = 3 * MAX_NODES
 MAX_DEPTH = 64
 _HASH_RUN = re.compile(rb"[a-f0-9]{32,}")
 _HEX_ENCODED = re.compile(rb"(?=((?:3[0-9]|6[1-6]){32}))")
@@ -30,6 +35,9 @@ class _Budget:
         self.text_bytes = 0
         self.fragment_bytes = 0
         self.decoded_bytes = 0
+        self.compressed_bytes = 0
+        self.decompressed_bytes = 0
+        self.compression_probe_bytes = 0
         self.hash_windows = 0
         self.nodes = 0
         self.entry_bytes = 0
@@ -57,7 +65,80 @@ def _scan_hex_runs(raw, tags, budget):
     return False
 
 
-def _scan_text(value, tags, budget):
+def _compression_header(raw):
+    """Identify standard gzip/zlib header bytes and their minimum member size."""
+    if raw.startswith(b"\x1f\x8b"):
+        return zlib.MAX_WBITS | 16, 20
+    if len(raw) >= 2:
+        cmf, flags = raw[0], raw[1]
+        if ((cmf & 0x0F) == 8 and (cmf >> 4) <= 7
+                and ((cmf << 8) | flags) % 31 == 0):
+            return zlib.MAX_WBITS, 8
+    return None
+
+
+def _compression_wbits(raw):
+    """Identify complete-size standard wrappers; raw DEFLATE is ignored."""
+    header = _compression_header(raw)
+    return header[0] if header is not None and len(raw) >= header[1] else None
+
+
+def _scan_compressed(raw, tags, budget, *, completed=None):
+    wbits = _compression_wbits(raw)
+    if wbits is None:
+        return False
+    budget.add("compressed_bytes", len(raw), MAX_COMPRESSED_BYTES)
+    try:
+        decoder = zlib.decompressobj(wbits)
+    except (ValueError, zlib.error, MemoryError):
+        raise ValueError("invalid compressed log payload") from None
+
+    pending = raw
+    carry = b""
+    matched = False
+    while True:
+        remaining = MAX_DECOMPRESSED_BYTES - budget.decompressed_bytes
+        if remaining < 0:
+            raise ValueError("excessive log scan work")
+        max_output = min(_DECOMPRESS_CHUNK_BYTES, remaining + 1)
+        try:
+            output = decoder.decompress(pending, max_output)
+        except (ValueError, zlib.error, MemoryError):
+            raise ValueError("invalid compressed log payload") from None
+        if len(output) > remaining:
+            raise ValueError("excessive log scan work")
+        budget.add("decompressed_bytes", len(output), MAX_DECOMPRESSED_BYTES)
+
+        if output:
+            scan_window = carry + output
+            matched = _scan_hex_runs(scan_window, tags, budget) or matched
+            carry = scan_window[-63:]
+
+        if decoder.unused_data:
+            # Reject trailing bytes and concatenated gzip/zlib members.
+            raise ValueError("invalid compressed log payload")
+        if decoder.eof:
+            if decoder.unconsumed_tail:
+                raise ValueError("invalid compressed log payload")
+            if completed is not None:
+                completed.append(True)
+            return matched
+
+        unconsumed = decoder.unconsumed_tail
+        if unconsumed:
+            if unconsumed == pending and not output:
+                raise ValueError("invalid compressed log payload")
+            pending = unconsumed
+            continue
+        if len(output) == max_output:
+            # Drain any output buffered internally without exceeding the same
+            # aggregate output budget.
+            pending = b""
+            continue
+        raise ValueError("invalid compressed log payload")
+
+
+def _scan_text(value, tags, budget, *, compressed_status=None):
     encoded = value.encode("utf-8")
     budget.add("text_bytes", len(encoded), MAX_TEXT_BYTES)
     if _scan_hex_runs(encoded, tags, budget):
@@ -66,8 +147,29 @@ def _scan_text(value, tags, budget):
     # A marker may be embedded in arbitrary decoded bytes. Only attempt strict
     # base64 on complete string values (or an explicitly ordered text-fragment
     # array), with a global decoded-byte budget.
-    if len(encoded) < 43 or _BASE64_TEXT.fullmatch(encoded) is None:
+    if _BASE64_TEXT.fullmatch(encoded) is None:
         return False
+    compressed_candidate = False
+    if len(encoded) < 43:
+        # Compressed streams can be shorter than the ordinary 32-byte marker
+        # threshold. Probe only the first encoded quartet, reserving its output
+        # budget before decoding; ordinary short base64 retains the old fast path.
+        if len(encoded) < 4:
+            return False
+        budget.add("compression_probe_bytes", 3, MAX_COMPRESSION_PROBE_BYTES)
+        try:
+            prefix = base64.b64decode(encoded[:4], altchars=b"-_", validate=True)
+        except (ValueError, binascii.Error):
+            return False
+        prefix_header = _compression_header(prefix)
+        if prefix_header is not None:
+            padded_prefix = encoded + b"=" * ((-len(encoded)) % 4)
+            decoded_size = (len(padded_prefix) // 4) * 3 - (
+                len(padded_prefix) - len(padded_prefix.rstrip(b"="))
+            )
+            compressed_candidate = decoded_size >= prefix_header[1]
+        if not compressed_candidate:
+            return False
     if len(encoded) > MAX_BASE64_BYTES:
         raise ValueError("excessive log scan work")
     padded = encoded + b"=" * ((-len(encoded)) % 4)
@@ -78,9 +180,14 @@ def _scan_text(value, tags, budget):
     except (ValueError, binascii.Error):
         # Text that resembles base64 but has invalid padding is not decoded.
         budget.decoded_bytes -= decoded_limit
+        if compressed_candidate:
+            raise ValueError("invalid compressed log payload") from None
         return False
     budget.decoded_bytes -= decoded_limit - len(decoded)
-    return _scan_hex_runs(decoded, tags, budget)
+    decoded_match = _scan_hex_runs(decoded, tags, budget)
+    if decoded_match:
+        return decoded_match
+    return _scan_compressed(decoded, tags, budget, completed=compressed_status)
 
 
 def _scan_value(value, tags, budget, depth=0):
@@ -101,14 +208,29 @@ def _scan_value(value, tags, budget, depth=0):
         if len(value) > MAX_NODES - budget.nodes:
             raise ValueError("excessive log scan work")
         found = False
-        if value and all(isinstance(fragment, str) for fragment in value):
+        text_fragments = value and all(isinstance(fragment, str) for fragment in value)
+        if text_fragments:
             fragment_bytes = sum(len(fragment.encode("utf-8")) for fragment in value)
             budget.add("fragment_bytes", fragment_bytes, MAX_FRAGMENT_BYTES)
             # A JSON array gives an explicit order for adjacent text fragments.
             # Do not join strings across object arrays or separate log entries.
-            found = _scan_text("".join(value), tags, budget)
+            joined_compressed = []
+            found = _scan_text("".join(value), tags, budget,
+                               compressed_status=joined_compressed)
+        else:
+            joined_compressed = []
         for child in value:
-            found = _scan_value(child, tags, budget, depth + 1) or found
+            try:
+                child_match = _scan_value(child, tags, budget, depth + 1)
+            except ValueError as exc:
+                # A member split across ordered text fragments can look
+                # truncated in each individual fragment. Ignore that fragment
+                # failure only after the joined stream was fully verified.
+                if (not joined_compressed
+                        or str(exc) != "invalid compressed log payload"):
+                    raise
+                child_match = False
+            found = child_match or found
         return found
     if value is None or isinstance(value, (bool, int)):
         return False
