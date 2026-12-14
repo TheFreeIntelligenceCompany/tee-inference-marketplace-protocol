@@ -522,6 +522,7 @@ def test_purchase_rechecks_signed_instance_pin_before_order_disclosure(tmp_path,
 def _purchase_fixture(tmp_path, monkeypatch):
     from test_private_receipt import _setup
     from timp.wire import address_from_privkey
+    import private_funding
     from private_attestation import bound_settings
     from private_engine import profile
 
@@ -529,19 +530,18 @@ def _purchase_fixture(tmp_path, monkeypatch):
     tls = b"actual peer"
     generation = "66" * 32
     settings = bound_settings(profile(32), tls, generation)
-    execution, initial, reader, _meter, _signer = _setup(settings=settings)
+    execution, initial, reader, _meter, signer_key = _setup(settings=settings)
+    execution._test_signer_key = signer_key
     execution.runtime_id = bytes.fromhex(LIVE_RUNTIME.removeprefix("sha256:"))
     execution.model_id = bytes.fromhex(client.MODEL.removeprefix("sha256:"))
     monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
     buyer = PrivateKey()
-    payload = {"chat": initial["chat"], "settings": execution.settings,
-               "voucher": {"channel": "00" * 32, "job": "11" * 32,
-                           "ceiling": 10000, "valid_until": 9999999999}}
+    payload, terms, salt = client.authorize(execution, initial["chat"], buyer, reader)
     proof = {
         "identity": {"challenge": "22" * 32, "box": "55" * 32,
                      "runtime": LIVE_RUNTIME,
-                     "model": client.MODEL, "meter": "0x" + "33" * 20,
-                     "signer": "0x" + "44" * 20,
+                     "model": client.MODEL, "meter": execution.meter,
+                     "signer": execution.signer,
                      "settings": settings},
         "gpu": {}, "google": {"token": "synthetic-token"},
     }
@@ -550,7 +550,11 @@ def _purchase_fixture(tmp_path, monkeypatch):
         LIVE_RUNTIME, 32, 1, client.encode(profile(32)), tls,
         execution.attestation_ref, bytes.fromhex("22" * 32),
     )
-    peer = Peer()
+    public_funding = private_funding.validate_funding(
+        private_funding.funding_request(payload), execution.meter)
+    funding_ack = private_funding.sign_funding_ack(
+        public_funding, execution.attestation_ref, signer_key)
+    peer = Peer(funding_ack)
     execution._approval_peer = peer
     approved = (execution, {
         "proof": proof, "tls": tls.hex(), "checked_at": int(client.time.time()),
@@ -565,14 +569,11 @@ def _purchase_fixture(tmp_path, monkeypatch):
 
     def open_channel(*_args, **_kwargs):
         chain.opens += 1
-        return bytes.fromhex(payload["voucher"]["channel"])
+        return bytes.fromhex(payload["voucher"]["channel"].removeprefix("0x"))
 
     chain.open = open_channel
-    monkeypatch.setattr(client, "authorize", lambda *_args: (payload, object(), bytes(32)))
+    monkeypatch.setattr(client, "authorize", lambda *_args: (payload, terms, salt))
     monkeypatch.setattr(client, "seal_private_order", lambda *_args: {"sealed": "synthetic"})
-    monkeypatch.setattr(client, "voucher_from_dict", lambda _raw: SimpleNamespace(
-        channel=bytes.fromhex(payload["voucher"]["channel"]),
-    ))
     return peer, approved, chain, buyer, reader, payload
 
 

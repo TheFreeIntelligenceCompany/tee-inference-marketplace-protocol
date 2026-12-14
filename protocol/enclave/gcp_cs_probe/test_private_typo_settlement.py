@@ -58,7 +58,6 @@ MNEMONIC = "test test test test test test test test test test test junk"
 BUYER_KEY = PrivateKey(bytes.fromhex("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"))
 KEEPER_KEY = PrivateKey(bytes.fromhex("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"))
 METER_KEY = PrivateKey(b"m" * 32)
-SIGNER_KEY = PrivateKey(b"s" * 32)
 
 
 def _free_loopback_port() -> int:
@@ -142,6 +141,60 @@ def _run_anvil(anvil: str, port: int):
     )
 
 
+def _receive_and_ack_funding(peer, chain, contract, token, execution, signer_key,
+                             expected_buyer, expected_meter, deposit, *, private_markers=()):
+    """Inspect the public request and mined channel before signing its attested ack."""
+    import private_funding
+
+    request = receive(peer, 4096)
+    if type(request) is not dict or set(request) != {"funding", "terms", "buyer"}:
+        raise AssertionError("buyer did not send the exact public funding request first")
+    canonical = private_funding.validate_funding(request, expected_meter)
+    if qwen_link.encode(request) != qwen_link.encode(canonical):
+        raise AssertionError("funding request was not canonical")
+    if request["buyer"] != expected_buyer:
+        raise AssertionError("public funding request used the wrong buyer")
+    request_bytes = qwen_link.encode(request)
+    for key in (b'"chat"', b'"content"', b'"salt"', b'"channel_salt"',
+                b'"voucher"', b'"voucher_sig"', b'"settings"', b'"job"'):
+        if key in request_bytes:
+            raise AssertionError("private order fields appeared in public funding")
+    for marker in private_markers:
+        if marker and marker.encode("utf-8") in request_bytes:
+            raise AssertionError("synthetic private marker appeared in public funding")
+
+    channel = bytes.fromhex(canonical["funding"])
+    if not chain.open_tx:
+        raise AssertionError("channel funding transaction was not recorded")
+    mined = chain.w3.eth.get_transaction_receipt(chain.open_tx)
+    if int(mined.status) != 1:
+        raise AssertionError("expected channel funding transaction did not mine")
+    terms = private_receipt.terms_from_dict(canonical["terms"])
+    raw_terms, buyer, deposited, spent, closed = contract.functions.state(channel).call()
+    if (raw_terms[0] != terms.provider or raw_terms[1] != terms.meter
+            or bytes(raw_terms[2]) != terms.reader or int(raw_terms[3]) != terms.deadline
+            or tuple(raw_terms[4]) != terms.rates or int(raw_terms[5]) != terms.auth_mode
+            or to_checksum_address(buyer) != expected_buyer
+            or int(deposited) != deposit or int(spent) != 0 or bool(closed)
+            or int(token.functions.balanceOf(contract.address).call()) != deposit):
+        raise AssertionError("funding acknowledgement preceded exact untouched channel state")
+
+    proof_ref = execution.attestation_ref
+    ack = private_funding.sign_funding_ack(canonical, proof_ref, signer_key)
+    if private_funding.verify_funding_ack(ack, canonical, proof_ref, execution.signer) is not None:
+        raise AssertionError("attested funding acknowledgement did not verify")
+    send(peer, ack)
+    return canonical
+
+
+def _assert_funding_matches_order(request, payload):
+    import private_funding
+
+    actual = private_funding.funding_request(payload)
+    if qwen_link.encode(request) != qwen_link.encode(actual):
+        raise AssertionError("public funding approval did not match the decrypted order")
+
+
 @pytest.mark.parametrize(("buyer_disconnects", "primary_typo"), (
     (False, False), (True, False), (False, True),
 ), ids=("typo-complete", "s04-leaves-after-authorization", "primary-one-128"))
@@ -192,12 +245,13 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
     queued = threading.Event()
     seller_exit = threading.Event()
     server_box = BoxPrivateKey.generate()
+    execution_signer = PrivateKey(os.urandom(32))
     generation = ("01" + "00" * 7) + os.urandom(24).hex()
     runtime = release_plan()["expected_runtime"]
     buyer = address_from_privkey(BUYER_KEY)
     keeper = address_from_privkey(KEEPER_KEY)
     meter = address_from_privkey(METER_KEY)
-    signer = address_from_privkey(SIGNER_KEY)
+    signer = address_from_privkey(execution_signer)
     settings = bound_settings(private_client.profile(cap), tls_der, generation)
     proof = {"identity": {}, "gpu": {}, "google": {"token": "synthetic-local-token"}}
 
@@ -231,6 +285,8 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
         monkeypatch.setattr(private_client, "CONTRACT", contract_address)
         monkeypatch.setattr(private_relay, "DELIVERY_CHANNEL_ADDRESS", contract_address)
         monkeypatch.setattr(private_relay, "TEST_USDC_ADDRESS", token_address)
+        import private_funding
+        monkeypatch.setattr(private_funding, "CONTRACT", contract_address)
         local_contract = w3.eth.contract(address=contract_address, abi=private_relay.DELIVERY_CHANNEL_ABI)
         monkeypatch.setattr(private_relay, "_connect", lambda: (w3, local_contract))
         monkeypatch.setattr(private_client.verify, "verify_google_token", lambda token, *, jwks: {
@@ -246,6 +302,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
                             lambda bundle, *args, **kwargs: qwen_link.session(bundle, session_factory=Session))
         from private_worker import DeliveryQueue
         delivery_queue = DeliveryQueue()
+        chain = qwen_chain.Chain(BUYER_KEY, SELLER)
 
         def serve_purchase():
             try:
@@ -264,10 +321,16 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
                     )
                     execution = qwen_link.session(proof, session_factory=Session)
                     send(peer, proof)
-                    request = receive(peer, 65536)
-                    if set(request) != {"sealed"}:
+                    public_request = _receive_and_ack_funding(
+                        peer, chain, local_contract, token, execution, execution_signer,
+                        buyer, meter, DEPOSIT,
+                        private_markers=(primary_marker,) if primary_marker is not None else (),
+                    )
+                    sealed = receive(peer, 65536)
+                    if set(sealed) != {"sealed"}:
                         raise ValueError("unexpected buyer request envelope")
-                    payload = open_private_order(request, server_box)
+                    payload = open_private_order(sealed, server_box)
+                    _assert_funding_matches_order(public_request, payload)
                     terms = private_receipt.terms_from_dict(payload["terms"])
                     voucher = private_receipt.voucher_from_dict(payload["voucher"])
                     if buyer_disconnects:
@@ -282,14 +345,14 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
 
                         def emit(text):
                             nonlocal index
-                            frame = encrypt_delta(voucher.job, index, text, terms.reader, SIGNER_KEY)
+                            frame = encrypt_delta(voucher.job, index, text, terms.reader, execution_signer)
                             if not buyer_disconnects:
                                 send(peer, frame)
                             index += 1
 
                         return engine.generate_chat(chat, execution.max_tokens, emit, lambda: False)
 
-                    envelope = execution.execute(payload, METER_KEY, SIGNER_KEY, generate)
+                    envelope = execution.execute(payload, METER_KEY, execution_signer, generate)
                     if buyer_disconnects:
                         delivery_queue.put({
                             "envelope": envelope_to_dict(envelope), "buyer": payload["buyer"],
@@ -342,7 +405,6 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
         monkeypatch.setattr(private_client, "connect", local_client_connect)
         if buyer_disconnects:
             monkeypatch.setattr(private_trial, "connect", local_collector_connect)
-        chain = qwen_chain.Chain(BUYER_KEY, SELLER)
         callback_result: dict[str, object] = {}
 
         def local_anvil_keeper(w3, contract, **kwargs):

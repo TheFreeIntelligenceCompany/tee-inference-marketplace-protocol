@@ -11,7 +11,7 @@ import private_reference as reference
 import private_release
 
 
-RUNTIME = "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a"
+RUNTIME = "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b"
 MODEL = "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7"
 REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
 OTHER = "sha256:" + "42" * 32
@@ -34,7 +34,7 @@ def _prepare(monkeypatch, tmp_path, *, model=MODEL, layer=None, runtime=RUNTIME)
     layer = "sha256:" + plan["layer_sha256"] if layer is None else layer
     hf, artifacts, base, config = _inputs(tmp_path)
     monkeypatch.setattr(reference, "_derive_model", lambda *_: (model, REVISION))
-    monkeypatch.setattr(reference, "_copy_allowlisted_sources", lambda *_: 27)
+    monkeypatch.setattr(reference, "_copy_allowlisted_sources", lambda *_: 28)
     monkeypatch.setattr(reference, "_stage_and_build", lambda *_: layer)
     monkeypatch.setattr(reference, "_run_image_digest", lambda *_a, **_k: runtime)
     return hf, artifacts, base, config
@@ -45,7 +45,7 @@ def test_primary_preflight_emits_only_expected_public_hashes(monkeypatch, tmp_pa
     result = reference.preflight(*inputs)
     primary = private_release.release_plan()["profiles"]["128x1"]
     assert result == {
-        "worker_revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+        "worker_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0",
         "layer_sha256": "sha256:" + private_release.release_plan()["layer_sha256"],
         "runtime": RUNTIME,
         "model_id": MODEL,

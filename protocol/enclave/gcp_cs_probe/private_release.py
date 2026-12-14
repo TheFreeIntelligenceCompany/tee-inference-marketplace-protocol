@@ -13,8 +13,8 @@ import private_attestation
 from qwen_link import encode
 
 
-PLAN_PATH = Path(__file__).with_name("private-plan-41.json")
-_PLAN_SHA256 = "fe212a2d141d064deb63e5253ef80769006fef6b8e8c2556a026aeeb8bc7b92b"
+PLAN_PATH = Path(__file__).with_name("private-plan-44.json")
+_PLAN_SHA256 = "fcc6811526c31bca25e9025a794417451621a031f40bb3752b77e97d8d8c60c3"
 
 
 def release_plan() -> dict:
