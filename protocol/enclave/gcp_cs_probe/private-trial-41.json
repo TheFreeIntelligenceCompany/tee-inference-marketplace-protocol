@@ -1,0 +1,437 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "Synthetic H100 startup on Google Confidential Space. No order, wallet, payment, keeper or customer conversation. The primary probes used the approved 128-token profile. Lower-cap negotiation is supplemental.",
+  "precommitment": "private-plan-41.json",
+  "source_revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+  "observer_revision": "dbb23562ab0fe351ec9bbad875f1179c6a71a98a",
+  "runtime": "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a",
+  "layer_sha256": "52902970ebf0fc5d740f8860b4e85c19c8196ed180f70c1df8c7a72f70ea268e",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+  "profile_sha256": "sha256:0bc3efbbb68c2fa5ba3a9acc79b698dfc70dc3b518bf179c97d3984263608804",
+  "static_policy_sha256": "sha256:c5af881df9671516ee1f5cad6d6967a04356f9cfc879cf1a0759711bb812060b",
+  "instance": {
+    "name": "timp-priv-4afe-41-9a92a1599871aff18442a2b82ec998b2",
+    "id": "1818877446988160417",
+    "zone": "us-central1-a",
+    "created": "2026-12-14T03:32:30.516Z",
+    "last_start": "2026-12-14T03:32:52.437Z",
+    "deadline": "2026-12-14T04:07:29Z",
+    "network": "IAP-only TCP 22 ingress. No packet mirroring or subnet flow log observed in scope. No VM-wide outbound destination restriction established.",
+    "deletion_confirmed": "2026-12-14T03:48:52Z",
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "temporary_roles_revoked": true
+  },
+  "buyer_archive": {
+    "git_tree": "protocol",
+    "files": 290,
+    "digest": "sha256:f13e5db7bc78b75ce49bcf3189e83cfa31c501f383ad3ab6cd067cef30776310",
+    "method": "SHA-256 of the concatenation in path order of each UTF-8 archive path followed by one NUL byte and the 32 raw SHA-256 bytes of that file. Symlinks refused. Checked before each proof invocation."
+  },
+  "direct_visibility": {
+    "standard_sinks": 2,
+    "disabled_sinks": 0,
+    "sink_exclusions": 0,
+    "firewall_rules": 4,
+    "firewall_logging": 0,
+    "subnet_flow_logs": false,
+    "packet_mirror_policies": 0,
+    "vm_metadata_matched": true,
+    "project_console_tee_or_script_overrides": false,
+    "serial_logging": true,
+    "parent_scope_unassessed": true,
+    "buckets": 2,
+    "views": 3,
+    "links": 0,
+    "project_role_bindings": 6,
+    "public_grants_in_scope": 0,
+    "routing_unchanged": true,
+    "iam_unchanged": true,
+    "comparison": "Direct-project snapshots only. No assurance for parent policy, effective access or changes between observations."
+  },
+  "proof_only": {
+    "boot_fingerprints": {
+      "P05": "a665f01d84e1722fe1f1dcbeb917373987eef4d7af5984b6848159058ab89a6d",
+      "P06": "1137ef40566349df2e640cfa7f94f502e7a31a5fa6c4797d70bf8965af5834c3",
+      "P07": "ee9dcf4f2e48e8025d190d1d9d4df530456ed31d225b38233a0e04b7c51aa840"
+    },
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 15620,
+    "proof": "accepted",
+    "ref": "55508bf1b9de7ea50f608859cbdeefee1eac36b3828a9280b5c8bc2cb70ab0ef"
+  },
+  "closing_proof": {
+    "boot_fingerprints": {
+      "P05": "a665f01d84e1722fe1f1dcbeb917373987eef4d7af5984b6848159058ab89a6d",
+      "P06": "1137ef40566349df2e640cfa7f94f502e7a31a5fa6c4797d70bf8965af5834c3",
+      "P07": "ee9dcf4f2e48e8025d190d1d9d4df530456ed31d225b38233a0e04b7c51aa840"
+    },
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 16871,
+    "proof": "accepted",
+    "ref": "95949dce9f1b8e9018d9c6c1d760343692eefe2fbf32cf5b028245ced2ca7512"
+  },
+  "probe_notes": "Both live primary probes approved independently and closed cleanly. The buyer ran nine local negative controls on each accepted bundle. These controls do not simulate a second physical device, a different boot or a real expiry. Both probes observed the same startup exercise. Supplemental sessions took place after the primary pair.",
+  "supplemental": {
+    "complete": true,
+    "supplement": true,
+    "qualifies_primary_profile": false,
+    "checks": [
+      "unsupported_sampling_rejected",
+      "local_missing_egress_refused",
+      "local_changed_egress_refused",
+      "closed_128",
+      "fresh_identity_and_keys",
+      "old_connection_rejected",
+      "actual_lower_cap_rejected",
+      "wrong_batch_rejected",
+      "revocation_rejected",
+      "other_session_device_evidence_rejected",
+      "other_image_rejected",
+      "closed_32"
+    ],
+    "scope": "The worker rejected an unsupported temperature in negotiation before an authenticated proof. Fresh 128- and 32-token identities were appraised on separate connections. The buyer refused two local copies of the genuine 128-token identity with an absent or altered outbound policy. The 32-token session was refused under a 128-token expectation and a paired batch expectation. The buyer also checked continuity, revocation and challenge binding. These checks involved no voucher or delivery."
+  },
+  "serial_direct": {
+    "start": "2026-12-14T03:32:29Z",
+    "end": "2026-12-14T03:47:07Z",
+    "liveness_observed": true,
+    "matches": 0,
+    "observed": true,
+    "port1_bytes": 78345,
+    "ports": {
+      "1": {
+        "bytes": 78345
+      },
+      "2": {
+        "bytes": 714
+      },
+      "3": {
+        "bytes": 0
+      },
+      "4": {
+        "bytes": 0
+      }
+    },
+    "ports_with_output": 2,
+    "runtime_observed": true,
+    "scanner_groups_checked": 2,
+    "total_bytes": 79059
+  },
+  "public_controls_live": {
+    "start": "2026-12-14T03:32:29Z",
+    "end": "2026-12-14T03:47:12Z",
+    "observed": false,
+    "refused": true,
+    "notes": "The combined live control refused. The direct live console status separately found the exact public prefix at 03:34:13 UTC. A direct string observation does not satisfy the predeclared shared scanner control. No direct console data was retained for a rerun."
+  },
+  "retained": {
+    "observer_revision": "e4f68187c08e15fe130f88bb0bc47bd0f9162e50",
+    "start": "2026-12-14T03:32:29Z",
+    "end": "2026-12-14T03:55:00Z",
+    "mode": "retained --details --timing --channel-controls",
+    "exit_code": 1,
+    "observation": {
+      "logs": {
+        "category_counts": {
+          "audit_activity": 17,
+          "audit_policy": 0,
+          "audit_system_event": 0,
+          "confidential_space_launcher": 129,
+          "serial_debug": 4896,
+          "serial_port_1": 1090,
+          "serial_port_2": 20,
+          "serial_port_3": 0,
+          "serial_port_4": 0,
+          "shielded_vm_integrity": 9,
+          "unknown": 1
+        },
+        "details": {
+          "delayed_entries_300_seconds_or_more": 0,
+          "diagnostic_log_entries": 1,
+          "entries": 6162,
+          "interruption_complete": 0,
+          "interruption_initial_diagnosis": 0,
+          "interruption_payload_entries": 0,
+          "interruption_pending_diagnosis": 0,
+          "interruption_report_entries": 0,
+          "other_unrecognized_log_id_entries": 0,
+          "target_instance_entries": 6149,
+          "unclassified_or_malformed_entries": 0
+        },
+        "entries": 6162,
+        "image_verification_count": 1,
+        "kernel_boot_count": 1,
+        "log_coverage_complete": false,
+        "marker_checks": [
+          {
+            "entries": 6162,
+            "matches": 0
+          },
+          {
+            "entries": 6162,
+            "matches": 0
+          }
+        ],
+        "marker_scan": "no_match",
+        "observed": false,
+        "runtime_liveness_matches": 10,
+        "serial_fragments": {
+          "1": 1090,
+          "2": 20,
+          "3": 0,
+          "4": 0,
+          "debug": 4896
+        },
+        "total_bytes": 3836112,
+        "unknown_categories": 1
+      },
+      "logs_control": {
+        "observed": false,
+        "refused": true
+      },
+      "metrics": {
+        "active_instance_types": 43,
+        "details": {
+          "offending_connection_positive_points": 0,
+          "offending_connection_series": 0,
+          "offending_egress_bytes_positive_points": 0,
+          "offending_egress_bytes_series": 0,
+          "offending_egress_packets_positive_points": 0,
+          "offending_egress_packets_series": 0,
+          "other_unapproved_label_series": 0,
+          "protocol_icmpv6_series": 0,
+          "protocol_other_series": 0,
+          "protocol_udp_series": 0,
+          "protocol_unknown_series": 0,
+          "series": 67,
+          "unapproved_location_label_values": 0,
+          "unapproved_location_series": 0,
+          "unknown_label_series": 0,
+          "unknown_type_series": 0
+        },
+        "instance_id_confirmed": true,
+        "marker_scan": "no_match",
+        "matches": 0,
+        "metric_coverage_complete": false,
+        "missing_type_count": 5,
+        "network_counters": {
+          "compute.googleapis.com/firewall/dropped_bytes_count": {
+            "nonzero": 16,
+            "samples": 16
+          },
+          "compute.googleapis.com/firewall/dropped_packets_count": {
+            "nonzero": 16,
+            "samples": 16
+          },
+          "compute.googleapis.com/intercept/intercepted_bytes_count": {
+            "nonzero": 0,
+            "samples": 51
+          },
+          "compute.googleapis.com/intercept/intercepted_packets_count": {
+            "nonzero": 0,
+            "samples": 51
+          },
+          "compute.googleapis.com/mirroring/dropped_packets_count": {
+            "nonzero": 0,
+            "samples": 34
+          },
+          "compute.googleapis.com/mirroring/mirrored_bytes_count": {
+            "nonzero": 0,
+            "samples": 34
+          },
+          "compute.googleapis.com/mirroring/mirrored_packets_count": {
+            "nonzero": 0,
+            "samples": 34
+          },
+          "compute.googleapis.com/network/dropped_packets/no_vm_receive_buffers_count": {
+            "nonzero": 0,
+            "samples": 17
+          },
+          "networking.googleapis.com/vm_flow/connection_count": {
+            "nonzero": 8,
+            "samples": 8
+          },
+          "networking.googleapis.com/vm_flow/egress_bytes_count": {
+            "nonzero": 11,
+            "samples": 11
+          },
+          "networking.googleapis.com/vm_flow/egress_packets_count": {
+            "nonzero": 15,
+            "samples": 15
+          },
+          "networking.googleapis.com/vm_flow/ingress_bytes_count": {
+            "nonzero": 9,
+            "samples": 9
+          },
+          "networking.googleapis.com/vm_flow/ingress_packets_count": {
+            "nonzero": 13,
+            "samples": 13
+          }
+        },
+        "observed": false,
+        "observed_types": 38,
+        "points": 942,
+        "scanner_groups_checked": 2,
+        "series": 67,
+        "status": "incomplete",
+        "vm_name_confirmed": true
+      },
+      "metrics_control": {
+        "metric_points": 942,
+        "metric_rows": 67,
+        "metric_rows_with_points": 67,
+        "metric_suffix_hits": 41,
+        "observed": true,
+        "refused": false
+      },
+      "timing": {
+        "image_event_offset_seconds": 33,
+        "image_signal_span_seconds": 0,
+        "observed": true,
+        "port1_entries": 1090,
+        "positive_offending_points": {
+          "connection": {
+            "after": 0,
+            "before": 0,
+            "overlap_or_touch": 0,
+            "total": 0
+          },
+          "egress_bytes": {
+            "after": 0,
+            "before": 0,
+            "overlap_or_touch": 0,
+            "total": 0
+          },
+          "egress_packets": {
+            "after": 0,
+            "before": 0,
+            "overlap_or_touch": 0,
+            "total": 0
+          }
+        },
+        "positive_offending_points_vs_runtime_prefix": {
+          "connection": {
+            "after": 0,
+            "before": 0,
+            "overlap_or_touch": 0,
+            "total": 0
+          },
+          "egress_bytes": {
+            "after": 0,
+            "before": 0,
+            "overlap_or_touch": 0,
+            "total": 0
+          },
+          "egress_packets": {
+            "after": 0,
+            "before": 0,
+            "overlap_or_touch": 0,
+            "total": 0
+          }
+        },
+        "runtime_prefix_first_offset_seconds": 66,
+        "runtime_prefix_first_span_seconds": 0
+      }
+    },
+    "note": "All three per-minute arrays for flagged counters were zero throughout. The report keeps their totals. The strict role and scope decision is unchanged."
+  },
+  "supplemental_scope_check": {
+    "logs_only_supplement": {
+      "hits_in_individually_valid_rows": 6139,
+      "individually_valid_rows": 6149,
+      "other_resource": 13,
+      "reused_id": 9,
+      "same_timestamp_and_id": 0,
+      "scope": "Counts for target-instance rows. Nine rows reused an identifier at a different timestamp. A later software correction checked the pair within the project."
+    },
+    "type_coverage_only": {
+      "cpu_observed": 43,
+      "cpu_observed_h100_missing": 5,
+      "cpu_project_active": 43,
+      "cpu_unapproved_types": 5,
+      "h100_missing": 5,
+      "h100_missing_in_pinned_set": 0,
+      "h100_observed": 38,
+      "h100_observed_in_pinned_set": 38,
+      "h100_project_active": 43,
+      "identical_missing_and_cpu_unapproved": true,
+      "pinned_set_size": 38,
+      "same_descriptor_set": true
+    }
+  },
+  "earlier_evidence": "private-trial-40-timing.json",
+  "limits": [
+    "The live public control and the strict retained review each exited with status 1. The subsequent diagnosis and calibrated checks cannot turn those results into passes.",
+    "The complete project-wide routes, inherited permissions, diagnostics, physical memory clearing and per-process network attribution were not observed.",
+    "The absence of a known synthetic marker in inspected data is compatible with other disclosure channels. A valid quote does not establish that the measured software is correct.",
+    "There was no external buyer conversation, authorization, keeper transaction or sale. Startup used synthetic inputs for crash, restart and overlap exercises."
+  ],
+  "recalibration": {
+    "observer_revision": "cf764e9bf9bfba07878a5b1d034274a1053b0503",
+    "scope": "Supplementary review of the same retained interval using normalized timestamp and insertId within a project. The deleted VM's direct serial output could not be re-collected. This is a diagnostic, with no credit under the original decision rule.",
+    "diagnostic_shape": {
+      "entries": 1,
+      "go_source": 1,
+      "has_runtime": 1,
+      "numeric_go_runtime": 1,
+      "numeric_version": 1,
+      "standard_severity": 1,
+      "target": 1
+    },
+    "missing_count": 5,
+    "observed_metric_types": 38,
+    "public_logs": {
+      "log_rows": 6149,
+      "log_suffix_hits": 6139,
+      "observed": true,
+      "refused": false
+    },
+    "public_metrics": {
+      "metric_points": 942,
+      "metric_rows": 67,
+      "metric_rows_with_points": 67,
+      "metric_suffix_hits": 41,
+      "observed": true,
+      "refused": false
+    },
+    "unmapped_missing_types": 0,
+    "empty_types_on_h100": [
+      "compute.googleapis.com/instance/cpu/scheduler_wait_time",
+      "compute.googleapis.com/instance/memory/balloon/ram_size",
+      "compute.googleapis.com/instance/memory/balloon/ram_used",
+      "compute.googleapis.com/instance/memory/balloon/swap_in_bytes_count",
+      "compute.googleapis.com/instance/memory/balloon/swap_out_bytes_count"
+    ]
+  },
+  "manifest_comparison": {
+    "revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+    "source_commit": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "artifacts": 11,
+    "python_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+    "javascript_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+    "method": "Python HF manifest and independent JavaScript candidate verifier on the Mac Studio. Compares canonical identifiers derived from pinned repository metadata. The measured loader separately checks file content."
+  }
+}

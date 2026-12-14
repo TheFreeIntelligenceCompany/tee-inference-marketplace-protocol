@@ -4,7 +4,7 @@
 
 ## Candidate and scope
 
-### What changes for the next H100 run
+### Restricted controller on the trial 41 image
 
 The [frozen plan](private-plan-41.json) starts all 49 cases untested. It pins the [worker and buyer at `76196da6`](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/76196da6c8a5aaf9ece9c776cf8c060e4d1894e5/protocol/enclave/gcp_cs_probe), the reconstructed image, the model manifest and separate hashes for each execution profile. Only the 128-token single-sequence request is primary. A successful 32-token Typo order or paired control has a different settings commitment. Record it separately.
 
@@ -12,7 +12,9 @@ After model verification and privilege drop, the [controller](private_worker.py)
 
 The [buyer](private_client.py) keeps its original profile, runtime, challenge, certificate and proof reference in memory. It rechecks them before funding and again before disclosing the sealed order. Restoring a historical approval permits verification of an old delivery only. A changed profile or missing local approval context requires a new proof.
 
-Run a no-purchase baseline before any paid synthetic order on this build. Require public control hits in the actual VM logs, metric responses and console. Scan private test markers separately. Any unknown-origin connection, unapproved label or missing output keeps the verdict open. The [follow-up to trial 40](private-trial-40-followup.json) remains evidence of why that rule matters.
+[Trial 41](private-trial-41.json) tested this build on an H100 without a purchase. Both 128-token proof sessions succeeded. The combined public control refused, and the original policy did not cover one logging diagnostic or distinguish five project-active types that only returned data on the CPU rehearsal. See the [observations and corrections](PRIVATE_QUALIFICATION.md#trial-41-checked-the-restricted-controller-on-a-live-h100). The [earlier timing analysis](private-trial-40-timing.json) cannot identify which process caused the flagged network activity.
+
+For any subsequent synthetic order, require public control hits in the actual VM logs, metric responses and console before disclosing the test input. Scan private test markers separately. Any unknown-origin connection, unapproved label or missing output keeps the privacy verdict open.
 
 ### What the platform can establish
 
