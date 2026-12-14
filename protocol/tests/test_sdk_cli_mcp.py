@@ -29,6 +29,7 @@ import threading
 import time
 from typing import Any, Iterator
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -302,6 +303,36 @@ def _http_request_json(
 
 class TestSdkCliMcpE2E(unittest.TestCase):
     """End-to-end verification across TimpClient, OpenAI SDK, CLI/Proxy, and MCP Server."""
+
+    def test_sdk_explicit_gpu_requirement_reaches_timp_client_config(self) -> None:
+        from timp import ProviderEntry, ProviderRegistry
+
+        entry = ProviderEntry(
+            provider_id="sdk-gpu",
+            url="https://gpu.example.test",
+            models=[MODEL_ID],
+            chain_id=31337,
+            contract_address="0x3333333333333333333333333333333333333333",
+            require_gpu_attestation=True,
+            gpu_policy={
+                "ueid": "0x" + "22" * 20,
+                "hwmodel": "NVIDIA H100",
+                "driver_version": "550.90.07",
+                "vbios_version": "96.00.9F.00.01",
+            },
+        )
+        with patch("timp.sdk.TimpClient") as client_type:
+            client = OpenAI(
+                rpc_url="http://127.0.0.1:8545",
+                contract="0x3333333333333333333333333333333333333333",
+                registry=ProviderRegistry.from_entries([entry]),
+                private_key="0x" + "11" * 32,
+                attestation_verifier=lambda *_args: None,
+                require_gpu_attestation=True,
+            )
+            self.assertIs(client._client, client_type.return_value)
+            cfg = client_type.call_args.args[0]
+            self.assertTrue(cfg.require_gpu_attestation)
 
     def test_timp_client_autopilot_status_settlement_and_reclaim(self) -> None:
         with _live_stack() as stack:

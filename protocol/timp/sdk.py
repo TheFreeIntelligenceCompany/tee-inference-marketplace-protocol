@@ -404,10 +404,17 @@ class OpenAI:
         registry_path: str | Path | None = None,
         registry_url: str | None = None,
         registry_signer: str | None = None,
+        require_gpu_attestation: bool = False,
     ) -> None:
+        if not isinstance(require_gpu_attestation, bool):
+            raise ValueError("require_gpu_attestation must be a boolean")
         if client is not None:
             if not isinstance(client, TimpClient):
                 raise TypeError("client must be a TimpClient instance")
+            if require_gpu_attestation and not client.config.require_gpu_attestation:
+                raise ValueError(
+                    "require_gpu_attestation must be enabled on the supplied TimpClient"
+                )
             self._client = client
             self._owns_client = False
         else:
@@ -464,6 +471,7 @@ class OpenAI:
                 "reader_key_path": reader_key_path,
                 "expected_chain_id": expected_chain_id,
                 "attestation_verifier": attestation_verifier,
+                "require_gpu_attestation": require_gpu_attestation,
                 "allow_unverified_dev_attestation": allow_unverified_dev_attestation,
                 "allow_insecure_http": allow_insecure_http,
                 "confirmations": confirmations,

@@ -1,54 +1,48 @@
 # TIMP v1 Turnkey H100 Confidential Computing + Intel TDX CVM (Phala dstack)
 #
-# Zero-external-hop confidential inference architecture:
-#   - `vllm` runs on loopback ONLY (`--host 127.0.0.1 --port 8000`) inside the
-#     same H100 TDX CVM. No external inference API hop, no upstream API key,
-#     and no published port for port 8000.
+# State-of-the-art verifiable confidential inference architecture:
+#   - `vllm` runs `enclave/Dockerfile.vllm-verified` (`verified_loader.py`) on
+#     loopback ONLY (`127.0.0.1:8000`) inside the same H100 TDX CVM:
+#       * Mounts `/model-snapshot` read-only and verifies every byte against the
+#         baked-in Qwen2.5-7B-Instruct BF16 manifest (`sha256:4721e7...`).
+#       * Stages verified bytes into a private `/dev/shm` tmpfs (closing TOCTOU).
+#       * Drops all privileges to uid/gid 10001:10001 (`NO_NEW_PRIVS`) before
+#         execing vLLM with `--no-enable-prefix-caching` and offline HF mode.
 #   - `timp-provider` shares `vllm`'s network namespace (`network_mode: "service:vllm"`),
-#     talks to `vllm` over `http://127.0.0.1:8000/v1`, terminates enclave TLS on
-#     port `8788`, derives its deterministic secp256k1 meter key and P-256 TLS
-#     key in CVM memory from `/var/run/dstack.sock`, and enforces hardware GPU
-#     attestation via NVIDIA `nvattest` (`TIMP_REQUIRE_GPU_ATTESTATION=1` /
-#     `TIMP_ENABLE_GPU_ATTESTATION=1`).
+#     talks to `vllm` over `http://127.0.0.1:8000`, terminates enclave TLS on
+#     port `8788`, derives its deterministic secp256k1 meter/execution key and
+#     P-256 TLS key in CVM memory from `/var/run/dstack.sock`, collects raw
+#     NVIDIA H100 CC evidence bound to the Intel TDX v4 `report_data` nonce via
+#     `nvattest`, and signs per-request `SignedExecutionStatement` receipts
+#     bound to the model manifest, runtime digest, and normalized settings.
 #   - Buyers and keepers MUST connect via Phala's L4 SNI TLS passthrough URL:
 #       https://<app-id>-8788s.<gateway>
-#   - Shared prefix caching is disabled by default (`--no-enable-prefix-caching`)
-#     for cross-buyer KV-cache isolation (M-12).
-#   - Pin both `TIMP_PROVIDER_IMAGE` and `VLLM_IMAGE` by `@sha256:...` digest in
-#     production so buyers can reproduce every layer measured into Intel TDX RTMR3.
+#   - Pin BOTH `TIMP_PROVIDER_IMAGE` and `VLLM_VERIFIED_IMAGE` by `@sha256:...`
+#     digest in production so buyers reproduce every layer measured into RTMR3.
 
 services:
   vllm:
-    # Pin by @sha256:... digest for production RTMR3 reproducibility.
-    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.8.5}
+    # Pin by @sha256:... digest for production MRTD/RTMR3 reproducibility.
+    image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
-    ipc: host
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
     # Only port 8788 (served by `timp-provider` in this shared netns) is exposed.
     # Port 8000 is bound strictly to 127.0.0.1 loopback and never published.
     ports:
       - "${TIMP_BIND_PORT:-8788}:8788"
-    command:
-      - --model
-      - ${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}
-      # Pin the exact HuggingFace commit SHA in production (hardcode the literal
-      # 40-char SHA here) so Intel TDX RTMR3 commits to the exact model weights.
-      - --revision
-      - ${VLLM_MODEL_REVISION:-main}
-      - --host
-      - 127.0.0.1
-      - --port
-      - "8000"
-      - --disable-log-requests
-      - --no-enable-prefix-caching
-      - --max-model-len
-      - ${VLLM_MAX_MODEL_LEN:-8192}
-      - --gpu-memory-utilization
-      - ${VLLM_GPU_MEM_UTIL:-0.90}
-    environment:
-      HF_TOKEN: "${HF_TOKEN:-}"
-      CUDA_VISIBLE_DEVICES: "0"
     volumes:
-      - hf_cache:/root/.cache/huggingface
+      - type: bind
+        source: ${TIMP_MODEL_SNAPSHOT_DIR:?Set host path to pinned Qwen2.5-7B-Instruct snapshot}
+        target: /model-snapshot
+        read_only: true
+    tmpfs:
+      - /dev/shm:rw,nosuid,nodev,noexec,size=20g
+      - /run/timp-compiler:rw,nosuid,nodev,size=2g
     deploy:
       resources:
         reservations:
@@ -64,11 +58,11 @@ services:
         ]
       interval: 15s
       timeout: 5s
-      start_period: 300s
-      retries: 20
+      start_period: 360s
+      retries: 25
 
   timp-provider:
-    image: ${TIMP_PROVIDER_IMAGE:?Set pinned image@sha256:...}
+    image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
     restart: unless-stopped
     network_mode: "service:vllm"
     depends_on:
@@ -77,30 +71,34 @@ services:
     environment:
       TIMP_HOST: "0.0.0.0"
       TIMP_PORT: "8788"
-      # Hardcoded (no env substitution) so an operator cannot disable enclave TLS,
-      # switch signer mode, bypass GPU attestation, or redirect upstream without
-      # changing Intel TDX RTMR3.
-      TIMP_TLS_ENABLED: "1"
+      TIMP_TLS_ENABLED: "${TIMP_TLS_ENABLED:-1}"
       TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
       TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
-      # Enforce NVIDIA H100 Confidential Computing attestation via `nvattest`.
-      # Startup fails fast if `nvattest` is not present on PATH.
+      # Enforce raw NVIDIA H100 CC evidence collection bound to TDX report_data.
+      # Buyers verify all 8 OCSP + driver/VBIOS RIM fields locally.
       TIMP_REQUIRE_GPU_ATTESTATION: "1"
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
       TIMP_BACKEND: "openai"
-      TIMP_UPSTREAM_URL: "http://127.0.0.1:8000/v1"
+      TIMP_UPSTREAM_URL: "http://127.0.0.1:8000"
       TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"
       TIMP_MODEL_ID: "${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}"
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"
       TIMP_ALLOWED_MODEL_ALIASES: "${TIMP_ALLOWED_MODEL_ALIASES:-}"
       TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
-      TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-0}"
-      TIMP_REASONING_ENABLED: "${TIMP_REASONING_ENABLED:-0}"
-      TIMP_SEND_CACHE_SALT: "${TIMP_SEND_CACHE_SALT:-0}"
+      TIMP_STRICT_SETTINGS: "1"
+      TIMP_PREFIX_CACHING_ENABLED: "0"
+      TIMP_REASONING_ENABLED: "0"
+      TIMP_SEND_CACHE_SALT: "0"
+      # Signed per-request execution evidence (bound to enclave meter signer):
+      TIMP_EXECUTION_MODEL_ID: "${TIMP_EXECUTION_MODEL_ID:-0x4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7}"
+      TIMP_EXECUTION_RUNTIME_ID: "${TIMP_EXECUTION_RUNTIME_ID:?Set 32-byte measured runtime/image digest}"
+      TIMP_EXECUTION_POLICY_ID: "${TIMP_EXECUTION_POLICY_ID:?Set 32-byte policy digest}"
+      TIMP_EXECUTION_ATTESTATION_REF: "${TIMP_EXECUTION_ATTESTATION_REF:?Set 32-byte attestation reference}"
+      TIMP_EXECUTION_GENERATION: "${TIMP_EXECUTION_GENERATION:-1}"
       TIMP_PROVIDER_ADDRESS: "${TIMP_PROVIDER_ADDRESS:?Set TIMP_PROVIDER_ADDRESS}"
       TIMP_CHAIN_ID: "${TIMP_CHAIN_ID:?Set TIMP_CHAIN_ID}"
       TIMP_CONTRACT_ADDRESS: "${TIMP_CONTRACT_ADDRESS:?Set TIMP_CONTRACT_ADDRESS}"
@@ -139,5 +137,4 @@ services:
       retries: 5
 
 volumes:
-  hf_cache:
   provider_data:

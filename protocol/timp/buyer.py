@@ -16,13 +16,14 @@ import argparse
 import asyncio
 import base64
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -32,7 +33,7 @@ import struct
 import sys
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -90,6 +91,11 @@ _ACCEPTABLE_DCAP_STATUSES = frozenset({"OK", "UpToDate"})
 _SW_HARDENING_DCAP_STATUSES = frozenset({"SW_HARDENING_NEEDED", "SWHardeningNeeded"})
 
 AttestationVerifier = Callable[[dict[str, Any], bytes, str, str], None]
+
+if TYPE_CHECKING:
+    from .execution_approval import SyntheticApproval
+    from .execution_recovery import BuyerExecutionApproval, VerifiedExecutionRecovery
+    from .recovery import RecoveredDelivery
 
 
 class TLSPinMismatchError(RuntimeError):
@@ -665,6 +671,27 @@ def compute_request_fingerprint(
         separators=(",", ":"),
     ).encode("utf-8")
     return "0x" + hashlib.sha256(canonical).hexdigest()
+
+
+_GPU_POLICY_FINGERPRINT_PREFIX = "timp-gpu-policy-v1:"
+
+
+def bind_request_fingerprint_to_gpu_policy(
+    request_fingerprint: str, policy_hash: str
+) -> str:
+    """Bind a local request fingerprint to a buyer-computed GPU policy digest."""
+    if not isinstance(request_fingerprint, str) or not re.fullmatch(
+        r"0x[0-9a-f]{64}", request_fingerprint
+    ):
+        raise ValueError("invalid request fingerprint")
+    if not isinstance(policy_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", policy_hash):
+        raise ValueError("invalid GPU policy fingerprint")
+    digest = hashlib.sha256(
+        b"timp.idempotency.request-gpu-policy.v1\x00"
+        + bytes.fromhex(request_fingerprint[2:])
+        + bytes.fromhex(policy_hash)
+    ).hexdigest()
+    return f"{_GPU_POLICY_FINGERPRINT_PREFIX}{digest}"
 
 
 @dataclass(frozen=True)
@@ -3084,6 +3111,121 @@ class BuyerWallet:
             ).fetchall()
             return sum(int(row["ceiling"]) for row in rows)
 
+    @staticmethod
+    def _ensure_synthetic_approvals_table_unlocked(db: sqlite3.Connection) -> None:
+        # The marker lives on the voucher, independent of the approval row.
+        # NULL is legacy, an empty blob requires approval, and 32 bytes pin the
+        # first accepted statement. Only the opt-in transaction adds this column.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(vouchers)")}
+        if "synthetic_statement_hash" not in columns:
+            db.execute("ALTER TABLE vouchers ADD COLUMN synthetic_statement_hash BLOB")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS synthetic_approvals (
+                channel_id BLOB NOT NULL,
+                job_id BLOB NOT NULL,
+                approval BLOB NOT NULL,
+                PRIMARY KEY (channel_id, job_id),
+                FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+            )
+            """
+        )
+
+    @staticmethod
+    def _synthetic_approvals_table_exists_unlocked(db: sqlite3.Connection) -> bool:
+        row = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'synthetic_approvals'"
+        ).fetchone()
+        return row is not None
+
+    def _approval_from_retained_rows(
+        self,
+        channel: ChannelRecord,
+        voucher_row: sqlite3.Row,
+        approval_blob: bytes,
+    ) -> BuyerExecutionApproval:
+        """Rebind persisted synthetic inputs to the wallet's retained signed voucher."""
+        from .execution_approval import SyntheticApproval
+
+        try:
+            approval = SyntheticApproval.from_bytes(approval_blob)
+            voucher = JobVoucher(
+                channel=bytes(voucher_row["channel_id"]),
+                job=bytes(voucher_row["job_id"]),
+                ceiling=int(voucher_row["ceiling"]),
+                valid_until=int(voucher_row["valid_until"]),
+            )
+            status = str(voucher_row["status"])
+            if status not in {"pending", "delivered", "settled_pending_amount", "settled", "expired"}:
+                raise ValueError("retained approval has an invalid voucher status")
+            actual_charge = voucher_row["actual_charge"]
+            if status == "settled" and (
+                actual_charge is None
+                or not bool(int(voucher_row["amount_verified"]))
+                or int(actual_charge) > voucher.ceiling
+            ):
+                raise ValueError("settled voucher amount is not verified")
+            marker = voucher_row["synthetic_statement_hash"]
+            if not isinstance(marker, bytes) or len(marker) not in (0, 32):
+                raise ValueError("invalid synthetic voucher marker")
+            if status == "delivered" and not marker:
+                raise ValueError("delivered synthetic voucher is missing its statement hash")
+            verified = approval.as_approval(
+                channel=channel,
+                voucher=voucher,
+                voucher_signature=bytes(voucher_row["voucher_sig"]),
+                buyer_address=self.buyer_address,
+                reader_private_key=self.reader_sk,
+            )
+            return replace(verified, first_statement_hash=marker or None)
+        except Exception as exc:
+            raise ValueError("retained synthetic approval is invalid") from exc
+
+    def get_synthetic_approval(
+        self, channel_id: bytes | str, job_id: bytes | str
+    ) -> BuyerExecutionApproval:
+        """Return a wallet-bound approval for a previously authorized synthetic job."""
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        jb_id = _normalize_bytes32(job_id, "job_id")
+        with self._lock:
+            if not self._synthetic_approvals_table_exists_unlocked(self._db):
+                raise ValueError("no retained synthetic approval exists for this job")
+            voucher_row = self._db.execute(
+                "SELECT * FROM vouchers WHERE channel_id = ? AND job_id = ?",
+                (ch_id, jb_id),
+            ).fetchone()
+            approval_row = self._db.execute(
+                "SELECT approval FROM synthetic_approvals WHERE channel_id = ? AND job_id = ?",
+                (ch_id, jb_id),
+            ).fetchone()
+            channel_row = self._db.execute(
+                "SELECT * FROM channels WHERE channel_id = ?", (ch_id,)
+            ).fetchone()
+        if voucher_row is None or approval_row is None or channel_row is None:
+            raise ValueError("retained synthetic approval state is incomplete")
+        return self._approval_from_retained_rows(
+            self._row_to_channel(channel_row), voucher_row, approval_row["approval"]
+        )
+
+    def list_synthetic_jobs(self, channel_id: bytes | str) -> list[bytes]:
+        """List retained synthetic job IDs without creating the opt-in table."""
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        with self._lock:
+            columns = {row["name"] for row in self._db.execute("PRAGMA table_info(vouchers)")}
+            if "synthetic_statement_hash" not in columns:
+                if self._synthetic_approvals_table_exists_unlocked(self._db):
+                    raise ValueError("synthetic approval index has no voucher markers")
+                return []
+            rows = self._db.execute(
+                "SELECT job_id FROM vouchers WHERE channel_id = ? "
+                "AND synthetic_statement_hash IS NOT NULL ORDER BY job_id",
+                (ch_id,),
+            ).fetchall()
+        jobs = [bytes(row["job_id"]) for row in rows]
+        if any(len(job) != 32 or job == _ZERO_BYTES32 for job in jobs):
+            raise ValueError("retained synthetic job index is corrupt")
+        return jobs
+
     def channel_capacity(self, channel_id: bytes | str) -> int:
         """Return uncommitted micro-USDC remaining on `channel_id`."""
         ch_id = _normalize_bytes32(channel_id, "channel_id")
@@ -3417,6 +3559,39 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def _resume_synthetic_job_unlocked(
+        self, channel: ChannelRecord, job_id: bytes, ceiling: int, valid_until: int,
+        synthetic_approval: SyntheticApproval,
+    ) -> tuple[JobVoucher, bytes] | None:
+        """Return an exact pending retry inside the voucher reservation transaction."""
+        if channel.chain_id != 31337 or channel.auth_mode != AUTH_EOA_ONLY:
+            raise ValueError("synthetic approvals require an EOA channel on chain 31337")
+        if valid_until <= int(time.time()):
+            raise ValueError("synthetic authorization is already expired")
+        self._ensure_synthetic_approvals_table_unlocked(self._db)
+        key = (channel.channel_id, job_id)
+        row = self._db.execute(
+            "SELECT * FROM vouchers WHERE channel_id = ? AND job_id = ?", key
+        ).fetchone()
+        saved = self._db.execute(
+            "SELECT approval FROM synthetic_approvals WHERE channel_id = ? AND job_id = ?", key
+        ).fetchone()
+        if row is None and saved is None:
+            return None
+        if row is None or saved is None:
+            raise ValueError("synthetic retry state is incomplete")
+        record = self._row_to_voucher(row)
+        if (
+            record.ceiling != ceiling or record.valid_until != valid_until
+            or record.status != "pending" or record.actual_charge is not None
+            or not record.amount_verified
+        ):
+            raise ValueError("synthetic retry does not match the pending authorization")
+        if saved["approval"] != synthetic_approval.to_bytes():
+            raise ValueError("synthetic retry approval differs from the retained approval")
+        retained = self._approval_from_retained_rows(channel, row, saved["approval"])
+        return retained.voucher, retained.voucher_signature
+
     def authorize_job(
         self,
         channel_id: bytes | str,
@@ -3424,9 +3599,13 @@ class BuyerWallet:
         valid_until: int,
         *,
         job_id: bytes | None = None,
+        synthetic_approval: SyntheticApproval | None = None,
     ) -> tuple[JobVoucher, bytes]:
         """Atomically reserve `ceiling` locally, generate a fresh nonzero 32-byte `job_id`,
         and sign the EIP-712 `JobVoucher`.
+
+        An opt-in synthetic job saves its approval in the same transaction.
+        Only an exact pending synthetic retry can reuse the original signature.
 
         Returns `(voucher, voucher_sig)`.
         """
@@ -3435,6 +3614,16 @@ class BuyerWallet:
             raise ValueError("ceiling must be a positive integer")
         if isinstance(valid_until, bool) or not isinstance(valid_until, int) or valid_until <= 0:
             raise ValueError("valid_until must be a positive unix timestamp")
+
+        if synthetic_approval is not None:
+            from .execution_approval import SyntheticApproval
+
+            if job_id is None:
+                raise ValueError("synthetic authorization requires an explicit job_id")
+            if not isinstance(synthetic_approval, SyntheticApproval):
+                raise ValueError("invalid synthetic approval or job_id")
+            if synthetic_approval.job_id != _normalize_bytes32(job_id, "job_id"):
+                raise ValueError("synthetic approval does not match job_id")
 
         if job_id is not None:
             jb_id = _normalize_bytes32(job_id, "job_id")
@@ -3461,6 +3650,13 @@ class BuyerWallet:
                     raise ValueError(
                         f"valid_until ({valid_until}) exceeds channel deadline ({channel.deadline})"
                     )
+                if synthetic_approval is not None:
+                    retry = self._resume_synthetic_job_unlocked(
+                        channel, jb_id, ceiling, valid_until, synthetic_approval
+                    )
+                    if retry is not None:
+                        self._db.execute("COMMIT")
+                        return retry
                 committed = self._committed_unlocked(ch_id)
                 if committed + ceiling > channel.deposit:
                     raise InsufficientChannelCapacityError(
@@ -3485,10 +3681,25 @@ class BuyerWallet:
                     """,
                     (ch_id, jb_id, str(ceiling), valid_until, voucher_sig, now),
                 )
+                if synthetic_approval is not None:
+                    synthetic_approval.as_approval(
+                        channel=channel, voucher=voucher, voucher_signature=voucher_sig,
+                        buyer_address=self.buyer_address, reader_private_key=self.reader_sk,
+                    )
+                    self._db.execute(
+                        "UPDATE vouchers SET synthetic_statement_hash = ? WHERE channel_id = ? AND job_id = ?",
+                        (b"", ch_id, jb_id),
+                    )
+                    self._db.execute(
+                        "INSERT INTO synthetic_approvals (channel_id, job_id, approval) VALUES (?, ?, ?)",
+                        (ch_id, jb_id, synthetic_approval.to_bytes()),
+                    )
                 self._db.execute("COMMIT")
                 return voucher, voucher_sig
             except sqlite3.IntegrityError as exc:
                 self._db.execute("ROLLBACK")
+                if synthetic_approval is not None and exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise ValueError("synthetic authorization transaction failed") from exc
                 raise ValueError("duplicate job_id authorization") from exc
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -3515,11 +3726,75 @@ class BuyerWallet:
            checks `0 < actual <= voucher.ceiling`.
         5. Verifies TEE meter EIP-712 `FinalReceipt` signature against enrolled `meter_addr`.
         6. Decrypts payload using the buyer's X25519 private key via `decrypt_delivery`.
-        7. Marks the job `'delivered'` with `actual_charge` in SQLite (retaining full
+        7. For a retained synthetic approval, checks the inner execution statement.
+        8. Marks the job `'delivered'` with `actual_charge` in SQLite (retaining full
            ceiling reservation until canonical on-chain settlement).
 
         Returns `(plaintext_bytes, actual_charge)`.
         """
+        plaintext, amount, _ = self._verify_delivery(channel_id, voucher, envelope)
+        return plaintext, amount
+
+    def verify_synthetic_delivery(
+        self,
+        channel_id: bytes | str,
+        job_id: bytes | str,
+        envelope: ClaimEnvelope | Mapping[str, Any],
+    ) -> tuple[dict[str, Any], int]:
+        """Return only the signed result, using the buyer's retained job approval."""
+        approval = self.get_synthetic_approval(channel_id, job_id)
+        _, amount, result = self._verify_delivery(
+            channel_id, approval.voucher, envelope, require_synthetic=True
+        )
+        if result is None:
+            raise ValueError("missing verified synthetic execution")
+        return result, amount
+
+    def verify_synthetic_recovery(
+        self,
+        w3: Web3,
+        channel_id: bytes | str,
+        job_id: bytes | str,
+        recovered: RecoveredDelivery,
+    ) -> VerifiedExecutionRecovery:
+        """Verify historical settlement and remember the result independently of payment state."""
+        from .execution_recovery import verify_recovered_execution
+
+        approval = self.get_synthetic_approval(channel_id, job_id)
+        # Historical RPCs can take time. Keep the wallet unlocked until the
+        # conditional write, which also handles a racing immediate delivery.
+        verified = verify_recovered_execution(w3, recovered, approval)
+        with self._lock:
+            self._pin_synthetic_statement_unlocked(approval.voucher, recovered.plaintext)
+        return verified
+
+    def _pin_synthetic_statement_unlocked(self, voucher: JobVoucher, plaintext: bytes) -> None:
+        from .execution_recovery import ExecutionRecoveryError
+
+        digest = hashlib.sha256(plaintext).digest()
+        cursor = self._db.execute(
+            """
+            UPDATE vouchers SET synthetic_statement_hash = ?
+            WHERE channel_id = ? AND job_id = ?
+              AND synthetic_statement_hash IN (?, ?)
+              AND EXISTS (
+                  SELECT 1 FROM synthetic_approvals AS a
+                  WHERE a.channel_id = vouchers.channel_id AND a.job_id = vouchers.job_id
+              )
+            """,
+            (digest, voucher.channel, voucher.job, b"", digest),
+        )
+        if cursor.rowcount != 1:
+            raise ExecutionRecoveryError("execution statement conflicts with retained wallet state")
+
+    def _verify_delivery(
+        self,
+        channel_id: bytes | str,
+        voucher: JobVoucher,
+        envelope: ClaimEnvelope | Mapping[str, Any],
+        *,
+        require_synthetic: bool = False,
+    ) -> tuple[bytes, int, dict[str, Any] | None]:
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         env = envelope if isinstance(envelope, ClaimEnvelope) else envelope_from_dict(envelope)
         channel = self.get_channel(ch_id)
@@ -3562,7 +3837,7 @@ class BuyerWallet:
             try:
                 row = self._db.execute(
                     """
-                    SELECT status, ceiling, valid_until
+                    SELECT *
                     FROM vouchers
                     WHERE channel_id = ? AND job_id = ?
                     """,
@@ -3572,6 +3847,25 @@ class BuyerWallet:
                     raise ValueError("voucher was not issued by this wallet")
                 if int(row["ceiling"]) != voucher.ceiling or int(row["valid_until"]) != voucher.valid_until:
                     raise ValueError("voucher parameters differ from persisted reservation")
+                # The approval and voucher were reserved atomically. Recheck them
+                # inside the transaction that records delivery, including through
+                # the generic wallet API. No outer receipt can replace this proof.
+                result = None
+                if self._synthetic_approvals_table_exists_unlocked(self._db):
+                    saved = self._db.execute(
+                        "SELECT approval FROM synthetic_approvals WHERE channel_id = ? AND job_id = ?",
+                        (ch_id, voucher.job),
+                    ).fetchone()
+                    if saved is not None:
+                        approval = self._approval_from_retained_rows(channel, row, saved["approval"])
+                        if approval.voucher_signature != env.voucher_sig:
+                            raise ValueError("execution voucher signature differs from the retained authorization")
+                        result = approval.verify_inner_result(plaintext, env.receipt)
+                marked = "synthetic_statement_hash" in row.keys() and row["synthetic_statement_hash"] is not None
+                if (require_synthetic or marked) and result is None:
+                    raise ValueError("missing buyer execution approval")
+                if result is not None and row["synthetic_statement_hash"] == b"":
+                    self._pin_synthetic_statement_unlocked(voucher, plaintext)
                 if row["status"] == "pending":
                     self._db.execute(
                         """
@@ -3586,7 +3880,7 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
-        return plaintext, actual
+        return plaintext, actual, result
 
     def mark_expired(
         self,
@@ -3884,6 +4178,11 @@ class BuyerWallet:
                 if allow_unverified_dev_attestation is None
                 else bool(allow_unverified_dev_attestation)
             )
+            force_fresh_gpu_attestation = bool(
+                getattr(eff_verifier, "_timp_require_fresh_gpu_attestation", False)
+            )
+            if force_fresh_gpu_attestation:
+                allow_dev = False
             pin_record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
             pin: bytes | None = None
             appraisal_mode: str | None = None
@@ -3893,7 +4192,11 @@ class BuyerWallet:
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
+            if (
+                pin is None
+                or force_fresh_gpu_attestation
+                or (not allow_dev and appraisal_mode != "verified_dcap_v3")
+            ):
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -3975,6 +4278,11 @@ class BuyerWallet:
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
         )
+        policy_hash = getattr(attestation_verifier, "_timp_gpu_policy_hash", None)
+        if isinstance(policy_hash, str):
+            request_fingerprint = bind_request_fingerprint_to_gpu_policy(
+                request_fingerprint, policy_hash
+            )
 
         selected: ChannelRecord | None = None
         request_salt: bytes | None = None
