@@ -49,21 +49,34 @@ def test_no_disclosure_when_proof_fails(monkeypatch):
 
 def test_prove_selects_paired_profile_and_only_adds_batch_size_for_double(monkeypatch):
     from private_engine import profile
-    execution = _setup()[0]
+    from private_attestation import bound_settings
+    tls = b"actual peer"
+    selected_profile = profile(32, batch_size=2)
+    execution = _setup(settings=bound_settings(selected_profile, tls, "11" * 32))[0]
+    runtime = "sha256:" + "01" * 32
+    execution.runtime_id = bytes.fromhex("01" * 32)
     peer = Peer({"synthetic": "proof"})
     seen = {}
     monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
 
     def appraise(bundle, challenge, runtime, selected, tls, jwks, verify_nvidia, **kwargs):
         seen["profile"] = selected
+        execution.attestation_ref = client.digest(b"proof", bundle)
         return execution
 
     monkeypatch.setattr(client, "appraise_private", appraise)
-    client.prove(peer, "sha256:" + "01" * 32, 32, batch_size=2)
+    approved, auth = client.prove(peer, runtime, 32, batch_size=2)
     peer.outs.seek(0)
     hello = receive(peer.outs)
     assert hello["batch_size"] == 2
     assert seen["profile"] == profile(32, batch_size=2)
+    assert approved.runtime_id == bytes.fromhex("01" * 32)
+    assert approved.max_tokens == 32 and approved._paired is True
+    assert approved._buyer_approval_context == client._BuyerApprovalContext(
+        runtime, 32, 2, client.encode(selected_profile), tls,
+        client.digest(b"proof", {"synthetic": "proof"}), bytes.fromhex(auth["challenge"]),
+    )
+    assert "_buyer_approval_context" not in auth
 
 
 def test_prove_rejects_server_profile_for_wrong_batch(monkeypatch):
@@ -513,6 +526,7 @@ def _purchase_fixture(tmp_path, monkeypatch):
     generation = "66" * 32
     settings = bound_settings(profile(32), tls, generation)
     execution, initial, reader, _meter, _signer = _setup(settings=settings)
+    execution.runtime_id = bytes.fromhex("11" * 32)
     monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
     buyer = PrivateKey()
     payload = {"chat": initial["chat"], "settings": execution.settings,
@@ -527,6 +541,10 @@ def _purchase_fixture(tmp_path, monkeypatch):
         "gpu": {}, "google": {"token": "synthetic-token"},
     }
     execution.attestation_ref = digest(b"proof", proof)
+    execution._buyer_approval_context = client._BuyerApprovalContext(
+        "sha256:" + "11" * 32, 32, 1, client.encode(profile(32)), tls,
+        execution.attestation_ref, bytes.fromhex("22" * 32),
+    )
     peer = Peer()
     execution._approval_peer = peer
     approved = (execution, {

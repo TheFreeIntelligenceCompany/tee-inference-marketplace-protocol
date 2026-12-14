@@ -10,6 +10,7 @@ import secrets
 import socket
 import stat
 import time
+from typing import NamedTuple
 
 from nacl.exceptions import CryptoError
 from nacl.public import SealedBox
@@ -77,6 +78,18 @@ class StartupError(RuntimeError):
     """Fixed pre-key failure category."""
 
 
+class _BuyerApprovalContext(NamedTuple):
+    """Immutable buyer-only pins for one freshly appraised live execution."""
+
+    runtime: str
+    limit: int
+    batch_size: int
+    profile: bytes
+    tls_der: bytes
+    proof_ref: bytes
+    challenge: bytes
+
+
 def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
           expected_ueid=None, expected_instance=None):
     expected_ueid = _validate_expected_ueid(expected_ueid)
@@ -120,6 +133,8 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
     # Keep the socket only on the in-memory approved execution. The sealed
     # archive contains public proof data, never a live socket or descriptor.
     execution._approval_peer = peer
+    execution._buyer_approval_context = _BuyerApprovalContext(
+        runtime, limit, batch_size, encode(approved), bytes(tls), digest(b"proof", bundle), challenge)
     rejected = []
     if controls:
         rejected = run_private_negative_controls(bundle, challenge, runtime, approved, tls,
@@ -216,23 +231,50 @@ def cancel_after_first_delta_stream(peer, execution, payload, reader, *, frame_o
 
 def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None,
                          expected_instance=None):
-    identity = auth["proof"]["identity"]
-    identity_settings = identity.get("settings")
-    if not isinstance(identity_settings, dict):
-        raise ValueError("live approval settings are missing")
+    context = getattr(execution, "_buyer_approval_context", None)
+    if (type(context) is not _BuyerApprovalContext
+            or type(context.runtime) is not str
+            or type(context.limit) is not int
+            or type(context.batch_size) is not int
+            or type(context.profile) is not bytes
+            or type(context.tls_der) is not bytes
+            or type(context.proof_ref) is not bytes
+            or type(context.challenge) is not bytes):
+        raise ValueError("buyer-local approval context is missing")
     try:
+        if (context.limit not in (32, 128) or context.batch_size not in (1, 2)
+                or len(context.proof_ref) != 32 or len(context.challenge) != 32):
+            raise ValueError("buyer-local approval context is malformed")
+        approved = profile(context.limit, batch_size=context.batch_size)
+        if encode(approved) != context.profile:
+            raise ValueError("buyer-local approval profile changed")
+        identity = auth["proof"]["identity"]
+        identity_settings = identity.get("settings")
+        if not isinstance(identity_settings, dict):
+            raise ValueError("buyer-local approval settings are missing")
+        if (identity.get("runtime") != context.runtime
+                or identity.get("challenge") != context.challenge.hex()
+                or auth.get("challenge") != context.challenge.hex()
+                or encode(identity_settings.get("profile")) != context.profile
+                or auth.get("tls") != context.tls_der.hex()
+                or digest(b"proof", auth["proof"]) != context.proof_ref
+                or execution.attestation_ref != context.proof_ref
+                or execution.runtime_id != bytes.fromhex(context.runtime.removeprefix("sha256:"))
+                or execution.max_tokens != context.limit
+                or type(getattr(execution, "_paired", None)) is not bool
+                or execution._paired != (context.batch_size == 2)):
+            raise ValueError("buyer-local approval request or proof changed")
         expected_settings = bound_settings(
-            identity_settings["profile"], bytes.fromhex(auth["tls"]),
-            identity_settings["generation"])
+            approved, context.tls_der, identity_settings["generation"])
         if (encode(identity_settings) != encode(expected_settings)
                 or encode(execution.settings) != encode(expected_settings)):
-            raise ValueError("live approval settings differ from current buyer policy")
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("live approval settings differ from current buyer policy") from exc
+            raise ValueError("buyer-local approval settings differ from current policy")
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("buyer-local approval context or settings changed") from exc
     if getattr(execution, "_approval_peer", None) is not peer:
         raise ValueError("purchase must use the same TLS connection as approval")
     remote = peer.getpeercert(binary_form=True)
-    if remote.hex() != auth["tls"] or digest(b"proof", auth["proof"]) != execution.attestation_ref:
+    if remote != context.tls_der:
         raise ValueError("connection or approval changed")
     now = time.time()
     if not 0 <= now - auth["checked_at"] < 210:

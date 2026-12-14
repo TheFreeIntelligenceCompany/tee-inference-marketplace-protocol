@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import verify
+import private_client as client
 
 import private_attestation as attestation
 from private_engine import profile
@@ -67,10 +68,21 @@ def test_live_recheck_rejects_missing_policy_before_tls_or_token_recheck(target)
     identity_settings = changed if target == "proof" else settings
     session_settings = changed if target == "session" else settings
     peer = SimpleNamespace(getpeercert=lambda **_kwargs: pytest.fail("settings checked after TLS"))
-    execution = SimpleNamespace(settings=session_settings, _approval_peer=peer)
+    proof = _bundle(identity_settings)
+    proof_ref = client.digest(b"proof", proof)
+    execution = SimpleNamespace(
+        settings=session_settings, _approval_peer=peer,
+        _buyer_approval_context=client._BuyerApprovalContext(
+            RUNTIME, 32, 1, client.encode(profile(32)), TLS, proof_ref, CHALLENGE),
+        attestation_ref=proof_ref, runtime_id=bytes.fromhex("d" * 64),
+        max_tokens=32, _paired=False,
+    )
     auth = {
-        "proof": {"identity": _identity(identity_settings), "google": {"token": "unused"}},
+        "proof": proof,
         "tls": TLS.hex(),
+        "checked_at": 0,
+        "challenge": CHALLENGE.hex(),
+        "google_public_keys": {"keys": []},
     }
 
     from private_client import _check_live_approval
@@ -144,3 +156,97 @@ def test_historical_unpadded_profile_cannot_use_new_egress_policy():
     with pytest.raises(ValueError, match="historical.*settings"):
         attestation._select_historical_settings(
             _identity(new_policy_on_old_profile), new_policy_on_old_profile, unpadded, TLS)
+
+
+def _substitute_approved_profile(approved):
+    execution, auth = approved
+    changed_profile = profile(128, batch_size=1)
+    changed_settings = attestation.bound_settings(
+        changed_profile, bytes.fromhex(auth["tls"]), execution.settings["generation"])
+    auth["proof"]["identity"]["settings"] = changed_settings
+    execution.settings = changed_settings
+    execution.max_tokens = 128
+    execution.attestation_ref = client.digest(b"proof", auth["proof"])
+
+
+@pytest.mark.parametrize("when", ["before-funding", "after-funding"])
+def test_coordinated_profile_substitution_fails_before_funding_or_sealed_send(
+        tmp_path, monkeypatch, when):
+    peer, approved, chain, buyer, reader, payload = client_test_fixture(tmp_path, monkeypatch)
+    execution, _auth = approved
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+    if when == "before-funding":
+        _substitute_approved_profile(approved)
+    else:
+        original_open = chain.open
+
+        def open_and_substitute(*args, **kwargs):
+            channel = original_open(*args, **kwargs)
+            _substitute_approved_profile(approved)
+            return channel
+
+        chain.open = open_and_substitute
+
+    with pytest.raises(ValueError, match="buyer-local approval"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert chain.opens == (0 if when == "before-funding" else 1)
+    assert sent == []
+
+
+@pytest.mark.parametrize("archived_policy", ["current", "legacy"])
+def test_archived_approval_without_buyer_local_policy_cannot_start_purchase(
+        tmp_path, monkeypatch, archived_policy):
+    peer, approved, chain, buyer, reader, payload = client_test_fixture(tmp_path, monkeypatch)
+    execution, auth = approved
+    assert "_buyer_approval_context" not in auth
+    del execution._buyer_approval_context
+    if archived_policy == "legacy":
+        old_profile = profile(32)
+        old_profile.pop("delivery")
+        old_settings = attestation.bound_settings(
+            old_profile, bytes.fromhex(auth["tls"]), execution.settings["generation"],
+            historical=True)
+        auth["proof"]["identity"]["settings"] = old_settings
+        execution.settings = old_settings
+        execution.attestation_ref = client.digest(b"proof", auth["proof"])
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_args: sent.append(True))
+
+    with pytest.raises(ValueError, match="buyer-local approval"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert chain.opens == 0
+    assert sent == []
+
+
+def test_local_profile_pin_rejects_consistent_reissued_batch_profile(tmp_path, monkeypatch):
+    peer, approved, _chain, _buyer, _reader, _payload = client_test_fixture(tmp_path, monkeypatch)
+    execution, auth = approved
+    context = execution._buyer_approval_context
+    requested_profile = profile(32, batch_size=1)
+    assert context.profile == client.encode(requested_profile)
+
+    reissued_profile = profile(32, batch_size=2)
+    reissued_settings = attestation.bound_settings(
+        reissued_profile, bytes.fromhex(auth["tls"]), execution.settings["generation"])
+    auth["proof"]["identity"]["settings"] = reissued_settings
+    execution.settings = reissued_settings
+    execution._paired = True
+    new_reference = client.digest(b"proof", auth["proof"])
+    execution.attestation_ref = new_reference
+    # Test-only update isolates the profile pin check from the separate proof
+    # reference check. No seller input can update this local pin.
+    execution._buyer_approval_context = context._replace(proof_ref=new_reference)
+
+    with pytest.raises(ValueError, match="buyer-local approval"):
+        client._check_live_approval(peer, execution, auth, revoked=())
+
+
+def client_test_fixture(tmp_path, monkeypatch):
+    from test_private_client import _purchase_fixture
+
+    return _purchase_fixture(tmp_path, monkeypatch)
