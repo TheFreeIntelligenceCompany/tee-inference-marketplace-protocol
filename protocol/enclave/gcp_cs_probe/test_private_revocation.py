@@ -56,6 +56,7 @@ def test_prove_passes_configured_revocations_to_buyer_appraiser(monkeypatch):
     monkeypatch.setattr(private_client, "send", lambda *_a: None)
     monkeypatch.setattr(private_client, "receive", lambda *_a: bundle)
     monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(private_client, "_verified_claims", lambda *_a, **_k: _claims())
 
     def appraise(*args, **kwargs):
         seen["revoked"] = kwargs["revoked"]
@@ -99,6 +100,7 @@ def test_h10_sealed_prior_purchase_recovers_under_its_original_policy(tmp_path, 
     monkeypatch.setattr(private_client, "send", lambda _peer, _message: None)
     monkeypatch.setattr(private_client, "receive", lambda _peer: bundle)
     monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(private_client, "_verified_claims", lambda *_a, **_k: _claims())
 
     def previously_approved(*_args, **_kwargs):
         calls["appraisal"] += 1
@@ -167,6 +169,7 @@ def _bundle(challenge, settings):
 
 def _claims():
     return {
+        "swversion": ["261200"],
         "submods": {"nvidia_gpu": {
             "cc_mode": "ON",
             "cc_feature": "SPT",

@@ -62,6 +62,7 @@ def test_prove_selects_paired_profile_and_only_adds_batch_size_for_double(monkey
     peer = Peer({"synthetic": "proof"})
     seen = {}
     monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "_verified_claims", lambda *_a, **_k: _signed_claims())
 
     def appraise(bundle, challenge, runtime, selected, tls, jwks, verify_nvidia, **kwargs):
         seen["profile"] = selected
@@ -105,6 +106,7 @@ def test_prove_default_hello_has_no_batch_field(monkeypatch):
     execution = _setup()[0]
     peer = Peer({"synthetic": "proof"})
     monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "_verified_claims", lambda *_a, **_k: _signed_claims())
     monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
     client.prove(peer, LIVE_RUNTIME, 32)
     peer.outs.seek(0)
@@ -117,6 +119,7 @@ def test_prove_validates_and_passes_buyer_ueid_before_prompt(monkeypatch):
     execution = _setup()[0]
     peer = Peer({"synthetic": "proof"})
     monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "_verified_claims", lambda *_a, **_k: _signed_claims())
     seen = {}
 
     def appraise(*_args, **kwargs):
@@ -146,6 +149,90 @@ def test_prove_binds_buyer_instance_pin_to_signed_claims(monkeypatch):
 
     assert execution._expected_instance == pin
     assert "expected_instance" not in approved[1]
+
+
+@pytest.mark.parametrize("swversion", [
+    None,
+    "261200",
+    [],
+    ["261200", "261200"],
+    ["261201"],
+    [261200],
+])
+def test_prove_rejects_missing_or_unapproved_guest_os_version_without_instance_pin(
+        monkeypatch, swversion):
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
+    monkeypatch.setattr(client, "_verified_claims", lambda *_a, **_k: {"swversion": swversion})
+
+    with pytest.raises(ValueError, match="guest OS version"):
+        client.prove(peer, LIVE_RUNTIME, 32)
+
+
+def test_prove_accepts_exact_guest_os_version_without_instance_pin(monkeypatch):
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
+    monkeypatch.setattr(client, "_verified_claims",
+                        lambda *_a, **_k: {"swversion": ["261200"]})
+
+    approved, _auth = client.prove(peer, LIVE_RUNTIME, 32)
+    assert approved is execution
+
+
+def test_prove_rejects_absent_guest_os_version_without_instance_pin(monkeypatch):
+    execution = _setup()[0]
+    peer = Peer({"synthetic": "proof"})
+    monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
+    monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
+    monkeypatch.setattr(client, "_verified_claims", lambda *_a, **_k: {})
+
+    with pytest.raises(ValueError, match="guest OS version"):
+        client.prove(peer, LIVE_RUNTIME, 32)
+
+
+def test_purchase_rechecks_guest_os_version_before_funding(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    claims = _signed_claims()
+    claims["swversion"] = ["261201"]
+    monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: claims)
+    sent = []
+    monkeypatch.setattr(client, "send", lambda *_a: sent.append(True))
+
+    with pytest.raises(ValueError, match="guest OS version"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert chain.opens == 0
+    assert sent == []
+    assert not (tmp_path / "approval.sealed").exists()
+
+
+def test_purchase_rechecks_guest_os_version_after_go_before_sealing(tmp_path, monkeypatch):
+    peer, approved, chain, buyer, reader, payload = _purchase_fixture(tmp_path, monkeypatch)
+    calls = {"claims": 0}
+    sent = []
+
+    def changing_claims(*_args, **_kwargs):
+        calls["claims"] += 1
+        claims = _signed_claims()
+        if calls["claims"] == 4:
+            claims["swversion"] = ["261201"]
+        return claims
+
+    monkeypatch.setattr(client.verify, "verify_google_token", changing_claims)
+    monkeypatch.setattr(client, "send", lambda _peer, message: sent.append(message))
+
+    with pytest.raises(ValueError, match="guest OS version"):
+        client.purchase(peer, approved, payload["chat"], chain, buyer, reader, tmp_path,
+                        action="disconnect")
+
+    assert calls["claims"] == 4
+    assert chain.opens == 1
+    assert len(sent) == 1 and "funding" in sent[0]
 
 
 def test_prove_rejects_invalid_buyer_ueid_before_sending_prompt(monkeypatch):
@@ -578,7 +665,7 @@ def _purchase_fixture(tmp_path, monkeypatch):
 
 
 def _signed_claims():
-    return {"submods": {"nvidia_gpu": {
+    return {"swversion": ["261200"], "submods": {"nvidia_gpu": {
         "cc_mode": "ON", "cc_feature": "SPT", "gpus": [{
             "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
             "driver_version": "550.90", "vbios_version": "96.00.00.00.01",

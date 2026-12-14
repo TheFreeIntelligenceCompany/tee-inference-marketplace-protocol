@@ -289,12 +289,18 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
         monkeypatch.setattr(private_funding, "CONTRACT", contract_address)
         local_contract = w3.eth.contract(address=contract_address, abi=private_relay.DELIVERY_CHANNEL_ABI)
         monkeypatch.setattr(private_relay, "_connect", lambda: (w3, local_contract))
-        monkeypatch.setattr(private_client.verify, "verify_google_token", lambda token, *, jwks: {
+        # Synthetic trust fixture only; this is not Google-signed token evidence.
+        synthetic_claims = {
+            "swversion": ["261200"],
             "submods": {"nvidia_gpu": {"cc_mode": "ON", "cc_feature": "SPT", "gpus": [{
                 "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
                 "driver_version": "550.90", "vbios_version": "96.00.00.00.01",
             }]}}
-        })
+        }
+        monkeypatch.setattr(private_client.verify, "verify_google_token",
+                            lambda _token, *, jwks: synthetic_claims)
+        monkeypatch.setattr(private_client, "_verified_claims",
+                            lambda *_a, **_kw: synthetic_claims)
         monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
 
         execution_box = server_box.public_key

@@ -29,6 +29,7 @@ def _boot_pair(monkeypatch):
             "nvidia_gpu": {"cc_mode": "ON", "cc_feature": "SPT",
                            "gpus": [{"hwmodel": "GCP_NVIDIA_H100"}]},
         }
+        item.claims["swversion"] = ["261200"]
         if i < 3:
             item.der = observations[0].der
         peer = _Peer(item.der, reply=i != 1)

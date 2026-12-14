@@ -164,12 +164,18 @@ def test_buyer_seller_keeper_transfer_uses_only_public_envelope(tmp_path, monkey
             address=contract_address, abi=private_relay.DELIVERY_CHANNEL_ABI
         )
         monkeypatch.setattr(private_relay, "_connect", lambda: (rpc, local_contract))
-        monkeypatch.setattr(private_client.verify, "verify_google_token", lambda *_a, **_kw: {
+        # Synthetic trust fixture only; this is not Google-signed token evidence.
+        synthetic_claims = {
+            "swversion": ["261200"],
             "submods": {"nvidia_gpu": {"cc_mode": "ON", "cc_feature": "SPT", "gpus": [{
                 "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
                 "driver_version": "550.90", "vbios_version": "96.00.00.00.01",
             }]}, "gce": {"instance_name": "synthetic-worker", "instance_id": "123456789"}}
-        })
+        }
+        monkeypatch.setattr(private_client.verify, "verify_google_token",
+                            lambda *_a, **_kw: synthetic_claims)
+        monkeypatch.setattr(private_client, "_verified_claims",
+                            lambda *_a, **_kw: synthetic_claims)
         monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: {"keys": []})
         monkeypatch.setattr(private_client, "appraise_private", lambda bundle, *a, **k:
                             qwen_link.session(bundle, session_factory=Session))

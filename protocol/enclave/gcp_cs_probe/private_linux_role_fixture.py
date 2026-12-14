@@ -591,14 +591,16 @@ def _actor_buy(argv: list[str]) -> None:
 
     private_client.connect = local_connect
     runtime = _prepare_runtime(config)
-    claims = {"submods": {
+    claims = {"swversion": ["261200"], "submods": {
         "nvidia_gpu": {"cc_mode": "ON", "cc_feature": "SPT", "gpus": [{
             "hwmodel": "GCP_NVIDIA_H100", "ueid": "0x" + "17" * 20,
             "driver_version": "550.90", "vbios_version": "96.00.00.00.01",
         }]},
         "gce": {"instance_name": "synthetic-worker", "instance_id": "123456789"},
     }}
+    # Synthetic local role-transfer fixture only; no Google-signed evidence.
     private_client.verify.verify_google_token = lambda *_a, **_kw: claims
+    private_client._verified_claims = lambda *_a, **_kw: claims
     private_client.verify.fetch_google_jwks = lambda *_a, **_kw: {"keys": []}
     private_client.appraise_private = lambda bundle, *a, **k: qwen_link.session(bundle, session_factory=Session)
     chat = {"messages": [{"role": "user", "content": "Repeat only this private test token: " + marker}],

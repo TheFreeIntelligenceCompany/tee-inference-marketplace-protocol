@@ -23,7 +23,7 @@ from private_attestation import (
     _select_historical_settings,
     _require_expected_ueid, _validate_expected_ueid, _verified_claims,
 )
-from private_release import require_release
+from private_release import require_guest_os_version, require_release
 from private_instance_pin import require_signed_instance, validate_expected_instance
 from private_engine import historical_profile, profile, validate_chat
 from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
@@ -134,8 +134,10 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
     # The local approval can be withdrawn while the remote proof is in flight.
     require_release(runtime, MODEL, approved)
     execution._expected_gpu_ueid = expected_ueid
+    claims = _verified_claims(bundle, jwks)
+    require_guest_os_version(claims)
     if expected_instance is not None:
-        require_signed_instance(_verified_claims(bundle, jwks), expected_instance)
+        require_signed_instance(claims, expected_instance)
     execution._expected_instance = expected_instance
     # Keep the socket only on the in-memory approved execution. The sealed
     # archive contains public proof data, never a live socket or descriptor.
@@ -302,6 +304,7 @@ def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None,
         _require_expected_ueid(auth.get("gpu_appraisal"), approved_ueid)
     claims = verify.verify_google_token(auth["proof"]["google"]["token"],
                                         jwks=auth["google_public_keys"])
+    require_guest_os_version(claims)
     require_signed_instance(claims, approved_instance)
     # Reapply the supplied local denylist against the already appraised signed
     # evidence. NVAT has run once during prove; purchase does not repeat it.

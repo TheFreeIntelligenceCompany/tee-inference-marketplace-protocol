@@ -5,6 +5,7 @@ requires a new approval. Historical recovery uses the original sealed evidence.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ from qwen_link import encode
 
 PLAN_PATH = Path(__file__).with_name("private-plan-44.json")
 _PLAN_SHA256 = "fcc6811526c31bca25e9025a794417451621a031f40bb3752b77e97d8d8c60c3"
+_APPROVED_GUEST_OS_VERSION = "261200"
 
 
 def release_plan() -> dict:
@@ -49,3 +51,11 @@ def require_release(runtime: str, model: str, profile: dict) -> None:
                and entry["static_policy_sha256"] == policy_id
                for entry in plan["profiles"].values()):
         raise ValueError("settings outside the approved buyer release")
+
+
+def require_guest_os_version(claims: Mapping[str, object]) -> None:
+    """Require the exact buyer-approved Google Confidential Space OS claim."""
+    if (not isinstance(claims, Mapping)
+            or type(claims.get("swversion")) is not list
+            or claims["swversion"] != [_APPROVED_GUEST_OS_VERSION]):
+        raise ValueError("guest OS version outside the approved buyer release")
