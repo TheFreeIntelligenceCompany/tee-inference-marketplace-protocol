@@ -2,6 +2,8 @@
 
 Use this index to prepare an independent review. No independent sign-off is recorded here. It distinguishes source claims from recorded observations and identifies what a separately administered reviewer still needs to obtain.
 
+The [platform evidence questions](PRIVATE_PLATFORM_EVIDENCE.md) explain the limits of the planned observations and include unsent drafts for Google Cloud and NVIDIA. The two integration trials cannot attribute VM traffic to an application process. A privacy decision needs authenticated evidence of the components and communications throughout the boot, including the interval when the worker processes an order.
+
 ## Scope and recorded status
 
 - The [release 44 plan](private-plan-44.json) identifies the worker image, Qwen2.5-7B-Instruct BF16 manifest and settings. All 49 cases begin untested. Only the 128-token, single-sequence profile is primary. The 32-token profiles do not qualify it.
