@@ -92,7 +92,7 @@ def _serial():
 def _diagnostic(**changes):
     payload = {"logging.googleapis.com/diagnostic": {
         "instrumentation_source": [{"name": "go", "version": "v1.24.3"}],
-        "runtime": "go1.24.3",
+        "runtime": "1.24.3",
     }}
     row = _entry("diagnostic-log", payload=payload,
                  timestamp="2026-12-13T14:12:00Z", receive="2026-12-13T14:45:00Z",
@@ -207,6 +207,12 @@ def test_scope_review_accepts_one_exact_diagnostic_and_only_zero_extra_types():
     }
 
 
+def test_diagnostic_accepts_zero_as_a_canonical_version_component():
+    diag = _diagnostic()
+    diag["jsonPayload"]["logging.googleapis.com/diagnostic"]["runtime"] = "1.0.0"
+    assert _review([_serial(), diag])["diagnostic_entries"] == 1
+
+
 @pytest.mark.parametrize("mutation", [
     lambda row: row["jsonPayload"].update(extra="private"),
     lambda row: row["jsonPayload"]["logging.googleapis.com/diagnostic"].update(extra="private"),
@@ -225,6 +231,17 @@ def test_diagnostic_shape_and_scope_are_exact(mutation):
     with pytest.raises(ValueError, match="^H100 scope review failed$") as exc:
         _review([_serial(), diag])
     assert "private" not in str(exc.value)
+
+
+@pytest.mark.parametrize("runtime", [
+    "go1.24.3", "1.24.3-go", "1.24", "1.2.3.4", "2.24.3",
+    "01.24.3", "1.024.3", "1.24.03", "١.24.3", "runtime 1.24.3",
+])
+def test_diagnostic_rejects_non_release_go_runtime_forms(runtime):
+    diag = _diagnostic()
+    diag["jsonPayload"]["logging.googleapis.com/diagnostic"]["runtime"] = runtime
+    with pytest.raises(ValueError, match="^H100 scope review failed$"):
+        _review([_serial(), diag])
 
 
 def test_at_most_one_exact_diagnostic_record_is_allowed():

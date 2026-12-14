@@ -33,7 +33,12 @@ _DIAGNOSTIC_PAYLOAD_FIELD = "logging.googleapis.com/diagnostic"
 _DIAGNOSTIC_DETAIL_FIELDS = {"instrumentation_source", "runtime"}
 _DIAGNOSTIC_SOURCE_FIELDS = {"name", "version"}
 _VERSION = re.compile(r"v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}\Z", re.ASCII)
-_GO_RUNTIME = re.compile(r"go[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4})?\Z", re.ASCII)
+# Google Cloud Go trims the "go" prefix from RuntimeVersion and normalizes
+# missing patch components. Require the stable Go 1 release form documented
+# by its instrumentation and VersionGo implementations:
+# https://github.com/googleapis/google-cloud-go/blob/main/logging/instrumentation.go#L29-L38
+# https://github.com/googleapis/google-cloud-go/blob/main/logging/internal/common.go#L48-L78
+_GO_RUNTIME = re.compile(r"1\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\Z", re.ASCII)
 _EXTRA_TYPES = frozenset({
     "compute.googleapis.com/instance/cpu/scheduler_wait_time",
     "compute.googleapis.com/instance/memory/balloon/ram_size",
