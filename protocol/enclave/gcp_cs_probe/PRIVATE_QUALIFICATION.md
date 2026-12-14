@@ -620,7 +620,7 @@ The [next test plan](private-plan-43.json) keeps the worker that passed the two 
 
 On the Studio, 52 focused checks passed. The real Typo executable also completed a 128-token synthetic purchase, recovery and refund on a local Anvil chain. Both legacy settlement cases passed separately. The chain, model and hardware evidence in this test are local fixtures. Live execution on the restricted worker remains outstanding.
 
-Before another lease, confirm cleanup of trial 42. Bound each new workload permission to a maximum of 40 minutes and the Spot VM to 35 minutes. Verify the precise conditions and deadlines, then remove the permissions explicitly after testing. Stop if the platform cannot enforce the limits.
+Before another lease, confirm cleanup of trial 42. Bound each new workload permission to a maximum of 40 minutes and the Spot VM to 35 minutes. Verify the precise conditions and deadlines, then remove the permissions explicitly after testing. Stop if the platform cannot enforce the limits. The [additional lease checks](private-plan-43-lease.json) pin the permission grant script separately and compare both expiry conditions with the live machine’s [creation and deletion times](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime). The [validator](private_lease_window.py) rejects a stale or overly long lease even if the local expiry and both [IAM conditions](https://docs.cloud.google.com/iam/docs/configuring-temporary-access) agree.
 
 ## Trial 41 checked the restricted controller on a live H100
 
