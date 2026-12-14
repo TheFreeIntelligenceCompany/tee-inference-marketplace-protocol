@@ -22,7 +22,7 @@ python3 -B private_gpu_review.py --expected-instance "$INSTANCE_PIN" --criteria-
 
 The command reserves a fresh file with mode `0600` before connecting. Existing files, symlinks at the destination, an unsafe parent directory or malformed criteria stop the command before a session. On a saved result, standard output contains only `outcome` and `sha256` in JSON. Check the exit status and recompute SHA-256 over the exact file bytes. Independently sign or timestamp the digest and keep the record private. Digests may link observations across records.
 
-Only exit zero with a matching digest and `observed` means the probe completed. A refusal, a lost connection or missing cleanup acknowledgment yields `incomplete` and nonzero exit. An interruption or write failure may leave no usable result, even if a file looks complete. Preserve it as an unsuccessful attempt. Never use the record to grant access, to authorize payment or to replace a fresh proof.
+Only exit zero with a matching digest and `observed` means the probe completed. A refusal, a lost connection or missing cleanup acknowledgment yields `incomplete` and nonzero exit. The command syncs both the file and its directory before reporting success. An interruption or storage error may leave no usable result, even if a file looks complete. Preserve it as an unsuccessful attempt. Never use the record to grant access, to authorize payment or to replace a fresh proof.
 
 ## Version 1 format
 
@@ -36,12 +36,12 @@ Encode one JSON object as ASCII with sorted keys at every level, compact separat
 | `proof_sha256` | [`digest(b"proof", bundle).hex()`](qwen_link.py) when the signed bundle reaches the local GPU check. Otherwise null. |
 | `evidence_sha256` | [`canonical_evidence_sha256`](qwen_gpu.py) over the full GPU evidence envelope, including the collection result. Null if unavailable. |
 | `nonce_sha256` | SHA-256 of the raw 32 bytes of the GPU nonce derived from the identity. Null if unavailable. |
-| `signals` | Null until one successful local verifier invocation returns one claim object. Then the eight-field object below, even on a policy refusal. |
-| `shared_claim_checks` | Null before that claim. Then a boolean for the [shared checks](../../timp/gpu_verification.py) including required H100 fields. |
+| `signals` | Null unless the verifier process exits successfully and returns a parsed integer result code with exactly one claim object. Then the eight-field object below, including on a nonzero result code. |
+| `shared_claim_checks` | Null before that claim. True only for a zero result code and successful [shared checks](../../timp/gpu_verification.py) including required H100 fields. Otherwise false. |
 | `strict_claim_checks` | Null before that claim. True only if the shared checks pass and all eight results are true. Otherwise false. |
 | `session` | Null for `incomplete`. Otherwise the nine values below from the [verified summary](private_restart.py). |
 
-The GPU evidence and nonce digests are computed before invoking the local verifier. They may exist even if the executable is unavailable. The two booleans describe local checks on one claim. Neither alone records a full buyer decision.
+The GPU evidence and nonce digests are computed before invoking the local verifier. They may exist even if the executable is unavailable. A nonzero result code rejects the proof even when all eight values are true. A temporary file cleanup failure preserves the local check results but leaves the session incomplete. Neither boolean alone records a full buyer decision.
 
 ### Certificate and version fields
 

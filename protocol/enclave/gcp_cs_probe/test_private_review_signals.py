@@ -1,6 +1,7 @@
 """Privacy-preserving diagnostics for buyer NVIDIA claim review."""
 
 import hashlib
+import json
 from dataclasses import asdict
 
 import pytest
@@ -146,3 +147,86 @@ def test_review_record_cannot_be_reused_for_a_second_appraisal(monkeypatch):
 
     assert len(calls) == 1
     assert review.signals == dict.fromkeys(_SIGNALS, True)
+
+
+def test_recorder_revision_nonzero_result_code_preserves_only_normalized_claim_signals(monkeypatch):
+    evidence, claims = gpu_fixture._input_claims()
+    review = private_gpu_policy.GPUReview()
+    result = {
+        "result_code": 2,
+        "claims": [claims],
+        "diagnostic": "PRIVATE_RESULT_SENTINEL",
+    }
+    calls = gpu_fixture._install_vendor_result(
+        monkeypatch, evidence, claims, stdout=json.dumps(result)
+    )
+
+    with pytest.raises(RuntimeError) as error:
+        private_gpu_policy.verify(evidence, gpu_fixture.NONCE, _review=review)
+
+    assert len(calls) == 1
+    gpu_fixture._require_cleanup(calls)
+    assert "PRIVATE_RESULT_SENTINEL" not in str(error.value)
+    assert "PRIVATE_STDERR_SENTINEL" not in str(error.value)
+    assert _review_signals(review) == dict.fromkeys(_SIGNALS, True)
+    assert review.shared_claim_checks is False
+    assert review.strict_claim_checks is False
+    assert "PRIVATE_RESULT_SENTINEL" not in repr(asdict(review))
+
+
+def test_recorder_revision_cleanup_error_keeps_completed_positive_checks(monkeypatch):
+    evidence, claims = gpu_fixture._input_claims()
+    review = private_gpu_policy.GPUReview()
+    calls = gpu_fixture._install_vendor_result(monkeypatch, evidence, claims)
+    original_temporary_directory = private_gpu_policy.tempfile.TemporaryDirectory
+
+    class CleanupFailure:
+        def __init__(self, *args, **kwargs):
+            self.inner = original_temporary_directory(*args, **kwargs)
+
+        def __enter__(self):
+            return self.inner.__enter__()
+
+        def __exit__(self, *exc_info):
+            self.inner.__exit__(*exc_info)
+            raise OSError("synthetic cleanup failure")
+
+    monkeypatch.setattr(
+        private_gpu_policy.tempfile, "TemporaryDirectory", CleanupFailure
+    )
+    with pytest.raises(OSError, match="synthetic cleanup failure"):
+        private_gpu_policy.verify(evidence, gpu_fixture.NONCE, _review=review)
+
+    assert len(calls) == 1
+    gpu_fixture._require_cleanup(calls)
+    assert _review_signals(review) == dict.fromkeys(_SIGNALS, True)
+    assert review.shared_claim_checks is True
+    assert review.strict_claim_checks is True
+
+
+@pytest.mark.parametrize("result", [
+    {"result_code": False, "claims": [{"ueid": "PRIVATE_CLAIM_SENTINEL"}]},
+    {"result_code": 0, "claims": [
+        {"ueid": "PRIVATE_CLAIM_SENTINEL"}, {"ueid": "PRIVATE_CLAIM_SENTINEL"}
+    ]},
+])
+def test_recorder_revision_malformed_result_or_multiple_claims_leave_signals_unset(
+    monkeypatch, result
+):
+    evidence, claims = gpu_fixture._input_claims()
+    review = private_gpu_policy.GPUReview()
+    result["diagnostic"] = "PRIVATE_RESULT_SENTINEL"
+    calls = gpu_fixture._install_vendor_result(
+        monkeypatch, evidence, claims, stdout=json.dumps(result)
+    )
+
+    with pytest.raises(RuntimeError) as error:
+        private_gpu_policy.verify(evidence, gpu_fixture.NONCE, _review=review)
+
+    assert len(calls) == 1
+    gpu_fixture._require_cleanup(calls)
+    assert review.signals is None
+    assert review.shared_claim_checks is None
+    assert review.strict_claim_checks is None
+    assert "PRIVATE_CLAIM_SENTINEL" not in str(error.value)
+    assert "PRIVATE_RESULT_SENTINEL" not in str(error.value)

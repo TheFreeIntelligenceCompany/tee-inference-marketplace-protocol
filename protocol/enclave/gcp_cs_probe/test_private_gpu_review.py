@@ -259,3 +259,55 @@ def test_invalid_output_or_criteria_refuses_before_observation_and_preserves_fil
     else:
         assert not output.exists()
     assert "KEEP-EXISTING-BYTES" not in captured.out + captured.err
+
+
+def test_recorder_revision_rejects_extra_argument_without_echo_or_observation(
+        monkeypatch, tmp_path, capsys):
+    parent = tmp_path / "private-output"
+    parent.mkdir(mode=0o700)
+    os.chmod(parent, 0o700)
+    output = parent / "gpu-review.json"
+    calls = []
+    monkeypatch.setattr(private_restart, "_observe_details",
+                        lambda *_args, **_kwargs: calls.append(True))
+
+    try:
+        code = _cli().main([
+            "--expected-instance", EXPECTED_INSTANCE,
+            "--criteria-sha256", CRITERIA_SHA256,
+            "--output", str(output), "PRIVATE_EXTRA_ARGUMENT_SENTINEL",
+        ])
+    except SystemExit as error:
+        code = error.code
+    captured = capsys.readouterr()
+
+    assert code not in (0, None)
+    assert calls == []
+    assert not output.exists()
+    assert "PRIVATE_EXTRA_ARGUMENT_SENTINEL" not in captured.out + captured.err
+
+
+def test_recorder_revision_directory_fsync_failure_never_reports_success(
+        monkeypatch, tmp_path, capsys):
+    evidence, claims = _input_claims()
+    _install_observation(monkeypatch, evidence=evidence, claims=claims)
+    real_fsync = os.fsync
+    sync_order = []
+
+    def fail_directory_sync(fd):
+        kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        sync_order.append(kind)
+        if kind == "directory":
+            raise OSError("PRIVATE_DIRECTORY_SYNC_SENTINEL")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_directory_sync)
+        code, path, captured = _invoke(patch, tmp_path, capsys)
+
+    assert code == 1
+    assert path.exists()
+    assert sync_order == ["file", "directory"]
+    assert not captured.out
+    assert "PRIVATE_DIRECTORY_SYNC_SENTINEL" not in captured.err
+    assert "sha256" not in captured.out

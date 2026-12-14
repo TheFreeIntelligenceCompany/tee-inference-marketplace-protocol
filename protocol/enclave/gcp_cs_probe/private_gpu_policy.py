@@ -68,7 +68,16 @@ def _signals(claim: Mapping[str, Any]) -> dict[str, bool | str]:
     return signals
 
 
-def _local_claim(evidence: Mapping[str, Any], nonce: bytes) -> Mapping[str, Any]:
+def verify(evidence: Mapping[str, Any], nonce: bytes, *,
+           _review: GPUReview | None = None) -> dict[str, Any]:
+    """Require explicit success for every chain and firmware version check."""
+    if _review is not None:
+        if type(_review) is not GPUReview or _review.nonce_sha256 is not None:
+            raise ValueError("a fresh buyer GPU review is required")
+        qwen_gpu._nonce_hex(nonce)
+        _review.nonce_sha256 = hashlib.sha256(nonce).hexdigest()
+        _review.evidence_sha256 = qwen_gpu.canonical_evidence_sha256(evidence)
+
     evidences = qwen_gpu._validated_evidences(evidence, nonce)
     nvattest_bin = os.environ.get("TIMP_NVATTEST_BIN", "nvattest")
     if not nvattest_bin.strip():
@@ -88,28 +97,24 @@ def _local_claim(evidence: Mapping[str, Any], nonce: bytes) -> Mapping[str, Any]
             "--nonce", nonce.hex(), "--format", "json",
         ]
         result = qwen_gpu._run_json(command, qwen_gpu._VERIFY_TIMEOUT_SECONDS, "local appraisal")
+        # Capture the local decision while the evidence directory still exists.
+        # A cleanup exception prevents the caller from receiving an approval.
+        return _check_result(result, evidence, nonce, _review)
 
-    if type(result.get("result_code")) is not int or result["result_code"] != 0:
+
+def _check_result(result: Mapping[str, Any], evidence: Mapping[str, Any],
+                  nonce: bytes, _review: GPUReview | None) -> dict[str, Any]:
+    if type(result.get("result_code")) is not int:
         raise RuntimeError("buyer-local NVIDIA verifier rejected GPU evidence")
     claims = result.get("claims")
     if not isinstance(claims, list) or len(claims) != 1 or not isinstance(claims[0], Mapping):
         raise RuntimeError("buyer-local NVIDIA verifier returned an invalid claim set")
-    return claims[0]
-
-
-def verify(evidence: Mapping[str, Any], nonce: bytes, *,
-           _review: GPUReview | None = None) -> dict[str, Any]:
-    """Require explicit success for every chain and firmware version check."""
-    if _review is not None:
-        if type(_review) is not GPUReview or _review.nonce_sha256 is not None:
-            raise ValueError("a fresh buyer GPU review is required")
-        qwen_gpu._nonce_hex(nonce)
-        _review.nonce_sha256 = hashlib.sha256(nonce).hexdigest()
-        _review.evidence_sha256 = qwen_gpu.canonical_evidence_sha256(evidence)
-    claim = _local_claim(evidence, nonce)
+    claim = claims[0]
     if _review is not None:
         _review.signals = _signals(claim)
         _review.shared_claim_checks = _review.strict_claim_checks = False
+    if result["result_code"] != 0:
+        raise RuntimeError("buyer-local NVIDIA verifier rejected GPU evidence")
 
     policy_fields = {
         "ueid": claim.get("ueid"),

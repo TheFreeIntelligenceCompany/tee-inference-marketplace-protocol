@@ -106,18 +106,24 @@ def _write_review(path, pin, criteria):
                 raise OSError("review output changed")
         finally:
             os.close(fd)
+        os.fsync(directory)
     finally:
         os.close(directory)
     return record["outcome"], _sha(raw)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, _message):
+        raise ValueError("invalid review command")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--expected-instance", required=True)
     parser.add_argument("--criteria-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         pin = private_restart._required_pin(args.expected_instance)
         if not _DIGEST.fullmatch(args.criteria_sha256):
             raise ValueError("invalid criteria digest")
