@@ -61,7 +61,7 @@ class _ProofPeer:
         return result
 
 
-def _signed_bundle_builder(signer, case):
+def _signed_bundle_builder(signer, case, *, tls_der=b"synthetic buyer TLS certificate DER"):
     runtime = release_plan()["expected_runtime"]
     selected = profile(128)
     meter = "0x" + "11" * 20
@@ -72,7 +72,6 @@ def _signed_bundle_builder(signer, case):
 
     def build(hello):
         challenge = bytes.fromhex(hello["challenge"])
-        tls_der = b"synthetic buyer TLS certificate DER"
         settings = private_attestation.bound_settings(selected, tls_der, "ab" * 32)
         worker_identity = identity(
             challenge, runtime, qwen_buyer.MODEL, settings,

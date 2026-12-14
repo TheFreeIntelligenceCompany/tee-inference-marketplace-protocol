@@ -261,7 +261,7 @@ def compare_summaries(previous, current):
     ]}
 
 
-def _observe_details(expected_instance):
+def _observe_details(expected_instance, *, _gpu_review=None):
     expected_instance = _required_pin(expected_instance)
     runtime, _model, _selected, _profile_sha, _policy_sha = _release()
     try:
@@ -269,6 +269,7 @@ def _observe_details(expected_instance):
             execution, auth = prove(
                 peer, runtime, 128, controls=True, batch_size=1,
                 expected_instance=expected_instance,
+                **({"_gpu_review": _gpu_review} if _gpu_review is not None else {}),
             )
             controls = auth.get("rejected") if type(auth) is dict else None
             if type(controls) is not list or controls != _CONTROLS:
