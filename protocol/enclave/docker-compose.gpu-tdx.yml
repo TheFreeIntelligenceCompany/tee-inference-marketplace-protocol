@@ -21,11 +21,37 @@
 #     digest in production so buyers reproduce every layer measured into RTMR3.
 
 services:
+  model-fetch:
+    # One-shot init container that fetches the pinned Qwen2.5-7B-Instruct
+    # commit into `model_snapshot` and exits before `vllm` starts.
+    # `vllm` mounts `model_snapshot` strictly read-only and verifies every byte
+    # against the baked-in manifest before loading.
+    image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
+    restart: "no"
+    entrypoint:
+      - python3
+      - -c
+      - |
+        from huggingface_hub import snapshot_download
+        snapshot_download(
+            repo_id="Qwen/Qwen2.5-7B-Instruct",
+            revision="a09a35458c702b33eeacc393d103063234e8bc28",
+            local_dir="/model-snapshot",
+        )
+    environment:
+      HF_TOKEN: "${HF_TOKEN:-}"
+      HF_HUB_OFFLINE: "0"
+    volumes:
+      - model_snapshot:/model-snapshot
+
   vllm:
     # Pin by @sha256:... digest for production MRTD/RTMR3 reproducibility.
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
     read_only: true
+    depends_on:
+      model-fetch:
+        condition: service_completed_successfully
     cap_drop:
       - ALL
     cap_add:
@@ -36,10 +62,7 @@ services:
     ports:
       - "${TIMP_BIND_PORT:-8788}:8788"
     volumes:
-      - type: bind
-        source: ${TIMP_MODEL_SNAPSHOT_DIR:?Set host path to pinned Qwen2.5-7B-Instruct snapshot}
-        target: /model-snapshot
-        read_only: true
+      - model_snapshot:/model-snapshot:ro
     tmpfs:
       - /dev/shm:rw,nosuid,nodev,noexec,size=20g
       - /run/timp-compiler:rw,nosuid,nodev,size=2g
@@ -137,4 +160,5 @@ services:
       retries: 5
 
 volumes:
+  model_snapshot:
   provider_data:
