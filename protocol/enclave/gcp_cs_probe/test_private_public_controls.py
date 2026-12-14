@@ -205,3 +205,55 @@ def test_metric_series_without_a_label_map_remains_well_formed_when_unlabeled():
     assert result["metric_points"] == 1
     assert result["metric_suffix_hits"] == 0
     assert result["complete"] is False
+
+
+def test_channel_diagnostics_keep_positive_channels_when_logs_are_refused():
+    data = _data()
+    data["entries"] = None
+
+    result = controls.check_control_channels(**data)
+
+    assert result["logs"]["observed"] is False
+    assert result["logs"]["refused"] is True
+    assert result["metrics"]["observed"] is True
+    assert result["metrics"]["refused"] is False
+    assert result["metrics"]["metric_suffix_hits"] == 1
+    assert result["serial"]["observed"] is True
+    assert result["serial"]["refused"] is False
+    assert result["serial"]["runtime_prefix_observed"] is True
+
+
+def test_channel_diagnostics_distinguish_missing_marker_from_refusal_and_missing_serial():
+    data = _data()
+    data["entries"] = [_entry(payload="ordinary boot output")]
+    data["responses"] = None
+
+    result = controls.check_control_channels(**data)
+
+    assert result["logs"]["observed"] is False
+    assert result["logs"]["refused"] is False
+    assert result["logs"]["log_suffix_hits"] == 0
+    assert result["metrics"]["observed"] is True
+    assert result["metrics"]["refused"] is False
+    assert result["serial"] == {
+        "observed": False,
+        "refused": True,
+        "port1_bytes": 0,
+        "runtime_prefix_observed": False,
+    }
+
+
+def test_channel_diagnostics_positive_reports_are_count_only():
+    data = _data()
+
+    result = controls.check_control_channels(**data)
+
+    assert set(result) == {"logs", "metrics", "serial"}
+    assert all(item["observed"] is True and item["refused"] is False
+               for item in result.values())
+    assert result["logs"]["log_suffix_hits"] == 1
+    assert result["metrics"]["metric_suffix_hits"] == 1
+    assert result["serial"]["runtime_prefix_observed"] is True
+    rendered = repr(result)
+    assert NAME not in rendered and NAME_SUFFIX not in rendered
+    assert RUNTIME not in rendered and INSTANCE not in rendered

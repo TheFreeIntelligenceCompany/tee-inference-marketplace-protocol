@@ -155,6 +155,107 @@ def _validate_responses(responses: object, *, project: str, zone: str,
         _invalid()
 
 
+def _control_context(*, project: str, zone: str, name: str, instance: str,
+                     runtime: str) -> tuple[str, str]:
+    _scope(project=project, zone=zone, name=name, instance=instance, runtime=runtime)
+    suffix = name.rsplit("-", 1)[-1]
+    runtime_prefix = runtime[7:39]
+    if (_LOWER_HEX_32.fullmatch(suffix) is None or suffix == "0" * 32
+            or runtime_prefix == "0" * 32 or int(instance) == 0):
+        _invalid()
+    return suffix, runtime_prefix
+
+
+def _check_log_channel(entries: object, *, project: str, zone: str, name: str,
+                       instance: str, suffix: str) -> dict[str, object]:
+    scoped_logs = _log_rows(entries, project=project, zone=zone,
+                            name=name, instance=instance)
+    return {
+        "log_rows": len(scoped_logs),
+        "log_suffix_hits": _scan_marker_rows(scoped_logs, suffix),
+    }
+
+
+def _check_metric_channel(pages: object, *, project: str, zone: str,
+                          instance: str, suffix: str) -> dict[str, object]:
+    if type(pages) is not dict or _json_size(pages) > _MAX_MONITORING_BYTES:
+        _invalid()
+    metric_rows = _metric_rows(pages)
+    metric_points = 0
+    metric_rows_with_points = 0
+    seen_series = set()
+    seen_points = set()
+    metric_scan_rows = []
+    for metric_type, page in pages.items():
+        if type(metric_type) is not str or type(page) is not dict:
+            _invalid()
+        series = page.get("timeSeries", [])
+        if type(series) is not list:
+            _invalid()
+        for row in series:
+            if type(row) is not dict:
+                _invalid()
+            metric = row.get("metric")
+            resource = row.get("resource")
+            points = row.get("points")
+            if (type(metric) is not dict or metric.get("type") != metric_type
+                    or type(resource) is not dict
+                    or resource.get("type") != "gce_instance"
+                    or type(resource.get("labels")) is not dict
+                    or type(points) is not list):
+                _invalid()
+            metric_labels = metric.get("labels", {})
+            if type(metric_labels) is not dict:
+                _invalid()
+            labels = resource["labels"]
+            if (labels.get("project_id") != project or labels.get("zone") != zone
+                    or labels.get("instance_id") != instance):
+                _invalid()
+            if len(points) > _MAX_SERIES_POINTS - metric_points:
+                _invalid()
+            identity = dict(row)
+            identity.pop("points")
+            series_key = json.dumps(identity, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False)
+            if series_key in seen_series:
+                _invalid()
+            seen_series.add(series_key)
+            for point in points:
+                if type(point) is not dict:
+                    _invalid()
+                point_key = (series_key, json.dumps(
+                    point, sort_keys=True, separators=(",", ":"), allow_nan=False))
+                if point_key in seen_points:
+                    _invalid()
+                seen_points.add(point_key)
+            metric_points += len(points)
+            if points:
+                metric_rows_with_points += 1
+                metric_scan_rows.append(row)
+    if len(metric_rows) > _MAX_SERIES_ROWS:
+        _invalid()
+    return {
+        "metric_rows": len(metric_rows),
+        "metric_rows_with_points": metric_rows_with_points,
+        "metric_suffix_hits": _scan_marker_rows(metric_scan_rows, suffix),
+        "metric_points": metric_points,
+    }
+
+
+def _check_serial_channel(responses: object, *, project: str, zone: str,
+                          name: str, runtime_prefix: str) -> dict[str, object]:
+    _validate_responses(responses, project=project, zone=zone, name=name)
+    port1_bytes, console = _port1_bytes(responses)
+    if port1_bytes > _MAX_SERIAL_BYTES:
+        _invalid()
+    runtime_observed = bool(_log_scan._matches(
+        {"port1": console.decode("latin-1")},
+        {hashlib.sha256(runtime_prefix.encode("ascii")).hexdigest()},
+        _log_scan._Budget(),
+    ))
+    return {"port1_bytes": port1_bytes, "runtime_prefix_observed": runtime_observed}
+
+
 def check_controls(*, project: str, zone: str, name: str, instance: str,
                    runtime: str, entries: object, pages: object,
                    responses: object) -> dict[str, object]:
@@ -164,100 +265,67 @@ def check_controls(*, project: str, zone: str, name: str, instance: str,
     only aggregate counts and booleans, and does not establish privacy.
     """
     try:
-        _scope(project=project, zone=zone, name=name, instance=instance, runtime=runtime)
-        suffix = name.rsplit("-", 1)[-1]
-        runtime_prefix = runtime[7:39]
-        if (_LOWER_HEX_32.fullmatch(suffix) is None or suffix == "0" * 32
-                or runtime_prefix == "0" * 32 or int(instance) == 0):
-            _invalid()
-
-        scoped_logs = _log_rows(entries, project=project, zone=zone,
-                                name=name, instance=instance)
-        log_hits = _scan_marker_rows(scoped_logs, suffix)
-
-        if type(pages) is not dict or _json_size(pages) > _MAX_MONITORING_BYTES:
-            _invalid()
-        metric_rows = _metric_rows(pages)
-        metric_hits = 0
-        metric_rows_with_points = 0
-        metric_points = 0
-        seen_series = set()
-        seen_points = set()
-        metric_scan_rows = []
-        for metric_type, page in pages.items():
-            if type(metric_type) is not str or type(page) is not dict:
-                _invalid()
-            series = page.get("timeSeries", [])
-            if type(series) is not list:
-                _invalid()
-            for row in series:
-                if type(row) is not dict:
-                    _invalid()
-                metric = row.get("metric")
-                resource = row.get("resource")
-                points = row.get("points")
-                if (type(metric) is not dict or metric.get("type") != metric_type
-                        or type(resource) is not dict
-                        or resource.get("type") != "gce_instance"
-                        or type(resource.get("labels")) is not dict
-                        or type(points) is not list):
-                    _invalid()
-                metric_labels = metric.get("labels", {})
-                if type(metric_labels) is not dict:
-                    _invalid()
-                labels = resource["labels"]
-                if (labels.get("project_id") != project or labels.get("zone") != zone
-                        or labels.get("instance_id") != instance):
-                    _invalid()
-                if len(points) > _MAX_SERIES_POINTS - metric_points:
-                    _invalid()
-                identity = dict(row)
-                identity.pop("points")
-                series_key = json.dumps(identity, sort_keys=True, separators=(",", ":"),
-                                        allow_nan=False)
-                if series_key in seen_series:
-                    _invalid()
-                seen_series.add(series_key)
-                for point in points:
-                    if type(point) is not dict:
-                        _invalid()
-                    point_key = (series_key, json.dumps(
-                        point, sort_keys=True, separators=(",", ":"), allow_nan=False))
-                    if point_key in seen_points:
-                        _invalid()
-                    seen_points.add(point_key)
-                metric_points += len(points)
-                if points:
-                    metric_rows_with_points += 1
-                    metric_scan_rows.append(row)
-        if len(metric_rows) > _MAX_SERIES_ROWS:
-            _invalid()
-        metric_hits = _scan_marker_rows(metric_scan_rows, suffix)
-
-        _validate_responses(responses, project=project, zone=zone, name=name)
-        port1_bytes, console = _port1_bytes(responses)
-        if port1_bytes > _MAX_SERIAL_BYTES:
-            _invalid()
-        runtime_hit = _log_scan._matches(
-            {"port1": console.decode("latin-1")},
-            {hashlib.sha256(runtime_prefix.encode("ascii")).hexdigest()},
-            _log_scan._Budget(),
+        suffix, runtime_prefix = _control_context(
+            project=project, zone=zone, name=name, instance=instance, runtime=runtime,
         )
-        runtime_observed = bool(runtime_hit)
-        complete = bool(log_hits and metric_hits and runtime_observed)
-        return {
-            "log_rows": len(scoped_logs),
-            "log_suffix_hits": log_hits,
-            "metric_rows": len(metric_rows),
-            "metric_rows_with_points": metric_rows_with_points,
-            "metric_suffix_hits": metric_hits,
-            "metric_points": metric_points,
-            "port1_bytes": port1_bytes,
-            "runtime_prefix_observed": runtime_observed,
-            "complete": complete,
-        }
+        logs = _check_log_channel(entries, project=project, zone=zone, name=name,
+                                  instance=instance, suffix=suffix)
+        metrics = _check_metric_channel(pages, project=project, zone=zone,
+                                        instance=instance, suffix=suffix)
+        serial = _check_serial_channel(responses, project=project, zone=zone,
+                                       name=name, runtime_prefix=runtime_prefix)
+        complete = bool(logs["log_suffix_hits"] and metrics["metric_suffix_hits"]
+                        and serial["runtime_prefix_observed"])
+        return {**logs, **metrics, **serial, "complete": complete}
     except Exception:
         _invalid()
 
 
-__all__ = ["check_controls"]
+def _channel_result(check, observed_key: str) -> dict[str, object]:
+    try:
+        fields = check()
+        return {"observed": bool(fields[observed_key]), "refused": False, **fields}
+    except Exception:
+        return {"observed": False, "refused": True}
+
+
+def check_control_channels(*, project: str, zone: str, name: str, instance: str,
+                           runtime: str, entries: object, pages: object,
+                           responses: object | None) -> dict[str, dict[str, object]]:
+    """Independently report count-only marker checks for each public channel.
+
+    Malformed channel data is marked as refused while valid data with no marker
+    reports ``observed=False`` and ``refused=False``. Missing serial data is a
+    refusal. This diagnostic supplements, and does not replace, check_controls.
+    """
+    try:
+        suffix, runtime_prefix = _control_context(
+            project=project, zone=zone, name=name, instance=instance, runtime=runtime,
+        )
+    except Exception:
+        refused = {"observed": False, "refused": True}
+        return {"logs": dict(refused), "metrics": dict(refused), "serial": dict(refused)}
+
+    logs = _channel_result(
+        lambda: _check_log_channel(entries, project=project, zone=zone, name=name,
+                                   instance=instance, suffix=suffix),
+        "log_suffix_hits",
+    )
+    metrics = _channel_result(
+        lambda: _check_metric_channel(pages, project=project, zone=zone,
+                                      instance=instance, suffix=suffix),
+        "metric_suffix_hits",
+    )
+    if responses is None:
+        serial = {"observed": False, "refused": True,
+                  "port1_bytes": 0, "runtime_prefix_observed": False}
+    else:
+        serial = _channel_result(
+            lambda: _check_serial_channel(responses, project=project, zone=zone,
+                                          name=name, runtime_prefix=runtime_prefix),
+            "runtime_prefix_observed",
+        )
+    return {"logs": logs, "metrics": metrics, "serial": serial}
+
+
+__all__ = ["check_controls", "check_control_channels"]

@@ -648,3 +648,52 @@ def test_timing_exception_and_malformed_result_are_generic_refusals(monkeypatch,
         assert code == 1
         assert result["timing"] == {"observed": False, "refused": True}
         assert "private-test-value" not in captured.out + captured.err
+
+
+def test_channel_controls_live_console_only_uses_same_export(monkeypatch, capsys):
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = "serial"
+    status = observe_private_boot.main(args + ["--channel-controls"], stream=_proof_stream())
+    result = json.loads(capsys.readouterr().out)
+    assert set(result) == {"serial", "serial_control"}
+    assert result["serial_control"]["observed"] is True
+    assert result["serial_control"]["runtime_prefix_observed"] is True
+    assert status == int(not result["serial"]["observed"])
+    assert fake.calls == ["serial"]
+
+
+@pytest.mark.parametrize("damage", ["none", "logs", "metrics"])
+def test_channel_controls_retained_refusal_is_independent(monkeypatch, capsys, damage):
+    fake = _control_exports()
+    if damage == "logs":
+        fake._logs[0]["resource"]["labels"]["zone"] = "us-central1-c"
+    if damage == "metrics":
+        fake._metrics[1][CPU]["timeSeries"][0]["resource"]["labels"]["zone"] = "us-central1-c"
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = "retained"
+    status = observe_private_boot.main(
+        args + ["--details", "--channel-controls"], stream=_proof_stream())
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert set(result) == {"logs", "metrics", "logs_control", "metrics_control"}
+    for channel in ("logs", "metrics"):
+        report = result[channel + "_control"]
+        assert report["observed"] is (damage != channel)
+        assert report["refused"] is (damage == channel)
+    assert result["logs"]["observed"] is False  # no boot trace in this fixture
+    assert status == 1
+    assert fake.calls == ["logs", "metrics"]
+    _assert_sanitized(captured)
+
+
+@pytest.mark.parametrize("mode", ["retained", "controls"])
+def test_channel_controls_reject_unscoped_modes(mode, monkeypatch, capsys):
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    assert observe_private_boot.main(_argv(mode) + ["--channel-controls"],
+                                     stream=_proof_stream()) == 1
+    assert set(json.loads(capsys.readouterr().out)) == {"input"}
+    assert fake.calls == []

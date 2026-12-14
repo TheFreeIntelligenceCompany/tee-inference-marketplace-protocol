@@ -4,6 +4,9 @@ Supply the two success records from the trusted local buyer via stdin.
 This program checks consistency only. It cannot authenticate a saved JSON file.
 The supplementary ``controls`` mode does not replace the strict ``serial`` and
 ``retained`` reviews; callers must run those modes separately.
+Use --channel-controls with serial or retained --details to check each public
+marker on the same exports used for private-marker checks. A public hit never
+overrides an incomplete private review.
 """
 import argparse
 import json
@@ -21,7 +24,7 @@ from private_boot_observation import (
 )
 from private_log_scan import MarkerDetected, _parse_export
 from private_observation_details import log_details, metric_details
-from private_public_controls import check_controls
+from private_public_controls import check_control_channels, check_controls
 
 
 class _Arguments(argparse.ArgumentParser):
@@ -108,12 +111,16 @@ def _run(argv, stream):
     parser.add_argument("mode", choices=("serial", "retained", "controls"))
     parser.add_argument("--details", action="store_true")
     parser.add_argument("--timing", action="store_true")
+    parser.add_argument("--channel-controls", action="store_true")
     for flag in ("project", "project-number", "zone", "name", "instance", "runtime", "start", "end"):
         parser.add_argument("--" + flag, required=True)
     scope = vars(parser.parse_args(argv))
     mode = scope.pop("mode")
     details = scope.pop("details")
     timing = scope.pop("timing")
+    channels = scope.pop("channel_controls")
+    if channels and not (mode == "serial" or (mode == "retained" and details)):
+        raise ValueError
     if (details and mode != "retained") or (timing and (mode != "retained" or not details)):
         raise ValueError
     runtime = scope.pop("runtime")
@@ -129,22 +136,36 @@ def _run(argv, stream):
     project, name, zone = scope["project"], scope["name"], scope["zone"]
     window = dict(project=project, instance=scope["instance"], start=scope["start"], end=scope["end"])
 
+    # Report controls on the actual returned channels. Never reconstruct a
+    # missing console from log copies or re-fetch a different snapshot.
+    console = None
+
+    def public_checks(*, responses=None, entries=None, pages=None):
+        return check_control_channels(
+            project=project, zone=zone, name=name, instance=scope["instance"],
+            runtime=runtime, responses=responses, entries=entries, pages=pages,
+        )
+
     def serial():
-        r = review_boot_serial(proof=first, responses=cloud.serial(), project=project,
+        nonlocal console
+        responses = cloud.serial()
+        r = review_boot_serial(proof=first, responses=responses, project=project,
                                zone=zone, name=name, runtime=runtime)
+        if channels and r["matches"] == 0 and r["scanner_groups_checked"] == 2:
+            console = responses
         ok = (r["liveness_observed"] is True and r["runtime_observed"] is True
               and r["matches"] == 0 and r["scanner_groups_checked"] == 2)
         return dict(observed=ok, **r)
 
     log_scan_clean = False
     metric_scan_clean = False
-    timing_entries = None
-    timing_pages = None
+    retained_entries = None
+    retained_pages = None
 
     def logs():
-        nonlocal log_scan_clean, timing_entries
+        nonlocal log_scan_clean, retained_entries
         entries = cloud.logs()
-        timing_entries = entries if timing else None
+        retained_entries = entries if timing or channels else None
         r = review_boot_logs(entries=entries, runtime=runtime, groups=groups, **window)
         log_scan_clean = (r.get("entries", 0) > 0
                           and r.get("marker_checks") == [
@@ -157,9 +178,9 @@ def _run(argv, stream):
         return report
 
     def metrics():
-        nonlocal metric_scan_clean, timing_pages
+        nonlocal metric_scan_clean, retained_pages
         descriptors, pages = cloud.metrics()
-        timing_pages = pages if timing else None
+        retained_pages = pages if timing or channels else None
         def supplement():
             return metric_details(pages, zone=zone, name=name, **window)
 
@@ -195,17 +216,27 @@ def _run(argv, stream):
         return {"observed": result["complete"] is True, **result}
 
     if mode == "serial":
-        return {"serial": _observe(serial)}
+        reports = {"serial": _observe(serial)}
+        if channels:
+            reports["serial_control"] = _observe(lambda: public_checks(responses=console)["serial"])
+        return reports
     if mode == "controls":
         return {"controls": _observe(controls)}
     log_report = _observe(logs, details=details)
     metric_report = _observe(metrics, details=details)
     reports = {"logs": log_report, "metrics": metric_report}
+    if channels:
+        results = _observe(lambda: public_checks(
+            entries=retained_entries if log_scan_clean else None,
+            pages=retained_pages if metric_scan_clean else None,
+        ))
+        for channel in ("logs", "metrics"):
+            reports[channel + "_control"] = results.get(channel, {"observed": False, "refused": True})
     if timing:
         if log_scan_clean and metric_scan_clean:
             def summarize():
                 return _summarize_timing(
-                    entries=timing_entries, pages=timing_pages, project=project, zone=zone,
+                    entries=retained_entries, pages=retained_pages, project=project, zone=zone,
                     instance=scope["instance"], name=name, start=scope["start"],
                     end=scope["end"], runtime=runtime,
                 )
