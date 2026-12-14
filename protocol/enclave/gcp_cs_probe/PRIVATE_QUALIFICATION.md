@@ -598,6 +598,22 @@ gcloud logging read 'timestamp>="2026-12-13T14:05:00Z" AND timestamp<"2026-12-13
 
 Empty, malformed, oversized or capped input and any detected marker stop the check. Split large time ranges and account for the complete interval separately. Verify the logging view, retention and VM coverage independently. A clean result alone cannot establish either privacy case P01 or P11.
 
+## Trial 42 stopped before a buyer connected
+
+The [trial record](private-trial-42.json) describes a Spot H100 launched on December 14 UTC under the [published plan](private-plan-42.json) and [calibration](private-plan-42-calibration.json). The operator lost Google Cloud access during startup. We stopped the test before either buyer probe. We sent no prompt, made no deposit and submitted no claim. The startup console showed a digest prefix. That observation does not authenticate the worker.
+
+Google scheduled deletion for 05:09:48 UTC. The subsequent resource and permission checks both required a fresh interactive sign-in. VM and disk deletion, the final routing comparison and removal of the two temporary grants remain unconfirmed. Confirm cleanup before launching another machine.
+
+### What we established separately on the Mac Studio
+
+* The [buyer reference](private-reference-41-result.json) matched all seven expected values for the 128-token, single-sequence profile. A [Linux rebuild](private-rebuild-41-linux.json) with networking disabled reproduced the image digest from the pinned source and staged public inputs. One administrator controlled both environments. An independent rebuild by a different party remains outstanding.
+* The [buyer release check](private_release.py) pins the approved image, model and policy before the challenge and rechecks them before signing, funding and disclosure. The [local transaction](test_private_role_transfer.py) used a separate seller collector and keeper outbox on Anvil. The seller earned 24 micro-units of test USDC once. The buyer recovered the encrypted delivery with the seller and keeper directories inaccessible. A different reader failed. All roles ran under one operating system account.
+* Five [inference process tests](test_private_child_output.py) examined the actual output pipe during simulated warmup, generation, memory, timeout and cancellation failures. None emitted a plaintext marker or a payable result. These tests substituted the model and kernel controls. They cannot establish live isolation or device memory erasure.
+
+At `9aca8214`, the protocol suite passed 1,887 tests, skipped 52 and reported three warnings. It included the existing Typo and Anvil test. The same 52 skip descriptions appeared on the frozen worker revision `76196da6`. They cover 45 Linux checks, five isolated loader checks and two opt-in checks for the pinned model shard and archived NVIDIA evidence. Separate runs at that worker revision passed 55 platform tests, five loader tests and both opt-in checks. Those runs covered additional Linux tests too. The counts cannot be added to the later suite or treated as a new H100 result.
+
+The [49-case matrix](private-candidate-41.json) remains unchanged. Two cases have passing hardware evidence, 15 have software evidence only, six are blocked and 26 are untested. No private customer traffic is approved.
+
 ## Trial 41 checked the restricted controller on a live H100
 
 **Decision on December 14 UTC.** Both buyer verifications succeeded. The observation requirements for customer traffic remain unmet. This run had no external purchase, payment or customer input. The [frozen plan](private-plan-41.json), [observations](private-trial-41.json) and [49 cases for this image](private-candidate-41.json) are separate records.
