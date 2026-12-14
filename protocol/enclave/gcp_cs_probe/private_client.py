@@ -23,6 +23,7 @@ from private_attestation import (
     _select_historical_settings,
     _require_expected_ueid, _validate_expected_ueid, _verified_claims,
 )
+from private_release import require_release
 from private_instance_pin import require_signed_instance, validate_expected_instance
 from private_engine import historical_profile, profile, validate_chat
 from private_isolation import MAPPING_FAILURES, SOCKET_FAILURES
@@ -94,9 +95,10 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
           expected_ueid=None, expected_instance=None):
     expected_ueid = _validate_expected_ueid(expected_ueid)
     expected_instance = validate_expected_instance(expected_instance)
+    approved = profile(limit, batch_size=batch_size)
+    require_release(runtime, MODEL, approved)
     challenge = secrets.token_bytes(32)
     tls = peer.getpeercert(binary_form=True)
-    approved = profile(limit, batch_size=batch_size)
     hello = {"challenge": challenge.hex(), "runtime": runtime, "max_tokens": limit,
              "transport": PRIVATE_TRANSPORT_VERSION}
     if batch_size == 2:
@@ -126,6 +128,8 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
     execution = appraise_private(bundle, challenge, runtime, approved, tls, jwks,
                                  appraise_nvidia, revoked=revoked,
                                  expected_ueid=expected_ueid)
+    # The local approval can be withdrawn while the remote proof is in flight.
+    require_release(runtime, MODEL, approved)
     execution._expected_gpu_ueid = expected_ueid
     if expected_instance is not None:
         require_signed_instance(_verified_claims(bundle, jwks), expected_instance)
@@ -271,6 +275,10 @@ def _check_live_approval(peer, execution, auth, revoked, expected_ueid=None,
             raise ValueError("buyer-local approval settings differ from current policy")
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("buyer-local approval context or settings changed") from exc
+    require_release(context.runtime, MODEL, approved)
+    if (identity.get("model") != MODEL
+            or getattr(execution, "model_id", None) != bytes.fromhex(MODEL.removeprefix("sha256:"))):
+        raise ValueError("live model differs from the approved buyer release")
     if getattr(execution, "_approval_peer", None) is not peer:
         raise ValueError("purchase must use the same TLS connection as approval")
     remote = peer.getpeercert(binary_form=True)

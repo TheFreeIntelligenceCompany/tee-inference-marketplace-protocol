@@ -30,6 +30,7 @@ from timp.keeper import KeeperService
 import private_client
 import private_receipt
 import private_relay
+from private_release import release_plan
 import private_transport
 import private_trial
 import qwen_buyer
@@ -174,7 +175,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
     seller_exit = threading.Event()
     server_box = BoxPrivateKey.generate()
     generation = ("01" + "00" * 7) + os.urandom(24).hex()
-    runtime = "sha256:" + os.urandom(32).hex()
+    runtime = release_plan()["expected_runtime"]
     buyer = address_from_privkey(BUYER_KEY)
     keeper = address_from_privkey(KEEPER_KEY)
     meter = address_from_privkey(METER_KEY)

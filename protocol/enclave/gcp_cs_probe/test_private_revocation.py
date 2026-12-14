@@ -11,12 +11,13 @@ import private_attestation
 import private_client
 from private_engine import profile
 from private_receipt import Session
+from private_release import release_plan
 from qwen_buyer import MODEL
 from qwen_link import identity, session
 from timp.wire import address_from_privkey
 
 
-RUNTIME = "sha256:" + "42" * 32
+RUNTIME = release_plan()["expected_runtime"]
 GENERATION = "ab" * 32
 TLS_DER = b"synthetic TLS certificate DER"
 UEID = "0x" + "17" * 20

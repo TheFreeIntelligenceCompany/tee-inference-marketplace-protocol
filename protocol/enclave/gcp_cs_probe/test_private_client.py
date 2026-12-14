@@ -7,10 +7,14 @@ from nacl.public import PrivateKey as Reader
 from nacl.exceptions import CryptoError
 
 import private_client as client
+from private_release import release_plan
 from test_private_receipt import _setup
 from private_transport import receive, send, encrypt_delta
 from timp.wire import envelope_to_dict
 from qwen_link import digest
+
+
+LIVE_RUNTIME = release_plan()["expected_runtime"]
 
 
 class Peer:
@@ -39,7 +43,7 @@ def test_no_disclosure_when_proof_fails(monkeypatch):
         raise ValueError("untrusted")
     monkeypatch.setattr(client, "appraise_private", refuse)
     with pytest.raises(ValueError, match="untrusted"):
-        client.prove(peer, "sha256:"+"01"*32, 32)
+        client.prove(peer, LIVE_RUNTIME, 32)
     peer.outs.seek(0)
     hello = receive(peer.outs)
     assert set(hello) == {"challenge", "runtime", "max_tokens", "transport"}
@@ -53,8 +57,8 @@ def test_prove_selects_paired_profile_and_only_adds_batch_size_for_double(monkey
     tls = b"actual peer"
     selected_profile = profile(32, batch_size=2)
     execution = _setup(settings=bound_settings(selected_profile, tls, "11" * 32))[0]
-    runtime = "sha256:" + "01" * 32
-    execution.runtime_id = bytes.fromhex("01" * 32)
+    runtime = LIVE_RUNTIME
+    execution.runtime_id = bytes.fromhex(LIVE_RUNTIME.removeprefix("sha256:"))
     peer = Peer({"synthetic": "proof"})
     seen = {}
     monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
@@ -70,7 +74,7 @@ def test_prove_selects_paired_profile_and_only_adds_batch_size_for_double(monkey
     hello = receive(peer.outs)
     assert hello["batch_size"] == 2
     assert seen["profile"] == profile(32, batch_size=2)
-    assert approved.runtime_id == bytes.fromhex("01" * 32)
+    assert approved.runtime_id == bytes.fromhex(LIVE_RUNTIME.removeprefix("sha256:"))
     assert approved.max_tokens == 32 and approved._paired is True
     assert approved._buyer_approval_context == client._BuyerApprovalContext(
         runtime, 32, 2, client.encode(selected_profile), tls,
@@ -92,7 +96,7 @@ def test_prove_rejects_server_profile_for_wrong_batch(monkeypatch):
 
     monkeypatch.setattr(client, "appraise_private", appraise)
     with pytest.raises(ValueError, match="profile mismatch"):
-        client.prove(peer, "sha256:" + "01" * 32, 32, batch_size=2)
+        client.prove(peer, LIVE_RUNTIME, 32, batch_size=2)
     peer.outs.seek(0)
     assert receive(peer.outs)["batch_size"] == 2
 
@@ -102,7 +106,7 @@ def test_prove_default_hello_has_no_batch_field(monkeypatch):
     peer = Peer({"synthetic": "proof"})
     monkeypatch.setattr(client.verify, "fetch_google_jwks", lambda: {"keys": []})
     monkeypatch.setattr(client, "appraise_private", lambda *_a, **_k: execution)
-    client.prove(peer, "sha256:" + "01" * 32, 32)
+    client.prove(peer, LIVE_RUNTIME, 32)
     peer.outs.seek(0)
     hello = receive(peer.outs)
     assert set(hello) == {"challenge", "runtime", "max_tokens", "transport"}
@@ -121,7 +125,7 @@ def test_prove_validates_and_passes_buyer_ueid_before_prompt(monkeypatch):
 
     monkeypatch.setattr(client, "appraise_private", appraise)
     expected = "0x" + "0" * 39 + "A"
-    approved = client.prove(peer, "sha256:" + "01" * 32, 32, expected_ueid=expected)
+    approved = client.prove(peer, LIVE_RUNTIME, 32, expected_ueid=expected)
     assert seen["expected_ueid"] == "0x" + "0" * 39 + "a"
     assert execution._expected_gpu_ueid == "0x" + "0" * 39 + "a"
     assert "expected_ueid" not in approved[1]
@@ -137,7 +141,7 @@ def test_prove_binds_buyer_instance_pin_to_signed_claims(monkeypatch):
     pin = "gpu-job-19:123456789"
 
     approved = client.prove(
-        peer, "sha256:" + "01" * 32, 32, expected_instance=pin
+        peer, LIVE_RUNTIME, 32, expected_instance=pin
     )
 
     assert execution._expected_instance == pin
@@ -147,7 +151,7 @@ def test_prove_binds_buyer_instance_pin_to_signed_claims(monkeypatch):
 def test_prove_rejects_invalid_buyer_ueid_before_sending_prompt(monkeypatch):
     peer = Peer({"synthetic": "proof"})
     with pytest.raises(ValueError):
-        client.prove(peer, "sha256:" + "01" * 32, 32,
+        client.prove(peer, LIVE_RUNTIME, 32,
                      expected_ueid="0x" + "0" * 40)
     peer.outs.seek(0)
     assert peer.outs.read() == b""
@@ -526,7 +530,8 @@ def _purchase_fixture(tmp_path, monkeypatch):
     generation = "66" * 32
     settings = bound_settings(profile(32), tls, generation)
     execution, initial, reader, _meter, _signer = _setup(settings=settings)
-    execution.runtime_id = bytes.fromhex("11" * 32)
+    execution.runtime_id = bytes.fromhex(LIVE_RUNTIME.removeprefix("sha256:"))
+    execution.model_id = bytes.fromhex(client.MODEL.removeprefix("sha256:"))
     monkeypatch.setattr(client.verify, "verify_google_token", lambda *_a, **_k: _signed_claims())
     buyer = PrivateKey()
     payload = {"chat": initial["chat"], "settings": execution.settings,
@@ -534,15 +539,15 @@ def _purchase_fixture(tmp_path, monkeypatch):
                            "ceiling": 10000, "valid_until": 9999999999}}
     proof = {
         "identity": {"challenge": "22" * 32, "box": "55" * 32,
-                     "runtime": "sha256:" + "11" * 32,
-                     "model": "sha256:" + "22" * 32, "meter": "0x" + "33" * 20,
+                     "runtime": LIVE_RUNTIME,
+                     "model": client.MODEL, "meter": "0x" + "33" * 20,
                      "signer": "0x" + "44" * 20,
                      "settings": settings},
         "gpu": {}, "google": {"token": "synthetic-token"},
     }
     execution.attestation_ref = digest(b"proof", proof)
     execution._buyer_approval_context = client._BuyerApprovalContext(
-        "sha256:" + "11" * 32, 32, 1, client.encode(profile(32)), tls,
+        LIVE_RUNTIME, 32, 1, client.encode(profile(32)), tls,
         execution.attestation_ref, bytes.fromhex("22" * 32),
     )
     peer = Peer()
