@@ -1,0 +1,204 @@
+{
+  "scope": "Experimental Qwen2.5-7B-Instruct on one TDX H100 in production-mode Google Confidential Space. Synthetic data only. Hardware observations must name the exact profile. Prior images have no credit here.",
+  "candidate_revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+  "runtime": "sha256:8e0a3075ee0827b3556418447cfa2152d06a223ae9ba985a4387d426552adb40",
+  "observer_revision": "d1c8b81b7a5718a3d69884e4bafda54a845b47d5",
+  "records": [
+    {
+      "id": "H01",
+      "result": "untested"
+    },
+    {
+      "id": "H02",
+      "result": "untested"
+    },
+    {
+      "id": "H03",
+      "result": "untested"
+    },
+    {
+      "id": "H04",
+      "result": "untested"
+    },
+    {
+      "id": "H05",
+      "result": "untested"
+    },
+    {
+      "id": "H06",
+      "result": "untested"
+    },
+    {
+      "id": "H07",
+      "result": "untested"
+    },
+    {
+      "id": "H08",
+      "result": "untested"
+    },
+    {
+      "id": "H09",
+      "result": "untested"
+    },
+    {
+      "id": "H10",
+      "result": "untested"
+    },
+    {
+      "id": "H11",
+      "result": "untested"
+    },
+    {
+      "id": "M01",
+      "result": "untested"
+    },
+    {
+      "id": "M02",
+      "result": "untested"
+    },
+    {
+      "id": "M03",
+      "result": "untested"
+    },
+    {
+      "id": "M04",
+      "result": "untested"
+    },
+    {
+      "id": "M05",
+      "result": "untested"
+    },
+    {
+      "id": "M06",
+      "result": "untested"
+    },
+    {
+      "id": "M07",
+      "result": "untested"
+    },
+    {
+      "id": "M08",
+      "result": "untested"
+    },
+    {
+      "id": "M09",
+      "result": "untested"
+    },
+    {
+      "id": "M10",
+      "result": "untested"
+    },
+    {
+      "id": "M11",
+      "result": "untested"
+    },
+    {
+      "id": "M12",
+      "result": "untested"
+    },
+    {
+      "id": "P01",
+      "result": "untested"
+    },
+    {
+      "id": "P02",
+      "result": "untested"
+    },
+    {
+      "id": "P03",
+      "result": "untested"
+    },
+    {
+      "id": "P04",
+      "result": "untested"
+    },
+    {
+      "id": "P05",
+      "result": "untested"
+    },
+    {
+      "id": "P06",
+      "result": "untested"
+    },
+    {
+      "id": "P07",
+      "result": "untested"
+    },
+    {
+      "id": "P08",
+      "result": "untested"
+    },
+    {
+      "id": "P09",
+      "result": "untested"
+    },
+    {
+      "id": "P10",
+      "result": "untested"
+    },
+    {
+      "id": "P11",
+      "result": "untested"
+    },
+    {
+      "id": "P12",
+      "result": "untested"
+    },
+    {
+      "id": "S01",
+      "result": "untested"
+    },
+    {
+      "id": "S02",
+      "result": "untested"
+    },
+    {
+      "id": "S03",
+      "result": "untested"
+    },
+    {
+      "id": "S04",
+      "result": "untested"
+    },
+    {
+      "id": "S05",
+      "result": "untested"
+    },
+    {
+      "id": "S06",
+      "result": "untested"
+    },
+    {
+      "id": "S07",
+      "result": "untested"
+    },
+    {
+      "id": "S08",
+      "result": "untested"
+    },
+    {
+      "id": "S09",
+      "result": "untested"
+    },
+    {
+      "id": "S10",
+      "result": "untested"
+    },
+    {
+      "id": "S11",
+      "result": "untested"
+    },
+    {
+      "id": "S12",
+      "result": "untested"
+    },
+    {
+      "id": "S13",
+      "result": "untested"
+    },
+    {
+      "id": "S14",
+      "result": "untested"
+    }
+  ]
+}
