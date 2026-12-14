@@ -183,6 +183,8 @@ def review_boot_serial(*, proof: object, responses: object, project: str,
             "runtime_observed": runtime_observed,
             "liveness_observed": port1_bytes > 0 and runtime_observed,
         }
+    except MarkerDetected:
+        raise MarkerDetected(_FAILURE) from None
     except Exception:
         _invalid()
 

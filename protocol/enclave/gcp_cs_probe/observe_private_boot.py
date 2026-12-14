@@ -6,7 +6,10 @@ The supplementary ``controls`` mode does not replace the strict ``serial`` and
 ``retained`` reviews; callers must run those modes separately.
 Use --channel-controls with serial or retained --details to check each public
 marker on the same exports used for private-marker checks. A public hit never
-overrides an incomplete private review.
+overrides an incomplete private review. For a synthetic paid run, --orders N
+requires a third line containing an array of N different marker digests.
+--h100-scope adds the separate target-specific diagnostic to the retained report.
+The original all-types and all-category verdicts still determine strict coverage.
 """
 import argparse
 import json
@@ -106,12 +109,48 @@ def _summarize_timing(**kwargs):
     return summarize_timing(**kwargs)
 
 
+def _h100_scope(**kwargs):
+    from private_h100_scope import review_h100_scope
+    return review_h100_scope(**kwargs)
+
+
+def _order_retained(**kwargs):
+    from private_order_observation import review_order_retained
+    return review_order_retained(**kwargs)
+
+
+def _order_serial(**kwargs):
+    from private_order_observation import review_order_serial
+    return review_order_serial(**kwargs)
+
+
+def _order_tags(data, expected, groups):
+    tags = _parse_export(data)
+    if (type(tags) is not list or len(tags) != expected
+            or any(type(t) is not str or not re.fullmatch("[0-9a-f]{64}", t)
+                   or t == "0" * 64 for t in tags)
+            or len(set(tags)) != expected or not set(tags).isdisjoint(set().union(*groups))):
+        raise ValueError
+    return tags
+
+
+def _paid_result(check):
+    def report():
+        counts = check()
+        if type(counts.get("matches")) is not int or counts["matches"] != 0:
+            raise ValueError
+        return {**counts, "observed": True, "marker_scan": "no_match"}
+    return _observe(report, details=True)
+
+
 def _run(argv, stream):
     parser = _Arguments(allow_abbrev=False, add_help=False)
     parser.add_argument("mode", choices=("serial", "retained", "controls"))
     parser.add_argument("--details", action="store_true")
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--channel-controls", action="store_true")
+    parser.add_argument("--h100-scope", action="store_true")
+    parser.add_argument("--orders", choices=tuple("12345678"))
     for flag in ("project", "project-number", "zone", "name", "instance", "runtime", "start", "end"):
         parser.add_argument("--" + flag, required=True)
     scope = vars(parser.parse_args(argv))
@@ -119,6 +158,12 @@ def _run(argv, stream):
     details = scope.pop("details")
     timing = scope.pop("timing")
     channels = scope.pop("channel_controls")
+    target = scope.pop("h100_scope")
+    orders = scope.pop("orders")
+    if target and not (mode == "retained" and details and channels):
+        raise ValueError
+    if orders and not channels:
+        raise ValueError
     if channels and not (mode == "serial" or (mode == "retained" and details)):
         raise ValueError
     if (details and mode != "retained") or (timing and (mode != "retained" or not details)):
@@ -127,11 +172,13 @@ def _run(argv, stream):
     if not re.fullmatch("sha256:[a-f0-9]{64}", runtime):
         raise ValueError
     raw = stream.read(4097)
-    if len(raw) > 4096 or raw.count(b"\n") != 2 or not raw.endswith(b"\n"):
+    if len(raw) > 4096 or raw.count(b"\n") != (3 if orders else 2) or not raw.endswith(b"\n"):
         raise ValueError
-    first, second = map(_parse_export, raw[:-1].split(b"\n"))
+    lines = raw[:-1].split(b"\n")
+    first, second = map(_parse_export, lines[:2])
     confirm_probes(first, second)
     groups = marker_groups(first)
+    tags = _order_tags(lines[2], int(orders), groups) if orders else None
     cloud = BootExports(**scope)
     project, name, zone = scope["project"], scope["name"], scope["zone"]
     window = dict(project=project, instance=scope["instance"], start=scope["start"], end=scope["end"])
@@ -139,6 +186,9 @@ def _run(argv, stream):
     # Report controls on the actual returned channels. Never reconstruct a
     # missing console from log copies or re-fetch a different snapshot.
     console = None
+    order_console = None
+    reviewed = dict(project=project, zone=zone, name=name, instance=scope["instance"],
+                    runtime=runtime, first=first, second=second)
 
     def public_checks(*, responses=None, entries=None, pages=None):
         return check_control_channels(
@@ -147,8 +197,10 @@ def _run(argv, stream):
         )
 
     def serial():
-        nonlocal console
+        nonlocal console, order_console
         responses = cloud.serial()
+        if orders:
+            order_console = responses
         r = review_boot_serial(proof=first, responses=responses, project=project,
                                zone=zone, name=name, runtime=runtime)
         if channels and r["matches"] == 0 and r["scanner_groups_checked"] == 2:
@@ -161,6 +213,7 @@ def _run(argv, stream):
     metric_scan_clean = False
     retained_entries = None
     retained_pages = None
+    retained_descriptors = None
 
     def logs():
         nonlocal log_scan_clean, retained_entries
@@ -178,8 +231,10 @@ def _run(argv, stream):
         return report
 
     def metrics():
-        nonlocal metric_scan_clean, retained_pages
+        nonlocal metric_scan_clean, retained_pages, retained_descriptors
         descriptors, pages = cloud.metrics()
+        if target or orders:
+            retained_descriptors = descriptors
         retained_pages = pages if timing or channels else None
         def supplement():
             return metric_details(pages, zone=zone, name=name, **window)
@@ -216,7 +271,10 @@ def _run(argv, stream):
         return {"observed": result["complete"] is True, **result}
 
     if mode == "serial":
-        reports = {"serial": _observe(serial)}
+        reports = {"serial": _observe(serial, details=channels)}
+        if orders:
+            reports["orders"] = _paid_result(lambda: _order_serial(
+                responses=order_console, fingerprints=tags, **reviewed))
         if channels:
             reports["serial_control"] = _observe(lambda: public_checks(responses=console)["serial"])
         return reports
@@ -232,6 +290,17 @@ def _run(argv, stream):
         ))
         for channel in ("logs", "metrics"):
             reports[channel + "_control"] = results.get(channel, {"observed": False, "refused": True})
+    if target or orders:
+        sample = dict(entries=retained_entries, descriptors=retained_descriptors,
+                      pages=retained_pages, start=scope["start"], end=scope["end"], **reviewed)
+        if orders:
+            reports["orders"] = _paid_result(
+                lambda: _order_retained(fingerprints=tags, **sample))
+        if target:
+            def target_report():
+                summary = _h100_scope(**sample)
+                return {**summary, "observed": summary["scope_observed"] is True}
+            reports["h100_scope"] = _observe(target_report, details=True)
     if timing:
         if log_scan_clean and metric_scan_clean:
             def summarize():

@@ -697,3 +697,137 @@ def test_channel_controls_reject_unscoped_modes(mode, monkeypatch, capsys):
                                      stream=_proof_stream()) == 1
     assert set(json.loads(capsys.readouterr().out)) == {"input"}
     assert fake.calls == []
+
+
+def _trial_stream(tags):
+    return io.BytesIO(_proof_stream().getvalue() + json.dumps(tags).encode() + b"\n")
+
+
+def test_order_console_matches_only_the_paid_marker(monkeypatch, capsys):
+    fake = _control_exports()
+    tag = "c7" * 16
+    fake._serial = _serial_responses({1: RUNTIME, 4: tag}, name=CONTROL_NAME)
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = "serial"
+    status = observe_private_boot.main(
+        args + ["--channel-controls", "--orders", "1"], stream=_trial_stream([_sha(tag)]))
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert status == 1 and fake.calls == ["serial"]
+    assert result["serial"]["observed"] and result["serial_control"]["observed"]
+    assert result["orders"] == {"observed": False, "refused": True, "marker_scan": "match"}
+    assert tag not in captured.out + captured.err and _sha(tag) not in captured.out + captured.err
+
+
+def test_cli_reports_startup_console_match_without_losing_failure_kind(monkeypatch, capsys):
+    fake = _control_exports()
+    fake._serial = _serial_responses({1: RUNTIME, 2: MARKERS[1]}, name=CONTROL_NAME)
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = "serial"
+    assert observe_private_boot.main(
+        args + ["--channel-controls"], stream=_proof_stream()) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["serial"]["marker_scan"] == "match"
+    assert not result["serial_control"]["observed"]
+
+
+@pytest.mark.parametrize("tags", [[], ["0" * 64], ["F" * 64], [_sha(MARKERS[0])],
+                                   ["1" * 64] * 2, "private-test-value", {"a": 1}])
+def test_order_controls_reject_invalid_tags_before_collection(monkeypatch, capsys, tags):
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = "serial"
+    assert observe_private_boot.main(
+        args + ["--channel-controls", "--orders", "1"], stream=_trial_stream(tags)) == 1
+    captured = capsys.readouterr()
+    assert set(json.loads(captured.out)) == {"input"}
+    assert "private-test-value" not in captured.out and fake.calls == []
+
+
+def test_retained_observations_share_inputs_and_never_upgrade_refusal(monkeypatch, capsys):
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = "retained"
+    paid = [_sha("d3" * 16)]
+    calls = []
+
+    def scoped(**kwargs):
+        assert kwargs["pages"] is fake._metrics[1]
+        assert kwargs["entries"] is fake._logs
+        assert kwargs["descriptors"] is fake._metrics[0]
+        calls.append("scope")
+        return {"scope_observed": True}
+
+    def orders(**kwargs):
+        assert kwargs["fingerprints"] == paid
+        assert kwargs["entries"] is fake._logs
+        assert kwargs["pages"] is fake._metrics[1]
+        calls.append("orders")
+        return {"matches": 0}
+
+    monkeypatch.setattr(observe_private_boot, "_h100_scope", scoped, raising=False)
+    monkeypatch.setattr(observe_private_boot, "_order_retained", orders, raising=False)
+    status = observe_private_boot.main(
+        args + ["--details", "--channel-controls", "--h100-scope", "--orders", "1"],
+        stream=_trial_stream(paid))
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert status == 1 and fake.calls == ["logs", "metrics"]
+    assert not result["logs"]["observed"]
+    assert sorted(calls) == ["orders", "scope"]
+    assert result["h100_scope"]["observed"] and result["orders"]["observed"]
+    assert paid[0] not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("mode,options", [
+    ("serial", ["--orders", "1"]),
+    ("serial", ["--channel-controls", "--h100-scope"]),
+    ("retained", ["--channel-controls", "--orders", "1"]),
+    ("retained", ["--details", "--h100-scope"]),
+    ("controls", ["--orders", "1"]),
+    ("serial", ["--channel-controls", "--orders", "2"]),
+    ("serial", ["--channel-controls", "--orders", "9"]),
+])
+def test_order_scope_refuses_invalid_mode_or_duplicate_before_collection(
+        mode, options, monkeypatch, capsys):
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = mode
+    stream = _trial_stream(["3" * 64] * (2 if options[-1] == "2" else 1))
+    assert observe_private_boot.main(args + options, stream=stream) == 1
+    assert json.loads(capsys.readouterr().out) == {"input": {"observed": False, "refused": True}}
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("mode,leak", [("serial", False), ("retained", False),
+                                        ("retained", True)])
+def test_order_review_integration_preserves_each_channel_result(mode, leak, monkeypatch, capsys):
+    fake = _control_exports()
+    marker = "e7" * 16
+    if leak:
+        fake._logs.append(_log_entry("confidential-space-launcher", _encoded(marker, "base64")))
+    tags = [_sha("d3" * 16), _sha(marker)]
+    _install_exports(monkeypatch, fake)
+    args = _controls_argv()
+    args[0] = mode
+    if mode == "retained":
+        args += ["--details", "--h100-scope"]
+    code = observe_private_boot.main(args + ["--channel-controls", "--orders", "2"],
+                                     stream=_trial_stream(tags))
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert fake.calls == (["serial"] if mode == "serial" else ["logs", "metrics"])
+    assert report["orders"]["observed"] is (not leak)
+    assert report["orders"]["marker_scan"] == ("match" if leak else "no_match")
+    if mode == "retained":
+        assert not report["h100_scope"]["observed"]  # only a few metric types in this fixture
+        assert code == 1
+    else:
+        assert code == 0
+    assert all(value not in captured.out + captured.err for value in [marker, *tags])
+    _assert_sanitized(captured)

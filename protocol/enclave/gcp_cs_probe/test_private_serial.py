@@ -148,3 +148,14 @@ def test_refuses_duplicate_or_invalid_fingerprints():
             responses=make_responses({1: "ok"}), project=PROJECT, zone=ZONE,
             instance=INSTANCE, fingerprints=["a" * 64] * 4,
         )
+
+
+def test_serial_marker_has_a_distinct_failure_without_disclosing_it():
+    from private_log_scan import MarkerDetected
+    with pytest.raises(MarkerDetected) as raised:
+        review(make_responses({1: "boot", 2: MARKERS[1]}))
+    assert str(raised.value) == "serial-port export is incomplete, unapproved or contains a marker"
+    assert MARKERS[1] not in str(raised.value)
+    with pytest.raises(ValueError) as incomplete:
+        review({1: {}})
+    assert not isinstance(incomplete.value, MarkerDetected)

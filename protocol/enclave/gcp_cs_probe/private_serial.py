@@ -11,7 +11,7 @@ import binascii
 import re
 from urllib.parse import parse_qsl, quote, urlsplit
 
-from private_log_scan import summarize
+from private_log_scan import MarkerDetected, summarize
 
 
 _MAX_PORT_BYTES = 1024 * 1024
@@ -216,5 +216,7 @@ def review_serial_ports(*, responses, project, zone, instance, fingerprints):
             "total_bytes": total_bytes,
             "matches": 0,
         }
+    except MarkerDetected:
+        raise MarkerDetected("serial-port export is incomplete, unapproved or contains a marker") from None
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, UnicodeError):
         raise ValueError("serial-port export is incomplete, unapproved or contains a marker") from None
