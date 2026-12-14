@@ -26,6 +26,14 @@ The buyer chooses the verifier checkout and is responsible for its integrity. Th
 
 The source revision in the record identifies the worker. Subsequent buyer and observer changes have their own revisions. They are outside the measured worker. Prior runs established only what the buyer version used for each run checked. A matching rebuild on the same Studio establishes repeatability there. A second operator must reproduce it independently.
 
+### How the buyer checks an outbound policy change
+
+The [offline comparison](private-policy-image-41-result.json) rebuilt the approved worker, then changed only the fixed funding service hostname to `example.invalid` in a temporary source copy. The [test](test_private_policy_image.py) checked that exactly one file changed in the layer. The rebuilt image matched the buyer’s release pin. The variant had a different image digest, failed the original digest check and was refused by the buyer before it created a challenge or contacted a peer. The test never ran either image. A live buyer still has to verify that the signed launch matches this pin. A build comparison cannot show which connections the running machine made.
+
+### What padding hides
+
+In the [paired software check](test_private_disclosure_shape.py), the short and long prompts and replies had the same declared usage counters and one encrypted stream fragment each. The complete application frames for the order, fragment, signed result and seller record were equal in length across the two cases. With the same answer split in two, the observer could count two fragments. The [transport](private_transport.py) bounds a stream to 512 encrypted fragments. The [boundary tests](test_private_transport.py) check when one more byte requires another fragment and cover multibyte text. These are application limits. Timing, network volume, the number of fragments and public usage counters can reveal information about content. The test used synthetic usage values and makes no claim that different prompts naturally have identical token counts.
+
 ### What the platform can establish
 
 Google's [token claims](https://docs.cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims) distinguish production from debug mode. The GPU mode claim describes the driver. The buyer must also verify the fresh NVIDIA device evidence. Google's [monitoring guide](https://docs.cloud.google.com/confidential-computing/confidential-space/docs/monitor-debug) describes console and log redirection. Treat telemetry as readable by the seller, even if access to the test project is restricted.
