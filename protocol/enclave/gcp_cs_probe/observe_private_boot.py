@@ -2,6 +2,8 @@
 
 Supply the two success records from the trusted local buyer via stdin.
 This program checks consistency only. It cannot authenticate a saved JSON file.
+The supplementary ``controls`` mode does not replace the strict ``serial`` and
+``retained`` reviews; callers must run those modes separately.
 """
 import argparse
 import json
@@ -19,6 +21,7 @@ from private_boot_observation import (
 )
 from private_log_scan import MarkerDetected, _parse_export
 from private_observation_details import log_details, metric_details
+from private_public_controls import check_controls
 
 
 class _Arguments(argparse.ArgumentParser):
@@ -50,7 +53,7 @@ def _add_details(report, summarize):
 
 def _run(argv, stream):
     parser = _Arguments(allow_abbrev=False, add_help=False)
-    parser.add_argument("mode", choices=("serial", "retained"))
+    parser.add_argument("mode", choices=("serial", "retained", "controls"))
     parser.add_argument("--details", action="store_true")
     for flag in ("project", "project-number", "zone", "name", "instance", "runtime", "start", "end"):
         parser.add_argument("--" + flag, required=True)
@@ -113,8 +116,20 @@ def _run(argv, stream):
                 report["marker_scan"] = "incomplete"
         return report
 
+    def controls():
+        responses = cloud.serial()
+        entries = cloud.logs()
+        _descriptors, pages = cloud.metrics()
+        result = check_controls(
+            project=project, zone=zone, name=name, instance=scope["instance"],
+            runtime=runtime, entries=entries, pages=pages, responses=responses,
+        )
+        return {"observed": result["complete"] is True, **result}
+
     if mode == "serial":
         return {"serial": _observe(serial)}
+    if mode == "controls":
+        return {"controls": _observe(controls)}
     return {"logs": _observe(logs, details=details), "metrics": _observe(metrics, details=details)}
 
 

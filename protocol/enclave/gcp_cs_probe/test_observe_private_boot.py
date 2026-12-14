@@ -12,12 +12,14 @@ import pytest
 
 import observe_private_boot
 import private_boot_observation
+import private_public_controls
 
 
 PROJECT = "synthetic-project"
 PROJECT_NUMBER = "123456789012"
 ZONE = "us-central1-a"
 NAME = "synthetic-worker"
+CONTROL_NAME = "synthetic-vm-" + "a" * 32
 INSTANCE = "1234567890123456789"
 RUNTIME = "sha256:" + "f" * 64
 START = "2026-12-13T14:05:00Z"
@@ -78,7 +80,7 @@ def _encoded(marker, encoding):
     raise AssertionError("unknown synthetic encoding")
 
 
-def _serial_responses(contents=None):
+def _serial_responses(contents=None, *, name=NAME):
     contents = contents or {}
     responses = {}
     for port in range(1, 5):
@@ -90,7 +92,7 @@ def _serial_responses(contents=None):
             "next": str(len(text.encode("utf-8"))),
             "selfLink": (
                 "https://www.googleapis.com/compute/v1/projects/"
-                f"{PROJECT}/zones/{ZONE}/instances/{NAME}/serialPort?port={port}&start=0"
+                f"{PROJECT}/zones/{ZONE}/instances/{name}/serialPort?port={port}&start=0"
             ),
         }
     return responses
@@ -172,6 +174,25 @@ def _argv(mode):
     ]
 
 
+def _controls_argv():
+    argv = _argv("controls")
+    argv[argv.index("--name") + 1] = CONTROL_NAME
+    return argv
+
+
+def _control_exports(*, hits=True):
+    fake = _FakeBootExports()
+    suffix = "a" * 32
+    fake._serial = _serial_responses({1: "runtime " + RUNTIME}, name=CONTROL_NAME)
+    fake._logs = [_log_entry("confidential-space-launcher",
+                             suffix if hits else "ordinary startup")]
+    descriptors, pages = _metrics()
+    pages[CPU]["timeSeries"][0]["metric"]["labels"]["instance_name"] = (
+        CONTROL_NAME if hits else "other-vm")
+    fake._metrics = descriptors, pages
+    return fake
+
+
 class _FakeBootExports:
     def __init__(self, *, serial=None, logs=None, metrics=None):
         self._serial = _clean_serial() if serial is None else serial
@@ -233,6 +254,45 @@ def test_clean_serial_and_retained_cli_outputs_are_counts_only(monkeypatch, caps
     assert retained_output["metrics"]["observed"] is True
     assert retained.calls == ["logs", "metrics"]
     _assert_sanitized(captured)
+
+
+def test_controls_cli_uses_all_collected_channels_and_reports_aggregate_result(monkeypatch, capsys):
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    monkeypatch.setattr(observe_private_boot, "review_boot_serial",
+                        lambda **_: pytest.fail("controls replaced strict serial review"))
+    monkeypatch.setattr(observe_private_boot, "review_boot_metrics",
+                        lambda **_: pytest.fail("controls replaced strict metric review"))
+    monkeypatch.setattr(observe_private_boot, "review_boot_logs",
+                        lambda **_: pytest.fail("controls replaced strict log review"))
+
+    code = observe_private_boot.main(_controls_argv(), stream=_proof_stream())
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+
+    assert code == 0
+    assert set(result) == {"controls"}
+    assert result["controls"]["observed"] is True
+    assert result["controls"]["complete"] is True
+    assert fake.calls == ["serial", "logs", "metrics"]
+    _assert_sanitized(captured)
+
+
+def test_controls_cli_refuses_incomplete_result_and_details_before_collection(monkeypatch, capsys):
+    fake = _control_exports(hits=False)
+    _install_exports(monkeypatch, fake)
+    code = observe_private_boot.main(_controls_argv(), stream=_proof_stream())
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["controls"]["observed"] is False
+    assert result["controls"]["complete"] is False
+    assert fake.calls == ["serial", "logs", "metrics"]
+
+    fake = _control_exports()
+    _install_exports(monkeypatch, fake)
+    code = observe_private_boot.main(_controls_argv() + ["--details"], stream=_proof_stream())
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result == {"input": {"observed": False, "refused": True}}
+    assert fake.calls == []
 
 
 def _planted_fake(channel, marker, encoding):
