@@ -1,5 +1,7 @@
 """Buyer release pins are local inputs to live approvals, never supplied by the peer."""
 from copy import deepcopy
+import hashlib
+import json
 
 import pytest
 
@@ -121,3 +123,46 @@ def test_changed_session_model_cannot_reach_funding(tmp_path, monkeypatch):
     assert not chain.opens
     assert not peer.outs.getvalue()
     assert not (tmp_path / "approval.sealed").exists()
+
+
+def test_strict_pair_rebinds_machines_but_keeps_the_frozen_release(tmp_path, monkeypatch):
+    """The replacement buyer pair reuses the frozen release, never trial-44 state."""
+    import private_release
+    import private_trial_gate as gate
+    from test_private_trial_gate import _checkpoint
+
+    first = "timp-priv-4afe-46-e9a4ca101efce97016fc87db28eb3773"
+    followup = "timp-priv-4afe-47-fbc65a66b011a83f8258b9e81451ab63"
+    frozen = json.loads(
+        private_release.PLAN_PATH.with_name("private-plan-44.json").read_bytes())
+    plan = private_release.release_plan()
+    for field in ("expected_runtime", "model_manifest", "profiles",
+                  "measured_source_sha256", "layer_sha256"):
+        assert plan[field] == frozen[field]
+    assert (plan["controls"]["h100"]["name"],
+            plan["controls"]["purchase"]["name"]) == (first, followup)
+    prior = frozen["controls"]["h100"]["name"]
+    assert first != prior
+    assert followup != frozen["controls"]["purchase"]["name"]
+
+    def derived(prefix, name):
+        return prefix + hashlib.sha256(name.encode("ascii")).hexdigest() + ".json"
+
+    assert gate._checkpoint_name() == derived("unfunded-before-", first)
+    assert gate._local_name() == derived("baseline-", first)
+    assert gate._chain_result_name() == derived("unfunded-result-", first)
+    assert gate._checkpoint_name() != derived("unfunded-before-", prior)
+    assert gate._local_name() != derived("baseline-", prior)
+    assert gate._chain_result_name() != derived("unfunded-result-", prior)
+
+    now = 1_800_000_000
+    monkeypatch.setattr(gate, "_now", lambda: now)
+    monkeypatch.setattr(gate.private_unfunded_chain, "checkpoint",
+                        lambda: _checkpoint(100, now - 1))
+    stale = derived("unfunded-before-", prior)
+    own = tmp_path / "buyer"
+    own.mkdir(mode=0o700)
+    (own / stale).write_bytes(b"previous buyer checkpoint")
+    assert gate.begin_unfunded_chain(own) == _checkpoint(100, now - 1)
+    assert gate._read_checkpoint(own) == _checkpoint(100, now - 1)
+    assert (own / stale).read_bytes() == b"previous buyer checkpoint"

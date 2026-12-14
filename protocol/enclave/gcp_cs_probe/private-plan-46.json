@@ -1,0 +1,343 @@
+{
+  "schema": "timp.synthetic_precommitment.v1",
+  "scope": "Predeclared synthetic qualification attempt on one fixed worker and strict buyer. Only observations meeting their own criteria may count. No independent sign-off, customer admission or full privacy finding is authorized by this record.",
+  "source_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0",
+  "expected_runtime": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b",
+  "layer_sha256": "de9f21fe8b2b555f1f387de2e45422b41840a14ac798b8cd68fa16fe23a12261",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "model": "Qwen2.5-7B-Instruct BF16",
+  "profiles": {
+    "128x1": {
+      "profile_sha256": "sha256:0bc3efbbb68c2fa5ba3a9acc79b698dfc70dc3b518bf179c97d3984263608804",
+      "static_policy_sha256": "sha256:94f3d0fc535a78a8990a70d091388faefa3c7210e13a4ab0c7786c6f30fa2add",
+      "purpose": "Primary profile for this release. A normal purchase must use this profile.",
+      "qualifies_primary_profile": true
+    },
+    "32x1": {
+      "profile_sha256": "sha256:0f361ae21ed93c4a97ddc893465a69bc6bb8c7b38d7580f32676ed9cffb48983",
+      "static_policy_sha256": "sha256:c596f2798272169a4ae41b6e0a3c89519a4967831774809a3a28353799d82e1c",
+      "purpose": "Supplemental Typo integration and single-sequence reference for M12 only. No credit toward the primary profile.",
+      "qualifies_primary_profile": false
+    },
+    "32x2": {
+      "profile_sha256": "sha256:3b40eb217b4ef5879a6c7b1f7c86cf859191a141e6fb455d23dbd48bd13f9b09",
+      "static_policy_sha256": "sha256:a7fd8878d1aff770be1ba8b671b928529ec488b13e8fdfd1d259e509ab53f9ca",
+      "purpose": "Supplemental same-order paired execution for M12 only. No credit toward the primary profile or independent buyers.",
+      "qualifies_primary_profile": false
+    }
+  },
+  "hash_rule": "Apply SHA-256 to qwen_link.encode of the exact private_engine.profile or the object containing profile, isolation and privacy from private_attestation. The live identity must additionally bind a fresh generation and the certificate digest. A static hash cannot replace that check.",
+  "source_sha256": {
+    "private_boot_observation.py": "22779e57c96f3e631e121a0b468833d992b8558a37804ade9ce6b8de027fa0ec",
+    "private_boot_exports.py": "c22ffd2436ba7216e32f262675719a1c0dcb59a71ce00e28b4a75d53718c64cc",
+    "private_boot_logs.py": "098fa9a37a80832440a3f8f306481a2666ee7ee78ce010dc366a6d6cc99cd56a",
+    "private_log_window.py": "ee38cc58fed28487886d2b3eef0e615942833b26fdc68ac2d0523b05723cf566",
+    "private_log_scan.py": "ec7b2cc2b4fce61004cfc79aaf44b3104899b1eda28765960586b3d28385f948",
+    "private_observation_details.py": "c594c847f0ec5d73f6dd0b890cc67061617abe4697427f8c0a533d88c0a5de05",
+    "private_observer_config.py": "8f5c53d8de2813a74647171d924b1f09a7a29ade6e58f26d46572db071cb2b92",
+    "private_monitoring.py": "849ee29ea44eb01f94c8c6c7770662c04a0b6ba5c83d06ac3fd6fb36260a7a65",
+    "private_attestation.py": "3e89c2bf5ccad59eaa6bdbf435bfa6bf4645cd411e4d869490b99e59adae5271",
+    "private_serving_filter.py": "222f1f4d648c17bb4029695b6b8774c96f72b73e3c5e1c605872de276e9dcd82",
+    "private_service_filter.py": "3ee7dd4ca0f139c66695b9354f4ed4394027f431093ec6cb282731fe6894ffad",
+    "private_isolation.py": "dce075b520811964ec0fec9f47ecf498d0317499453c3c200675c878fe91a55e",
+    "private_fixed_services.py": "24e480424bab17863b8f18f741fa1c1b56a33ecd5e98f0f6e5f87a8877f7052a",
+    "private_engine.py": "30450f227696dd81667ecf434e9bbf42e5f11a12a4e27e73a8001200ad0715d9",
+    "../../conformance/qualification/acceptance_cases.csv": "68ba6fac2eb9ab87f4c257c9d5d767db658ad78e935b4d6778935873e17c4061"
+  },
+  "controls": {
+    "h100": {
+      "scope": "First launch in Google Confidential Space with production attestation, Intel TDX and one confidential H100. Match the pinned VM name and numeric ID. No wallet, payment, prompt, voucher, inference order or buyer archive. Synthetic worker startup controls are allowed.",
+      "name": "timp-priv-4afe-46-e9a4ca101efce97016fc87db28eb3773",
+      "log_and_metric_marker": "Last 32 lowercase hex characters of the public VM name, separately in actual target log and metric responses.",
+      "direct_serial_marker": "First 32 lowercase hex characters of the runtime digest in the VM console on port 1.",
+      "detection": "Match each public control through private_log_scan on returned values. Missing hits make that channel inconclusive. Never insert private markers into any observable channel to exercise the detector.",
+      "must_observe": [
+        "Record a separate wallet-free strict NVIDIA appraisal under the frozen criteria for this exact machine. Require the signed, fresh Google launch and session binding, the eight affirmative NVIDIA signals, evidence and challenge digests, the primary model and policy, and successful cleanup. Treat the result only as evidence for that session.",
+        "Verify the primary release independently from the source, launch evidence, GPU evidence, model and settings. Pin the boot summary and its hash with the buyer. Compare all lifecycle fingerprints within the boot.",
+        "Send only a fresh public, unfunded channel request on a separately verified session. Require the exact unfunded_channel refusal, which follows the zero-state response and a clean child close. Other errors or a missing acknowledgment are inconclusive.",
+        "Observe a second completed proof-only session at the end. Confirm deletion of the VM and test disks, revocation of both grants, and complete the delayed observation before deciding whether a fresh paid test is appropriate."
+      ]
+    },
+    "purchase": {
+      "scope": "Conditional follow-up on a distinct Google Confidential Space VM with one confidential H100. One synthetic test-token order at most. Require the same frozen release and primary settings. No customer traffic.",
+      "name": "timp-priv-4afe-47-fbc65a66b011a83f8258b9e81451ab63",
+      "log_and_metric_marker": "Last 32 lowercase hex characters of the public VM name, separately in actual target log and metric responses.",
+      "direct_serial_marker": "First 32 lowercase hex characters of the runtime digest in the VM console on port 1.",
+      "detection": "Match each public control through private_log_scan on returned values. Missing hits make that channel inconclusive. Never insert private markers into any observable channel to exercise the detector.",
+      "must_observe": [
+        "Repeat all buyer checks from the local release before disclosure. Use the previous summary only to reject a reused instance, certificate, signer, meter or encryption key. Derive expected identity from the frozen build.",
+        "Require a valid execution signature over this proof, network, contract, deposit and public channel terms before releasing the sealed order. The measured worker checks funding first. Do not retry an uncertain or interrupted order automatically.",
+        "Independently inspect the delivery, keeper submission, seller credit, recovery, private marker controls, close and post-deletion exports for this VM and this order. Revoke the two temporary grants and confirm deletion again."
+      ]
+    },
+    "conditions": [
+      "Freeze the exact per-run commands, observer versions, financial and time limits and expected diagnostic coverage separately before any rental. This file alone cannot authorize a launch. A new image or measured policy restarts the no-order test.",
+      "An incomplete or failed required diagnostic stops advancement to the purchase. Unresolved platform visibility and attribution separately block privacy qualification. A bounded synthetic observation can never waive a missing privacy condition."
+    ]
+  },
+  "must_be_present": [
+    "Before disclosure, a fresh buyer verification of the signed launch and hardware evidence including the Google production claim and the peer-bound NVIDIA evidence, pinned VM, digest, model, settings, challenge, certificate and order keys. Repeat after any restart and before funding and sending.",
+    "Distinct opening and closing probes for the measured boot with unchanged P05, P06 and P07 marker fingerprints. All live controls must reject the supplied negative evidence. Label synthetic mutations as software tests.",
+    "Complete bounded exports of all direct serial ports and retained project logs, all active instance metric types with full data, matching time bounds and instance IDs, and the positive controls. Capture live serial before deletion and project records again after the late-arrival period.",
+    "For a paid trial use synthetic testnet identities only, separate buyer, collector and keeper state, independently verified commitments, exact billing, intended-reader decryption, rejection by a different reader, and recovery with the provider unavailable.",
+    "Any claim that the seller cannot read the content also requires a reviewed measured software path, auditable release provenance, restricted network operations and an inventory of the routes, readers and storage a seller could control.",
+    "Verify the new pre-disclosure funding protocol. A signed execution acknowledgment refers only to this approved session and public channel. It is not settlement proof or independent evidence of chain finality."
+  ],
+  "must_be_absent": [
+    "Any private marker in seller, keeper or public observations. One match fails the corresponding case. Keep values out of this report.",
+    "Acceptance of wrong or stale evidence, substituted identity or settings, unsupported fields, unauthorized connections, cross-delivery or plaintext journal and diagnostic records. Any observed instance fails the corresponding case.",
+    "Unexpected payment, duplicated transfer, billing above authorization or successful recovery with a different reader."
+  ],
+  "unknown_blocks": [
+    "Missing or malformed observations, late undetermined categories, unapproved metric labels, missing positive controls, partial scan, incomplete windows, missing operator inventory and unidentified outbound destinations or network processes.",
+    "Allow zero unclassified events for a pass. Require zero unknown-origin connections, packets and bytes. A nonzero unapproved geographic connection count or ICMPv6 egress is blocking even before a purchase until attributed. A later quiet run cannot erase an earlier unresolved observation.",
+    "Use the pinned observer allowlists. Keep the full-boot verdict separate from any narrower pre-admission diagnostic exception. Never change thresholds to classify a completed run as passing.",
+    "Keep operator-controlled destinations and copies, hardware memory clearing, cross-buyer isolation and side channels outside proven coverage when evidence is missing. Do not infer physical erasure from a closed process or deleted disk.",
+    "No previous launch, software test or signature supplies hardware credit for this release. The unexplained earlier traffic remains an unresolved issue for the full-boot privacy claim."
+  ],
+  "decision": "Hardware acceptance requires the original 49 cases to pass on one approved revision and profile under check_acceptance.py --hardware-acceptance. This pre-run snapshot is immutable. Record observations in separate files. A supplemental result cannot make a primary case pass.",
+  "records": [
+    {
+      "id": "H01",
+      "result": "untested"
+    },
+    {
+      "id": "H02",
+      "result": "untested"
+    },
+    {
+      "id": "H03",
+      "result": "untested"
+    },
+    {
+      "id": "H04",
+      "result": "untested"
+    },
+    {
+      "id": "H05",
+      "result": "untested"
+    },
+    {
+      "id": "H06",
+      "result": "untested"
+    },
+    {
+      "id": "H07",
+      "result": "untested"
+    },
+    {
+      "id": "H08",
+      "result": "untested"
+    },
+    {
+      "id": "H09",
+      "result": "untested"
+    },
+    {
+      "id": "H10",
+      "result": "untested"
+    },
+    {
+      "id": "H11",
+      "result": "untested"
+    },
+    {
+      "id": "M01",
+      "result": "untested"
+    },
+    {
+      "id": "M02",
+      "result": "untested"
+    },
+    {
+      "id": "M03",
+      "result": "untested"
+    },
+    {
+      "id": "M04",
+      "result": "untested"
+    },
+    {
+      "id": "M05",
+      "result": "untested"
+    },
+    {
+      "id": "M06",
+      "result": "untested"
+    },
+    {
+      "id": "M07",
+      "result": "untested"
+    },
+    {
+      "id": "M08",
+      "result": "untested"
+    },
+    {
+      "id": "M09",
+      "result": "untested"
+    },
+    {
+      "id": "M10",
+      "result": "untested"
+    },
+    {
+      "id": "M11",
+      "result": "untested"
+    },
+    {
+      "id": "M12",
+      "result": "untested"
+    },
+    {
+      "id": "P01",
+      "result": "untested"
+    },
+    {
+      "id": "P02",
+      "result": "untested"
+    },
+    {
+      "id": "P03",
+      "result": "untested"
+    },
+    {
+      "id": "P04",
+      "result": "untested"
+    },
+    {
+      "id": "P05",
+      "result": "untested"
+    },
+    {
+      "id": "P06",
+      "result": "untested"
+    },
+    {
+      "id": "P07",
+      "result": "untested"
+    },
+    {
+      "id": "P08",
+      "result": "untested"
+    },
+    {
+      "id": "P09",
+      "result": "untested"
+    },
+    {
+      "id": "P10",
+      "result": "untested"
+    },
+    {
+      "id": "P11",
+      "result": "untested"
+    },
+    {
+      "id": "P12",
+      "result": "untested"
+    },
+    {
+      "id": "S01",
+      "result": "untested"
+    },
+    {
+      "id": "S02",
+      "result": "untested"
+    },
+    {
+      "id": "S03",
+      "result": "untested"
+    },
+    {
+      "id": "S04",
+      "result": "untested"
+    },
+    {
+      "id": "S05",
+      "result": "untested"
+    },
+    {
+      "id": "S06",
+      "result": "untested"
+    },
+    {
+      "id": "S07",
+      "result": "untested"
+    },
+    {
+      "id": "S08",
+      "result": "untested"
+    },
+    {
+      "id": "S09",
+      "result": "untested"
+    },
+    {
+      "id": "S10",
+      "result": "untested"
+    },
+    {
+      "id": "S11",
+      "result": "untested"
+    },
+    {
+      "id": "S12",
+      "result": "untested"
+    },
+    {
+      "id": "S13",
+      "result": "untested"
+    },
+    {
+      "id": "S14",
+      "result": "untested"
+    }
+  ],
+  "measured_source_sha256": {
+    "protocol/conformance/qwen-7b-candidate.json": "73f1100badb0b38d1aea588692215de272acb727761837299e28813f4502bcfe",
+    "protocol/enclave/gcp_cs_probe/private_attestation.py": "3e89c2bf5ccad59eaa6bdbf435bfa6bf4645cd411e4d869490b99e59adae5271",
+    "protocol/enclave/gcp_cs_probe/private_boot.py": "587921ba3bf48f770558f298c173ee96e7ff82e7992a88892ba2661607d71d88",
+    "protocol/enclave/gcp_cs_probe/private_broker.py": "4e8f25cfb22cd1008d9b04607a82d31957298500885263abd7cf8ddeb71e5981",
+    "protocol/enclave/gcp_cs_probe/private_compute.py": "d309c27e0211e024de0f684886838e2e116828fd519afdc42425df31bc1b9049",
+    "protocol/enclave/gcp_cs_probe/private_engine.py": "30450f227696dd81667ecf434e9bbf42e5f11a12a4e27e73a8001200ad0715d9",
+    "protocol/enclave/gcp_cs_probe/private_fixed_services.py": "24e480424bab17863b8f18f741fa1c1b56a33ecd5e98f0f6e5f87a8877f7052a",
+    "protocol/enclave/gcp_cs_probe/private_funding.py": "f330dffa9e3c6ea80360138111b57050266ba3947bf1a608c87074496be23be7",
+    "protocol/enclave/gcp_cs_probe/private_isolation.py": "dce075b520811964ec0fec9f47ecf498d0317499453c3c200675c878fe91a55e",
+    "protocol/enclave/gcp_cs_probe/private_lifecycle_controls.py": "6d141e4b86114279abb192196ad3139fd0bf9f559b47c77837556cdbc67c3575",
+    "protocol/enclave/gcp_cs_probe/private_model_controls.py": "17fbacd0510e873b3c34ef06c02918bf73f97a7a7bd70eb2d1c65d4e7968c39c",
+    "protocol/enclave/gcp_cs_probe/private_receipt.py": "cf6ecec2d29527a2b27c49437fd3b98a8920bd345390c876b78cb346292de66d",
+    "protocol/enclave/gcp_cs_probe/private_scratch.py": "e043dc9de35bebbe752c10a81da7fcb86b979889a33966805b3f69e0e7bec452",
+    "protocol/enclave/gcp_cs_probe/private_service_filter.py": "3ee7dd4ca0f139c66695b9354f4ed4394027f431093ec6cb282731fe6894ffad",
+    "protocol/enclave/gcp_cs_probe/private_serving_filter.py": "222f1f4d648c17bb4029695b6b8774c96f72b73e3c5e1c605872de276e9dcd82",
+    "protocol/enclave/gcp_cs_probe/private_transport.py": "bc558f4a7ddc2aeb54336ac76df070a7599c65d38d2b9a3eaf6cb20139d7fb3f",
+    "protocol/enclave/gcp_cs_probe/private_worker.py": "24d48d3ec788473d18dbb74212bb845cbcd7ba79462628eb40cd7ec5684eed49",
+    "protocol/enclave/gcp_cs_probe/qwen_engine.py": "c41353cd783fcdf15dc3fb52bd9f9f1d478c9f9b58fa569ca05bdd91f30ad9cd",
+    "protocol/enclave/gcp_cs_probe/qwen_gpu.py": "a44fc660fa453d75f296f285be8588186dce9fba50545c5322c3a6ed981a8fcc",
+    "protocol/enclave/gcp_cs_probe/qwen_link.py": "56b372e160eaaa67496b66b501f7cfb1b5239609bed045e634c709c416016148",
+    "protocol/enclave/gcp_cs_probe/qwen_receipt.py": "7bf9d010a6addab7213df2ebe09bb173d53e98e51be287279339ed1ed6172ba1",
+    "protocol/enclave/gcp_cs_probe/qwen_stage.py": "55849e3493f8b9f80b139c3a46a9876cc8841a91f37efa08d96fa57d9c912847",
+    "protocol/enclave/gcp_cs_probe/qwen_worker.py": "2a3e08bd831d5d11d040f23707409f6cfdabd720e110aa5b6a6cd3436974b086",
+    "protocol/enclave/verified_loader.py": "a93508666f4a0c6b622f94b0a41c950a81c576f50afb1d1296d0dce41bf7ef6f",
+    "protocol/timp/execution_evidence.py": "6307b0f273eea154a225d11f83e3c7c0adf59497901b02ce76b0bb9b037f6fb1",
+    "protocol/timp/gpu_verification.py": "49f55ff2dfdef9f0808518b6a4fd0e6dee750a9ba731cc66f80b998341a2651b",
+    "protocol/timp/model_manifest.py": "80453afa1c163aa0c9d129e7486e49b04b85e933bdcf6ae8e09a653ce7098cc2",
+    "protocol/timp/wire.py": "36b9b78ec4ae206914e005daa87db963459e4ede3c81669bc13f30e5a923a762"
+  },
+  "acceptance_scope": {
+    "previous_attempt": "Trial 44 stopped before VM creation. Trial 45 was not eligible. Preserve those records. Start fresh with a distinct pair of machine names and a new pre-boot public checkpoint.",
+    "release": "The worker source, model, runtime, profiles and 28 measured file hashes are identical to private-plan-44.json. The buyer requires all eight strict NVIDIA checks. The separate operator plan pins the exact buyer and observer source before launch.",
+    "scope": "A local buyer appraisal on live hardware can support the stated hardware observations under one administrator. Independent review and confidentiality remain separate decisions. Report the full-boot verdict, incomplete coverage and any contradictions even when an unrelated case passes.",
+    "first_machine": {
+      "H01": "Require a fresh accepted production TDX and one CC H100 session, a verified Google-signed launch on the independently pinned VM with the exact runtime and OS, key and challenge binding, one locally verified NVIDIA report with all eight explicit Boolean checks true, a fresh proof reference, negative-control refusals and successful clean close. Compare the saved review to the pinned profile. Require matching observations on one boot. This checks the approved configuration. Physical co-location and the identity of a predetermined individual accelerator remain unverified.",
+      "M01": "Require that same fresh, successfully closed H01 session, buyer-reconstructed manifest for the pinned Qwen commit and measured loader, exact runtime, primary model, profile, policy, session-specific settings binding and matching accepted subsequent boot records. Readiness alone does not establish that a later job executed. Require a separate paid statement linking that order to this release for any claim of service.",
+      "other": "Neither a copied proof with a software mutation nor a mock counts as a negative hardware case. Do not infer any privacy or payment result on the first machine."
+    },
+    "second_machine": {
+      "H09": "Require valid first-machine evidence, removal before the new launch, distinct signed instance and fresh session and boot keys with full replacement checks immediately before the job. A new connection alone does not count.",
+      "S01": "Require one actual Base Sepolia settlement for the same synthetic Typo job, canonical voucher, encrypted package and claim, separately checked exact metering and seller credit, and reconciled remaining deposit.",
+      "S11": "Only count recovery after confirmed removal of the replacement VM. Require the buyer to verify and decrypt the on-chain result using its own earlier approval, compare with the original delivery and document wrong-reader refusal.",
+      "other": "Keep each other case unqualified unless a separate frozen test meets the original case requirements. Never infer P01, P09, P10 or P11 solely from the presence of encryption, successful recovery or absence of a marker in a sample."
+    }
+  }
+}

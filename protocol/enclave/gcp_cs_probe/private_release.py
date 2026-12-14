@@ -14,8 +14,8 @@ import private_attestation
 from qwen_link import encode
 
 
-PLAN_PATH = Path(__file__).with_name("private-plan-44.json")
-_PLAN_SHA256 = "fcc6811526c31bca25e9025a794417451621a031f40bb3752b77e97d8d8c60c3"
+PLAN_PATH = Path(__file__).with_name("private-plan-46.json")
+_PLAN_SHA256 = "5f72ec8e8070c52f109c618fd573a4d46e08f69101172c80c93d75a2711707c2"
 _APPROVED_GUEST_OS_VERSION = "261200"
 
 
