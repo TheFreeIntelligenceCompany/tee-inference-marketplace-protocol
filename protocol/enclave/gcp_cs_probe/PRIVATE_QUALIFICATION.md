@@ -2,7 +2,7 @@
 
 **Status: experimental. Use only synthetic input and Base Sepolia test tokens.** A successful purchase establishes facts about one execution. The standard provider registry does not inherit the assurances of this worker.
 
-Start with the [agent handoff](PRIVATE_HANDOFF.md) for the current test stage, the three branches, live limits and the next decision. This longer report preserves the history of earlier builds.
+**Paused before trial 46.** The [agent handoff](PRIVATE_HANDOFF.md) records the tested buyer revision, the clean Google inventory and what to finish before renting another H100. Its software suite passed 2,212 tests with 59 skips and three warnings. This longer report preserves the history of earlier builds.
 
 ## Release 44 requires public funding confirmation before input disclosure
 
