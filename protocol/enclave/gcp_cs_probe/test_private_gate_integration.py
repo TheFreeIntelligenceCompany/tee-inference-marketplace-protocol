@@ -71,10 +71,11 @@ def _boot_pair(monkeypatch):
     return observations, peers
 
 
-def _operator_record(baseline):
+def _operator_record(baseline, chain_result):
     case = _case()
     case["baseline"] = baseline
     case["buyer_sha256"] = _digest(encode(baseline))
+    case["chain_result"] = chain_result
     for name in ("serial", "retained", "cleanup"):
         case[name]["baseline_sha256"] = case["buyer_sha256"]
         case[name]["instance"] = EXPECTED if name == "cleanup" else EXPECTED.split(":")[1]
@@ -88,7 +89,23 @@ def test_buyer_anchors_live_baseline_and_rechecks_exact_peer_after_observer(monk
         monkeypatch.setattr(module, "time", clock)
     buyer = tmp_path / "buyer"
     buyer.mkdir(mode=0o700)
+    sequence = []
+    checkpoint = {
+        "schema": "timp.private.unfunded.chain-checkpoint.v1",
+        "chain_id": 84532,
+        "block": 100,
+        "block_hash": "0x" + f"{100:064x}",
+        "timestamp": _START - 1,
+    }
+    monkeypatch.setattr(gate.private_unfunded_chain, "checkpoint",
+                        lambda: sequence.append("checkpoint") or checkpoint)
+    real_collect = private_baseline.collect_baseline
+    monkeypatch.setattr(private_baseline, "collect_baseline",
+                        lambda instance: sequence.append("baseline") or real_collect(instance))
+    assert gate.begin_unfunded_chain(buyer) == checkpoint
+    assert sequence == ["checkpoint"]
     baseline = gate.collect_for_buyer(buyer, EXPECTED)
+    assert sequence == ["checkpoint", "baseline"]
     for index, peer in enumerate(peers[:3]):
         peer.outgoing.seek(0)
         frame = receive(peer.outgoing)
@@ -99,9 +116,30 @@ def test_buyer_anchors_live_baseline_and_rechecks_exact_peer_after_observer(monk
             assert frame == {"probe": "finish"}
         assert not peer.outgoing.read()
 
+    def verify_refusal(before, pinned_baseline):
+        sequence.append("verify")
+        assert before == checkpoint
+        after = {**checkpoint, "block": 120,
+                 "block_hash": "0x" + f"{120:064x}",
+                 "timestamp": pinned_baseline["finished"] + 1}
+        return {
+            "schema": "timp.private.unfunded.chain-refusal.v1",
+            "chain_id": 84532,
+            "before": before,
+            "after": after,
+            "channel": pinned_baseline["refusal"]["result"]["channel"],
+            "proof_digest": pinned_baseline["refusal"]["result"]["proof_digest"],
+            "baseline_sha256": _digest(encode(pinned_baseline)),
+        }
+
+    monkeypatch.setattr(gate.private_unfunded_chain, "verify_refusal", verify_refusal)
+    chain_result = gate.finish_unfunded_chain(buyer, EXPECTED)
+    assert sequence == ["checkpoint", "baseline", "verify"]
+    assert gate.load_chain_result(buyer, EXPECTED, baseline) == chain_result
+
     # The operator supplies the reports and cleanup counts after the run.
     clock.time = lambda: _START + 1600
-    raw = _operator_record(baseline)
+    raw = _operator_record(baseline, chain_result)
     path = tmp_path / "operator.json"
     path.write_bytes(raw)
     args = SimpleNamespace(action="buy", case="one", typo=tmp_path / "typo",
