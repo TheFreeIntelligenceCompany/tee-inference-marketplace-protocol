@@ -34,7 +34,7 @@ from private_transport import (PRIVATE_DELTA_MAX_FRAGMENTS, PRIVATE_TRANSPORT_VE
 from private_funding import (MAX_FUNDING_ACK_BYTES, MAX_FUNDING_REQUEST_BYTES,
                              funding_request, validate_funding,
                              verify_funding_ack)
-from private_gpu_policy import verify as verify_nvidia
+from private_gpu_policy import GPUReview, verify as verify_nvidia
 from qwen_buyer import MODEL
 from qwen_link import check_policy, digest, encode, session
 from timp.wire import (ChannelTerms, JobVoucher, address_from_privkey, channel_id,
@@ -95,9 +95,14 @@ class _BuyerApprovalContext(NamedTuple):
 
 
 def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
-          expected_ueid=None, expected_instance=None):
+          expected_ueid=None, expected_instance=None, _gpu_review=None):
     expected_ueid = _validate_expected_ueid(expected_ueid)
     expected_instance = validate_expected_instance(expected_instance)
+    if _gpu_review is not None and (
+        type(_gpu_review) is not GPUReview or _gpu_review != GPUReview()
+        or expected_instance is None or controls is not True or limit != 128 or batch_size != 1
+    ):
+        raise ValueError("GPU review requires a fresh record and pinned single proof with controls")
     approved = profile(limit, batch_size=batch_size)
     require_release(runtime, MODEL, approved)
     challenge = secrets.token_bytes(32)
@@ -125,7 +130,11 @@ def prove(peer, runtime, limit, *, revoked=(), controls=False, batch_size=1,
     local = {}
 
     def appraise_nvidia(evidence, nonce):
-        local.update(verify_nvidia(evidence, nonce))
+        if _gpu_review is None:
+            local.update(verify_nvidia(evidence, nonce))
+        else:
+            _gpu_review.proof_sha256 = digest(b"proof", bundle).hex()
+            local.update(verify_nvidia(evidence, nonce, _review=_gpu_review))
         return local
 
     execution = appraise_private(bundle, challenge, runtime, approved, tls, jwks,
