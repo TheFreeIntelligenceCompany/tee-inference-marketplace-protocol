@@ -121,6 +121,20 @@ The seller should be assumed able to access every log and every public claim. A 
 
 **Stop rules.** Do not rent another GPU to answer a question about permissions, vendor policy, software review or a missing off-machine artifact. Do not repeat purchases as evidence of privacy. A new session needs a named outstanding question that requires real hardware. Keep the service closed until the conditions above hold. A material change to a measured component requires re-evaluation before using its results.
 
+### Local operator separation
+
+The [recorded Linux run](private-local-roles-41-result.json) used [four processes under separate Linux accounts](test_private_linux_roles.py) with [synthetic role fixtures](private_linux_role_fixture.py). The trial 41 protocol code ran against local Anvil. Inference and hardware appraisal were simulated. The worker generated an output marker independent of the buyer’s input. All 24 cross-user file access checks returned permission denied. The keeper submitted one encrypted claim, the seller received 24 test micro-units and a fresh buyer process recovered the completion after the worker exited. A different reader could not open the buyer’s archive. Neither role access checks nor marker scans establish protection from the administrator of that machine.
+
+To reproduce, use the base revision and two file hashes in the record. Supply the two compiled local contract artifacts, an arm64 Python 3.12.16 image, Linux arm64 Anvil and the listed packages in a read-only site-packages tree. Build the dependencies outside the runner. Pin the image, executable, source and dependencies before starting. For the recorded run, uv compiled the project requirements for Python 3.12 and `aarch64-manylinux_2_28` with hashes and installed only wheels. The test directory and inputs must contain no operator credentials or other data.
+
+Start a disposable Linux container with no external network, a read-only filesystem, no new privileges, core dumps off, and all capabilities removed except SETUID and SETGID. Give it 256 MiB of writable tmpfs at `/tmp` with mode 1777 and the nosuid, nodev and noexec flags. Mount the protocol tree at `/work/protocol` read-only and set the Python search path to that directory and its `enclave` and `enclave/gcp_cs_probe` directories. Set `TIMP_TEST_LINUX_ROLES=1` only in this disposable container. Make the following command the only process at PID 1. The container exits after this single test. Do not run it in a shared PID namespace.
+
+```sh
+python -B -m pytest -q -s -p no:cacheprovider --tb=short enclave/gcp_cs_probe/test_private_linux_roles.py
+```
+
+Keep only the aggregate JSON and test status. A skipped test, a missing control or a failed scan supplies no evidence. We disabled Docker logging and saved only the fields listed in the local run record.
+
 ### Offline controls and calibration
 
 The baseline protocol suite at `3b797f0` passed 1,337 cases with 44 skips and three warnings on the Mac Studio. It required pre-importing the namespace package and supplying the tracked model fixtures. The subsequent test-only import fixes restore the module search path at collection time. Earlier suite totals are not evidence for the new image.
