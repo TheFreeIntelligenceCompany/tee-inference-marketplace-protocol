@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 
-from private_log_scan import summarize
+from private_log_scan import MarkerDetected, summarize
 from private_log_window import (
     MAX_ENTRIES,
     MAX_EXPORT_BYTES,
@@ -167,15 +167,19 @@ def review_boot_logs(*, entries, project, instance, start, end, runtime, groups)
         # Apply each marker set separately to every structured record, then to
         # the ordered fragments of every VM's serial streams. A match in either
         # pass suppresses all output, including counts and source locations.
-        marker_scan_failed = False
+        marker_scan_failed = marker_found = False
         marker_checks = []
         for tags in (first_tags, second_tags):
             try:
                 _scan_structured_entries(entries, entry_sizes, tags)
                 _scan_ordered_serial(serial_rows, tags)
+            except MarkerDetected:
+                marker_found = True
             except Exception:
                 marker_scan_failed = True
             marker_checks.append({"entries": len(entries), "matches": 0})
+        if marker_found:
+            raise MarkerDetected
         if marker_scan_failed:
             raise ValueError
 
@@ -222,5 +226,7 @@ def review_boot_logs(*, entries, project, instance, start, end, runtime, groups)
             "marker_checks": marker_checks,
             "log_coverage_complete": log_coverage_complete,
         }
+    except MarkerDetected:
+        raise MarkerDetected("boot log review failed") from None
     except Exception:
         raise ValueError("boot log review failed") from None

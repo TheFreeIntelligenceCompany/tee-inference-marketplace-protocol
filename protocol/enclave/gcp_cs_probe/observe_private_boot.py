@@ -15,9 +15,10 @@ if __name__ == "__main__":
 from private_boot_exports import BootExports
 from private_boot_logs import review_boot_logs
 from private_boot_observation import (
-    confirm_probes, marker_groups, review_boot_metrics, review_boot_serial,
+    ScannedMetricsRefused, confirm_probes, marker_groups, review_boot_metrics, review_boot_serial,
 )
-from private_log_scan import _parse_export
+from private_log_scan import MarkerDetected, _parse_export
+from private_observation_details import log_details, metric_details
 
 
 class _Arguments(argparse.ArgumentParser):
@@ -25,21 +26,39 @@ class _Arguments(argparse.ArgumentParser):
         raise ValueError("invalid observation arguments")
 
 
-def _observe(check):
+def _observe(check, *, details=False):
     try:
         return check()
+    except Exception as exc:
+        # Never echo exceptions, source locations or the matched record.
+        refused = {"observed": False, "refused": True}
+        if details:
+            refused["marker_scan"] = "match" if isinstance(exc, MarkerDetected) else "incomplete"
+        return refused
+
+
+def _add_details(report, summarize):
+    # This supplement cannot promote a refusal or confer coverage. Only
+    # summarize rows for which both marker scans have already succeeded.
+    report["marker_scan"] = "no_match"
+    try:
+        report["details"] = summarize()
     except Exception:
-        # A refusal may be a finding or incomplete coverage. Neither is clean.
-        return {"observed": False, "refused": True}
+        report["details"] = {"refused": True}
+    return report
 
 
 def _run(argv, stream):
     parser = _Arguments(allow_abbrev=False, add_help=False)
     parser.add_argument("mode", choices=("serial", "retained"))
+    parser.add_argument("--details", action="store_true")
     for flag in ("project", "project-number", "zone", "name", "instance", "runtime", "start", "end"):
         parser.add_argument("--" + flag, required=True)
     scope = vars(parser.parse_args(argv))
     mode = scope.pop("mode")
+    details = scope.pop("details")
+    if details and mode != "retained":
+        raise ValueError
     runtime = scope.pop("runtime")
     if not re.fullmatch("sha256:[a-f0-9]{64}", runtime):
         raise ValueError
@@ -61,24 +80,42 @@ def _run(argv, stream):
         return dict(observed=ok, **r)
 
     def logs():
-        r = review_boot_logs(entries=cloud.logs(), runtime=runtime, groups=groups, **window)
+        entries = cloud.logs()
+        r = review_boot_logs(entries=entries, runtime=runtime, groups=groups, **window)
         ok = (r["log_coverage_complete"] is True and r["entries"] > 0
               and r["marker_checks"] == [{"entries": r["entries"], "matches": 0}] * 2)
-        return dict(observed=ok, **r)
+        report = dict(observed=ok, **r)
+        if details:
+            _add_details(report, lambda: log_details(entries, **window))
+        return report
 
     def metrics():
         descriptors, pages = cloud.metrics()
-        r = review_boot_metrics(proof=first, descriptors=descriptors, pages=pages,
-                                zone=zone, name=name, **window)
+        def supplement():
+            return metric_details(pages, zone=zone, name=name, **window)
+
+        try:
+            r = review_boot_metrics(proof=first, descriptors=descriptors, pages=pages,
+                                    zone=zone, name=name, **window)
+        except ScannedMetricsRefused:
+            if not details:
+                raise
+            return _add_details({"observed": False, "refused": True}, supplement)
         ok = (r["metric_coverage_complete"] is True and r["missing_type_count"] == 0
               and r["instance_id_confirmed"] is True and r["vm_name_confirmed"] is True
               and r["matches"] == 0 and r["scanner_groups_checked"] == 2
               and r["points"] > 0 and r["status"] == "complete")
-        return dict(observed=ok, **r)
+        report = dict(observed=ok, **r)
+        if details:
+            if r["scanner_groups_checked"] == 2:
+                _add_details(report, supplement)
+            else:
+                report["marker_scan"] = "incomplete"
+        return report
 
     if mode == "serial":
         return {"serial": _observe(serial)}
-    return {"logs": _observe(logs), "metrics": _observe(metrics)}
+    return {"logs": _observe(logs, details=details), "metrics": _observe(metrics, details=details)}
 
 
 def main(argv=None, *, stream=None):

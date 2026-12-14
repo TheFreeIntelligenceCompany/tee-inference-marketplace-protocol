@@ -360,3 +360,56 @@ def test_incomplete_channel_cannot_be_counted_as_clean(monkeypatch, capsys, issu
         assert result["metrics"]["observed"] is (issue != "missing-series")
         assert result["logs"]["observed"] is (issue == "missing-series")
     _assert_sanitized(captured)
+
+
+def _retained_details(monkeypatch, capsys, fake):
+    _install_exports(monkeypatch, fake)
+    code = observe_private_boot.main(_argv("retained") + ["--details"], stream=_proof_stream())
+    captured = capsys.readouterr()
+    _assert_sanitized(captured)
+    assert "private-test-value" not in captured.out + captured.err
+    assert fake.calls == ["logs", "metrics"]
+    return code, json.loads(captured.out)
+
+
+def test_details_preserve_log_and_label_refusals_without_refetching(monkeypatch, capsys):
+    logs = _clean_logs() + [_log_entry("diagnostic-log", "private-test-value")]
+    descriptors, pages = _metrics()
+    pages[CPU]["timeSeries"][0]["metric"]["labels"]["remote_country"] = "private-test-value"
+    code, result = _retained_details(monkeypatch, capsys, _FakeBootExports(
+        logs=logs, metrics=(descriptors, pages)))
+    assert code == 1 and not result["logs"]["observed"] and not result["metrics"]["observed"]
+    assert result["logs"]["unknown_categories"] == 1
+    assert result["logs"]["details"]["diagnostic_log_entries"] == 1
+    assert result["metrics"]["refused"] is True
+    assert result["metrics"]["details"]["unapproved_location_series"] == 1
+    assert result["metrics"]["marker_scan"] == "no_match"
+
+
+@pytest.mark.parametrize("marker", [RANDOM["P06"], FIXED["P07"]])
+def test_details_stop_before_summarizing_a_marker_match(monkeypatch, capsys, marker):
+    logs = _clean_logs() + [_log_entry("diagnostic-log", _encoded(marker, "gzip"))]
+    descriptors, pages = _metrics()
+    pages[CPU]["timeSeries"][0]["metric"]["labels"]["remote_country"] = marker
+    code, result = _retained_details(monkeypatch, capsys, _FakeBootExports(
+        logs=logs, metrics=(descriptors, pages)))
+    assert code == 1
+    for report in result.values():
+        assert report == {"observed": False, "refused": True, "marker_scan": "match"}
+
+
+def test_details_never_convert_incomplete_input_into_a_clean_scan(monkeypatch, capsys):
+    code, result = _retained_details(monkeypatch, capsys, _FakeBootExports(
+        logs=[], metrics=([], {"invalid": {"timeSeries": ["private-test-value"]}})))
+    assert code == 1
+    for report in result.values():
+        assert report == {"observed": False, "refused": True, "marker_scan": "incomplete"}
+
+
+def test_details_are_optional_for_a_valid_observation(monkeypatch, capsys):
+    code, result = _retained_details(monkeypatch, capsys, _FakeBootExports())
+    assert code == 0
+    assert result["logs"]["details"]["diagnostic_log_entries"] == 0
+    assert result["metrics"]["details"]["unapproved_location_series"] == 0
+    assert all(report["observed"] is True and report["marker_scan"] == "no_match"
+               for report in result.values())

@@ -290,6 +290,10 @@ def _parse_export(raw):
         raise ValueError("invalid log export") from None
 
 
+class MarkerDetected(ValueError):
+    """A known synthetic marker was observed in the supplied sample."""
+
+
 def summarize(entries, fingerprints):
     if (not isinstance(fingerprints, (list, tuple)) or len(fingerprints) != 4
             or any(not isinstance(tag, str) for tag in fingerprints)):
@@ -304,7 +308,7 @@ def summarize(entries, fingerprints):
     budget = _Budget()
     matches = sum(_matches(entry, tags, budget) for entry in entries)
     if matches:
-        raise ValueError(f"marker detected in {matches} entries")
+        raise MarkerDetected(f"marker detected in {matches} entries")
     return {"entries": len(entries), "fingerprints": len(tags), "matches": 0}
 
 

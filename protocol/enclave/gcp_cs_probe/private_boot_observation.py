@@ -11,7 +11,7 @@ import math
 import re
 from collections.abc import Mapping
 
-from private_log_scan import MAX_ENTRIES, summarize
+from private_log_scan import MAX_ENTRIES, MarkerDetected, summarize
 from private_monitoring import review_metrics as _review_metrics
 from private_serial import _unescape_contents, review_serial_ports
 
@@ -249,10 +249,15 @@ def _network_counter_summary(rows: list[dict[str, object]]) -> dict[str, dict[st
     return result
 
 
+class ScannedMetricsRefused(ValueError):
+    """Both marker groups passed on nonempty rows, but strict appraisal failed."""
+
+
 def review_boot_metrics(*, proof: object, descriptors: object, pages: object,
                         project: str, instance: str, zone: str, name: str,
                         start: str, end: str) -> dict[str, object]:
     """Scan metric rows twice, then validate their schema and return counts."""
+    scanned = False
     try:
         groups = marker_groups(proof)
         _scope(project=project, zone=zone, name=name, instance=instance)
@@ -262,6 +267,7 @@ def review_boot_metrics(*, proof: object, descriptors: object, pages: object,
         if rows:
             for group in groups:
                 _zero_matches(summarize(rows, group))
+            scanned = True
 
         active = _active_descriptors(descriptors)
         missing = _missing_type_count(active, pages)
@@ -328,7 +334,11 @@ def review_boot_metrics(*, proof: object, descriptors: object, pages: object,
             "network_counters": _network_counter_summary(rows),
             "status": "complete" if coverage_complete and resources_match and name_match else "incomplete",
         }
+    except MarkerDetected:
+        raise MarkerDetected(_FAILURE) from None
     except Exception:
+        if scanned:
+            raise ScannedMetricsRefused(_FAILURE) from None
         _invalid()
 
 
