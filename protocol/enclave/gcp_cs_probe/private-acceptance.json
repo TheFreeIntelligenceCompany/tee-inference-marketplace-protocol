@@ -229,7 +229,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "Software tests cover tools and reasoning. Trial 31 verified the exact encrypted tool argument and no marker in the inspected operational outputs. This model did not emit reasoning and no tool executed.",
+      "observed": "Software tests cover tools and reasoning. Trial 39 verified the exact encrypted tool argument. No marker appeared in the inspected outputs, including 6,175 retained records and 807 monitoring points. This model did not emit reasoning and no tool executed.",
       "artifact": "test_private_receipt.py"
     },
     {
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 38 passed the sampled monitoring policy on 853 points across 68 VM series. No retained log event overlapped the private interval. Routing and direct access snapshots matched. Prior monitoring refusals remain recorded. Parent routing, complete telemetry coverage and process attribution remain unverified."
+      "observed": "Trials 38 and 39 passed the sampled monitoring policy on 853 and 807 points respectively. No retained log event overlapped the private interval. Routing and direct access snapshots matched. Prior monitoring refusals remain recorded. Parent routing, complete telemetry coverage and process attribution remain unverified."
     },
     {
       "id": "P12",

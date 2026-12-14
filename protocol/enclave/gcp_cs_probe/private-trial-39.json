@@ -1,0 +1,234 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "One synthetic encrypted tool-argument purchase with no tool execution. Qwen2.5-7B-Instruct BF16, 128-token cap, Google Confidential Space, TDX and one H100. Base Sepolia only.",
+  "source_revision": "26c47c6b0856a4c69e1a83be6055082e9752529c",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "runtime": "sha256:e20a659e3c5ffa4146e4ccfc51221643d7bde661ee191eaecf61d9fbd4c440e1",
+  "layer_sha256": "d0f44fde58441533655db3d5c901668ad9d3294346370b4b9d30185b85f39453",
+  "transport": "padded-v1",
+  "delivery_policy": "fixed-v2, 16384 encrypted bytes",
+  "proof_only": {
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 14774,
+    "proof": "accepted",
+    "ref": "4ebfa3db9d0208a7f708919cf594ab661da69ed44b7d71f875f019cc20ac2089"
+  },
+  "post_order_probe": {
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "probe_close_roundtrip_ms": 11898,
+    "proof": "accepted",
+    "ref": "373456b3d6a1fac48bcb6614062f6e681f12315fad1da059e61c148391cb10a3"
+  },
+  "purchase": {
+    "controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "proof": "accepted",
+    "observer_ready": true,
+    "private_start": "2026-12-14T00:58:12Z",
+    "action": "complete",
+    "frame_observation": {
+      "delta_frames": 0,
+      "final_claims": 1,
+      "frames_checked": 2,
+      "marker_matches": 0,
+      "sealed_frames": 1
+    },
+    "funding": "0xd6417ca862f2235b9179cb7338c3c2d5352e50d2609ace966d2cb12f97111621",
+    "amount": 287,
+    "attestation_ref": "a6df0b9899285fa3032126bcbea9ac8f593d9a911fa865e10ccc772fad2327a0",
+    "block": 71440254,
+    "channel": "208c46fcd0c718f22b221ba3b943694945bef431dc7462e11a02c27bccb85451",
+    "counters": [
+      195,
+      0,
+      46,
+      0
+    ],
+    "job": "bc1e48a0576ed0503e96fa1c653dd2415629119587d8d5c5b192d8db52b7cfbb",
+    "model": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+    "runtime": "sha256:e20a659e3c5ffa4146e4ccfc51221643d7bde661ee191eaecf61d9fbd4c440e1",
+    "tx": "0x67b0b88d21fe146c4a1010ba63a6ec5945159c0f7f12b37fdd5cf7fac70cf8e7",
+    "verified": true,
+    "wrong_reader_rejected": true,
+    "tool_argument_matched": true,
+    "tool_executed": false,
+    "signed_vm_pin_required_before_funding_and_disclosure": true,
+    "deposit_micro_test_usdc": 10000,
+    "funding_block": 71440125,
+    "funded_utc": "2026-12-14T00:58:13Z",
+    "deadline_utc": "2026-12-14T01:13:12Z",
+    "keeper_settled": true,
+    "l1_fee_wei": 7771032514,
+    "l2_fee_wei": 4149900000000,
+    "operational_handoff": "One durably collected claim. Separate keeper outbox confirmed a new import. Common administrative control.",
+    "checks": {
+      "claim_events_checked": 2,
+      "files_checked": 3,
+      "markers": 0,
+      "paid": 1,
+      "collector_files_checked": 2,
+      "collector_marker_matches": 0
+    }
+  },
+  "post_shutdown_buyer_review": {
+    "amount": 287,
+    "block": 71440254,
+    "claim": "0x67b0b88d21fe146c4a1010ba63a6ec5945159c0f7f12b37fdd5cf7fac70cf8e7",
+    "delivery_controls": {
+      "execution_rejections": [
+        "S08",
+        "S09"
+      ],
+      "original_claim_unchanged": true,
+      "outer_claim_amount": 287
+    },
+    "delivery_verified": true,
+    "expired_now": false,
+    "historical_evidence_verified": true,
+    "instance_pin_match": true,
+    "revoked_now": true,
+    "stale_for_new_work": false
+  },
+  "observations": {
+    "private_start": "2026-12-14T00:58:12Z",
+    "private_end": "2026-12-14T00:58:52Z",
+    "broad_start": "2026-12-14T00:56:53Z",
+    "console_bytes_before_purchase_proof": [
+      91373,
+      714,
+      0,
+      0
+    ],
+    "console_bytes_after_proof_before_prompt": [
+      91814,
+      714,
+      0,
+      0
+    ],
+    "console_bytes_after_settlement": [
+      91814,
+      714,
+      0,
+      0
+    ],
+    "unchanged_ports_since_before_prompt": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "unchanged_ports_since_before_proof": [
+      2,
+      3,
+      4
+    ],
+    "console_marker_matches": 0,
+    "guest_watches": [
+      "per-order scratch tree",
+      "/var/tmp",
+      "/dev/shm",
+      "direct /tmp entries"
+    ],
+    "guest_watches_scope": "Inferred from the checked image and its mandatory before/after guards, not an independent filesystem trace.",
+    "routing": {
+      "unchanged": true,
+      "sinks": 2,
+      "buckets": 2,
+      "views": 3,
+      "links": 0,
+      "direct_iam_bindings": 6,
+      "direct_public_grants": 0,
+      "parent_scope_unassessed": true
+    },
+    "network": {
+      "logged_firewall_rules": 0,
+      "mirroring_policies": 0,
+      "subnet_flow_logs": false
+    },
+    "retained": {
+      "start": "2026-12-14T00:40:00Z",
+      "end_exclusive": "2026-12-14T01:06:00Z",
+      "pages": 7,
+      "entries": 6175,
+      "fingerprints": 4,
+      "marker_matches": 0,
+      "ordered_console_fragment_matches": 0,
+      "entries_before_private": 6160,
+      "entries_private_or_straddling": 0,
+      "entries_after_private": 15,
+      "unknown_category_entries_before_private": 0,
+      "console_bracketed": true,
+      "broader_interval": "Console, attestation, launcher and integrity events observed during proof negotiation."
+    },
+    "monitoring": {
+      "review": "accepted within sampled scope",
+      "active_descriptors": 89,
+      "active_vm_descriptors": 44,
+      "observed_vm_types": 38,
+      "active_agent_and_custom_descriptors": 0,
+      "vm_series": 67,
+      "points": 807,
+      "marker_matches": 0,
+      "mirroring_samples": 56,
+      "nonzero_mirroring": 0,
+      "interception_samples": 84,
+      "nonzero_interception": 0,
+      "connection_samples": 7,
+      "nonzero_connection_samples": 7
+    }
+  },
+  "cleanup": {
+    "vm_deletion_confirmed": "2026-12-14T01:01:01Z",
+    "temporary_roles_revoked": true,
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "local_tunnels_closed": true,
+    "iap_message": "The IAP client warned of an incomplete send at shutdown. The order, settlement and fresh closing probe had already completed."
+  },
+  "limits": [
+    "Synthetic observations across one project and a limited interval. No all-destinations or side-channel guarantee.",
+    "The strict 49-case hardware qualification remains incomplete."
+  ],
+  "refund": {
+    "amount": 9713,
+    "channel": "208c46fcd0c718f22b221ba3b943694945bef431dc7462e11a02c27bccb85451",
+    "close_block": 71444726,
+    "close_tx": "0xc315dbd44d9635f910480a8374efa8868b52d87ccd17c0383f7896d908499488",
+    "job": "bc1e48a0576ed0503e96fa1c653dd2415629119587d8d5c5b192d8db52b7cfbb",
+    "private_execution_verified": true,
+    "settlement_tx": "0x67b0b88d21fe146c4a1010ba63a6ec5945159c0f7f12b37fdd5cf7fac70cf8e7",
+    "settlement_verified": true,
+    "withdraw_block": 71444742,
+    "withdraw_tx": "0x0d2fb1f399b97388d6819c499c46ea76ed94ccc65d09e74bf23c00a99d1db582"
+  }
+}
