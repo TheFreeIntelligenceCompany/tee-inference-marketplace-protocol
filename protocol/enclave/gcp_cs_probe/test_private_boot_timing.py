@@ -34,6 +34,19 @@ def _entry(timestamp, payload, *, instance=INSTANCE, zone=ZONE, project=PROJECT,
     return result
 
 
+def _project_log(log_id, timestamp, receive):
+    encoded_log = log_id.replace("/", "%2F")
+    return {
+        "logName": f"projects/{PROJECT}/logs/{encoded_log}",
+        "resource": {"type": "gce_instance", "labels": {
+            "project_id": PROJECT, "instance_id": INSTANCE, "zone": ZONE,
+        }},
+        "timestamp": timestamp,
+        "receiveTimestamp": receive,
+        "jsonPayload": {"synthetic": True},
+    }
+
+
 def _logs():
     return [
         _entry("2026-12-13T12:02:00Z", "startup complete", insert_id="b"),
@@ -211,12 +224,34 @@ def test_unknown_log_categories_and_out_of_window_timestamps_refuse_generically(
     rows = copy.deepcopy(_logs())
     unknown = _entry("2026-12-13T12:03:00Z", "no marker")
     unknown["logName"] = f"projects/{PROJECT}/logs/unclassified"
+    unknown["receiveTimestamp"] = "2026-12-13T12:30:00Z"
     rows.append(unknown)
     with pytest.raises(ValueError, match="^boot timing review failed$"):
         _summarize(entries=rows)
 
     rows = copy.deepcopy(_logs())
     rows[1]["receiveTimestamp"] = "2026-12-13T12:16:00Z"
+    with pytest.raises(ValueError, match="^boot timing review failed$"):
+        _summarize(entries=rows)
+
+
+def test_exact_diagnostic_and_interruption_logs_may_arrive_after_query_end():
+    rows = [
+        *_logs(),
+        _project_log("diagnostic-log", "2026-12-13T12:03:00Z", "2026-12-13T12:30:00Z"),
+        _project_log("compute.googleapis.com/interruption_report",
+                     "2026-12-13T12:04:00Z", "2026-12-13T12:45:00Z"),
+    ]
+    assert _summarize(entries=rows) == _summarize()
+
+
+def test_out_of_window_or_malformed_serial_records_remain_refused():
+    rows = [*_logs(), _entry("2026-12-13T12:16:00Z", "late serial fragment")]
+    with pytest.raises(ValueError, match="^boot timing review failed$"):
+        _summarize(entries=rows)
+
+    rows = copy.deepcopy(_logs())
+    rows[0]["receiveTimestamp"] = "2026-12-13T12:01:00Z"
     with pytest.raises(ValueError, match="^boot timing review failed$"):
         _summarize(entries=rows)
 

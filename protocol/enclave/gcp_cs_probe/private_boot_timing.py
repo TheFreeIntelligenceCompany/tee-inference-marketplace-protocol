@@ -9,6 +9,7 @@ timing alone does not attribute metric samples to a process.
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
 
 from private_boot_logs import _IMAGE_VERIFICATION
 from private_log_window import (
@@ -22,7 +23,9 @@ from private_log_window import (
     _timestamp,
 )
 from private_observation_details import (
+    _DIAGNOSTIC_LOG,
     _FLOW_KINDS,
+    _INTERRUPTION_LOG,
     _labels,
     _metric_rows,
     metric_details,
@@ -38,6 +41,7 @@ _SHA256_RUNTIME = re.compile(r"sha256:[a-f0-9]{64}\Z", re.ASCII)
 _RESULT_KINDS = ("connection", "egress_bytes", "egress_packets")
 _PHASES = ("before", "overlap_or_touch", "after")
 _ONE_SECOND_NS = 1_000_000_000
+_LATE_NON_SERIAL_LOGS = frozenset({_DIAGNOSTIC_LOG, _INTERRUPTION_LOG})
 
 
 def _fail() -> None:
@@ -89,12 +93,15 @@ def _target_port_one(entries: list[dict], *, project: str, zone: str, instance: 
         if total_bytes > MAX_EXPORT_BYTES:
             _fail()
         category, port = _log_category(entry.get("logName"), project)
-        if category == "unknown":
+        prefix = f"projects/{project}/logs/"
+        log_id = unquote(entry["logName"][len(prefix):], errors="strict")
+        delayed_nonserial = port is None and log_id in _LATE_NON_SERIAL_LOGS
+        if category == "unknown" and not delayed_nonserial:
             _fail()
         event_ns = _timestamp(entry.get("timestamp"))
         receive_ns = _timestamp(entry.get("receiveTimestamp"))
-        if (not start_ns <= event_ns < end_ns
-                or not event_ns <= receive_ns <= end_ns):
+        if (not start_ns <= event_ns < end_ns or receive_ns < event_ns
+                or (receive_ns > end_ns and not delayed_nonserial)):
             _fail()
         if port is None:
             continue
