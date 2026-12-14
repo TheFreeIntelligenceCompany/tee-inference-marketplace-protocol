@@ -2,6 +2,8 @@
 
 **Status: experimental. Use only synthetic input and Base Sepolia test tokens.** A successful purchase establishes facts about one execution. The standard provider registry does not inherit the assurances of this worker.
 
+Start with the [agent handoff](PRIVATE_HANDOFF.md) for the current test stage, the three branches, live limits and the next decision. This longer report preserves the history of earlier builds.
+
 ## Release 44 requires public funding confirmation before input disclosure
 
 **No live H100 result is recorded for this release.** The [frozen release plan](private-plan-44.json) starts every case without credit. The hardware checker counted all 49 records and reported zero passes, zero failures and 49 untested at the initial checkpoint. Do not use this image with customer conversations.
@@ -18,7 +20,7 @@ In a [separate public-report check](private-verifier-44-result.json), the Studio
 
 The [focused software observations](private-local-controls-44-result.json) include four encrypted-session cases and one crash and overlap case in an isolated x86-64 Ubuntu guest with the production Linux filter. A synthetic engine replaced GPU inference. A separate buyer test accepted one signed fixture and rejected eight invalid ones before any private frame. The report identifies the exact source for each check, including the separate local role and Typo runs. These counts do not change the release’s 0 of 49 hardware results.
 
-Before any new rental, confirm the trial 42 resource and permission cleanup. On a fresh VM run the [wallet-free check](private_unfunded_probe.py) and record a baseline for [replacement verification](PRIVATE_RESTART.md). Confirm its cleanup and delayed observations. On a second VM require the same release, fresh attestation, different boot and session identities, checked observations and a one-order limit. Each synthetic run requires a separately pinned operator configuration, time and cost limit.
+The operator confirmed [trial 42 cleanup](private-trial-42.json) at 12:41 UTC on December 14. At 12:48 UTC [trial 44 stopped](private-trial-44.json) before VM creation. Google rejected the conditional repository permission and the error handler removed the project permission. Both were verified absent. The private Docker manifest matched the expected image, but the buyer never contacted a worker. Trial 45 cannot proceed without a baseline. Prepare a new reviewed attempt under the stricter buyer policy. See the [replacement procedure](PRIVATE_RESTART.md) for the observations to preserve.
 
 ## What earlier builds demonstrated
 
@@ -622,7 +624,7 @@ Empty, malformed, oversized or capped input and any detected marker stop the che
 
 The [trial record](private-trial-42.json) describes a Spot H100 launched on December 14 UTC under the [published plan](private-plan-42.json) and [calibration](private-plan-42-calibration.json). The operator lost Google Cloud access during startup. We stopped the test before either buyer probe. We sent no prompt, made no deposit and submitted no claim. The startup console showed a digest prefix. That observation does not authenticate the worker.
 
-Google scheduled deletion for 05:09:48 UTC. The subsequent resource and permission checks both required a fresh interactive sign-in. VM and disk deletion, the final routing comparison and removal of the two temporary grants remain unconfirmed. Confirm cleanup before launching another machine.
+Google scheduled deletion for 05:09:48 UTC. The first cleanup check required a fresh interactive sign-in. At 12:41:11 UTC the operator confirmed zero instances, disks and reserved addresses in the dedicated project. The operator then removed both temporary permissions and confirmed their absence. We do not know the exact deletion time. The missing final routing comparison remains unresolved.
 
 ### What we established separately on the Mac Studio
 
@@ -640,7 +642,7 @@ The [trial 43 plan](private-plan-43.json) proposed using the worker that passed 
 
 On the Studio, 52 focused checks passed. The real Typo executable also completed a 128-token synthetic purchase, recovery and refund on a local Anvil chain. Both legacy settlement cases passed separately. The chain, model and hardware evidence in this test are local fixtures. Live execution on the restricted worker remains outstanding.
 
-Before another lease, confirm cleanup of trial 42. Bound each new workload permission to a maximum of 40 minutes and the Spot VM to 35 minutes. Verify the precise conditions and deadlines, then remove the permissions explicitly after testing. Stop if the platform cannot enforce the limits. The [additional lease checks](private-plan-43-lease.json) pin the permission grant script separately and compare both expiry conditions with the live machine’s [creation and deletion times](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime). The [validator](private_lease_window.py) rejects a stale or overly long lease even if the local expiry and both [IAM conditions](https://docs.cloud.google.com/iam/docs/configuring-temporary-access) agree.
+Bound each new workload permission to a maximum of 40 minutes and the Spot VM to 35 minutes. Verify the precise conditions and deadlines, then remove the permissions explicitly after testing. Stop if the platform cannot enforce the limits. The [additional lease checks](private-plan-43-lease.json) pin the permission grant script separately and compare both expiry conditions with the live machine’s [creation and deletion times](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime). The [validator](private_lease_window.py) rejects a stale or overly long lease even if the local expiry and both [IAM conditions](https://docs.cloud.google.com/iam/docs/configuring-temporary-access) agree.
 
 ## Trial 41 checked the restricted controller on a live H100
 

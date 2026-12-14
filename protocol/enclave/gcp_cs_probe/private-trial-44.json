@@ -1,0 +1,45 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "Synthetic prelaunch only. No VM creation was requested. No attestation, inference, settlement or privacy qualification.",
+  "status": "stopped_before_vm_creation",
+  "date_utc": "2026-12-14",
+  "precommitment": "private-plan-44.json",
+  "operator_plan": "private-plan-44-operator.json",
+  "operator_plan_sha256": "335510e1dc9fa8540ac944087dffbc3a8a59d22422c1cc6b25827c0c7549c7be",
+  "source_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0",
+  "expected_runtime": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b",
+  "planned_buyer_revision": "e194c74116ae6582b1bde0df94a7f77ee611c622",
+  "observations": {
+    "prior_inventory_checked_utc": "2026-12-14T12:41:11Z",
+    "preflight": "The project showed zero instances, disks and reserved addresses. The operator removed the trial 42 grants and verified their absence. The trial 44 script rechecked both inventories before the grant attempt.",
+    "verifier_check_utc": "2026-12-14T12:45:38Z",
+    "verifier_check": "NVIDIA 2.1.0 distribution hashes matched. The archived public report passed with its recorded nonce and failed with a fresh nonce. Two Google signing keys parsed. No fresh token or device appraisal.",
+    "registry_readback": "The private registry returned the expected image digest. The operator compared the base layers, appended layer, entrypoint, configuration and launch labels to pinned inputs.",
+    "registry_manifest": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b",
+    "checkpoint": {
+      "network": "Base Sepolia",
+      "chain_id": 84532,
+      "block": 71653088,
+      "buyer_utc": "2026-12-14T12:48:06Z",
+      "scope": "Read-only checkpoint. No wallet."
+    },
+    "stopped_minute_utc": "2026-12-14T12:48Z",
+    "grant_attempt": "The project accepted the conditional workload grant. The Artifact Registry repository rejected the conditional reader grant.",
+    "error": "INVALID_ARGUMENT: Can't set conditional policy on this resource",
+    "cleanup": "The error handler removed the conditional project grant. It read both policies again and confirmed zero direct grants to the trial workload account on the project and repository. The private image, repository and keyless account were retained.",
+    "vm_creation_requested": false,
+    "direct_project_grants_after": 0,
+    "direct_repository_grants_after": 0,
+    "buyer_probes": 0,
+    "buyer_prompts": 0,
+    "customer_data": false,
+    "deposits": 0,
+    "keeper_transactions": 0,
+    "hardware_qualification_cases_added": 0
+  },
+  "limits": [
+    "Registry correspondence does not authenticate a running worker. No workload launched.",
+    "No baseline or clearance exists. Do not proceed to trial 45. Preserve this attempt and use a new checkpoint and separately reviewed plan for any successor.",
+    "This is a prelaunch failure. It is not a failed H100 appraisal or evidence of a disclosure."
+  ]
+}

@@ -22,11 +22,11 @@
     "termination_action": "DELETE",
     "auto_delete_disks": 3,
     "network": "The inspected ingress rule admitted IAP TCP 22 only. There was one IPv4 NAT interface. This did not verify an outbound destination policy.",
-    "deletion_confirmed": null,
-    "remaining_instances": null,
-    "remaining_disks": null,
-    "remaining_reserved_addresses": null,
-    "temporary_roles_revoked": null
+    "deletion_confirmed": true,
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "temporary_roles_revoked": true
   },
   "observations": {
     "launch_configuration": "The project and machine checks succeeded before provisioning. The operator compared the instance metadata and service roles to the plan at startup. These were operator reads, not fresh signed buyer evidence.",
@@ -73,13 +73,16 @@
     "keeper_transactions": 0,
     "hardware_qualification_cases_added": 0,
     "final_project_inventory": "The comparison at 05:04:40 UTC stopped because the inventory was incomplete. No second routing snapshot was verified.",
-    "cleanup": "After the DELETE deadline both resource inventory and permission removal stopped at project identification because gcloud required interactive sign-in. Null values mean unverified. Neither deletion nor revocation can be inferred from the deadline.",
-    "cleanup_checked_minute_utc": "2026-12-14T05:10Z"
+    "cleanup": "After Google sign-in was restored, the operator confirmed an empty project inventory at 12:41:11 UTC, removed both temporary bindings and confirmed no remaining direct project grants to the workload account and no repository bindings. The exact deletion time is unknown. The retained repository, images and account were left in place.",
+    "cleanup_checked_minute_utc": "2026-12-14T12:41Z",
+    "cleanup_initial": "After the DELETE deadline both resource inventory and permission removal stopped at project identification because gcloud required interactive sign-in. Null values mean unverified. Neither deletion nor revocation can be inferred from the deadline.",
+    "initial_cleanup_checked_minute_utc": "2026-12-14T05:10Z",
+    "cleanup_inventory_checked_utc": "2026-12-14T12:41:11Z"
   },
   "limits": [
     "Console samples contain only counts of startup messages. A digest prefix in a console sample does not authenticate the workload.",
     "The planned observation window, two signed probes, buyer verification, order and post-order scans did not run. No case was upgraded or reclassified.",
     "The new buyer release policy landed separately and was not used on this VM.",
-    "A later test must wait for authenticated cleanup of this machine and both temporary role grants."
+    "Later cleanup evidence establishes resource and permission state only. The final routing comparison and buyer observations remain missing."
   ]
 }
