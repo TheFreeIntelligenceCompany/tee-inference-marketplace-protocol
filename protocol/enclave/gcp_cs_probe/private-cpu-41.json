@@ -1,0 +1,39 @@
+{
+  "schema": "timp.synthetic_cpu_rehearsal.v1",
+  "plan": "private-plan-41.json",
+  "plan_revision": "2dbeb7bbd2e0377d5c03f173f56d14b9631583c5",
+  "release": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+  "runtime": "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a",
+  "scope": "The CPU rehearsal has no accelerator, attestation, orders or payment. It cannot count as evidence for an H100 case.",
+  "first_attempt": {
+    "name": "timp-cpu-4afe-41-57b174276b606d03d07e1e17402df766",
+    "startup_sha256": "f067b4e53d895b8f8ee1f695f70e7f5da3c0a2a1ae722b4ef6ede1fe73acfb19",
+    "begin": "2026-12-14T03:13:46Z",
+    "deleted_by": "2026-12-14T03:15:06Z",
+    "instance": "6104110040697987074",
+    "outcome": "The startup script reported BEGIN followed by FAILED_registry. No worker check ran. This stage includes credential helper setup, the registry pull and local image inspection. The failure does not identify which step failed.",
+    "temporary_repository_grant_revoked": true,
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "public_controls": {
+      "direct_serial_hit": true,
+      "log_entries": 5225,
+      "log_hits": 5221,
+      "logged_serial_entries": 1319,
+      "logged_serial_hits": 1319,
+      "metric_series": 1,
+      "metric_hits": 0,
+      "retained_end": "2026-12-14T03:16:22Z",
+      "complete": false
+    },
+    "qualification_credit": false
+  },
+  "second_attempt_plan": {
+    "name": "timp-cpu-4afe-41b-d3bb0ae7f5ffbc94d4f7c63f4b147087",
+    "startup_sha256": "1338404ac48f59680027fb78f3209188409dcdabe9ab410ccd5c5c086f86d93d",
+    "changes": "Use a new VM identifier. Split the temporary repository-reader permission from VM creation to allow propagation. Configure the registry helper in a temporary directory under /run. Use distinct fixed messages for configuration, daemon availability, image pull and inspection failures. Preserve the pinned worker and inline CPU fixture.",
+    "positive_controls": "Require the public suffix of the new VM name on port 1 and in actual VM logs and metric series. Review any unexpected network samples as a separate diagnostic. The CPU image and the confidential GPU launcher are different environments.",
+    "thresholds": "The frozen rules remain unchanged. Require PASSED_controller, PASSED_services and PASSED. Neither public control failure nor a failed rehearsal can be treated as success."
+  }
+}
