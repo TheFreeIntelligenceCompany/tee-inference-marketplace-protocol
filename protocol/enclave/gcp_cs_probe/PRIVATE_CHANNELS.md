@@ -2,6 +2,8 @@
 
 **Decision: keep the service closed to customer conversations.** This is a candidate for a bounded privacy test. No individual observation or total test count establishes that a seller cannot read content.
 
+The [outbound decision rules](PRIVATE_OUTBOUND.md) separate software identity, policy enforcement and what a seller can observe. The [independent review index](PRIVATE_REVIEW.md) lists the evidence to reproduce and what is missing.
+
 ## Candidate and scope
 
 ### Restricted controller on the trial 41 image
