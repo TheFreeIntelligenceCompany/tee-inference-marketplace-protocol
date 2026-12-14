@@ -1,0 +1,178 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "One synthetic tool-call purchase on Qwen2.5-7B-Instruct BF16, 128-token profile, Google Confidential Space TDX, one H100. These are operator observations. The public record is insufficient to reappraise private evidence.",
+  "source_revision": "e42baced41b5a90f9dc3bef96762d398ea0b6067",
+  "model_manifest": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "runtime": "sha256:5273ae0bd0204b96a87f15a2661752933bb716e88e70e41149cb7cd4e9a7e39a",
+  "layer_sha256": "a17d0c9a689d298f1966a6a58f544b33d252decbbbcad3c2917e8ac794827e3e",
+  "transport": "padded-v1",
+  "proof_only": {
+    "attestation_ref": "fcdd06452b04a580dae598468136fcad82146e15ae55bc309c55692adbb34f20",
+    "close_roundtrip_ms": 18658,
+    "closed": true
+  },
+  "purchase": {
+    "attestation_ref": "2f0585c386685208ddba0130606324f1017135c53faf2c76aee0634eca2bcca0",
+    "approved_before_funding": true,
+    "memory_monitoring_enabled": false,
+    "tool_argument_verified": true,
+    "tool_executed": false,
+    "stream_matches_signed_result": true,
+    "wrong_reader_rejected": true,
+    "usage": {
+      "uncached": 196,
+      "cached": 0,
+      "visible": 46,
+      "reasoning": 0
+    },
+    "recovered_after_vm_deletion": true,
+    "commitments_recomputed_from_archived_approval": {
+      "settings_id": "bce1179fa06d3267fd2bfefba15218d06218baa16cba5f8351b2660164e1a772",
+      "policy_id": "6e55821a18dfc0227d5515317e0b2b343aca871a72e871389d8fcf2ad42b3593",
+      "job": "692e6d8c91251f4ad0fe3ffba2a6fe2692aab7ee5d8f5a9bc333431f119cd68f"
+    },
+    "negative_controls": [
+      "H02",
+      "H03",
+      "H04",
+      "H05",
+      "H06",
+      "H07",
+      "H08",
+      "H10",
+      "H11"
+    ],
+    "negative_control_scope": "H02 and H03 remove evidence from live proofs before full appraisal. The rest include local policy and time checks. No debug VM or alternate firmware was used."
+  },
+  "settlement": {
+    "network": "Base Sepolia",
+    "chain_id": 84532,
+    "channel": "06f8bdc89f180f8cbf895a8ffb7f9fe2a6a472faa42fb0f6b491d8ec344890ae",
+    "job": "692e6d8c91251f4ad0fe3ffba2a6fe2692aab7ee5d8f5a9bc333431f119cd68f",
+    "funding_tx": "0x0adc081c2c8cf22c0d88fde7ae77f8026cc34078ff8060de1d458943e26c5e11",
+    "funding_block": 71303716,
+    "funding_utc": "2026-12-13T17:23:32Z",
+    "claim_tx": "0xca084ba015ef122cc6f0ac100e8dc96ef3a2b8dd6551baf59e3d9f59fa49f269",
+    "claim_block": 71303876,
+    "claim_utc": "2026-12-13T17:24:04Z",
+    "deadline_utc": "2026-12-13T17:38:30Z",
+    "deposit_micro_test_usdc": 10000,
+    "settled_micro_test_usdc": 288,
+    "duplicate_read_only_simulation": {
+      "canonical_block": 71303876,
+      "amount": 288,
+      "paid_before": false,
+      "paid_after": true,
+      "prior_call": "accepted",
+      "repeat_call": "InvalidOrPaidJob",
+      "broadcast": false
+    },
+    "close_tx": "0x7d21954868731f531d10fbd6bca98f6cf8bd96ac2609cb5830c9d9dae461cb90",
+    "close_block": 71308273,
+    "withdraw_tx": "0x2e7cdb3e3a9131f8790988eb30a83ee4e277b50571e0d030658d52f97941c7cd",
+    "withdraw_block": 71308283,
+    "returned_micro_test_usdc": 9712
+  },
+  "lifecycle": {
+    "evidence": "Startup required by the appraised digest before serving. These outcomes are inferred from the approved source, without an independent trace of GPU memory or execution.",
+    "crash_after_authenticated_delta": true,
+    "crash_queued_no_final_claim": true,
+    "post_crash_fresh_workers": 2,
+    "authenticated_streams_overlapped": true,
+    "checked_own_and_foreign_markers": true,
+    "prefix_cache_enabled": false,
+    "cpu_offload_gb": 0,
+    "swap_space_bytes": 0,
+    "unrestricted_process_refused_before_keys": true,
+    "paid_child_exit_success": true,
+    "paid_scratch_unchanged_at_comparison": true,
+    "paid_scratch_removed": true
+  },
+  "observer": {
+    "files_checked": 3,
+    "receipt_events": 2,
+    "serial_bytes_before_shutdown": 77367,
+    "serial_lines_before_shutdown": 1072,
+    "project_log_sinks": 2,
+    "custom_project_log_sinks": 0,
+    "logged_firewall_rules": 0,
+    "packet_mirroring_policies": 0,
+    "subnet_flow_logging_enabled": false,
+    "marker_matches_on_checked_surfaces": 0,
+    "serial_marker_fingerprints": 4,
+    "firewall_rules": 4,
+    "project_log_sink_exclusions": 0,
+    "launch_claim_review": {
+      "basis": "Separate inspection of the approval pinned to the verified job. The purchasing client checked the container digest, arguments, monitoring and absence of overrides. It did not yet require equality of the entire environment.",
+      "env_count": 42,
+      "matches_pinned_image_env": false,
+      "restart_never": true,
+      "restart_present": true,
+      "image_id_matches_config": true,
+      "base_fields": 41,
+      "base_environment_sha256": "41f084b4a23d7ec5abe6b369d9684855118ef25827d9e66bef2c6f9395611ce0",
+      "base_digest_match": true,
+      "only_addition_hostname_matches_vm": true,
+      "no_command_or_environment_override_fields": true
+    },
+    "retained": {
+      "start_utc": "2026-12-13T17:10:00Z",
+      "end_utc": "2026-12-13T17:35:00Z",
+      "log_entries": 144,
+      "launcher_entries": 121,
+      "activity_entries": 15,
+      "integrity_entries": 7,
+      "unclassified_entries": 1,
+      "active_instance_metric_types": 44,
+      "observed_types": 38,
+      "series": 68,
+      "points": 685,
+      "mirroring_samples": 48,
+      "nonzero_mirroring_samples": 0,
+      "interception_samples": 72,
+      "nonzero_interception_samples": 0,
+      "connection_count_samples": 3,
+      "nonzero_connection_count_samples": 3,
+      "marker_fingerprints": 4,
+      "matches": 0,
+      "latest_launcher_event_floor_utc": "2026-12-13T17:23:20Z",
+      "latest_launcher_receipt_floor_utc": "2026-12-13T17:23:29Z",
+      "event_or_receipt_since_funding_block_time": {
+        "launcher": 0,
+        "activity": 4,
+        "integrity": 0,
+        "unclassified": 0
+      },
+      "activity_since_funding_block_time": {
+        "instance_deletion": 2,
+        "set_iam_policy": 1,
+        "other": 1
+      },
+      "launcher_event_or_receipt_since_five_seconds_before_funding": 4
+    }
+  },
+  "post_shutdown_buyer_review": {
+    "amount": 288,
+    "block": 71303876,
+    "claim": "0xca084ba015ef122cc6f0ac100e8dc96ef3a2b8dd6551baf59e3d9f59fa49f269",
+    "delivery_controls": {
+      "execution_rejections": [
+        "S08",
+        "S09"
+      ],
+      "original_claim_unchanged": true,
+      "outer_claim_amount": 288
+    },
+    "delivery_verified": true,
+    "expired_now": false,
+    "historical_evidence_verified": true,
+    "revoked_now": true,
+    "stale_for_new_work": false
+  },
+  "limitations": [
+    "The supervisor ran local unpaid orders with ephemeral test authorizations. Its proofs cannot be used for real purchases.",
+    "The external scan covers three fixed startup labels and one private synthetic tool marker. Random startup markers never leave the test environment in plaintext.",
+    "Stream overlap does not measure concurrent GPU instructions. Timings, usage, network identifiers and encrypted package sizes are visible.",
+    "No independent inspection of discarded telemetry, deleted files, GPU state or all labels and free-text fields."
+  ]
+}

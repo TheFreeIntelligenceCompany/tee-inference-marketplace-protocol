@@ -1,0 +1,97 @@
+{
+  "schema": "timp.private_trial_observation.v1",
+  "scope": "An H100 launched on Google Confidential Space. Operator authentication expired before the first buyer probe. This run provides no purchase, content privacy or attestation evidence.",
+  "precommitment": "private-plan-42.json",
+  "calibration": "private-plan-42-calibration.json",
+  "precommitment_revision": "baa856826c2c1cc6f98d0446d78f01e21dc43455",
+  "status": "stopped_before_first_probe",
+  "source_revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+  "expected_runtime": "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a",
+  "planned_buyer_revision": "be900def1f6de0743a80aa77c6c3d777effc95c8",
+  "planned_observer_revision": "16ba3d1ce2274281b2f6d2ec4bf4fa60d2ee385a",
+  "instance": {
+    "name": "timp-priv-4afe-42-57f8c60a885bf4e26c2f3775880320d5",
+    "id": "6485595564278992645",
+    "zone": "us-central1-a",
+    "created": "2026-12-14T04:34:50.429Z",
+    "observed_state_at_launch": "RUNNING",
+    "launch_type": "TDX",
+    "provisioning": "SPOT",
+    "automatic_restart": false,
+    "deadline": "2026-12-14T05:09:48Z",
+    "termination_action": "DELETE",
+    "auto_delete_disks": 3,
+    "network": "The inspected ingress rule admitted IAP TCP 22 only. There was one IPv4 NAT interface. This did not verify an outbound destination policy.",
+    "deletion_confirmed": true,
+    "remaining_instances": 0,
+    "remaining_disks": 0,
+    "remaining_reserved_addresses": 0,
+    "temporary_roles_revoked": true
+  },
+  "observations": {
+    "launch_configuration": "The project and machine checks succeeded before provisioning. The operator compared the instance metadata and service roles to the plan at startup. These were operator reads, not fresh signed buyer evidence.",
+    "direct_project_inventory": {
+      "sinks": 2,
+      "buckets": 2,
+      "views": 3,
+      "links": 0,
+      "iam_bindings": 6,
+      "public_grants_in_scope": 0,
+      "parent_scope_unassessed": true
+    },
+    "first_console_sample": {
+      "at": "2026-12-14T04:35:36Z",
+      "bytes": 48391,
+      "image_prefix_seen": false,
+      "signals": {
+        "linux version ": 1,
+        "verified image": 1,
+        "unavailable": 8
+      },
+      "codes": []
+    },
+    "last_console_sample": {
+      "at": "2026-12-14T04:36:06Z",
+      "bytes": 80633,
+      "image_prefix_seen": true,
+      "signals": {
+        "linux version ": 1,
+        "verified image": 1,
+        "unavailable": 8
+      },
+      "codes": []
+    },
+    "authentication_refused_utc": [
+      "2026-12-14T04:38:13Z",
+      "2026-12-14T04:49:55Z"
+    ],
+    "decision": "Less than 15 minutes remained before the scheduled deletion without authenticated operator control. The buyer was never started.",
+    "buyer_probes": 0,
+    "customer_data": false,
+    "buyer_prompts": 0,
+    "deposits": 0,
+    "keeper_transactions": 0,
+    "hardware_qualification_cases_added": 0,
+    "final_project_inventory": "The comparison at 05:04:40 UTC stopped because the inventory was incomplete. No second routing snapshot was verified.",
+    "cleanup": "After Google sign-in was restored, the operator confirmed an empty project inventory at 12:41:11 UTC, removed both temporary bindings and confirmed no remaining direct project grants to the workload account and no repository bindings. The later operation history showed a successful deferred deletion for the exact instance ID. Scheduling, completion of the Google operation and the later inventory are distinct observations. The retained repository, images and account were left in place.",
+    "cleanup_checked_minute_utc": "2026-12-14T12:41Z",
+    "cleanup_initial": "After the DELETE deadline both resource inventory and permission removal stopped at project identification because gcloud required interactive sign-in. Null values mean unverified. Neither deletion nor revocation can be inferred from the deadline.",
+    "initial_cleanup_checked_minute_utc": "2026-12-14T05:10Z",
+    "cleanup_inventory_checked_utc": "2026-12-14T12:41:11Z",
+    "operation_history_read_utc": "2026-12-14T12:53:23Z",
+    "deferred_delete": {
+      "operation_type": "compute.instances.deferredDelete",
+      "inserted_utc": "2026-12-14T05:09:49.193Z",
+      "completed_utc": "2026-12-14T05:10:43.806Z",
+      "status": "DONE",
+      "error": false,
+      "scope": "The target matched the trial instance ID. These times describe the control plane operation. They do not prove a precise billing interval, erasure of GPU memory or removal of log copies."
+    }
+  },
+  "limits": [
+    "Console samples contain only counts of startup messages. A digest prefix in a console sample does not authenticate the workload.",
+    "The planned observation window, two signed probes, buyer verification, order and post-order scans did not run. No case was upgraded or reclassified.",
+    "The new buyer release policy landed separately and was not used on this VM.",
+    "Later cleanup evidence establishes resource and permission state only. The final routing comparison and buyer observations remain missing."
+  ]
+}

@@ -25,6 +25,8 @@ from .wire import (
 JOB_COMMITMENT_DOMAIN = b"TIMP/JobCommitment/v1\x00"
 EXECUTION_STATEMENT_DOMAIN = b"TIMP/ExecutionStatement/v1\x00"
 EXECUTION_PACKAGE_FORMAT = "TIMPExecutionEvidenceV1"
+FIXED_EXECUTION_PACKAGE_V2_MAGIC = b"TIMP\x02"
+FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES = 16_384
 _IDENTITY_FIELDS = ("model_id", "runtime_id", "settings_id", "policy_id")
 _CONTEXT_FIELDS = (
     "channel",
@@ -306,6 +308,27 @@ def encode_execution_package(statement: SignedExecutionStatement) -> bytes:
     return encoded
 
 
+def encrypted_fixed_execution_package_v2_size(
+    statement: SignedExecutionStatement,
+) -> int:
+    """Validate that a canonical v1 statement fits the fixed v2 encrypted size."""
+    encoded = _serialize_execution_package(statement)
+    framed_size = len(FIXED_EXECUTION_PACKAGE_V2_MAGIC) + 4 + len(encoded)
+    plaintext_size = FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES - _DELIVERY_ENCRYPTION_OVERHEAD
+    if framed_size > plaintext_size:
+        raise ValueError("execution package exceeds fixed v2 delivery limit")
+    return FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES
+
+
+def encode_fixed_execution_package_v2(statement: SignedExecutionStatement) -> bytes:
+    """Frame a signed statement and zero-pad it to the fixed v2 ciphertext size."""
+    encrypted_fixed_execution_package_v2_size(statement)
+    encoded = _serialize_execution_package(statement)
+    framed = FIXED_EXECUTION_PACKAGE_V2_MAGIC + len(encoded).to_bytes(4, "big") + encoded
+    plaintext_size = FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES - _DELIVERY_ENCRYPTION_OVERHEAD
+    return framed + bytes(plaintext_size - len(framed))
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -370,6 +393,28 @@ def decode_execution_package(data: bytes) -> SignedExecutionStatement:
     )
     if encode_execution_package(statement) != raw:
         raise ValueError("execution package does not use canonical encodings")
+    return statement
+
+
+def decode_fixed_execution_package_v2(data: bytes) -> SignedExecutionStatement:
+    """Decode only the exact, fixed-size v2 frame; never fall back to v1."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("fixed v2 execution package must be bytes")
+    raw = bytes(data)
+    plaintext_size = FIXED_EXECUTION_PACKAGE_V2_ENCRYPTED_BYTES - _DELIVERY_ENCRYPTION_OVERHEAD
+    header_size = len(FIXED_EXECUTION_PACKAGE_V2_MAGIC) + 4
+    if len(raw) != plaintext_size or not raw.startswith(FIXED_EXECUTION_PACKAGE_V2_MAGIC):
+        raise ValueError("fixed v2 execution package frame or length is invalid")
+    statement_size = int.from_bytes(raw[len(FIXED_EXECUTION_PACKAGE_V2_MAGIC):header_size], "big")
+    statement_end = header_size + statement_size
+    if statement_size == 0 or statement_end > len(raw):
+        raise ValueError("fixed v2 execution package statement length is invalid")
+    if any(raw[statement_end:]):
+        raise ValueError("fixed v2 execution package padding is invalid")
+    statement_bytes = raw[header_size:statement_end]
+    statement = decode_execution_package(statement_bytes)
+    if encode_fixed_execution_package_v2(statement) != raw:
+        raise ValueError("fixed v2 execution package is not canonical")
     return statement
 
 

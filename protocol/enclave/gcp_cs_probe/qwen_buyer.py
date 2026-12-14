@@ -44,7 +44,8 @@ def post(endpoint, request):
         conn.close()
 
 
-def appraise(bundle, challenge, runtime, jwks, verify_nvidia, *, settings=SETTINGS):
+def appraise(bundle, challenge, runtime, jwks, verify_nvidia, *, settings=SETTINGS,
+             session_factory=None):
     if set(bundle) != {"identity", "gpu", "google"}:
         raise ValueError("proof fields")
     h, evidence, proof = (bundle[k] for k in ("identity", "gpu", "google"))
@@ -60,7 +61,7 @@ def appraise(bundle, challenge, runtime, jwks, verify_nvidia, *, settings=SETTIN
     if local.get("verified") is not True:
         raise ValueError("NVIDIA appraisal failed")
     check_gpu_join(local, gpu)
-    return session(bundle)
+    return session(bundle, session_factory=session_factory)
 
 
 def check_gpu_join(local, gpu):

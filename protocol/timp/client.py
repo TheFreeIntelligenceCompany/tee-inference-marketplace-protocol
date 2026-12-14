@@ -161,6 +161,7 @@ class TimpConfig:
     registry_url: Optional[str] = None
     registry_signer: Optional[str] = None
     registry: Optional[ProviderRegistry] = None
+    require_gpu_attestation: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
@@ -221,6 +222,8 @@ class TimpConfig:
 
         if self.registry is not None and not isinstance(self.registry, ProviderRegistry):
             raise TypeError("registry must be a ProviderRegistry instance or None")
+        if not isinstance(self.require_gpu_attestation, bool):
+            raise ValueError("require_gpu_attestation must be a boolean")
 
         reg_path: Optional[str] = (
             str(self.registry_path).strip()
@@ -258,6 +261,16 @@ class TimpConfig:
         object.__setattr__(self, "registry_path", reg_path)
         object.__setattr__(self, "registry_url", reg_url)
         object.__setattr__(self, "registry_signer", reg_signer)
+
+        if self.require_gpu_attestation:
+            if self.allow_unverified_dev_attestation:
+                raise ValueError("require_gpu_attestation refuses dev attestation")
+            if self.registry is None and reg_path is None and reg_url is None:
+                raise ValueError("require_gpu_attestation requires a buyer-controlled registry")
+            if self.registry is None and reg_signer is None:
+                raise ValueError("require_gpu_attestation requires a pinned registry signer")
+            if self.attestation_verifier is None:
+                raise ValueError("require_gpu_attestation requires attestation_verifier")
 
 
 @dataclass(frozen=True)
@@ -793,19 +806,55 @@ class TimpClient:
         provider_url: str,
         verifier: AttestationVerifier | None,
     ) -> bool:
-        """Require strict buyer GPU appraisal before delegating a stream to BuyerWallet."""
-        if entry is None or not entry.require_gpu_attestation:
+        """Require buyer-local GPU appraisal for configured strict requests."""
+        required = self.config.require_gpu_attestation or (
+            entry is not None and entry.require_gpu_attestation
+        )
+        if not required:
             return False
+        if (entry is None or not entry.require_gpu_attestation or entry.gpu_policy is None
+                or self._registry is None):
+            raise ValueError(
+                "require_gpu_attestation requires a matching registry GPU policy"
+            )
         if urlsplit(provider_url).scheme.lower() != "https":
             raise ValueError("GPU-attested streaming requires authenticated HTTPS")
         if self.config.allow_unverified_dev_attestation:
             raise ValueError("GPU-attested streaming refuses dev-only attestation")
+        if self.config.attestation_verifier is None:
+            raise ValueError("GPU-attested requests require authenticated TDX verification")
         if verifier is None or not getattr(
             verifier, "_timp_require_fresh_gpu_attestation", False
         ):
             raise ValueError(
                 "GPU-attested streaming requires authenticated TDX and buyer-local GPU verification"
             )
+        return True
+
+    def _require_gpu_candidate(
+        self, entry: ProviderEntry | None, provider_url: str | None, model: str
+    ) -> bool:
+        """Preflight a request against buyer registry policy before wallet effects."""
+        required = self.config.require_gpu_attestation or (
+            entry is not None and entry.require_gpu_attestation
+        )
+        if not required:
+            return False
+        if self._registry is None or entry is None or not entry.require_gpu_attestation:
+            raise ValueError(
+                "require_gpu_attestation requires a registry-approved GPU provider for this model"
+            )
+        if provider_url is None:
+            raise ValueError("GPU-attested inference requires a registry provider URL")
+        registry_entry = self._entry_for_url(provider_url, model=model)
+        if registry_entry is None or registry_entry != entry:
+            raise ValueError("GPU provider policy changed or is not buyer-approved")
+        if model not in entry.models or entry.gpu_policy is None:
+            raise ValueError("require_gpu_attestation requires a complete registry GPU policy")
+        if urlsplit(provider_url).scheme.lower() != "https":
+            raise ValueError("GPU-attested inference requires authenticated HTTPS")
+        verifier = self._attestation_verifier_for_entry(entry, model=model)
+        self._require_gpu_stream_verification(entry, provider_url, verifier)
         return True
 
     def _enroll_pin_for_entry(
@@ -933,6 +982,28 @@ class TimpClient:
             for entry in candidates
             if entry.contract_address == self.config.contract_address
         ]
+
+    def _select_strict_gpu_candidates(self, model: str) -> list[ProviderEntry]:
+        """Select GPU registry entries allowed by the configured provider URL scope."""
+        if self._registry is None:
+            raise ValueError("require_gpu_attestation requires a buyer-controlled registry")
+        candidates = [
+            entry
+            for entry in self._select_registry_candidates(model)
+            if entry.require_gpu_attestation
+        ]
+        if self.config.provider_urls:
+            allowed_urls = {url.rstrip("/") for url in self.config.provider_urls}
+            candidates = [entry for entry in candidates if entry.url.rstrip("/") in allowed_urls]
+            if not candidates:
+                raise ValueError(
+                    "no registry GPU policy for the model matches configured provider URLs"
+                )
+        elif not candidates:
+            raise ValueError(
+                f"no registry GPU policy requires attestation for model {model!r}"
+            )
+        return candidates
 
     def _fetch_provider_quote(
         self,
@@ -1285,6 +1356,34 @@ class TimpClient:
         if isinstance(min_capacity, bool) or not isinstance(min_capacity, int) or min_capacity <= 0:
             raise ValueError("min_capacity must be a positive integer")
 
+        if self.config.require_gpu_attestation and provider_url is None:
+            if entry is not None:
+                if not entry.require_gpu_attestation:
+                    raise ValueError(
+                        "require_gpu_attestation does not allow a CPU-only provider entry"
+                    )
+                candidates = self._select_strict_gpu_candidates(model)
+                if entry not in candidates:
+                    raise ValueError(
+                        "GPU provider is outside the configured provider URLs or registry policy"
+                    )
+                provider_url = entry.url
+            else:
+                candidates = self._select_strict_gpu_candidates(model)
+                entry = candidates[0]
+                provider_url = entry.url
+        elif provider_url is not None and entry is None and self._registry is not None:
+            entry = self._entry_for_url(provider_url, model=model)
+        if entry is not None and entry.require_gpu_attestation and provider_url is None:
+            provider_url = entry.url
+
+        if entry is not None:
+            entry = self._snapshot_provider_entry(entry)
+        if self.config.require_gpu_attestation or (
+            entry is not None and entry.require_gpu_attestation
+        ):
+            self._require_gpu_candidate(entry, provider_url or (entry.url if entry else None), model)
+
         if entry is not None:
             self._verify_entry_allowlist(entry)
 
@@ -1612,6 +1711,10 @@ class TimpClient:
             if not cleaned:
                 raise ValueError("provider_url must be a non-empty string when provided")
             return [(cleaned, self._entry_for_url(cleaned, model=model))]
+
+        if self.config.require_gpu_attestation:
+            candidates = self._select_strict_gpu_candidates(model)
+            return [(entry.url, entry) for entry in candidates]
 
         if self._registry is not None and not self.config.provider_urls:
             reg_candidates = self._select_registry_candidates(model)
@@ -2085,6 +2188,8 @@ class TimpClient:
                 caller_idem if caller_idem is not None else f"timp-{uuid.uuid4().hex}"
             )
             try:
+                cand_entry = self._snapshot_provider_entry(cand_entry)
+                self._require_gpu_candidate(cand_entry, cand_url, model)
                 result = self._chat_single(
                     model=model,
                     messages=messages,
@@ -2203,6 +2308,8 @@ class TimpClient:
                 else f"timp-stream-{uuid.uuid4().hex}"
             )
             try:
+                cand_entry = self._snapshot_provider_entry(cand_entry)
+                self._require_gpu_candidate(cand_entry, cand_url, model)
                 if existing_caller_idem is not None:
                     channel = self._wallet.get_channel(existing_caller_idem.channel_id)
                     ceiling = int(existing_caller_idem.voucher.ceiling)

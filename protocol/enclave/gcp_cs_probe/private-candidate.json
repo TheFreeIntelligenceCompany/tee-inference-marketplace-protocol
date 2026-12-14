@@ -1,0 +1,304 @@
+{
+  "scope": "Experimental Qwen2.5-7B-Instruct on one TDX H100 in production-mode Google Confidential Space. Synthetic data only. Hardware observations must name the exact profile. Prior images have no credit here.",
+  "candidate_revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+  "runtime": "sha256:8e0a3075ee0827b3556418447cfa2152d06a223ae9ba985a4387d426552adb40",
+  "observer_revision": "d1c8b81b7a5718a3d69884e4bafda54a845b47d5",
+  "records": [
+    {
+      "id": "H01",
+      "result": "pass",
+      "observed": "Two live buyer probes accepted the signed production Confidential Space TDX launch, approved image, connection and VM identity, plus the buyer-verified challenge-bound NVIDIA report for one H100. This records the positive path only. Rejections on copies and simulated clocks are software evidence.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "hardware"
+    },
+    {
+      "id": "H02",
+      "result": "pass",
+      "observed": "The local verifier rejected a copy without the CPU proof and a simulated claim without TDX.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H03",
+      "result": "pass",
+      "observed": "The local verifier rejected missing evidence and a seller success flag without NVIDIA evidence.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H04",
+      "result": "pass",
+      "observed": "A clock simulation rejected expired evidence. The run did not wait for the actual proof to expire.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H05",
+      "result": "pass",
+      "observed": "A modified local device appraisal was rejected. The test kept the physical GPU unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H06",
+      "result": "pass",
+      "observed": "The verifier rejected an altered image identity on a copy. No different image was launched.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H07",
+      "result": "pass",
+      "observed": "The buyer rejected an extra GPU in the local copy of the signed claims.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H08",
+      "result": "pass",
+      "observed": "The buyer rejected a changed TLS identity before any order was permitted.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "H09",
+      "result": "untested",
+      "observed": "Only child processes restarted. Two accepted probes saw the same application boot.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "H10",
+      "result": "untested",
+      "observed": "The buyer refused a revoked GPU identifier locally. Historical policy for finalized jobs was not exercised on this candidate.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "H11",
+      "result": "pass",
+      "observed": "The buyer rejected simulated development claims on the strict path.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M01",
+      "result": "pass",
+      "observed": "Both probes verified the approved manifest identity and the measured application that checks and loads the pinned Qwen2.5-7B-Instruct snapshot. No independent operator rebuilt this image. Model loading is inferred from the approved code, not directly observed by the buyer.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "hardware"
+    },
+    {
+      "id": "M02",
+      "result": "pass",
+      "observed": "Measured startup required rejection of a changed descriptor and a one-bit mutation streamed from the first weight shard. This is an in-process control inferred from readiness. The live model was unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M03",
+      "result": "pass",
+      "observed": "Measured startup required rejection of a modified tokenizer copy. This is an in-process control inferred from readiness. The live model was unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M04",
+      "result": "pass",
+      "observed": "Measured startup required rejection of a modified chat template copy. This is an in-process control inferred from readiness. The live model was unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M05",
+      "result": "pass",
+      "observed": "Measured startup required rejection of a quantization change in a manifest copy. This is an in-process control inferred from readiness. The live model was unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M06",
+      "result": "pass",
+      "observed": "Measured startup required rejection of an adapter in a manifest copy. This is an in-process control inferred from readiness. The live model was unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M07",
+      "result": "pass",
+      "observed": "Measured startup required rejection of a changed generation temperature in a defaults copy. This is an in-process control inferred from readiness. The live model was unchanged.",
+      "artifact": "private-trial-40.json",
+      "revision": "23566699915acfaaaa916dd474d6e3ad2ef26016",
+      "profile": "Qwen2.5-7B-Instruct BF16, single sequence, max_tokens 128, padded-v1, fixed-v2",
+      "evidence": "software"
+    },
+    {
+      "id": "M08",
+      "result": "untested"
+    },
+    {
+      "id": "M09",
+      "result": "untested"
+    },
+    {
+      "id": "M10",
+      "result": "untested",
+      "observed": "Startup required rejection of a changed model identity. No new load tested invalidation of the prior approval.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "M11",
+      "result": "untested"
+    },
+    {
+      "id": "M12",
+      "result": "untested"
+    },
+    {
+      "id": "P01",
+      "result": "blocked",
+      "observed": "This was a startup rehearsal with no external buyer content. Complete seller-visible output coverage remains unresolved.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "P02",
+      "result": "untested"
+    },
+    {
+      "id": "P03",
+      "result": "untested"
+    },
+    {
+      "id": "P04",
+      "result": "untested"
+    },
+    {
+      "id": "P05",
+      "result": "blocked",
+      "observed": "The measured crash control completed after one authenticated fragment. Full persistent journal, device diagnostics and storage visibility were unavailable.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "P06",
+      "result": "blocked",
+      "observed": "Two fresh children passed their own code checks after the interrupted job. The rehearsal did not verify rejection of earlier buyer approval across this transition or establish memory clearing.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "P07",
+      "result": "blocked",
+      "observed": "The measured startup helper required overlapping authenticated stream intervals and different child processes, keys, generations and scratch locations. Both results contained their own codes and no other job’s codes. The engine required prefix reuse off. This is one synthetic pair on a single profile. It does not demonstrate simultaneous GPU kernels, erasure or timing isolation. The jobs share a system prompt and example but use distinct engines. There was no independent cache-state observation.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "P08",
+      "result": "untested",
+      "observed": "Startup jobs overlapped inside a synthetic helper. Two external buyers did not send concurrent jobs.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "P09",
+      "result": "untested"
+    },
+    {
+      "id": "P10",
+      "result": "untested"
+    },
+    {
+      "id": "P11",
+      "result": "blocked",
+      "observed": "A project-level observation does not cover all inherited routes, readers, billing or unretained telemetry. One retained log entry was unclassified and the metric observer refused the export.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "P12",
+      "result": "blocked",
+      "observed": "No buyer-verifiable rule established destination restrictions for the networked controller. Rejecting a deployment for violating such a policy was not demonstrated.",
+      "artifact": "private-trial-40.json"
+    },
+    {
+      "id": "S01",
+      "result": "untested"
+    },
+    {
+      "id": "S02",
+      "result": "untested"
+    },
+    {
+      "id": "S03",
+      "result": "untested"
+    },
+    {
+      "id": "S04",
+      "result": "untested"
+    },
+    {
+      "id": "S05",
+      "result": "untested"
+    },
+    {
+      "id": "S06",
+      "result": "untested"
+    },
+    {
+      "id": "S07",
+      "result": "untested"
+    },
+    {
+      "id": "S08",
+      "result": "untested"
+    },
+    {
+      "id": "S09",
+      "result": "untested"
+    },
+    {
+      "id": "S10",
+      "result": "untested"
+    },
+    {
+      "id": "S11",
+      "result": "untested"
+    },
+    {
+      "id": "S12",
+      "result": "untested"
+    },
+    {
+      "id": "S13",
+      "result": "untested"
+    },
+    {
+      "id": "S14",
+      "result": "untested"
+    }
+  ]
+}

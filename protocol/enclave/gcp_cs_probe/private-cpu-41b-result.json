@@ -1,0 +1,69 @@
+{
+  "schema": "timp.synthetic_cpu_result.v1",
+  "precommitted_plan": "private-cpu-41.json",
+  "plan_revision": "9a0e1ca3805f18a79679111a98227d2327f29e25",
+  "scope": "One Linux x86-64 Container-Optimized OS rehearsal of a pinned application image. Synthetic local launcher and no GPU, wallet, private buyer order, real attestation or payment.",
+  "source_revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5",
+  "runtime": "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a",
+  "startup_sha256": "1338404ac48f59680027fb78f3209188409dcdabe9ab410ccd5c5c086f86d93d",
+  "test_source": "rehearse_private_cpu.py",
+  "test_source_sha256": "c32213790053810b9a528f979f04fbfbc8d7279d541d9c479c8fb458d7266f5c",
+  "name": "timp-cpu-4afe-41b-d3bb0ae7f5ffbc94d4f7c63f4b147087",
+  "instance": "7674226870093799092",
+  "zone": "us-central1-a",
+  "machine": "e2-standard-4",
+  "os": "cos-stable-121-18867-757-13",
+  "begin": "2026-12-14T03:19:54Z",
+  "deadline": "2026-12-14T03:44:54Z",
+  "cleanup_confirmed_by": "2026-12-14T03:25:36Z",
+  "cleanup_confirmed": true,
+  "repository_grant_revoked": true,
+  "serial": {
+    "stages": [
+      "BEGIN",
+      "CONFIGURED",
+      "PULLED",
+      "PASSED_controller",
+      "PASSED_services",
+      "PASSED"
+    ],
+    "public_control_seen": true,
+    "bytes": 66520
+  },
+  "retained": {
+    "end": "2026-12-14T03:28:09Z",
+    "log_entries": 5258,
+    "log_hits": 5254,
+    "logged_port1_entries": 1352,
+    "logged_port1_hits": 1352,
+    "metric_series": 57,
+    "metric_hits": 38
+  },
+  "supplemental_metric_counts": {
+    "offending_connection_positive_points": 0,
+    "offending_connection_positive_points_by_minute": [],
+    "offending_connection_series": 0,
+    "offending_egress_bytes_positive_points": 0,
+    "offending_egress_bytes_positive_points_by_minute": [],
+    "offending_egress_bytes_series": 0,
+    "offending_egress_packets_positive_points": 0,
+    "offending_egress_packets_positive_points_by_minute": [],
+    "offending_egress_packets_series": 0,
+    "other_unapproved_label_series": 14,
+    "protocol_icmpv6_series": 0,
+    "protocol_other_series": 0,
+    "protocol_udp_series": 0,
+    "protocol_unknown_series": 0,
+    "series": 57,
+    "unapproved_location_label_values": 0,
+    "unapproved_location_series": 0,
+    "unknown_label_series": 0,
+    "unknown_type_series": 5
+  },
+  "interpretation": [
+    "A public suffix appeared in all three observed channels. The controller rehearsal used a network-disabled container. A real CPU PyTorch process created and retired local Gloo groups, installed the stricter filter, and confirmed socket and file-write refusals before a TLS listener was activated.",
+    "A separate service fixture used a simulated local launcher response. It verified the challenge construction and signature and checked a real read-only Base Sepolia eth_call returning exactly 416 bytes for an all-zero channel. This is not a paid test.",
+    "There were no sampled ICMPv6 series or unapproved geographic labels. The CPU VM had different infrastructure, boot code, storage and network traffic. Five metric series had unknown types and 14 had other unapproved labels under the H100 policy. This diagnostic neither qualifies the CPU host nor explains the H100 counters."
+  ],
+  "qualification_credit": false
+}

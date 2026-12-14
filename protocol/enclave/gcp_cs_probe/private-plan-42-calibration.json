@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "calibration_only": true,
+  "source_trial": "private-trial-41.json",
+  "prior_plan": "private-plan-42.json",
+  "prior_plan_sha256": "7eecb747840f46e6717baae1ec457cf5cf47701d5c68475c1a12d990d1548b77",
+  "prior_observer": "46ff0714e251b23f13411fd5eda0074f7f252bdc",
+  "target_name": "timp-priv-4afe-42-57f8c60a885bf4e26c2f3775880320d5",
+  "bounds": {
+    "start": "2026-12-14T03:32:29Z",
+    "end": "2026-12-14T03:55:00Z"
+  },
+  "observations": {
+    "strict": false,
+    "synthetic_scope": false,
+    "order_scanner": {
+      "public_marker_detected": true,
+      "unsent_control_no_match": true
+    },
+    "logs_control": {
+      "log_rows": 6149,
+      "log_suffix_hits": 6139,
+      "observed": true,
+      "refused": false
+    },
+    "metrics_control": {
+      "metric_points": 942,
+      "metric_rows": 67,
+      "metric_rows_with_points": 67,
+      "metric_suffix_hits": 41,
+      "observed": true,
+      "refused": false
+    },
+    "diagnostic": {
+      "detail_shape": true,
+      "empty_labels": true,
+      "exact_metadata": true,
+      "exact_resource": true,
+      "normal_id": true,
+      "one_unknown": true,
+      "receive_chronological": true,
+      "rows": 6162,
+      "runtime_numeric": true,
+      "runtime_prefixed": false,
+      "severity_standard": true,
+      "source_go": true,
+      "source_shape": true,
+      "valid": false,
+      "version_matches": true
+    }
+  },
+  "change": "This amendment precedes provisioning. The prior diagnostic required a Go prefix. The single retained trial 41 diagnostic used a numeric string. The Google client removes that prefix for Go 1 release versions. Require a three-component numeric Go 1 release string. Reject prefixed and free-text values. Keep every other rule and all historic observations.",
+  "reference": [
+    "https://github.com/googleapis/google-cloud-go/blob/main/logging/instrumentation.go#L29-L38",
+    "https://github.com/googleapis/google-cloud-go/blob/main/logging/internal/common.go#L48-L78"
+  ],
+  "limits": "These calibration results apply to the retained window of the previous VM. No live trial 42 evidence or new payment is included. This record does not authorize real buyer data or change strict qualification.",
+  "fresh_run": "The previously viewed trial 41 interval can check only for regressions. The next H100 must supply new, independently verified positive controls for each channel. A refusal ends that lease without an order. No changes to the decision during a lease. Future changes must have an independent basis, a regression test, a separate declaration and fresh-instance observations.",
+  "accounting": "Require the 128-token cap and a single sequence before funding. The 32-token probe in trial 41 was an intentional negative control. Require the recovered completion to match the signed streamed delivery, its expected model and settings and meter counters. At the pinned rates the micro-unit charge equals uncached input plus twice visible output, with zero cached or reasoning tokens. Check the difference between the 10,000 deposit and this exact charge against the expired refund. A variable-length model response means the realized output count is not predetermined.",
+  "version_limit": "The format comparison uses published Google logging code. The exact Go runtime and library version of the platform diagnostic producer are not authenticated by this comparison. This exception supplies no software identity evidence.",
+  "observer_revision": "16ba3d1ce2274281b2f6d2ec4bf4fa60d2ee385a",
+  "observer_archive_sha256": "dc53400c740c5fc2e3e516b79dbbd507b8b54304eb65128acf3e377d779637d7",
+  "observer_wrapper_sha256": "cdaff876c7c981c012d7dd45ab54f008fd5a7feefe3c02314c630dcdb5520668",
+  "h100_scope_sha256": "e00c7d8a3b2da4612bcd882062aa81a7fb7d380ba3998378ae426d9b17158c78",
+  "replaces_only": [
+    "observer_revision",
+    "observer_archive_sha256",
+    "observer_wrapper_sha256",
+    "control_sha256.private_h100_scope.py"
+  ],
+  "scope": "The amended version governs the retained report and serial review. The previously pinned observer still supplies direct project visibility, routing and startup indications. No changes to buyer, measured worker, instance, testnet actors or private scope."
+}

@@ -1,0 +1,179 @@
+{
+  "format": "TIMPPrivateSettlementVectorsV1",
+  "qualification": {
+    "synthetic": true,
+    "purpose": "Public conformance fixture for T05, T14, and T26 private execution settlement and recovery.",
+    "assurance": "No hardware, attestation, or production assurance. Production policy must reject this fixture as hardware evidence.",
+    "key_derivation": "Tests derive deterministic disposable keys as SHA-256 of the exact UTF-8 public labels in key_labels. No private key material is stored in this file.",
+    "limits": [
+      "Synthetic messages and results only.",
+      "The fixture does not establish that a real workload executed the model or protected private data.",
+      "The fixed signatures and ciphertext are protocol examples, not trusted hardware evidence."
+    ]
+  },
+  "protocol_order": [
+    "The buyer and seller derive the same salted, versioned private job commitment.",
+    "The buyer signs the existing channel voucher for that job and spending ceiling.",
+    "The execution key signs the result and approved model, runtime, settings, generation, policy, and attestation reference inside the encrypted package.",
+    "The package is encrypted for the buyer reader key; its ciphertext and release key are hashed into the outer receipt.",
+    "The meter signs the existing outer receipt after the encrypted package is complete; a keeper can validate and relay this outer claim without decrypting it.",
+    "The buyer decrypts recovery data and independently verifies the inner execution signature and result."
+  ],
+  "key_labels": {
+    "buyer": "TIMP private settlement vector v1 / buyer",
+    "execution": "TIMP private settlement vector v1 / execution signer",
+    "meter": "TIMP private settlement vector v1 / meter",
+    "reader": "TIMP private settlement vector v1 / reader"
+  },
+  "inputs": {
+    "chain_id": 84532,
+    "contract": "0xA54538446Add7a6cCbb62087eA9a433eA712806e",
+    "model_id": "0x7a8b6532b948e7a4890d61ec2ed7f6162e35f30d0362df1a633e1cbc28ac9760",
+    "runtime_id": "0x83a0231f1c8e6db941aecf4194a4bc8a7784718c6ebc6322520f66a96ab60ae1",
+    "attestation_ref": "0x6ab273b59f2458d22e1f2479f5bba8a8abaf5d0de7e3b251a26d78169ca8c43d",
+    "settings": {
+      "profile": {
+        "model": {
+          "id": "synthetic-fixtures/tiny-instruct",
+          "revision": "synthetic-revision"
+        },
+        "sampling": {
+          "max_tokens": 32,
+          "temperature": 0.0,
+          "stop": []
+        }
+      },
+      "generation": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "tls_sha256": "abababababababababababababababababababababababababababababababab",
+      "isolation": {
+        "prefix_caching": false
+      },
+      "privacy": {
+        "private_chat": true
+      }
+    },
+    "chat": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Synthetic vector input: what is 2 + 2?"
+        }
+      ],
+      "tools": []
+    },
+    "salt": "91bfa022fc088bb8ab4ffddab5f10b8504b91feec969817a020b62bfe2e5a6b0",
+    "channel_salt": "315820e83f831eb93c9c381408edced3534c53a7ee5e935c75be82217cc12908",
+    "terms": {
+      "provider": "0x2E58DB06a32EAF5Bb9969cF118d6E88Aefdf5AC1",
+      "meter": "0xeE0585b1e933a21A1fF470Ad367d930857F5811e",
+      "reader": "0x6ea6e6becc48f0f834cc000443d0296999abe9a0bd4e2cc8c9768144ead4a806",
+      "deadline": 2000000000,
+      "rates": [
+        1000000,
+        0,
+        2000000,
+        0
+      ],
+      "auth_mode": 0
+    },
+    "deposit": 10000
+  },
+  "valid": {
+    "job_id": "0xcb355218abd6b566ab22205f252ffda643f83620f7a0f96d07b7da27787bad2b",
+    "settings_id": "0x58676fe6ba9a8219a665aedea518455d503c41dc362ca1c9f4b68146e284f4ec",
+    "policy_id": "0xff07261f8bfcd121bfde8c5cc3edd1e1bd98943e177a0d1b3b44a7454d232b31",
+    "buyer": "0x4A64AE6f75e4757447b0921828F11516B3b1dCf8",
+    "voucher": {
+      "channel": "0xfb36ed96b7ebe11a02f9f364af813051cc797e1cab6c91fb84ef64bb011ee619",
+      "job": "0xcb355218abd6b566ab22205f252ffda643f83620f7a0f96d07b7da27787bad2b",
+      "ceiling": 10000,
+      "valid_until": 1999999940
+    },
+    "voucher_sig": "850a97f1c70b98974666cb1eaa0ebbff3e6a04194c1ac094846d8c28681b6f1d58402564f029c9b18e44395a2a927281811076d2b4a2805464514341b0f031ed1b",
+    "envelope": {
+      "channel": "0xfb36ed96b7ebe11a02f9f364af813051cc797e1cab6c91fb84ef64bb011ee619",
+      "ceiling": 10000,
+      "valid_until": 1999999940,
+      "voucher_sig": "0x850a97f1c70b98974666cb1eaa0ebbff3e6a04194c1ac094846d8c28681b6f1d58402564f029c9b18e44395a2a927281811076d2b4a2805464514341b0f031ed1b",
+      "receipt": {
+        "job": "0xcb355218abd6b566ab22205f252ffda643f83620f7a0f96d07b7da27787bad2b",
+        "counters": {
+          "uncached": 1,
+          "cached": 0,
+          "visible": 1,
+          "reasoning": 0
+        },
+        "package_hash": "0x05a9043435720f8439d1fead0fa2a72e678a9e34dd58c801b68f634f184c119c",
+        "release_hash": "0x0f8ed80b3fd83be029dcd213c652d3b3c1144a781c67802021604f1987de208f"
+      },
+      "witness_sig": "0x4e1ece1bc94f9807c28641bee10639d5ffd0d5a3382ad29069055083601215db77483100cd7c6043ac1eb06f6e40476289452675c52c5a3e909d29444c322cc11b",
+      "encrypted": "0xfaaeea372083163b79c33d4541b94f879da46fef1d311e1ae8feec177126c384ce7d98ae888a21f27a6f1db2935398d97f0be3f691ca3a206c9afa4a1a06d34aed72e6592dfc82a50c35f7a611bf1baa86245585c6c028803d99a987a484abdff6640a965c7fb50e6bd52a6cd9fd1c1697870db3315dd6f14be40a78a1c6fd50a82fe7bb690ff30bef3a2b9f2b4ea1ef9eb686fb0e1987d281bd9f449e785e60510673738c0cd134730c24ab19b01b0f7db6f8ec397486e62e1211b4221d6eaf2f8398693aedbfae8e0fe82ee24fe05fb41b11a72af3aaa41b78fe3960b05ab4d519377299c7ef7bffbb3e0f09ba76cc04a30b489e551fbc420ec4545b35850cd60eec4fda0d34b8ab08596794102a1ff78bb3bee6856dc84a5bf96eabf746e1d72ad24a6973cc4ac586d0cdbc6205eda11889ee9f90cb87fc16e45e70b07a5c8491d02184695ef208c8f57c81e6b837b9b3e48daf815cf54e663b4cde21f109fa84a055b4e25addfe4c82ee7dd97650346914d35518b4415de7dc5e8f3444a52e93b65b923b50c3396efd8ea4ae0ad342d7c90e7475774782b42fbf9de5949f771aae6cfe7b4199758f130e08933b30251aa444c995be0fcaa89cefd304735629f1583294eb197d2c6c6b363325eff3f15e58c3d69921d4c4e9cfba38c614d782a32cdcae9c2f4f2d59e8b0d5365eca62ee5e0edbe155b14811d0b518e41b5eceaf15da7ce441fe442de83ce2106bce3b446f5670df9f40c023122e31bb6f123a249d2da900602d1f044c0484bae10f25aa9be925a9032c3f390ed4000f1786d463ab039d069446f0c023cae3adcc8fff89fd7045dddd1be18100d9f328629f58550ec3c0703a449f866f2cc8791e4e09e76da93e1c10727312730b239026c428d38c26c1eae45ce523f239ce5b4fad45ab7a5fab86f997cc1abeaade41773e7035a746bb278c19eff5cf52bf28266afee978dce55e910eb539bc8f9ad006e27ec90abb9ffee7f3c7904c04671bfc002a4d76f6acc6e0bb0bc25d8413bec8bed2c878271215688e3914bd56af7250b04766df36930149ca7f600438079b43cef88bda11b1f288d228d22a87335b7339ed589c60899ec28dfdbd171214d75abac2504829a965381730e3daa2ae1b6e61ae249b461f6ac96197fd500d18c6797583211dcecf5a0dda5a0cd88c89dc8000853584b05e454a1bbf45fe50c76fafd5bc7062f5d26e3a7cd9408d5fc860f392e8099eea475763153db3b86296433423cba78b4045e3f26c61a8f84036b0c89731239d7b4cb7a0c9a59f221801cfab77155c096ef1725a466dbec589873fc40a0a57d0f19d63c9153a1be33f81343fc5b80cb3a410fb46d525066607a32ed21b8fc5b899bd54ffa1f5b11f44edc777d33e0dd01007e3dab8c4089f80d5852a036add61557a4adc9480a7e412720ebe33e75cac37ed87d0fbb73a2000bb728a8279d161934fc3aa2828f7f9abf878acd44176830c9781cc6d2598c77ce75e5ade7596395fc9561252e0d99ab00959428b885e1c45d054af5351518888bb231ef45d30b7d6768fc20fe1c18aec09f4ba4c6cd7c90ea5090f2400433885e28a5f9cd1314e85168daf5b9a54c014000b937ab923759ea8ab1c36ca0d1ab64e95c464e80fc8714932fc57520c8a5f43b1f47649331fb21dc5882d98f97a3e1a290668bb14e247b6dd72a77e2ee33ccc0a01b359e7bed138925d12b2b94565020c8f4d5c3f96cea0897cfcda399fd1cc26e3057a289792442cba86d84365aa92c21c99971960bb58a564931c3ffb5ac69411bea9ec48b6b58b2000750ec8110f78654b",
+      "release_key": "0x1006cbd7324a85eeb6743a601afd0c2b46abd0465faa9a2654cf9fc15cc46acf"
+    },
+    "expected_charge": 3,
+    "expected_recovery": {
+      "content": "Synthetic answer: 4.",
+      "finish_reason": "stop",
+      "model": "sha256:7a8b6532b948e7a4890d61ec2ed7f6162e35f30d0362df1a633e1cbc28ac9760",
+      "status": "complete",
+      "usage": {
+        "cached": 0,
+        "reasoning": 0,
+        "uncached": 1,
+        "visible": 1
+      }
+    }
+  },
+  "invalid": {
+    "partial": {
+      "envelope": {
+        "channel": "0xfb36ed96b7ebe11a02f9f364af813051cc797e1cab6c91fb84ef64bb011ee619",
+        "ceiling": 10000,
+        "valid_until": 1999999940,
+        "voucher_sig": "0x850a97f1c70b98974666cb1eaa0ebbff3e6a04194c1ac094846d8c28681b6f1d58402564f029c9b18e44395a2a927281811076d2b4a2805464514341b0f031ed1b",
+        "receipt": {
+          "job": "0xcb355218abd6b566ab22205f252ffda643f83620f7a0f96d07b7da27787bad2b",
+          "counters": {
+            "uncached": 1,
+            "cached": 0,
+            "visible": 1,
+            "reasoning": 0
+          },
+          "package_hash": "0xe68014bf9ebca6d47b96f56214620bc23a74f2580a26565d0b3f2c553d87e017",
+          "release_hash": "0xceea3e52bef22f46055535d79b82e2d92f82ef49161b768ca32f1c69f5e0b1fa"
+        },
+        "witness_sig": "0xb8c923339ad6f73a73f31ba1e80f8b7de78b95875e01db3dfd0e096e2012c3df10cfdc2863fc8203fda0f61f98a1a564c8dcd14d29c10369bd8aca65dd8bab0b1c",
+        "encrypted": "0x762fd695ef52363173b54ec1d099e3e110df53e0891a0ca7c5673b7ef58b68b1638d707853cb0178244d355d2cc65757811dd84fae12fd95367314f9f4bb85cf3f7401878b4688ca369a9a5d044636065927e8248f2ff93a32325076a0766ab271b9763c10239045741c03bfd48abbf9db61e20f8d59af7cb61b2d534b7b4e84329c854e377162144505b72d7a31d60202900917aa9687ed0a487c138d0854633f29cb994ff3dfcf1ff72eb23ce77ab21813097e64fafee6850fcc6441ae2d16aeb28ac5de99b5a70ecbba4531a0442aa4c6c6b7800a358882249fd3c61a5d05ddc4f6f1fc08e5ac95913b31d77ce6f7b573d7d75921241dc03f992804380cf85da4537adc6cf3f09cf7aac8c9bc377b3020229a7a390773f932ec1c3a9bb7ac4656644ff30a7daa1a59e8725d5977120a8534867f6b7b5335d0abe17163a5eaa8fdf53872006bd733760f6b3ae150863c15369bbe4a8ad83cd077d1addecb8247007f1a1aaaa5a1297fa837d54201cb59ece2c0deb9604fe2b831c90d7691376fd187608d760724b2b63f8f3018325086c1dbd370af5ac46ae596bd9fae1c17d23c5050df8cec3446a19469ec279f918a7163fe708adfffe366f0f3e3c8f9a83a0b89262f7ab2de6205ccceaf0e22342c5b83a83476fa9965e982fd30962c2f7a176d8455deb022d584cdfbe009faa5b75e88f3b3b41eeedb213e1cd7311d8ae184a5e88824671bf395b78c7bc1fb8fc156c56a65dbfd809ed9bc41f112515e692b929adf3d391ea145c1a2864c1fe7f1c552833975e21a59a813c67af629c07d78420eb60e0571675b54fd5e3e822056f79dc890a02bc10f5ddc29d7c0112f4f80e80ae222f5a14b64fbe6cca1283437bee4680ba6ff936558928e660312387475227ddef53efab463d4f6f46334a478caa114dbbe4803f27091bfa18b959dd4b960e27f6996081b69e59881325ccbf9a6b178d7aaf9b96a8656a5689610b69f46d2e894186883143e1790a7fb6c6da4b172b62df629bbe20f22396164b2b08b9434f14e7077b51baaf05a29015432f8000774c3afa21a0538b0a571a1ded2dd87b245228b16582bcfc5839791e2797d96e16d1c1457111d81388cbe702867e1d72cdfd0c31ee962046be41eccc96005905460fa5f78836139c42e10d1b32341cd2dcd35cd335bb1085251bf4096067b55e3c33292bd1a101f456038e413de31ff4bb6d357709d3d2c2d91946324ec6a7134bb9be437faad73d9a49754b3a07bcea3f4baa004c6daf7cfa61669aff51b19148cb3480efdd2c0902e7464a3ed339fd7dc65908fd83b2b256f51fb4ea95ed7190f06f6cd8a420311eaef7afbc1a4559aca218d371a3f02ea7dfab8e63a8cca21e249ee04c0ae89f1e116a2246f427845ae93af3a1b37a4e7ceed3a274e03de9d63a6fa0619ee07053d074e0ccb1af314b38113bc56e77000c059040d4de150e4f28d27dd0bdf8b0a0f333d64e250866bd96072fe75a7488146871628da3d870cca032503a92d8ef875ea5b893562c4319b13223b69403f03fead30c73e3539df48d7378d5bd47dff7612986be8008fa72d2a73eff9700d2548d2a01d805ee3e6e3d7b8683fc4a62c7bbab75bc5efdef3a6c5c2271697abfcc5c1e1faae7b33843aff31090797bb0c434dd26f2435640a4a73170e604caa80948a2e0abdba5ddb12a1dacb867af1392c4800ac003f8398480296027adc52cd90f15af7aa493af1e2d1781d5fdb14ed1900a863b2f648502d6aae2d10841c8e0e395b9882f4898bff42a2a92a766ed12a97d6cd1b7c0bd7b982b4bf1f71e0fbe822",
+        "release_key": "0xfe0ed8c430a9c31127a4b6d421f4955056165c6eb82a99235d66b4fa57d59606"
+      },
+      "expected_rejection": "buyer did not authorize an incomplete result"
+    },
+    "changed_result_with_original_execution_signature": {
+      "envelope": {
+        "channel": "0xfb36ed96b7ebe11a02f9f364af813051cc797e1cab6c91fb84ef64bb011ee619",
+        "ceiling": 10000,
+        "valid_until": 1999999940,
+        "voucher_sig": "0x850a97f1c70b98974666cb1eaa0ebbff3e6a04194c1ac094846d8c28681b6f1d58402564f029c9b18e44395a2a927281811076d2b4a2805464514341b0f031ed1b",
+        "receipt": {
+          "job": "0xcb355218abd6b566ab22205f252ffda643f83620f7a0f96d07b7da27787bad2b",
+          "counters": {
+            "uncached": 1,
+            "cached": 0,
+            "visible": 1,
+            "reasoning": 0
+          },
+          "package_hash": "0x4206bc820b587e56c1574c599d978093f3c38c637599469ac952528d19041736",
+          "release_hash": "0xcf022075742251cad35f2c2d90ee325ecb62dc0dc6ad7b2a0b9a9e6cb49ae30f"
+        },
+        "witness_sig": "0x16ac75e112733f651e66b380cee602894a841f982cbd4f392cbf89951471404b59ebd7d861d89d99766e740e184730593b1bf5df1a32a6b2fc39e8fbedf78c4c1c",
+        "encrypted": "0xa92410a0154fc0baaa6c4aa49cee54b27f58fffc92ffee39ad81799e727deafb9a3f70404ba80af990ea2ec51f4cc1c10d662baddba6996c9fb6e7d47c3d4a1856f3e911fbf41839691b7b8232367a8217f1b389c9888f0a04a70295b35fbbc8a9ce68351fd80db3f01bd1808fb3e20725188ff07aa636752a2b894c8258d8c6ff56da2cdea745ec673fc7c93a975c134bdfcc3a1f5c66f5d62d0de04a58bb06487c0e66eb34e04f72aa365618e37ae6906805a130912c738554cb5dda6f5f60652447ac6f321f695d5d3ea02b06fc775972b6995e1b07be51de94a069b261561d0081e17e47ff2bdd96687923cbf27f60322cc26c56b3dc23a76cff0a62e17029b227b422ced73333bbf2618109f4e6b3bf68cf16acc4ca96ff771424f08010a21a2387ca932efb50091da6c01e5d8ce1cc0b17f1faa62e646124c788d71814e98a9b2811544b5a6510869b34bb74549a64cebf1d300bcbac54a2385ff2eedede2a92f4441f78d37ecbf398733ba0ab93177492e1dbef4a094d193fa7f647b86ef39646ea87ee37cb55c2cf1afa3af5b6469f805319077d97c991de8d6575fd5c659b959198d858e4f1430ca64e147721e65fc945d58d021684080bd2ee6cec933ad4d8c15c06d714d9cf35f26caa067e312f37914645ce1db196e249cc34e785e848a408413830450a5e4924e73a30c5b90e74532934197982574e89636605f9517e7928bba9e0383774e7a2fe1b7a98b6e542944442fd467bae250ebdddb2cfd670609fe56d709f2ca2ae8783b796e76fdda5feba027dd7416affad1242114b904a7d4bfd6dd6f996ed8dfd03ea6d2127e505271dee330f51f53fed726951649bb74a3ceb7e0fc280f9f9105caad5f692c4b130866be21cc172e97e2753c745d5c2eaf90adedf3fc9e43d8ea19c70b7765a030ff77cadc384d8d8b614ff657085ffb4d6d35fe2042b329f27422f126d2ccdffd90f1e9e99bbd823c85960604ffca5e83516b13c79a653b62673893978da294b932a7fb75cc457ac5ff5ea4f84a5426a012b5165c72e4cca5a6a9440884e413631d5694bb7ffd963a32d1baa695f7a484d480d361218cf264e4ab7cec647a219fad1aae13e60169df7bd30eac3174d0b3ac99485af711c0609681d6d5ec61eec9db3e8486af44c659a8445f0370b3726d5a03257fc5931e7146ae29eda656067c606a8791a450a92174edbee17d2378b0e8f488eedaaae067e9f0b46a8b6b6dadaaeb2f606bcecf3ef1a3ae84f3756e322a1f9c0e5102fbec079fef2b8df65daef6d3c843270228cfbf5e73f65f76ad14d2e045546af2d8eece707805c93a45b4c035e1792d178739774ada102695886ddf30bcc33b7e161f5679325bc7f1464d31262e3a6103d71588b94d5039e1008916200b8406776daf01798bbdf072486f6cb5ed9e7ae10f1ad0889ce5b5227a4772013ba5655cd5383ce7104efa0cc6f34af4b17d2b30ed8954541f445b6b553f3b3988b9f55dbc8bf371d4ab6f29463c1de0786cdeb4478840244335f6e812139a94178f60d6e9f24713250b05c55aff5ef5e429d8b7ecdf173e3564cad9647ede94e894b1a5bf8b71ebfafb1d0ffd8a6c143768eda5b1983d4723b37738fbf3ff16f09f9c644f0d07ca34a9f88251e65426bd7cdb14ba24465616527d76171516b61b8838cbb86614033c384bf11ce8cc57bb45e81a39f56cd157aa9a0ca7620ee420a78e489e54f6c0255d90b338e2277ec4042e2b2c273f9dc3cb97c5f2118700d61397917f57ce0b9621efc543ac4168223537c44fb10b39e3d9e9c25c467461a609346c8773453c2c1dc484fb3274baf9f161f34838d53c6a1b014b5",
+        "release_key": "0x7e87fcde144566e49561d829b62071311c21362e89c5b6f76c48013b668182a9"
+      },
+      "expected_rejection": "execution statement signature verification failed"
+    },
+    "modified_outer_receipt": {
+      "mutation": "increment receipt.counters.visible without resigning",
+      "expected_rejection": "claim receipt meter signature is invalid"
+    }
+  }
+}

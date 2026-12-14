@@ -1,0 +1,27 @@
+{
+  "schema": "timp.private_worker_lease.v1",
+  "applies_to": "private-plan-43.json",
+  "applies_to_sha256": "fe7b345ba3d089ba1aaa72603782cd8be267eddd457219ad3d24152fd2cc1607",
+  "scope": "Additional checks for one synthetic VM before any grants or launch. The measured runtime, buyer, observation rules, synthetic order limit and 49 cases are unchanged.",
+  "previous_cleanup": "Require authenticated confirmation of removal of the trial 42 VM, test disks and both temporary grants. Check inventory and absence of the grants again before adding access. Stop if cleanup or permitted spending is unresolved.",
+  "validator_revision": "a7dbc6cd94c4edb570727d49e366c6748a047735",
+  "validator": "private_lease_window.py",
+  "validator_sha256": "de2ac5629d39dcd31f3b661ad016358594d26ac069e597dd2acf95de74f6e8ed",
+  "operator_files_sha256": {
+    "gpuGrant43.sh": "7a20176afbb9d7b0e671552ea6f2df085bc46c6edbdc128718d3d6ba4059e2da",
+    "gpuVisibility43b.py": "d229716712f917bd7765b9c91ef6c712d4ad76a800ad28a2f72295b6898eaaac",
+    "visibilityRun43b.sh": "20b92b0b6c961637b8460a42220ee2fc2b6204a037632e82cac6e61bfa40c58a",
+    "credit43.sh": "17b6b76f81a3973e447c1c5d18f207ab4ddcf952a7cc67767d2e8b12f7ee2bcb"
+  },
+  "replacement": "Use visibilityRun43b.sh and gpuVisibility43b.py for live visibility. These replace both original visibility files. Preserve all prior checks including exact matching of both IAM conditions. The unchanged grant command also checks the original inputs and plan.",
+  "action_order": [
+    "Verify the grant writer and additional checks by hash before granting. Keep the exact account, roles, resource scopes and common expiry. No unconditional fallback.",
+    "Read the live VM from the dedicated project and zone after launch and again before the order. Require both direct grants to match the approved expiry and VM name. Check the expiry against Google’s creation and termination timestamps independently.",
+    "Require a running Spot VM with DELETE, at most 35 minutes from creation to termination and consistency with the effective termination time if reported. Require more than 90 seconds and no more than five minutes from termination to IAM expiry. Reject malformed, stale or inconsistent observations.",
+    "If a condition is missing or incorrect, stop before authorizing the order. Follow the existing cleanup path. Only check seller credit after a confirmed claim using the amount approved by the buyer and verified by the keeper."
+  ],
+  "limits": [
+    "These checks bound operator resource exposure. They do not attest the worker, protect plaintext or establish the absence of inherited roles.",
+    "An automatic deadline does not confirm removal. Confirm actual deletion and explicit revocation after the test."
+  ]
+}

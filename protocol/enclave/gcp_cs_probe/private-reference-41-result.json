@@ -1,0 +1,21 @@
+{
+  "schema": "timp.buyer_release_reference.v1",
+  "scope": "Local offline comparison against the trial 41 release policy. The buyer and Linux builder ran under one Studio administrator. This gives no additional live, third-party or order evidence.",
+  "date_utc": "2026-12-14",
+  "reference": "private-plan-41.json",
+  "reconstruction": "private-rebuild-41-linux.json",
+  "buyer_revision": "353bd14c263d16790b78e0d1ffd5310dd2d77857",
+  "buyer_os": "macOS arm64",
+  "builder_os": "Linux arm64",
+  "profile": "128x1",
+  "outcome": "matched",
+  "receipt": {
+    "layer_sha256": "sha256:52902970ebf0fc5d740f8860b4e85c19c8196ed180f70c1df8c7a72f70ea268e",
+    "model_id": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+    "model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "profile_sha256": "sha256:0bc3efbbb68c2fa5ba3a9acc79b698dfc70dc3b518bf179c97d3984263608804",
+    "runtime": "sha256:cd5ef269852cec89fb7e487926ac0cf5c2ac0544001c71c408b735b7272f325a",
+    "static_policy_sha256": "sha256:c5af881df9671516ee1f5cad6d6967a04356f9cfc879cf1a0759711bb812060b",
+    "worker_revision": "76196da6c8a5aaf9ece9c776cf8c060e4d1894e5"
+  }
+}

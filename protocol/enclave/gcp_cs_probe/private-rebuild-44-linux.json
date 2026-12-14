@@ -1,0 +1,51 @@
+{
+  "schema": "timp.offline_worker_reproduction.v1",
+  "date_utc": "2026-12-14",
+  "outcome": "matched",
+  "source_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0",
+  "reference": "private-plan-44.json",
+  "attested_reference": null,
+  "model": "Qwen2.5-7B-Instruct BF16",
+  "environment": {
+    "builder": "Linux arm64 in a local Colima container on the same Mac Studio that performed the earlier macOS build",
+    "builder_image": "python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "worker_target": "linux/amd64",
+    "python": "3.12.16",
+    "go": "go1.26.4 linux/arm64",
+    "go_archive_sha256": "ef758ae7c6cf9267c9c0ef080b8965f453d89ab2d25d9eb22de4405925238768",
+    "zstd": "1.5.7",
+    "zstd_deb_sha256": "55a12a9a05d48130b1c2ddb86c0ce76d1aa5df25a2424c3a2f7280762b7e56e9",
+    "network_during_build": "none",
+    "read_only_container_root": true,
+    "host_mounts": 0,
+    "non_root_uid": 65532,
+    "diagnostic": "Go reported that its default GOPATH and GOROOT resolved to /work/go. The single-file builder used the local standard library with modules and network disabled. All comparisons passed."
+  },
+  "inputs": {
+    "source": "Git archive of the worker revision. No files from the deployed private image or prior staged layer were used.",
+    "dependency_lock": "build_private_layer.lock.json",
+    "new_public_downloads": 0,
+    "verified_dependency_files": 950,
+    "base": "vllm/vllm-openai",
+    "manifest": "sha256:6cf9808ca8810fc6c3fd0451c2e7784fb224590d81f7db338e7eaf3c02a33d33",
+    "config": "sha256:d1a544bfefdcd51fb42a9cc64d29df092127a7f1706f7a284aac26e5c48c468d",
+    "base_method": "Reused the two cached public descriptors. Verified both file hashes before passing them to Linux. Rechecked all 21 cached artifacts against the release lock when staging."
+  },
+  "results": {
+    "uncompressed_layer": "sha256:de9f21fe8b2b555f1f387de2e45422b41840a14ac798b8cd68fa16fe23a12261",
+    "compressed_layer": {
+      "sha256": "sha256:bc85e1523b5e97a0841197d9c3e7a361184360e66ab1e0f12e65931888c373af",
+      "bytes": 51221067
+    },
+    "image_config": {
+      "sha256": "sha256:2174c19531606c5f1aedfb4466adf8af133e21713664bee593fac7a8c9a82be4",
+      "bytes": 24518
+    },
+    "image_manifest": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b"
+  },
+  "limits": [
+    "Linux and macOS ran under the same administrator on the same hardware, with shared Git and cached public inputs. A separate operator has not reproduced this release.",
+    "The build reconstructs the worker layer and manifest over pinned base descriptors. It neither builds the entire upstream base image from source nor examines the behavior of every dependency.",
+    "This checks source-to-image correspondence. It supplies no fresh attestation or buyer privacy evidence."
+  ]
+}

@@ -22,15 +22,20 @@ from qwen_link import bound_challenge, encode, gpu_nonce, identity, session
 from timp.wire import address_from_privkey, envelope_to_dict
 
 
-def google(challenge):
+LAUNCHER_PATH = "/run/container_launcher/teeserver.sock"
+
+
+def google(challenge, *, launcher_socket=None):
     key = SigningKey.generate()
     public = bytes(key.verify_key)
     nonce = hashlib.sha256(b"TIMP-CS-PROBE-V1\0" + challenge + public).hexdigest()
     conn = http.client.HTTPConnection("localhost", timeout=20)
-    conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.sock = (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                 if launcher_socket is None else launcher_socket)
     try:
-        conn.sock.settimeout(20)
-        conn.sock.connect("/run/container_launcher/teeserver.sock")
+        if launcher_socket is None:
+            conn.sock.settimeout(20)
+        conn.sock.connect(LAUNCHER_PATH)
         body = encode({"audience": "https://timp.invalid/gcp-cs-probe/v1",
                        "token_type": "OIDC", "nonces": [nonce]})
         conn.request("POST", "/v1/token", body, {"Content-Type": "application/json"})

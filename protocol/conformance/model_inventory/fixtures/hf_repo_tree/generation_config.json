@@ -1,0 +1,12 @@
+{
+  "_fixture": "SYNTHETIC TIMP T06 conformance fixture - not real generation settings - DO NOT LOAD",
+  "bos_token_id": 0,
+  "eos_token_id": 1,
+  "pad_token_id": 2,
+  "max_new_tokens": 8,
+  "do_sample": false,
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "top_k": 0,
+  "repetition_penalty": 1.0
+}

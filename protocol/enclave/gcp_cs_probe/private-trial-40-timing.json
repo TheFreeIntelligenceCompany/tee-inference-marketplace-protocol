@@ -1,0 +1,60 @@
+{
+  "schema": "timp.private_supplemental_timing.v1",
+  "basis": "private-trial-40-followup.json",
+  "source": "private-trial-40.json",
+  "observer_revision": "e4f68187c08e15fe130f88bb0bc47bd0f9162e50",
+  "mode": "retained --details --timing",
+  "start": "2026-12-14T01:50:00Z",
+  "end": "2026-12-14T02:08:00Z",
+  "exit_code": 1,
+  "scope": "A repeat read of the same historical interval with a new timing analysis. The logs and metrics reports were identical to the prior retained follow-up. No VM creation or new order.",
+  "timing": {
+    "image_event_offset_seconds": 66,
+    "image_signal_span_seconds": 0,
+    "observed": true,
+    "port1_entries": 1085,
+    "positive_offending_points": {
+      "connection": {
+        "after": 1,
+        "before": 0,
+        "overlap_or_touch": 1,
+        "total": 2
+      },
+      "egress_bytes": {
+        "after": 0,
+        "before": 0,
+        "overlap_or_touch": 1,
+        "total": 1
+      },
+      "egress_packets": {
+        "after": 0,
+        "before": 0,
+        "overlap_or_touch": 1,
+        "total": 1
+      }
+    },
+    "positive_offending_points_vs_runtime_prefix": {
+      "connection": {
+        "after": 1,
+        "before": 0,
+        "overlap_or_touch": 1,
+        "total": 2
+      },
+      "egress_bytes": {
+        "after": 0,
+        "before": 0,
+        "overlap_or_touch": 1,
+        "total": 1
+      },
+      "egress_packets": {
+        "after": 0,
+        "before": 0,
+        "overlap_or_touch": 1,
+        "total": 1
+      }
+    },
+    "runtime_prefix_first_offset_seconds": 100,
+    "runtime_prefix_first_span_seconds": 0
+  },
+  "interpretation": "The console image-verification text and the first 32 hexadecimal characters of the workload digest appeared in records 34 seconds apart. One flagged connection interval followed both records. The other connection interval and the ICMPv6 byte and packet intervals overlapped or touched both records. Each counter here counts positive sample intervals. It does not count connections, bytes or packets. Neither console string establishes when a process started, which process generated the traffic or who received it. The strict checks remain unsatisfied."
+}

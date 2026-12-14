@@ -1,0 +1,21 @@
+{
+  "schema": "timp.buyer_release_reference.v1",
+  "scope": "Buyer reference rebuilt offline from the pinned Git model tree and the release inputs. The Linux builder and buyer share a Studio administrator. This does not attest to a live GPU or a loaded model.",
+  "date_utc": "2026-12-14",
+  "reference": "private-plan-44.json",
+  "reconstruction": "private-rebuild-44-linux.json",
+  "buyer_revision": "e77aa7e9535fdc0ac2546924f224c3a4b16c12ac",
+  "buyer_os": "macOS arm64",
+  "builder_os": "Linux arm64",
+  "profile": "128x1",
+  "outcome": "matched",
+  "receipt": {
+    "layer_sha256": "sha256:de9f21fe8b2b555f1f387de2e45422b41840a14ac798b8cd68fa16fe23a12261",
+    "model_id": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+    "model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "profile_sha256": "sha256:0bc3efbbb68c2fa5ba3a9acc79b698dfc70dc3b518bf179c97d3984263608804",
+    "runtime": "sha256:2b1178d89300197d97bc0826a46fe90dd2b14f7146ed80ca1723dc4b801faf4b",
+    "static_policy_sha256": "sha256:94f3d0fc535a78a8990a70d091388faefa3c7210e13a4ab0c7786c6f30fa2add",
+    "worker_revision": "ab3f7122f3351c588fbd7e8b73ffa8f2b5b6e7a0"
+  }
+}

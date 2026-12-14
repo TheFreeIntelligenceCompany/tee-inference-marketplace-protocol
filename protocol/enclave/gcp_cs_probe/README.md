@@ -1,6 +1,6 @@
 # Google Confidential Space H100 experiment
 
-**A buyer verified the exact container and a fresh workload key after a CUDA calculation on one H100.** Use the `nvidia` target to reproduce the successful experiment. The earlier Ubuntu VM proved that Qwen could run. This separate test proves that a buyer can identify a measured CUDA diagnostic through Google Cloud Attestation. We have yet to run Qwen and verify the model, settings and delivery keys in the same measured session.
+**A buyer verified the exact container and a fresh workload key after a CUDA calculation on one H100.** Use the `nvidia` target to reproduce the successful experiment. The earlier Ubuntu VM proved that Qwen could run. This separate test proves that a buyer can identify a measured CUDA diagnostic through Google Cloud Attestation. The subsequent [Qwen and Typo demonstration](QWEN_DEMO.md) settled a public arithmetic prompt on Base Sepolia. The [private worker qualification](PRIVATE_QUALIFICATION.md) tracks the additional protections required before using confidential conversations.
 
 | Workload | Production Confidential Space image | Observed result |
 | --- | --- | --- |

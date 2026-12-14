@@ -1,0 +1,113 @@
+{
+  "schema": "timp.public_verifier_preflight.v1",
+  "scope": "One archived public GH100 report on the Mac Studio buyer. The archive and key-set checks used public HTTPS endpoints. This is a compatibility observation. It gives no credit toward qualification and cannot admit a customer or authorize an order.",
+  "hardware_qualification_credit": false,
+  "source_revision": "e194c74116ae6582b1bde0df94a7f77ee611c622",
+  "release_plan_sha256": "fcc6811526c31bca25e9025a794417451621a031f40bb3752b77e97d8d8c60c3",
+  "source": {
+    "device": "hardware/public-sample.json.gz, gpu-0.json[0]",
+    "challenge": "hardware/public-result.json, nonce",
+    "challenge_source_sha256": "84d9f71959eec870dc3c02b8e2e303006e98c08788e4f5b0186277e443e9d709",
+    "buyer_inventory_sha256": "384b2540a1df3813bf1133b9357d441e11d8979cf337a1ee5607b0b4651e78dc",
+    "wrapper": "protocol/enclave/gcp_cs_probe/nvattest-studio.sh",
+    "wrapper_sha256": "983d01b4dd9a405611154a6e5f08b13e4ffc6a2a0c024699ab005b354a17820d",
+    "manifest_url": "https://developer.download.nvidia.com/compute/nvat/redist/redistrib_2.1.0.json",
+    "archive_path": "libnvat/linux-sbsa/libnvat-linux-sbsa-2.1.0.1795211591-archive.tar.xz",
+    "nvat_version": "2.1.0.1795211591",
+    "google_key_url": "https://www.googleapis.com/service_accounts/v1/metadata/jwk/signer@confidentialspace-sign.iam.gserviceaccount.com"
+  },
+  "procedure": {
+    "predeclared_criteria_sha256": "f44809ddcf14799384f33e4e49fa71e732e09094159f628ee6d02228c15a8d9e",
+    "check_sha256": "a23c038906ed908d4f27d1ed24dfdb0096ae7fcb3b880a9c5345c98a51e13394",
+    "runner_sha256": "8017f788ec1f125afeb3780bdb6766e8c6f56d3387d34a052f043a66acb304e2",
+    "environment": "Dedicated Studio agent. Linux ARM64 container with the local Colima socket selected explicitly. The original runner was held during review and never executed. Only its replacement ran.",
+    "checks": [
+      "Compare local nvattest and libnvat to the bytes in the hash-checked NVIDIA archive. Match the container CA file to the buyer's pinned dependency tree. This comparison does not validate each root or independently authenticate the upstream software.",
+      "Fetch the public Google signing keys from the fixed URL. Require a unique usable RSA key for each identifier. The live buyer selects the matching key for a signed token. This check has no token.",
+      "Require the buyer's initial evidence validation to reject a fresh, different challenge for the public report. For its original nonce only, obtain one local NVIDIA appraisal and apply the buyer's Python claim checks. Read certificate and version fields separately. The hardware model is fixed. The device identifier, driver and firmware values in the diagnostic policy come from the appraisal itself."
+    ]
+  },
+  "observed": [
+    {
+      "container_ca_sha256": "bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1",
+      "linux_sbsa_archive_sha256": "71eddd79fbe8bbd12d9283dd277fc46b5185b974c4eedd28dc0af878c52d73a8",
+      "manifest_sha256": "c6d0c6f469e67f577ad27f8329efaaf521009984b85fe00e8f88260872cb3d0b",
+      "matched": {
+        "bin/nvattest": "438c5da3f2dd4558986fe8df3d36b45bc8e8133566918b5e78c2f5ec0099ff80",
+        "lib/libnvat.so.2.1.0": "5da9ad33058656e866ebb701c017399ad19f072733d6b6afb66af703b50e1f2f"
+      },
+      "step": "vendor-archive",
+      "utc": "2026-12-14T08:20:54+00:00"
+    },
+    {
+      "canonical_keyset_sha256": "3e1eff60ae650049ec34203aee90ecd66e17e88a48316c7a4cc366efa1fbda5a",
+      "distinct_keys": 2,
+      "rsa_bits": [
+        2048,
+        2048
+      ],
+      "step": "public-jwks",
+      "token_checked": false,
+      "utc": "2026-12-14T08:20:54+00:00"
+    },
+    {
+      "fresh_challenge_rejected": true,
+      "live_appraisal": false,
+      "sample_sha256": "d46b15347a4fe3dc16f1b7a23b6c4043d46e1267b873f54319f81230ccdb6673",
+      "step": "historical-challenge",
+      "utc": "2026-12-14T08:20:54+00:00"
+    },
+    {
+      "chains": {
+        "attestation-report": {
+          "certificate_expiry": "9999-12-31T23:59:59Z",
+          "good": true,
+          "nonce_matches": true,
+          "ocsp_time_fields": [],
+          "response_valid": true,
+          "valid": true
+        },
+        "driver-rim": {
+          "certificate_expiry": "2028-03-16T18:59:41Z",
+          "good": true,
+          "nonce_matches": true,
+          "ocsp_time_fields": [],
+          "response_valid": true,
+          "valid": true,
+          "version_match": true
+        },
+        "vbios-rim": {
+          "certificate_expiry": "2027-02-03T19:02:08Z",
+          "good": true,
+          "nonce_matches": true,
+          "ocsp_time_fields": [],
+          "response_valid": true,
+          "valid": true,
+          "version_match": true
+        }
+      },
+      "claim_sha256": "27d8a4e221bc69570ec31ea5a1aed9ab2fc6bfd228cad253667d80429207af58",
+      "claim_version": "4.0",
+      "step": "local-nvat-claims",
+      "utc": "2026-12-14T08:20:59+00:00"
+    },
+    {
+      "hardware_credit": 0,
+      "independent_device_policy": false,
+      "recorded_nonce_accepted": true,
+      "step": "historical-appraisal-policy",
+      "utc": "2026-12-14T08:20:59+00:00",
+      "verified_current_gpu": false
+    }
+  ],
+  "interpretation": [
+    "All three chains reported valid certificates, good status, nonce matches and valid responses. Both reference version matches were true. The expiry times are for certificates. No OCSP time fields matched the diagnostic's selected name pattern. Per-response timestamps and an independent record of vendor fetches are unavailable.",
+    "The Python buyer checks valid and good and rejects negative OCSP signals if supplied. It does not independently require both signals to be present or require both version-match fields. NVIDIA documents checks of the OCSP signals in the default evidence policy. A measured production decision must distinguish what the verifier reports from what the buyer explicitly requires.",
+    "Google signing keys and NVIDIA collateral can change. A real session requires fresh evidence for the actual worker, full session binding and a current revocation decision. This check does not show GPU placement, actual model execution, outbound traffic coverage, memory clearing, settlement or provider privacy."
+  ],
+  "references": [
+    "https://docs.nvidia.com/attestation/nv-attestation-sdk-cpp/2.1.0/sdk-c/configuration.html",
+    "https://docs.nvidia.com/attestation/advanced-documentation/latest/claims-guide/gpu_claims.html",
+    "https://docs.cloud.google.com/confidential-computing/confidential-space/docs/reference/token-validation-endpoint-fields"
+  ]
+}

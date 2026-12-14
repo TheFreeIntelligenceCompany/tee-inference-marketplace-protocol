@@ -1,0 +1,16 @@
+SYNTHETIC FAKE SHARD BYTES - NOT A MODEL - DO NOT LOAD - DO NOT PARSE
+=====================================================================
+TIMP conformance fixture T06 (model inventory manifest-generator tests).
+This plain-text file stands in for shard 2 of 2 of a Hugging Face
+safetensors weight artifact. It contains NO real weights, NO safetensors
+header and NO loadable content of any kind. Never pass this file to a
+model loader, a safetensors parser or any inference engine.
+
+fake tensor names claimed by the sibling index:
+  fake.layer1.weight
+  fake.lm_head.weight
+
+fake payload bytes (deterministic, arbitrary):
+0000  7469 6d70 2d73 796e 7468 6574 6963 2d30  timp-synthetic-0
+0010  3032 2d6e 6f74 2d72 6561 6c2d 7765 6967  02-not-real-weig
+0020  6874 730a                                hts.

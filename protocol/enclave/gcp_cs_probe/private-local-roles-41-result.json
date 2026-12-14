@@ -1,0 +1,144 @@
+{
+  "schema": "timp.local_role_observation.v1",
+  "date_utc": "2026-12-14",
+  "scope": "Local synthetic interoperability with separate Linux UIDs. One trusted harness and one administrator. No cloud VM, GPU, attestation validation, real inference or real payment.",
+  "source_revision": "7f1b50e577d555684651655470babd53b144656b",
+  "source_additions_sha256": {
+    "private_linux_role_fixture.py": "91c676d95beba5753938cfda2926802ef7b0bd83c61c19da448276f73d5dbd93",
+    "test_private_linux_roles.py": "de225b1727b503d066542f0469ff45260ae43c38599994c9ff14fd6687206e21"
+  },
+  "runtime": {
+    "architecture": "linux/arm64",
+    "python": "3.12.16",
+    "local_docker_image_id": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "network": "loopback only",
+    "writable_scratch": "tmpfs",
+    "container_capabilities": [
+      "SETUID",
+      "SETGID"
+    ],
+    "role_capabilities": [],
+    "chain": "Anvil local, chain ID 84532",
+    "foundry_version": "1.9.0",
+    "foundry_archive_sha256": "22d3060fa83515fb901690a2c59a5f552bd41c241886195b2159562fc4947abc",
+    "anvil_sha256": "c91d749bcb65981a490bf44bd0a14d978d113fa1fb074f038dd8c62cda067b60",
+    "local_contract_artifacts_sha256": {
+      "protocol/contracts/out/DeliveryChannel.sol/DeliveryChannel.json": "2c58cc173798ba4cab0643a699303fd6b051a19b64dc5b006d1543c04fd02273",
+      "protocol/contracts/out/MockUSDC.sol/MockUSDC.json": "647317230ca9055a6b9659c364430551bfbeb409819b7ca5e32ccc8c040058a1"
+    },
+    "uv": "uv 0.13.9 (Homebrew 2026-11-17 aarch64-apple-darwin)",
+    "python_target": "aarch64-manylinux_2_28",
+    "python_lock_sha256": "a4049cefc75f05a3c64217c59838eeda3b0ee26cbe5bfd145fcf4489a105c3f2",
+    "site_packages_file_count": 2040,
+    "site_packages_tree_sha256": "4c1367a97655187c9bd9c644a8c403515cf9cbc307759861b9b443b8341628f5",
+    "site_packages_hash_rule": "Sort relative paths as pathlib Path, concatenate UTF-8 POSIX path, one zero byte, then binary SHA-256 of file content. Hash the concatenation with SHA-256. Exclude directories and refuse symlinks.",
+    "python_pins": [
+      "aiohappyeyeballs==2.7.1",
+      "aiohttp==3.14.5",
+      "aiosignal==1.4.0",
+      "annotated-types==0.8.0",
+      "attrs==26.1.0",
+      "bitarray==3.12.5",
+      "certifi==2026.11.20",
+      "cffi==2.1.1",
+      "charset-normalizer==3.5.3",
+      "ckzg==2.1.8",
+      "coincurve==21.0.0",
+      "cryptography==46.0.5",
+      "cytoolz==1.2.0",
+      "eth-abi==6.0.0",
+      "eth-account==0.14.0",
+      "eth-hash==0.8.0",
+      "eth-keyfile==0.10.0",
+      "eth-keys==0.8.0",
+      "eth-rlp==3.0.0",
+      "eth-typing==6.0.0",
+      "eth-utils==6.0.0",
+      "frozenlist==1.8.0",
+      "hexbytes==2.0.0",
+      "hypothesis==6.124.0",
+      "idna==3.22",
+      "iniconfig==2.3.1",
+      "multidict==7.2.1",
+      "packaging==26.4",
+      "parsimonious==0.10.0",
+      "pluggy==1.7.0",
+      "propcache==0.5.4",
+      "py-ecc==8.0.0",
+      "pycparser==3.12",
+      "pycryptodome==3.24.1",
+      "pydantic==2.14.4",
+      "pydantic-core==2.50.5",
+      "pynacl==1.6.2",
+      "pytest==8.3.5",
+      "pyunormalize==18.0.0",
+      "regex==2026.12.10",
+      "requests==2.34.2",
+      "rlp==5.0.0",
+      "sortedcontainers==2.4.0",
+      "toolz==1.2.0",
+      "types-requests==2.33.0.20261030",
+      "typing-extensions==4.16.0",
+      "typing-inspection==0.4.5",
+      "urllib3==2.8.0",
+      "web3==7.14.1",
+      "websockets==15.0.1",
+      "yarl==1.25.1"
+    ]
+  },
+  "outcome": "1 passed",
+  "observed": {
+    "boundary_denials": 24,
+    "buyer_frames": {
+      "received": 3,
+      "sent": 2
+    },
+    "collector_frames": {
+      "received": 1,
+      "sent": 1
+    },
+    "handoff_bytes": 33725,
+    "handoff_scan_windows": 302967,
+    "local_seller_credit_micro_usdc": 24,
+    "marker_matches": 0,
+    "private_key_matches": 0,
+    "public_logs": 6,
+    "public_scan_windows": 452160,
+    "public_transactions": 6,
+    "recovery": 1,
+    "roles": {
+      "buyer": {
+        "gid": 31101,
+        "read_write_denials": 6,
+        "uid": 31001
+      },
+      "keeper": {
+        "gid": 31104,
+        "read_write_denials": 6,
+        "uid": 31004
+      },
+      "seller": {
+        "gid": 31103,
+        "read_write_denials": 6,
+        "uid": 31003
+      },
+      "worker": {
+        "gid": 31102,
+        "read_write_denials": 6,
+        "uid": 31002
+      }
+    },
+    "scanner_positive_controls": 18,
+    "worker_frames": {
+      "received": 3,
+      "sent": 4
+    },
+    "wrong_reader_refusals": 1
+  },
+  "interpretation": [
+    "Each of four roles used a separate Linux user, private directory and synthetic keys. All 24 directed read and write probes against the other role directories returned permission denied. Each role also checked access to its own fixture.",
+    "The synthetic input and completion markers were generated separately. The role fixture checked selected encodings of these synthetic values and key material in captured application frames, handoff bytes, local files and selected public transaction inputs and logs. Counts of windows are overlapping comparisons, not independent observations.",
+    "The keeper submitted one synthetic claim. After the worker exited the intended reader recovered the result in a fresh process. The wrong-reader check used the local sealed approval. A shared administrator could control all four identities. The test does not measure hardware memory, traffic outside the fixture, physical disk persistence or the protection against an administrator.",
+    "No case is promoted to hardware evidence. This is the trial 41 protocol with the earlier order of operations. A change to the worker or the buyer requires a new test."
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "timp.private_registry_preflight.v1",
+  "date_utc": "2026-12-14",
+  "prior_attempt": "private-trial-44.json",
+  "scope": "Operator metadata and temporary permission test only. No VM, workload-identity impersonation or image pull in this access test.",
+  "inventory": {
+    "project_repositories": 1,
+    "target_format": "DOCKER",
+    "project_tag_keys_before": 0,
+    "repository_direct_tags_before": 0,
+    "instances_before_grant": 0,
+    "project_direct_grants_to_workload_before": 0,
+    "repository_direct_bindings_before": 0
+  },
+  "change": "Created a project-owned Resource Manager tag key and value. Attached the value directly to the sole test repository. Retained the tag on that repository. No IAM role is granted by this record.",
+  "first_check": "The initial check for a single canonical name returned nonzero before the expiry marker or any grant. The revised reader checked the structured name and repository format.",
+  "temporary_grant": {
+    "role": "roles/artifactregistry.reader",
+    "location": "project policy only",
+    "scope": "Both a UTC expiry and the exact tag key and value by permanent ID were required in the same expression.",
+    "ttl_minutes": 5,
+    "expiry": "2026-12-14T13:07:15Z",
+    "readback": "The version 3 project policy contained exactly one direct grant for the keyless test account with the expected role, member, title and expression. The sole repository and its direct tag were verified again.",
+    "removal": "The operator explicitly removed that exact binding and confirmed both policy reads were empty for the account.",
+    "project_direct_grants_to_workload_after": 0,
+    "repository_direct_bindings_after": 0
+  },
+  "limits": [
+    "An accepted policy write and readback do not prove that a guest can download the image or that a request without the tag would be denied. No untagged repository was present.",
+    "Inherited permissions and log copies outside the project remain unassessed. This preflight adds zero hardware cases and no privacy credit."
+  ]
+}

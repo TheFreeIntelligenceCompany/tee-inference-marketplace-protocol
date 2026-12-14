@@ -30,10 +30,11 @@ def bound_challenge(h, evidence):
     return digest(b"google", [h, evidence])
 
 
-def session(bundle):
-    from qwen_receipt import Session
+def session(bundle, *, session_factory=None):
+    if session_factory is None:
+        from qwen_receipt import Session as session_factory
     h = bundle["identity"]
-    return Session(model_id=bytes.fromhex(h["model"].removeprefix("sha256:")),
-                   runtime_id=bytes.fromhex(h["runtime"].removeprefix("sha256:")),
-                   settings=h["settings"], attestation_ref=digest(b"proof", bundle),
-                   meter=h["meter"], signer=h["signer"])
+    return session_factory(model_id=bytes.fromhex(h["model"].removeprefix("sha256:")),
+                           runtime_id=bytes.fromhex(h["runtime"].removeprefix("sha256:")),
+                           settings=h["settings"], attestation_ref=digest(b"proof", bundle),
+                           meter=h["meter"], signer=h["signer"])
