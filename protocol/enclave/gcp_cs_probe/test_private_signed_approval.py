@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import private_attestation
 import private_client
+import qwen_gpu
 import qwen_buyer
 from private_engine import profile
 from private_release import release_plan
@@ -16,6 +19,7 @@ from private_transport import decode, encode
 from qwen_gpu import canonical_evidence_sha256
 from qwen_link import bound_challenge, gpu_nonce, identity
 import test_private_attestation as attestation_fixtures
+import test_qwen_gpu as gpu_fixtures
 import test_verify as verify_fixtures
 
 
@@ -188,6 +192,69 @@ def test_private_client_prove_refuses_bad_signed_approval_without_private_frames
     with pytest.raises((ValueError, private_client.verify.VerificationError)):
         private_client.prove(peer, runtime, 128, controls=True)
 
+    assert len(peer.sent) == 1
+    assert set(peer.sent[0]) == {"challenge", "runtime", "max_tokens", "transport"}
+    assert all(not ("funding" in frame or "sealed" in frame or "chat" in frame)
+               for frame in peer.sent)
+
+
+@pytest.mark.parametrize("case", [
+    "valid",
+    "missing-ocsp-response-valid",
+    "missing-driver-rim-version-match",
+])
+def test_private_client_prove_requires_present_nvat_ocsp_and_rim_matches(
+        monkeypatch, proof_signer, case):
+    attestation_fixtures._use_synthetic_launch_policy(monkeypatch)
+    monkeypatch.setattr(private_client.verify, "fetch_google_jwks", lambda: proof_signer.jwks)
+    build, _ = _signed_bundle_builder(proof_signer, "valid")
+    peer = _ProofPeer(build)
+    invocations = []
+
+    def run_nvat(command, **kwargs):
+        invocations.append((command, kwargs))
+        nonce = bytes.fromhex(command[command.index("--nonce") + 1])
+        claims = gpu_fixtures._claims(nonce)
+        claims.update({
+            "ueid": str(int("01" * 20, 16)),
+            "x-nvidia-gpu-driver-version": "550.90",
+            "x-nvidia-gpu-vbios-version": "96.00.5e.00.01",
+            "x-nvidia-gpu-driver-rim-version-match": True,
+            "x-nvidia-gpu-vbios-rim-version-match": True,
+        })
+        report_chain = claims["x-nvidia-gpu-attestation-report-cert-chain"]
+        if case == "missing-ocsp-response-valid":
+            report_chain.pop("x-nvidia-cert-ocsp-response-valid")
+        elif case == "missing-driver-rim-version-match":
+            claims.pop("x-nvidia-gpu-driver-rim-version-match")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"result_code": 0, "claims": [claims]}),
+            stderr="synthetic verifier diagnostics are not surfaced",
+        )
+
+    monkeypatch.setattr(qwen_gpu.shutil, "which", lambda _name: "/buyer/nvattest")
+    monkeypatch.setattr(qwen_gpu.subprocess, "run", run_nvat)
+
+    runtime = release_plan()["expected_runtime"]
+    if case == "valid":
+        execution, auth = private_client.prove(peer, runtime, 128)
+        assert execution is not None
+        assert auth["gpu_appraisal"]["verified"] is True
+    elif case == "missing-ocsp-response-valid":
+        with pytest.raises(ValueError, match="(?i)ocsp|response validity"):
+            private_client.prove(peer, runtime, 128)
+    else:
+        with pytest.raises(ValueError, match="(?i)rim|version"):
+            private_client.prove(peer, runtime, 128)
+
+    assert len(invocations) == 1
+    command, kwargs = invocations[0]
+    assert command[:4] == ["/buyer/nvattest", "attest", "--device", "gpu"]
+    assert command[command.index("--nonce") + 1] == gpu_nonce(peer.bundle["identity"]).hex()
+    assert command[command.index("--nonce") + 1] == peer.bundle["gpu"]["evidences"][0]["nonce"]
+    assert kwargs["capture_output"] is True
+    assert kwargs["timeout"] == qwen_gpu._VERIFY_TIMEOUT_SECONDS
     assert len(peer.sent) == 1
     assert set(peer.sent[0]) == {"challenge", "runtime", "max_tokens", "transport"}
     assert all(not ("funding" in frame or "sealed" in frame or "chat" in frame)
