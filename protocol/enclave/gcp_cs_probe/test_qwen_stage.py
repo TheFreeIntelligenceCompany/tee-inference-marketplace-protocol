@@ -11,12 +11,17 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "timp"))
-sys.path.insert(0, str(ROOT / "enclave"))
-sys.path.insert(0, str(ROOT / "enclave" / "gcp_cs_probe"))
-
-import qwen_stage
-from model_manifest import derive_model_identity, verify_snapshot
+_original_paths = sys.path[:]
+try:
+    sys.path[:0] = [
+        str(ROOT / "timp"),
+        str(ROOT / "enclave"),
+        str(ROOT / "enclave" / "gcp_cs_probe"),
+    ]
+    import qwen_stage
+    from model_manifest import derive_model_identity, verify_snapshot
+finally:
+    sys.path[:] = _original_paths
 
 
 REVISION = "a" * 40

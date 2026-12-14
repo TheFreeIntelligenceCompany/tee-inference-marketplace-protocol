@@ -11,12 +11,17 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "timp"))
-sys.path.insert(0, str(ROOT / "enclave"))
-sys.path.insert(0, str(ROOT / "enclave" / "gcp_cs_probe"))
-
-import private_worker
-import qwen_stage
+_original_paths = sys.path[:]
+try:
+    sys.path[:0] = [
+        str(ROOT / "timp"),
+        str(ROOT / "enclave"),
+        str(ROOT / "enclave" / "gcp_cs_probe"),
+    ]
+    import private_worker
+    import qwen_stage
+finally:
+    sys.path[:] = _original_paths
 
 
 @pytest.fixture
