@@ -12,6 +12,8 @@ The [offline buyer](private-reference-44-result.json) derived the same pinned Qw
 
 The integrated source at `657413800ecd851968eb431bcdaab314d6f68beb` passed 2,009 protocol tests on the Mac Studio, with 54 skips and three warnings. It included local Typo and Anvil settlement. The Linux role test and policy image test were among the skips and passed in their separate environments. The tests cannot qualify a hardware case.
 
+The [focused software observations](private-local-controls-44-result.json) include four encrypted-session cases and one crash and overlap case in an isolated x86-64 Ubuntu guest with the production Linux filter. A synthetic engine replaced GPU inference. A separate buyer test accepted one signed fixture and rejected eight invalid ones before any private frame. The report identifies the exact source for each check, including the separate local role and Typo runs. These counts do not change the release’s 0 of 49 hardware results.
+
 Before any new rental, confirm the trial 42 resource and permission cleanup. On a fresh VM run the [wallet-free check](private_unfunded_probe.py) and record a baseline for [replacement verification](PRIVATE_RESTART.md). Confirm its cleanup and delayed observations. On a second VM require the same release, fresh attestation, different boot and session identities, checked observations and a one-order limit. Each synthetic run requires a separately pinned operator configuration, time and cost limit.
 
 ## What earlier builds demonstrated

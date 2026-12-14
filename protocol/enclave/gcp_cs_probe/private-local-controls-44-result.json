@@ -1,0 +1,121 @@
+{
+  "schema": "timp.synthetic_local_controls.v1",
+  "release_plan_sha256": "fcc6811526c31bca25e9025a794417451621a031f40bb3752b77e97d8d8c60c3",
+  "date_utc": "2026-12-14",
+  "hardware_qualification_credit": false,
+  "scope": "Focused local checks on separate source snapshots. These are test counts, never a hardware acceptance tally. No live Google or NVIDIA appraisal, GPU inference or public payment occurred in these checks.",
+  "guest": {
+    "platform": "QEMU 11.1.3 TCG, Ubuntu x86_64 kernel 6.8.0-147-generic, no guest NIC, RAM only, UID/GID 10001, Python 3.12, production libseccomp path",
+    "inputs_sha256": {
+      "kernel": "41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f",
+      "rootfs": "ec6972af8ea2bd05c55299d204e5ae3f91769b84cfaec7395639d236a39f9a03",
+      "seccomp": "b4d9140a7797ccf3ac14f5d9d579b64f157111662940cb8330c632b11a8cea8e",
+      "wheels": "5433fffcd70794c257563bbfcb1a93750d3097a532d8160560a655a41709eddd"
+    },
+    "session": {
+      "source_archive_sha256": "b3837175011dccf3669c24ceb0063438dbc44e42c2412020ef49eacc4bc06de0",
+      "initramfs_sha256": "335165cce1ba2b64ddcc9a99296d64dba6c06e204d4e48d762be424c35830daf",
+      "guest_status": "TIMP_GUEST PASS 4",
+      "exit_code": 0,
+      "source_revision": "fac7c0b95adfcdbd2238e175459cc445dd42f273",
+      "file": "test_private_linux_session.py",
+      "passed": 4,
+      "cases": [
+        "complete",
+        "no-child-filter",
+        "no-controller-filter",
+        "other-proof"
+      ],
+      "scope": "Synthetic CPU engine, attestation and funding. Real TLS, controller, anonymous pipes, Linux restrictions, funding signature and sealed-request handling."
+    },
+    "lifecycle": {
+      "source_archive_sha256": "70a3f46b992764571f1b0e2da791f625359067405b0f939101d57639441a8935",
+      "initramfs_sha256": "485fa0dacb8859e0d4f6466fa7641c4da3f3bb0a8d8064f87cd2b55cc0cb267f",
+      "guest_status": "TIMP_GUEST PASS 1",
+      "exit_code": 0,
+      "source_tree": "ba1bd6b1bd8c2c156b226dd7d511eb3e83244cf2",
+      "source_base": "fac7c0b95adfcdbd2238e175459cc445dd42f273",
+      "added_file": "test_private_linux_lifecycle.py",
+      "added_file_revision": "8350109ad96de9d8d94a3c09a08ab3dbc0c1b13d",
+      "passed": 1,
+      "scope": "One CPU echo run through the boot check. The worker kills and reaps its child after the first authenticated delta, then runs two overlapping jobs. Checks distinct identities, watched scratch locations, marker control and captured output. Cannot establish GPU erasure or full-platform coverage."
+    },
+    "exclusions": "The AMD64 counts cover the indicated runs only. Earlier ARM64 development checks with a test-only backend and their wrapper status are excluded. No throughput or reliability inference."
+  },
+  "buyer_signatures": {
+    "test_revision": "7deac11cf894be1a4935a4fc654dff351b3d5f8b",
+    "source_base": "fac7c0b95adfcdbd2238e175459cc445dd42f273",
+    "file": "test_private_signed_approval.py",
+    "test_file_sha256": "f0d31e66821f20481275a887649b405cdfac9473c1eae98323d402f730fa6597",
+    "passed": 9,
+    "warnings": 1,
+    "cases": [
+      "valid",
+      "missing-swversion",
+      "wrong-swversion",
+      "expired",
+      "wrong-nonce",
+      "tdx-status",
+      "measurement",
+      "identity-after-signing",
+      "gpu-evidence-after-signing"
+    ],
+    "scope": "Local test keys and issuer key set, synthetic launch environment and mock NVIDIA verification. The buyer sends only its public challenge frame in the eight invalid cases."
+  },
+  "local_transactions": {
+    "revision": "f9a110bcab2e51183130a6c205f8e8ab05f7ae30",
+    "source_tree": "0a1f5744214ba22794a08c292ff996f1148246bd",
+    "role_test_passed": 1,
+    "typo_anvil_tests_passed": 4,
+    "typo_anvil_warnings": 1,
+    "role_result": {
+      "boundary_denials": 24,
+      "buyer_frames": {
+        "received": 4,
+        "sent": 3
+      },
+      "collector_frames": {
+        "received": 1,
+        "sent": 1
+      },
+      "handoff_bytes": 33725,
+      "handoff_scan_windows": 302967,
+      "local_seller_credit_micro_usdc": 24,
+      "marker_matches": 0,
+      "private_key_matches": 0,
+      "public_logs": 6,
+      "public_scan_windows": 452160,
+      "public_transactions": 6,
+      "recovery": 1,
+      "roles": {
+        "buyer": {
+          "gid": 31101,
+          "read_write_denials": 6,
+          "uid": 31001
+        },
+        "keeper": {
+          "gid": 31104,
+          "read_write_denials": 6,
+          "uid": 31004
+        },
+        "seller": {
+          "gid": 31103,
+          "read_write_denials": 6,
+          "uid": 31003
+        },
+        "worker": {
+          "gid": 31102,
+          "read_write_denials": 6,
+          "uid": 31002
+        }
+      },
+      "scanner_positive_controls": 20,
+      "worker_frames": {
+        "received": 4,
+        "sent": 5
+      },
+      "wrong_reader_refusals": 1
+    },
+    "scope": "Local test contracts and synthetic identities under a common administrator. No claim of independent hardware verification or checking the subsequent clearance implementation."
+  }
+}
