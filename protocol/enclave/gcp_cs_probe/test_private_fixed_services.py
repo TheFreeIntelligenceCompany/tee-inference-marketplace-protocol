@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -295,6 +296,7 @@ def test_prepare_installs_real_audit_hook_in_disposable_subprocess():
     result = subprocess.run(
         [sys.executable, "-B", "-c", script], check=False,
         capture_output=True, text=True, timeout=20,
+        cwd=Path(fixed.__file__).resolve().parent,
     )
     assert result.returncode == 0, result.stderr or result.stdout
 
