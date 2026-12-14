@@ -212,7 +212,7 @@
     {
       "id": "P01",
       "result": "blocked",
-      "observed": "Trial 34 used a normal encrypted stream. No marker appeared in the observed files, public claim, four consoles or 6,173 project records. The consoles did not change after proof and before the end of the order. Wider diagnostic, crash and inherited routing coverage remains open."
+      "observed": "Trial 37 used expanded guest storage watches. No marker appeared in the observed frames, files, public claim, four consoles or 6,153 retained records. The consoles did not change after proof through settlement. Wider diagnostic, crash and inherited routing coverage remains open."
     },
     {
       "id": "P02",
@@ -220,7 +220,7 @@
       "revision": "03d324278b07cf52624b07efa34c8ffd475ec0ca",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "A split synthetic marker was refused by the scanner. In trial 34 the observer checked a sealed request, 25 encrypted deltas and one final claim. The buyer verified the signed result matched the stream. Coverage of all intermediate state is incomplete.",
+      "observed": "A split synthetic marker was refused by the scanner. Trial 37 checked one sealed request, 32 encrypted deltas and one final claim. The buyer verified that the stream matched the signed result. Coverage of all intermediate state is incomplete.",
       "artifact": "test_private_frame_scan.py"
     },
     {
@@ -247,7 +247,7 @@
       "revision": "ffc9fb096941f92034105f0c7815a0165b2c1911",
       "profile": "Private Qwen software checks, including local contracts and fixtures",
       "evidence": "software",
-      "observed": "Trial 31 required a synthetic crash after an authenticated delta, an empty swap table, process dump restrictions and scratch watches. No fixed label was observed. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
+      "observed": "Trial 37 required a synthetic crash after an authenticated delta, an empty swap table, process dump restrictions and file watches over job scratch, /var/tmp and /dev/shm. No fixed marker was observed in the checked logs. Crash storage, all diagnostic destinations and transient writes are not fully observed.",
       "artifact": "test_private_lifecycle.py"
     },
     {
@@ -298,7 +298,7 @@
     {
       "id": "P11",
       "result": "blocked",
-      "observed": "Trial 34 had no retained log event overlapping private input through settlement. Logging routes and direct IAM snapshots matched. The monitoring export failed the label check. UDP counters ended before private input. The monitoring policy remains unchanged. Parent routing and process attribution were not established."
+      "observed": "Trial 37 had no retained log event overlapping private input through settlement. Routing and direct access snapshots matched. Monitoring failed the label check. A subsequent export showed unexpected connection location labels after the private interval. Parent routing and process attribution remain unverified."
     },
     {
       "id": "P12",
