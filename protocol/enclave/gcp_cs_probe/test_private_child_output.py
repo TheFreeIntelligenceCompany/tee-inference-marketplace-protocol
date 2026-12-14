@@ -13,10 +13,11 @@ import private_compute
 import private_engine
 import private_isolation
 from private_client import authorize
+from private_funding import funding_request, verify_funding_ack
 from private_receipt import Session
 from private_transport import (PRIVATE_TRANSPORT_VERSION, decrypt_delta,
                               decode, receive, seal_private_order, send)
-from qwen_link import session
+from qwen_link import digest, session
 from timp.wire import voucher_from_dict
 
 
@@ -90,11 +91,13 @@ def _start_child(files, executor, prompt):
     send(parent_to_child, proof)
     request = seal_private_order(payload, identity["box"])
     assert prompt.encode() not in str(request).encode()
+    public = funding_request(payload)
+    assert prompt.encode() not in str(public).encode()
+    send(parent_to_child, public)
+    acknowledgment = receive(parent_from_child)
+    verify_funding_ack(acknowledgment, public, digest(b"proof", proof), identity["signer"])
+    assert prompt.encode() not in str(acknowledgment).encode()
     send(parent_to_child, request)
-    funding = receive(parent_from_child)
-    assert set(funding) == {"funding", "terms", "buyer"}
-    assert prompt.encode() not in str(funding).encode()
-    send(parent_to_child, {"authorized": True})
     return parent_to_child, parent_from_child, observed, future, execution, payload, reader
 
 
