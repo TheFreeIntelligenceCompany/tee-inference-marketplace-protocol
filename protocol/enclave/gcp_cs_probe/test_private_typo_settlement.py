@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import ssl
@@ -109,14 +110,24 @@ def _deploy(w3: Web3, artifact_path: Path, *args):
 
 
 class _SyntheticEngine:
+    def __init__(self, cap=32, marker=None):
+        self.cap = cap
+        self.marker = marker
+
     def generate_chat(self, chat, cap, on_delta, cancelled):
-        assert cap == 32
+        assert cap == self.cap
         assert chat["tools"] == []
         assert not cancelled()
-        on_delta("4")
-        on_delta("2")
+        content = "42"
+        if self.marker is not None:
+            content = self.marker
+            for part in (content[index:index + 4] for index in range(0, len(content), 4)):
+                on_delta(part)
+        else:
+            on_delta("4")
+            on_delta("2")
         return {
-            "content": "42", "finish_reason": "stop",
+            "content": content, "finish_reason": "stop",
             "usage": {"uncached": 200, "cached": 0, "visible": 2, "reasoning": 0},
         }
 
@@ -131,8 +142,11 @@ def _run_anvil(anvil: str, port: int):
     )
 
 
-@pytest.mark.parametrize("buyer_disconnects", (False, True), ids=("typo-complete", "s04-leaves-after-authorization"))
-def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, monkeypatch, buyer_disconnects):
+@pytest.mark.parametrize(("buyer_disconnects", "primary_typo"), (
+    (False, False), (True, False), (False, True),
+), ids=("typo-complete", "s04-leaves-after-authorization", "primary-one-128"))
+def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(
+        tmp_path, monkeypatch, buyer_disconnects, primary_typo):
     """Run Typo -> real buyer -> encrypted signed claim -> keeper -> buyer recovery."""
     anvil = shutil.which("anvil") or str(Path("~/.foundry/bin/anvil").expanduser())
     protocol_root = Path(__file__).resolve().parents[2]
@@ -149,6 +163,10 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
     while collector_port in {rpc_port, tls_port}:
         collector_port = _free_loopback_port()
     proc = None
+    cap = 128 if primary_typo else 32
+    trial_case = "one" if primary_typo else "typo"
+    primary_marker = secrets.token_hex(16) if primary_typo else None
+    expected_content = primary_marker if primary_typo else "42"
     root = tmp_path / "buyer-approval"
     root.mkdir(mode=0o700)
     relay_dir = tmp_path / "durable-relay"
@@ -180,7 +198,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
     keeper = address_from_privkey(KEEPER_KEY)
     meter = address_from_privkey(METER_KEY)
     signer = address_from_privkey(SIGNER_KEY)
-    settings = bound_settings(private_client.profile(32), tls_der, generation)
+    settings = bound_settings(private_client.profile(cap), tls_der, generation)
     proof = {"identity": {}, "gpu": {}, "google": {"token": "synthetic-local-token"}}
 
     try:
@@ -236,7 +254,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                     request = receive(peer, 65536)
                     if set(request) != {"challenge", "runtime", "max_tokens", "transport"}:
                         raise ValueError("unexpected buyer proof request")
-                    if (request["runtime"] != runtime or request["max_tokens"] != 32
+                    if (request["runtime"] != runtime or request["max_tokens"] != cap
                             or len(request["challenge"]) != 64
                             or request["transport"] != PRIVATE_TRANSPORT_VERSION):
                         raise ValueError("buyer proof request differs from the synthetic profile")
@@ -257,7 +275,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                         # connection after authorization; the worker still runs.
                         if peer.recv(1) != b"":
                             raise ValueError("buyer did not disconnect after authorization")
-                    engine = _SyntheticEngine()
+                    engine = _SyntheticEngine(cap, primary_marker)
 
                     def generate(chat):
                         index = 0
@@ -337,7 +355,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
         def typo_purchase(chat):
             reader = BoxPrivateKey.generate()
             with private_client.connect() as peer:
-                approved = private_client.prove(peer, runtime, 32)
+                approved = private_client.prove(peer, runtime, cap)
                 received, envelope = private_client.purchase(
                     peer, approved, chat, chain, BUYER_KEY, reader, root,
                 )
@@ -355,7 +373,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
                 service_factory=local_anvil_keeper,
             )
             final, claimed, public = private_client.recover(
-                chain, runtime, 32, reader, root, keeper=keeper, timeout=2,
+                chain, runtime, cap, reader, root, keeper=keeper, timeout=2,
             )
             assert final == received and claimed == envelope
             assert public["tx"] == callback_result["settled"]["tx"]
@@ -367,7 +385,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
 
             reader = BoxPrivateKey.generate()
             with private_client.connect() as peer:
-                approved = private_client.prove(peer, runtime, 32)
+                approved = private_client.prove(peer, runtime, cap)
                 direct = private_client.purchase(
                     peer, approved, chat_of(approved_request()), chain, BUYER_KEY,
                     reader, root, action="disconnect",
@@ -405,7 +423,12 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             callback_result.update(result=None, reader=reader, envelope=None)
         else:
             import private_typo
-            assert private_typo.exercise(TYPO, typo_purchase) is None
+            if primary_typo:
+                assert private_typo.exercise(
+                    TYPO, typo_purchase, marker=primary_marker, max_tokens=cap,
+                ) is None
+            else:
+                assert private_typo.exercise(TYPO, typo_purchase) is None
         worker.join(timeout=10)
         if worker.is_alive():
             raise TimeoutError("loopback inference worker did not finish")
@@ -415,7 +438,7 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
             assert callback_result["result"] is None, "disconnect must not return a direct answer"
             env = collected_env
         else:
-            assert callback_result["result"]["content"] == "42"
+            assert callback_result["result"]["content"] == expected_content
             assert delivered["envelope"] == callback_result["envelope"]
             env = callback_result["envelope"]
         settled = callback_result["settled"]
@@ -425,14 +448,14 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
         assert private_relay.status(outbox, channel=env.channel, job=env.receipt.job) == settled
 
         recovered, recovered_env, public = private_client.recover(
-            chain, runtime, 32, callback_result["reader"], root, keeper=keeper, timeout=2,
+            chain, runtime, cap, callback_result["reader"], root, keeper=keeper, timeout=2,
         )
         assert recovered_env == env
         if buyer_disconnects:
             assert callback_result["result"] is None
-            assert recovered["content"] == "42"
+            assert recovered["content"] == expected_content
         else:
-            assert recovered["content"] == callback_result["result"]["content"] == "42"
+            assert recovered["content"] == callback_result["result"]["content"] == expected_content
         assert recovered["finish_reason"] == "stop"
         assert public["tx"] == settled["tx"]
         assert public["block"] == settled["block"]
@@ -446,13 +469,13 @@ def test_real_typo_private_purchase_durable_claim_and_buyer_recovery(tmp_path, m
         assert "error" not in w3.provider.make_request("evm_increaseTime", [901])
         assert "error" not in w3.provider.make_request("evm_mine", [])
         refund = private_refund.refund_trial(
-            chain, runtime, 32, callback_result["reader"], root, "typo",
+            chain, runtime, cap, callback_result["reader"], root, trial_case,
         )
         assert refund["amount"] == DEPOSIT - settled["amount"]
         assert token.functions.balanceOf(buyer).call() == refund["amount"]
         assert local_contract.functions.credit(SELLER).call() == settled["amount"]
         assert private_refund.refund_trial(
-            chain, runtime, 32, callback_result["reader"], root, "typo",
+            chain, runtime, cap, callback_result["reader"], root, trial_case,
         ) == refund
     finally:
         seller_exit.set()

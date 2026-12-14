@@ -56,7 +56,9 @@ class Handler(qwen_typo.Handler):
             if not 0 < size <= 16384 or self.headers.get("Transfer-Encoding"):
                 raise ValueError("length")
             obj = qwen_typo.read_json(self.rfile.read(size))
-            qwen_typo.validate(obj, state.marker)
+            qwen_typo.validate(
+                obj, state.marker, max_tokens=getattr(state, "max_tokens", qwen_typo.MAX_TOKENS),
+            )
             state.accepted = True
             if state.purchase is None:
                 self.send_error(403, "preflight only")
@@ -77,7 +79,8 @@ class Handler(qwen_typo.Handler):
             self.send_error(400, "rejected")
 
 
-def exercise(executable: Path, purchase: Callable | None, *, marker: str | None = None) -> None:
+def exercise(executable: Path, purchase: Callable | None, *, marker: str | None = None,
+             max_tokens: int | None = None) -> None:
     """Run the real Typo binary through exactly one approved request.
 
     With purchase=None the validated request is declined, matching the
@@ -85,6 +88,7 @@ def exercise(executable: Path, purchase: Callable | None, *, marker: str | None 
     result and Typo's printed output must equal its content exactly. An
     optional canonical synthetic marker is supplied to Typo over stdin.
     """
+    cap, _explicit = qwen_typo._token_cap(max_tokens)
     if marker is not None:
         qwen_typo.marker_prompt(marker)
     os.umask(0o077)
@@ -93,11 +97,13 @@ def exercise(executable: Path, purchase: Callable | None, *, marker: str | None 
         server.timeout = 15
         server.purchase = purchase
         server.marker = marker
+        server.max_tokens = cap
         server.token = secrets.token_hex(32)
         server.error, server.accepted, server.expected = None, False, None
         endpoint = "http://127.0.0.1:%d/v1" % server.server_port
         with qwen_typo.launch(Path(executable).resolve(strict=True), Path(d), endpoint,
-                              server.token, prompt_on_stdin=marker is not None) as child:
+                              server.token, prompt_on_stdin=marker is not None,
+                              max_tokens=cap) as child:
             try:
                 if marker is not None:
                     if child.stdin is None:

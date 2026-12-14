@@ -33,12 +33,21 @@ def marker_prompt(marker):
     return _MARKER_PROMPT_PREFIX + marker
 
 
-def approved_request(marker=None):
-    if marker is not None and MAX_TOKENS != 32:
-        raise ValueError("synthetic marker requires the approved 32-token profile")
+def _token_cap(max_tokens=None):
+    explicit = max_tokens is not None
+    cap = MAX_TOKENS if max_tokens is None else max_tokens
+    if type(cap) is not int or cap not in (32, 128):
+        raise ValueError("unapproved Typo token cap")
+    return cap, explicit
+
+
+def approved_request(marker=None, *, max_tokens=None):
+    cap, explicit = _token_cap(max_tokens)
+    if marker is not None and not explicit and MAX_TOKENS != 32:
+        raise ValueError("synthetic marker requires the approved 32-token profile by default")
     user_text = PROMPT if marker is None else marker_prompt(marker)
     return dict(model=MODEL_ID, stream=True, stream_options={"include_usage": True},
-                max_tokens=MAX_TOKENS, messages=[
+                max_tokens=cap, messages=[
                     dict(role="system", content=TYPO_SETTINGS["tokenizer"]["system_message"]),
                     dict(role="user", content=[dict(type="text", text=user_text)])])
 
@@ -52,8 +61,8 @@ def read_json(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
-def validate(obj, marker=None):
-    if encode(obj) != encode(approved_request(marker)):
+def validate(obj, marker=None, *, max_tokens=None):
+    if encode(obj) != encode(approved_request(marker, max_tokens=max_tokens)):
         raise ValueError("unapproved Typo profile")
 
 
@@ -106,11 +115,12 @@ def order(runtime, prompt=None):
     return run(runtime, True, chain, key, reader, settings=TYPO_SETTINGS, relay=relay, prompt=prompt)
 
 
-def launch(executable, home, endpoint, token, *, prompt_on_stdin=False):
+def launch(executable, home, endpoint, token, *, prompt_on_stdin=False, max_tokens=None):
+    cap, _explicit = _token_cap(max_tokens)
     # Typo reserves 4096 tokens before computing max_tokens. Zero means
     # unspecified locally. The worker enforces 4096 and we allow only one turn.
     model = dict(id=MODEL_ID, name=MODEL_ID, api="openai-completions",
-                 reasoning=False, input=["text"], contextWindow=0, maxTokens=MAX_TOKENS,
+                 reasoning=False, input=["text"], contextWindow=0, maxTokens=cap,
                  compat=dict(supportsStore=False, supportsDeveloperRole=False,
                              supportsUsageInStreaming=True, maxTokensField="max_tokens"))
     config = dict(providers=dict(timp=dict(baseUrl=endpoint, api="openai-completions",

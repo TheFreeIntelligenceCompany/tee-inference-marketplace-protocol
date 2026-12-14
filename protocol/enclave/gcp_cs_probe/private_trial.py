@@ -519,12 +519,16 @@ def buyer_case(args):
     expected_ueid = getattr(args, "expected_ueid", None)
     expected_instance = validate_expected_instance(getattr(args, "expected_instance", None))
     require_boot = getattr(args, "require_boot_fingerprints", False)
+    primary_typo = case == "one" and getattr(args, "typo", None) is not None
     if require_boot and expected_instance is None:
         raise ValueError("boot fingerprints require --expected-instance")
     wait_for_observer = bool(getattr(args, "wait_for_observer", False))
     observer_pinned_case = wait_for_observer and case in ("leave", "single", "paired")
     if observer_pinned_case and (args.action != "buy" or expected_instance is None or not require_boot):
         raise ValueError("observer-gated case requires instance and boot fingerprints")
+    if primary_typo and (args.action != "buy" or not wait_for_observer
+                         or not require_boot or expected_instance is None):
+        raise ValueError("primary Typo requires observer, boot-fingerprint and instance controls")
     observed_typo = case == "typo" and getattr(args, "wait_for_observer", False)
     observed_leave = observer_pinned_case and case == "leave"
     if observed_typo and (args.action != "buy" or expected_instance is None):
@@ -614,6 +618,10 @@ def buyer_case(args):
             else:
                 exercise(args.typo, place)
             report(typo_output_matched=True)
+        elif primary_typo:
+            from private_typo import exercise
+            exercise(args.typo, place, marker=secrets.token_hex(16), max_tokens=limit)
+            report(typo_output_matched=True)
         else:
             place(synthetic(case))
 
@@ -662,6 +670,11 @@ def main():
             p.error("--require-boot-fingerprints supports only buyer buy and prove actions")
         if args.expected_instance is None:
             p.error("--require-boot-fingerprints requires --expected-instance")
+    if args.case == "one" and args.typo is not None and (
+            args.action != "buy" or not args.wait_for_observer
+            or not args.require_boot_fingerprints or args.expected_instance is None):
+        p.error("primary Typo for --case one requires --wait-for-observer, "
+                "--require-boot-fingerprints, and --expected-instance")
     if (args.cancel_after_first_delta
             and (args.action != "buy" or args.case != "cancel")):
         p.error("--cancel-after-first-delta supports only buy --case cancel")
