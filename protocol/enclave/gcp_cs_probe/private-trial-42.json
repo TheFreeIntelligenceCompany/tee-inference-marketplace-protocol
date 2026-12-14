@@ -73,11 +73,20 @@
     "keeper_transactions": 0,
     "hardware_qualification_cases_added": 0,
     "final_project_inventory": "The comparison at 05:04:40 UTC stopped because the inventory was incomplete. No second routing snapshot was verified.",
-    "cleanup": "After Google sign-in was restored, the operator confirmed an empty project inventory at 12:41:11 UTC, removed both temporary bindings and confirmed no remaining direct project grants to the workload account and no repository bindings. The exact deletion time is unknown. The retained repository, images and account were left in place.",
+    "cleanup": "After Google sign-in was restored, the operator confirmed an empty project inventory at 12:41:11 UTC, removed both temporary bindings and confirmed no remaining direct project grants to the workload account and no repository bindings. The later operation history showed a successful deferred deletion for the exact instance ID. Scheduling, completion of the Google operation and the later inventory are distinct observations. The retained repository, images and account were left in place.",
     "cleanup_checked_minute_utc": "2026-12-14T12:41Z",
     "cleanup_initial": "After the DELETE deadline both resource inventory and permission removal stopped at project identification because gcloud required interactive sign-in. Null values mean unverified. Neither deletion nor revocation can be inferred from the deadline.",
     "initial_cleanup_checked_minute_utc": "2026-12-14T05:10Z",
-    "cleanup_inventory_checked_utc": "2026-12-14T12:41:11Z"
+    "cleanup_inventory_checked_utc": "2026-12-14T12:41:11Z",
+    "operation_history_read_utc": "2026-12-14T12:53:23Z",
+    "deferred_delete": {
+      "operation_type": "compute.instances.deferredDelete",
+      "inserted_utc": "2026-12-14T05:09:49.193Z",
+      "completed_utc": "2026-12-14T05:10:43.806Z",
+      "status": "DONE",
+      "error": false,
+      "scope": "The target matched the trial instance ID. These times describe the control plane operation. They do not prove a precise billing interval, erasure of GPU memory or removal of log copies."
+    }
   },
   "limits": [
     "Console samples contain only counts of startup messages. A digest prefix in a console sample does not authenticate the workload.",

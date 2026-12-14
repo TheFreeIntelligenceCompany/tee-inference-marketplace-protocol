@@ -624,7 +624,7 @@ Empty, malformed, oversized or capped input and any detected marker stop the che
 
 The [trial record](private-trial-42.json) describes a Spot H100 launched on December 14 UTC under the [published plan](private-plan-42.json) and [calibration](private-plan-42-calibration.json). The operator lost Google Cloud access during startup. We stopped the test before either buyer probe. We sent no prompt, made no deposit and submitted no claim. The startup console showed a digest prefix. That observation does not authenticate the worker.
 
-Google scheduled deletion for 05:09:48 UTC. The first cleanup check required a fresh interactive sign-in. At 12:41:11 UTC the operator confirmed zero instances, disks and reserved addresses in the dedicated project. The operator then removed both temporary permissions and confirmed their absence. We do not know the exact deletion time. The missing final routing comparison remains unresolved.
+Google scheduled deletion for 05:09:48 UTC. The first cleanup check required a fresh interactive sign-in. At 12:41:11 UTC the operator confirmed zero instances, disks and reserved addresses in the dedicated project. The operator then removed both temporary permissions and confirmed their absence. At 12:53 UTC Google’s operation history showed a successful deferred deletion for that instance ID, submitted at 05:09:49.193 UTC and completed at 05:10:43.806 UTC. The missing final routing comparison remains unresolved.
 
 ### What we established separately on the Mac Studio
 
