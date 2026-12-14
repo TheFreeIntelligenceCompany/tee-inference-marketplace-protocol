@@ -166,6 +166,22 @@ def _clean_logs():
     ]
 
 
+def _timing_summary():
+    empty = {"before": 0, "overlap_or_touch": 0, "after": 0, "total": 0}
+    return {
+        "port1_entries": 1,
+        "image_event_offset_seconds": 7,
+        "image_signal_span_seconds": 0,
+        "runtime_prefix_first_offset_seconds": None,
+        "runtime_prefix_first_span_seconds": None,
+        "positive_offending_points": {
+            "connection": dict(empty), "egress_bytes": dict(empty),
+            "egress_packets": dict(empty),
+        },
+        "positive_offending_points_vs_runtime_prefix": None,
+    }
+
+
 def _argv(mode):
     return [
         mode, "--project", PROJECT, "--project-number", PROJECT_NUMBER,
@@ -473,3 +489,162 @@ def test_details_are_optional_for_a_valid_observation(monkeypatch, capsys):
     assert result["metrics"]["details"]["unapproved_location_series"] == 0
     assert all(report["observed"] is True and report["marker_scan"] == "no_match"
                for report in result.values())
+
+
+def test_timing_details_use_only_the_same_clean_retained_inputs(monkeypatch, capsys):
+    fake = _FakeBootExports()
+    _install_exports(monkeypatch, fake)
+    seen = {}
+
+    def summarize_timing(**kwargs):
+        seen.update(kwargs)
+        return _timing_summary()
+
+    monkeypatch.setattr(observe_private_boot, "_summarize_timing", summarize_timing)
+    code = observe_private_boot.main(
+        _argv("retained") + ["--details", "--timing"], stream=_proof_stream())
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+
+    assert code == 0
+    assert fake.calls == ["logs", "metrics"]
+    assert set(result) == {"logs", "metrics", "timing"}
+    assert result["logs"]["observed"] is True
+    assert result["metrics"]["observed"] is True
+    assert result["timing"] == {"observed": True, **_timing_summary()}
+    assert seen == {
+        "entries": fake._logs,
+        "pages": fake._metrics[1],
+        "project": PROJECT,
+        "zone": ZONE,
+        "instance": INSTANCE,
+        "name": NAME,
+        "start": START,
+        "end": END,
+        "runtime": RUNTIME,
+    }
+    _assert_sanitized(captured)
+
+
+def test_timing_cli_uses_the_count_only_timing_summary(monkeypatch, capsys):
+    fake = _FakeBootExports()
+    _install_exports(monkeypatch, fake)
+    code = observe_private_boot.main(
+        _argv("retained") + ["--details", "--timing"], stream=_proof_stream())
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+
+    assert code == 0
+    assert fake.calls == ["logs", "metrics"]
+    assert set(result) == {"logs", "metrics", "timing"}
+    assert result["timing"]["observed"] is True
+    assert result["timing"]["port1_entries"] == 1
+    assert set(result["timing"]) == {
+        "observed", "port1_entries", "image_event_offset_seconds", "image_signal_span_seconds",
+        "runtime_prefix_first_offset_seconds", "runtime_prefix_first_span_seconds",
+        "positive_offending_points", "positive_offending_points_vs_runtime_prefix",
+    }
+    _assert_sanitized(captured)
+
+
+def test_timing_accepts_conservative_split_image_signal_under_half_second(monkeypatch, capsys):
+    fake = _FakeBootExports()
+    fake._logs = [
+        _log_entry("confidential-space-launcher", "container started", structured=True),
+        _log_entry("serialconsole.googleapis.com/serial_port_1_output",
+                   "Linux version 1 verified ", timestamp="2026-12-13T14:12:00.000000Z",
+                   insert_id="first"),
+        _log_entry("serialconsole.googleapis.com/serial_port_1_output",
+                   "image " + RUNTIME, timestamp="2026-12-13T14:12:00.300000Z",
+                   insert_id="second"),
+    ]
+    _install_exports(monkeypatch, fake)
+
+    code = observe_private_boot.main(
+        _argv("retained") + ["--details", "--timing"], stream=_proof_stream())
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+
+    assert code == 0
+    assert result["logs"]["observed"] is True
+    assert result["metrics"]["observed"] is True
+    assert result["timing"]["observed"] is True
+    assert result["timing"]["image_signal_span_seconds"] == 0
+    assert result["timing"]["image_event_offset_seconds"] is None
+    assert fake.calls == ["logs", "metrics"]
+    _assert_sanitized(captured)
+
+
+@pytest.mark.parametrize("mode,flags", [
+    ("serial", ["--details", "--timing"]),
+    ("controls", ["--details", "--timing"]),
+    ("retained", ["--timing"]),
+])
+def test_timing_flag_requires_retained_details_before_collection(mode, flags, monkeypatch, capsys):
+    fake = _FakeBootExports()
+    _install_exports(monkeypatch, fake)
+    code = observe_private_boot.main(_argv(mode) + flags, stream=_proof_stream())
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert result == {"input": {"observed": False, "refused": True}}
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("issue", ["marker", "incomplete"])
+def test_timing_is_not_called_after_marker_match_or_incomplete_scan(issue, monkeypatch, capsys):
+    fake = _FakeBootExports()
+    if issue == "marker":
+        fake._logs.append(_log_entry("diagnostic-log", _encoded(MARKERS[0], "gzip")))
+    else:
+        fake._logs = []
+    _install_exports(monkeypatch, fake)
+    monkeypatch.setattr(observe_private_boot, "_summarize_timing",
+                        lambda **_: pytest.fail("timing ran without two clean scans"))
+
+    code = observe_private_boot.main(
+        _argv("retained") + ["--details", "--timing"], stream=_proof_stream())
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert result["timing"] == {"observed": False, "refused": True}
+    assert fake.calls == ["logs", "metrics"]
+
+
+def test_timing_may_run_after_scanned_metric_refusal_without_promoting_it(monkeypatch, capsys):
+    descriptors, pages = _metrics()
+    pages[CPU]["timeSeries"][0]["metric"]["labels"]["remote_country"] = "private-test-value"
+    fake = _FakeBootExports(metrics=(descriptors, pages))
+    _install_exports(monkeypatch, fake)
+    calls = []
+
+    def summarize_timing(**kwargs):
+        calls.append(kwargs)
+        return _timing_summary()
+
+    monkeypatch.setattr(observe_private_boot, "_summarize_timing", summarize_timing)
+    code = observe_private_boot.main(
+        _argv("retained") + ["--details", "--timing"], stream=_proof_stream())
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+
+    assert code == 1
+    assert result["logs"]["observed"] is True
+    assert result["metrics"]["observed"] is False and result["metrics"]["refused"] is True
+    assert result["timing"]["observed"] is True
+    assert len(calls) == 1 and calls[0]["pages"] is pages and calls[0]["entries"] is fake._logs
+    assert fake.calls == ["logs", "metrics"]
+    assert "private-test-value" not in captured.out + captured.err
+
+
+def test_timing_exception_and_malformed_result_are_generic_refusals(monkeypatch, capsys):
+    for helper in (lambda **_: (_ for _ in ()).throw(RuntimeError("private-test-value")),
+                   lambda **_: {"private": "private-test-value"}):
+        fake = _FakeBootExports()
+        _install_exports(monkeypatch, fake)
+        monkeypatch.setattr(observe_private_boot, "_summarize_timing", helper)
+        code = observe_private_boot.main(
+            _argv("retained") + ["--details", "--timing"], stream=_proof_stream())
+        captured = capsys.readouterr()
+        result = json.loads(captured.out)
+        assert code == 1
+        assert result["timing"] == {"observed": False, "refused": True}
+        assert "private-test-value" not in captured.out + captured.err

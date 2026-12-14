@@ -51,16 +51,70 @@ def _add_details(report, summarize):
     return report
 
 
+def _valid_timing_summary(value):
+    fields = {
+        "port1_entries", "image_event_offset_seconds", "image_signal_span_seconds",
+        "runtime_prefix_first_offset_seconds", "runtime_prefix_first_span_seconds",
+        "positive_offending_points", "positive_offending_points_vs_runtime_prefix",
+    }
+    if type(value) is not dict or set(value) != fields:
+        return False
+    if type(value["port1_entries"]) is not int or value["port1_entries"] <= 0:
+        return False
+    for key in ("image_event_offset_seconds", "runtime_prefix_first_offset_seconds",
+                "runtime_prefix_first_span_seconds"):
+        number = value[key]
+        if number is not None and (type(number) is not int or number < 0):
+            return False
+    image_span = value["image_signal_span_seconds"]
+    if type(image_span) is not int or image_span < 0:
+        return False
+    if image_span > 0 and value["image_event_offset_seconds"] is not None:
+        return False
+    runtime_span = value["runtime_prefix_first_span_seconds"]
+    runtime_offset = value["runtime_prefix_first_offset_seconds"]
+    if ((runtime_span is None) != (runtime_offset is None and
+                                  value["positive_offending_points_vs_runtime_prefix"] is None)
+            or (runtime_offset is not None and runtime_span != 0)):
+        return False
+    phase_fields = {"before", "overlap_or_touch", "after", "total"}
+    collections = (value["positive_offending_points"],
+                   value["positive_offending_points_vs_runtime_prefix"])
+    if type(collections[0]) is not dict:
+        return False
+    for index, collection in enumerate(collections):
+        if collection is None:
+            if index == 0 or runtime_span is not None:
+                return False
+            continue
+        if type(collection) is not dict or set(collection) != {
+                "connection", "egress_bytes", "egress_packets"}:
+            return False
+        for counts in collection.values():
+            if (type(counts) is not dict or set(counts) != phase_fields
+                    or any(type(count) is not int or count < 0 for count in counts.values())
+                    or counts["total"] != sum(counts[field] for field in phase_fields - {"total"})):
+                return False
+    return True
+
+
+def _summarize_timing(**kwargs):
+    from private_boot_timing import summarize_timing
+    return summarize_timing(**kwargs)
+
+
 def _run(argv, stream):
     parser = _Arguments(allow_abbrev=False, add_help=False)
     parser.add_argument("mode", choices=("serial", "retained", "controls"))
     parser.add_argument("--details", action="store_true")
+    parser.add_argument("--timing", action="store_true")
     for flag in ("project", "project-number", "zone", "name", "instance", "runtime", "start", "end"):
         parser.add_argument("--" + flag, required=True)
     scope = vars(parser.parse_args(argv))
     mode = scope.pop("mode")
     details = scope.pop("details")
-    if details and mode != "retained":
+    timing = scope.pop("timing")
+    if (details and mode != "retained") or (timing and (mode != "retained" or not details)):
         raise ValueError
     runtime = scope.pop("runtime")
     if not re.fullmatch("sha256:[a-f0-9]{64}", runtime):
@@ -82,9 +136,19 @@ def _run(argv, stream):
               and r["matches"] == 0 and r["scanner_groups_checked"] == 2)
         return dict(observed=ok, **r)
 
+    log_scan_clean = False
+    metric_scan_clean = False
+    timing_entries = None
+    timing_pages = None
+
     def logs():
+        nonlocal log_scan_clean, timing_entries
         entries = cloud.logs()
+        timing_entries = entries if timing else None
         r = review_boot_logs(entries=entries, runtime=runtime, groups=groups, **window)
+        log_scan_clean = (r.get("entries", 0) > 0
+                          and r.get("marker_checks") == [
+                              {"entries": r.get("entries"), "matches": 0}] * 2)
         ok = (r["log_coverage_complete"] is True and r["entries"] > 0
               and r["marker_checks"] == [{"entries": r["entries"], "matches": 0}] * 2)
         report = dict(observed=ok, **r)
@@ -93,7 +157,9 @@ def _run(argv, stream):
         return report
 
     def metrics():
+        nonlocal metric_scan_clean, timing_pages
         descriptors, pages = cloud.metrics()
+        timing_pages = pages if timing else None
         def supplement():
             return metric_details(pages, zone=zone, name=name, **window)
 
@@ -101,9 +167,11 @@ def _run(argv, stream):
             r = review_boot_metrics(proof=first, descriptors=descriptors, pages=pages,
                                     zone=zone, name=name, **window)
         except ScannedMetricsRefused:
+            metric_scan_clean = True
             if not details:
                 raise
             return _add_details({"observed": False, "refused": True}, supplement)
+        metric_scan_clean = (r.get("scanner_groups_checked") == 2 and r.get("matches") == 0)
         ok = (r["metric_coverage_complete"] is True and r["missing_type_count"] == 0
               and r["instance_id_confirmed"] is True and r["vm_name_confirmed"] is True
               and r["matches"] == 0 and r["scanner_groups_checked"] == 2
@@ -130,7 +198,27 @@ def _run(argv, stream):
         return {"serial": _observe(serial)}
     if mode == "controls":
         return {"controls": _observe(controls)}
-    return {"logs": _observe(logs, details=details), "metrics": _observe(metrics, details=details)}
+    log_report = _observe(logs, details=details)
+    metric_report = _observe(metrics, details=details)
+    reports = {"logs": log_report, "metrics": metric_report}
+    if timing:
+        if log_scan_clean and metric_scan_clean:
+            def summarize():
+                return _summarize_timing(
+                    entries=timing_entries, pages=timing_pages, project=project, zone=zone,
+                    instance=scope["instance"], name=name, start=scope["start"],
+                    end=scope["end"], runtime=runtime,
+                )
+
+            timing_report = _observe(summarize)
+            if not _valid_timing_summary(timing_report):
+                timing_report = {"observed": False, "refused": True}
+            else:
+                timing_report = {"observed": True, **timing_report}
+            reports["timing"] = timing_report
+        else:
+            reports["timing"] = {"observed": False, "refused": True}
+    return reports
 
 
 def main(argv=None, *, stream=None):
