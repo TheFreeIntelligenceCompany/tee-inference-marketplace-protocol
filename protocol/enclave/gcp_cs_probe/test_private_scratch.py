@@ -11,6 +11,117 @@ import pytest
 import private_scratch
 
 
+def _tmp_entry_guard(root):
+    guard_type = getattr(private_scratch, "TmpEntryMutationGuard", None)
+    assert guard_type is not None, "direct temporary-root guard must be available"
+    return guard_type(root)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_tmp_entry_guard_rejects_transient_direct_create_delete(tmp_path):
+    root = tmp_path / "tmp-root"
+    root.mkdir()
+    guard = _tmp_entry_guard(root)
+    guard.start()
+    transient = root / "private-label"
+    transient.write_bytes(b"synthetic")
+    transient.unlink()
+
+    with pytest.raises(ValueError, match="scratch mutation detected") as error:
+        guard.check_clean()
+    assert str(root) not in str(error.value)
+    guard.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_tmp_entry_guard_rejects_missing_symlink_and_non_directory(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    regular = tmp_path / "regular"
+    regular.write_bytes(b"synthetic")
+    for root in (tmp_path / "missing", link, regular):
+        guard = _tmp_entry_guard(root)
+        with pytest.raises(ValueError, match="scratch mutation guard setup failed") as error:
+            guard.start()
+        assert str(root) not in str(error.value)
+        assert guard.fd == -1
+        assert guard.root_fd == -1
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_tmp_entry_guard_rejects_root_replacement(tmp_path):
+    root = tmp_path / "tmp-root"
+    root.mkdir()
+    guard = _tmp_entry_guard(root)
+    guard.start()
+    moved = tmp_path / "moved-root"
+    root.rename(moved)
+    root.mkdir()
+    with pytest.raises(ValueError, match="scratch mutation detected") as error:
+        guard.check_clean()
+    assert str(root) not in str(error.value)
+    guard.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_tmp_entry_guard_allows_nested_subdirectory_writes(tmp_path):
+    root = tmp_path / "tmp-root"
+    nested = root / "private-home"
+    nested.mkdir(parents=True)
+    guard = _tmp_entry_guard(root)
+    guard.start()
+
+    (nested / "nested-artifact").write_bytes(b"synthetic")
+    guard.check_clean()
+    guard.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_tmp_entry_guard_rejects_overflow_and_cleans_up_partial_setup(tmp_path, monkeypatch):
+    root = tmp_path / "tmp-root"
+    root.mkdir()
+    real_read = private_scratch.os.read
+    guard = _tmp_entry_guard(root)
+    guard.start()
+    with monkeypatch.context() as overflow_patch:
+        overflow_patch.setattr(
+            private_scratch.os,
+            "read",
+            lambda *_args: struct.pack("=iIII", -1, 0x00004000, 0, 0),
+        )
+        with pytest.raises(ValueError, match="scratch mutation detected"):
+            guard.check_clean()
+    guard.close()
+
+    partial = _tmp_entry_guard(root)
+
+    class FailingInotify:
+        def __init__(self):
+            self.inotify_init1 = lambda *_args: -1
+            self.inotify_add_watch = lambda *_args: -1
+
+    monkeypatch.setattr(private_scratch.ctypes, "CDLL", lambda *_args, **_kwargs: FailingInotify())
+    opened = []
+    real_open = private_scratch.os.open
+
+    def record_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == root:
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(private_scratch.os, "open", record_open)
+    with pytest.raises(ValueError, match="scratch mutation guard setup failed"):
+        partial.start()
+    assert partial.fd == -1
+    assert partial.root_fd == -1
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
 def test_mutation_guard_rejects_transient_nested_create_delete(tmp_path):
     root = tmp_path / "scratch"

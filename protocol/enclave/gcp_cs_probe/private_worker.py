@@ -20,7 +20,7 @@ if __name__ == "__main__":
 from eth_abi import encode as abi
 from eth_utils import keccak
 
-from private_scratch import ScratchMutationGuard, scratch_digest
+from private_scratch import ScratchMutationGuard, TmpEntryMutationGuard, scratch_digest
 from private_transport import (PRIVATE_TRANSPORT_VERSION, receive, send, server_context,
                                validate_private_ciphertext)
 from qwen_link import bound_challenge, digest, encode, gpu_nonce
@@ -41,6 +41,7 @@ _STARTUP_HELPER = 73
 _STARTUP_SETUP = 74
 _LIFECYCLE_CODES = frozenset(range(80, 90))
 GUEST_WATCH_ROOTS = (Path("/var/tmp"), Path("/dev/shm"))
+TMP_ENTRY_WATCH_ROOT = Path("/tmp")
 
 
 def _watch_paths(root):
@@ -151,19 +152,25 @@ def child(path, *, on_failure=None):
     failure = "reap"
     root = None
     guards = []
+    tmp_guard = None
     try:
         with tempfile.TemporaryDirectory(prefix="compute-") as root:
             proc = None
             try:
                 with _process(path, root) as (src, dst, proc):
                     def checkpoint():
-                        nonlocal baseline, failure
+                        nonlocal baseline, failure, tmp_guard
                         if baseline is not None:
                             raise RuntimeError("duplicate scratch checkpoint")
-                        if guards:
+                        if guards or tmp_guard is not None:
                             raise RuntimeError("duplicate scratch guard")
                         failure = "watch"
-                        baseline = _start_scratch_watches(Path(root), guards)
+                        tmp_guard = TmpEntryMutationGuard(TMP_ENTRY_WATCH_ROOT)
+                        tmp_guard.start()
+                        tmp_guard.check_clean()
+                        pending_baseline = _start_scratch_watches(Path(root), guards)
+                        tmp_guard.check_clean()
+                        baseline = pending_baseline
                         failure = "reap"
                         return proc
 
@@ -175,13 +182,28 @@ def child(path, *, on_failure=None):
                 if proc is not None and proc.returncode is not None and baseline is not None:
                     failure = "rescan"
                     try:
+                        if tmp_guard is None:
+                            raise ValueError("scratch mutation guard is unavailable")
+                        tmp_guard.check_clean()
                         _rescan_scratch_watches(guards, baseline)
+                        tmp_guard.check_clean()
                         failure = None
                     except BaseException:
                         failure = "changed"
                 for guard, _guard_root, _guard_baseline in reversed(guards):
                     try:
                         guard.close()
+                    except BaseException:
+                        if failure is None:
+                            failure = "cleanup"
+                if tmp_guard is not None:
+                    try:
+                        tmp_guard.check_clean()
+                    except BaseException:
+                        if failure is None:
+                            failure = "changed"
+                    try:
+                        tmp_guard.close()
                     except BaseException:
                         if failure is None:
                             failure = "cleanup"

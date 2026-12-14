@@ -120,11 +120,15 @@ def _fixture_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(private_worker.tempfile, "TemporaryDirectory", track_temp_directory)
     monkeypatch.setattr(private_worker.subprocess, "Popen", fixture_popen)
     guest_roots = (tmp_path / "guest-var-tmp", tmp_path / "guest-dev-shm")
-    for root in guest_roots:
+    tmp_watch_root = tmp_path / "guest-tmp"
+    for root in (*guest_roots, tmp_watch_root):
         root.mkdir()
     monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots, raising=False)
+    monkeypatch.setattr(private_worker, "TMP_ENTRY_WATCH_ROOT", tmp_watch_root, raising=False)
     if not sys.platform.startswith("linux"):
         monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
+        monkeypatch.setattr(private_worker, "TmpEntryMutationGuard", _SyntheticMutationGuard,
+                            raising=False)
     return roots, processes, stream_policy
 
 
@@ -138,8 +142,39 @@ def _assert_clean(roots: list[Path], tmp_path: Path):
     assert roots
     assert all(not root.exists() for root in roots)
     guest_roots = set(private_worker.GUEST_WATCH_ROOTS)
-    assert set(tmp_path.iterdir()) == guest_roots
-    assert all(root.is_dir() and list(root.iterdir()) == [] for root in guest_roots)
+    tmp_watch_root = private_worker.TMP_ENTRY_WATCH_ROOT
+    assert set(tmp_path.iterdir()) == guest_roots | {tmp_watch_root}
+    assert all(root.is_dir() and list(root.iterdir()) == []
+               for root in guest_roots | {tmp_watch_root})
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify guard is Linux-only")
+def test_private_child_tmp_entry_watch_rejects_transient_direct_entry(monkeypatch, tmp_path):
+    roots, processes, _ = _fixture_child(monkeypatch, tmp_path)
+    tmp_root = private_worker.TMP_ENTRY_WATCH_ROOT
+    transient = tmp_root / "synthetic-private-label"
+    failures = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(private_worker.os, "_exit", stop)
+    with pytest.raises(SystemExit, match="80"):
+        with private_worker.child("echo", on_failure=lambda reason: failures.append(reason) or 80) as (
+            src, dst, checkpoint
+        ):
+            _start(src, dst)
+            checkpoint()
+            transient.write_bytes(b"synthetic")
+            transient.unlink()
+            private_worker.send(dst, {"synthetic": True})
+            private_worker.receive(src)
+
+    assert failures == ["changed"]
+    assert processes[0].returncode == 0
+    assert all(not root.exists() for root in roots)
+    assert not transient.exists()
+    assert "synthetic-private-label" not in repr(failures)
 
 
 def test_guest_watch_detects_same_size_external_scratch_change(monkeypatch, tmp_path):
@@ -493,9 +528,13 @@ def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_p
     monkeypatch.setattr(private_worker.subprocess, "Popen", lambda *a, **kw: proc)
     monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
     guest_roots = (tmp_path / "guest-var-tmp", tmp_path / "guest-dev-shm")
-    for root in guest_roots:
+    tmp_watch_root = tmp_path / "guest-tmp"
+    for root in (*guest_roots, tmp_watch_root):
         root.mkdir()
     monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots, raising=False)
+    monkeypatch.setattr(private_worker, "TMP_ENTRY_WATCH_ROOT", tmp_watch_root, raising=False)
+    monkeypatch.setattr(private_worker, "TmpEntryMutationGuard", _SyntheticMutationGuard,
+                        raising=False)
     monkeypatch.setattr(private_worker.os, "_exit", stop)
     failures = []
     ctx = pytest.raises(SystemExit) if outcome == "unreaped" else contextlib.nullcontext()
@@ -509,5 +548,5 @@ def test_bounded_gpu_shutdown_never_reuses_an_unreaped_worker(monkeypatch, tmp_p
         assert proc.returncode == (-9 if outcome == "stuck" else None)
     assert failures == (["timeout"] if outcome == "unreaped" else [])
     assert all(0 < event[1] <= 60 for event in events if event != "kill")
-    assert set(tmp_path.iterdir()) == set(guest_roots)
-    assert all(list(root.iterdir()) == [] for root in guest_roots)
+    assert set(tmp_path.iterdir()) == set(guest_roots) | {tmp_watch_root}
+    assert all(list(root.iterdir()) == [] for root in (*guest_roots, tmp_watch_root))

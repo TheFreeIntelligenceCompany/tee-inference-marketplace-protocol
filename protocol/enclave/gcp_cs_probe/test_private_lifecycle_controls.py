@@ -80,6 +80,8 @@ def _fixture_popen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         # production checkpoint must reject hosts without the kernel watcher.
         from test_private_lifecycle import _SyntheticMutationGuard
         monkeypatch.setattr(private_worker, "ScratchMutationGuard", _SyntheticMutationGuard)
+        monkeypatch.setattr(private_worker, "TmpEntryMutationGuard", _SyntheticMutationGuard,
+                            raising=False)
     real_popen = private_worker.subprocess.Popen
     project = Path(__file__).resolve().parents[3]
     script_dirs = (
@@ -97,15 +99,19 @@ def _fixture_popen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(private_worker.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(private_worker.subprocess, "Popen", popen)
     guest_roots = (tmp_path / "guest-var-tmp", tmp_path / "guest-dev-shm")
-    for root in guest_roots:
+    tmp_watch_root = tmp_path / "guest-tmp"
+    for root in (*guest_roots, tmp_watch_root):
         root.mkdir()
     monkeypatch.setattr(private_worker, "GUEST_WATCH_ROOTS", guest_roots)
+    monkeypatch.setattr(private_worker, "TMP_ENTRY_WATCH_ROOT", tmp_watch_root, raising=False)
 
 
 def _assert_fixture_roots_empty(tmp_path: Path) -> None:
     guest_roots = set(private_worker.GUEST_WATCH_ROOTS)
-    assert set(tmp_path.iterdir()) == guest_roots
-    assert all(root.is_dir() and list(root.iterdir()) == [] for root in guest_roots)
+    tmp_watch_root = private_worker.TMP_ENTRY_WATCH_ROOT
+    assert set(tmp_path.iterdir()) == guest_roots | {tmp_watch_root}
+    assert all(root.is_dir() and list(root.iterdir()) == []
+               for root in guest_roots | {tmp_watch_root})
 
 
 def _stage_import_paths(monkeypatch: pytest.MonkeyPatch) -> None:

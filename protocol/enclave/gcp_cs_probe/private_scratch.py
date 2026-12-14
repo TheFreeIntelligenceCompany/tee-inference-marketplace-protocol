@@ -51,6 +51,39 @@ class _Budget:
             raise ValueError("scratch tree exceeds configured limits")
 
 
+def _inotify_init() -> tuple[int, Any]:
+    libc = ctypes.CDLL(None, use_errno=True)
+    init = libc.inotify_init1
+    add_watch = libc.inotify_add_watch
+    init.argtypes = [ctypes.c_int]
+    init.restype = ctypes.c_int
+    add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    add_watch.restype = ctypes.c_int
+    fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "inotify initialization failed")
+    return fd, add_watch
+
+
+def _inotify_add_watch(fd: int, add_watch: Any, path: Path, flags: int) -> int:
+    descriptor = add_watch(fd, os.fsencode(path), flags)
+    if descriptor < 0:
+        raise OSError(ctypes.get_errno(), "inotify watch setup failed")
+    return descriptor
+
+
+def _check_inotify_clean(fd: int) -> bool:
+    try:
+        data = os.read(fd, _IN_EVENT_BUFFER)
+    except BlockingIOError:
+        return True
+    except OSError:
+        raise ValueError("scratch mutation guard read failed") from None
+    if data:
+        raise ValueError("scratch mutation detected")
+    raise ValueError("scratch mutation guard read failed")
+
+
 class ScratchMutationGuard:
     """Fail-closed Linux inotify watches for one private scratch tree.
 
@@ -71,16 +104,7 @@ class ScratchMutationGuard:
         if self.fd >= 0:
             raise ValueError("scratch mutation guard is already active")
         try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            init = libc.inotify_init1
-            add_watch = libc.inotify_add_watch
-            init.argtypes = [ctypes.c_int]
-            init.restype = ctypes.c_int
-            add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-            add_watch.restype = ctypes.c_int
-            fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
-            if fd < 0:
-                raise OSError(ctypes.get_errno(), "inotify initialization failed")
+            fd, add_watch = _inotify_init()
             self.fd = fd
             self._add_watch = add_watch
             root_status = os.stat(self.root, follow_symlinks=False)
@@ -104,9 +128,7 @@ class ScratchMutationGuard:
         flags = _IN_MUTATIONS | _IN_DONT_FOLLOW | _IN_MASK_CREATE
         if directory:
             flags |= _IN_ONLYDIR
-        descriptor = self._add_watch(self.fd, os.fsencode(path), flags)
-        if descriptor < 0:
-            raise OSError(ctypes.get_errno(), "inotify watch setup failed")
+        descriptor = _inotify_add_watch(self.fd, self._add_watch, path, flags)
         if descriptor in self.watch_descriptors:
             raise ValueError("incomplete scratch watch set")
         self.watch_descriptors.add(descriptor)
@@ -160,20 +182,10 @@ class ScratchMutationGuard:
         if self.failed or self.fd < 0:
             raise ValueError("scratch mutation guard is unavailable")
         try:
-            data = os.read(self.fd, _IN_EVENT_BUFFER)
-        except BlockingIOError:
-            return
-        except OSError:
-            # EAGAIN is the only clean result for this nonblocking descriptor.
+            _check_inotify_clean(self.fd)
+        except BaseException:
             self.failed = True
-            raise ValueError("scratch mutation guard read failed") from None
-        # Any bytes mean an event, including queue overflow, ignored watches,
-        # malformed records, or events for a path removed before this read.
-        if data:
-            self.failed = True
-            raise ValueError("scratch mutation detected")
-        self.failed = True
-        raise ValueError("scratch mutation guard read failed")
+            raise
 
     def close(self) -> None:
         if self.fd < 0:
@@ -182,6 +194,105 @@ class ScratchMutationGuard:
         try:
             os.close(fd)
         except OSError:
+            self.failed = True
+            raise ValueError("scratch guard cleanup failed") from None
+
+
+class TmpEntryMutationGuard:
+    """Watch direct entries in one temporary root without traversing it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.fd = -1
+        self.root_fd = -1
+        self.watch_descriptor = -1
+        self.root_signature: tuple[int, ...] | None = None
+        self.failed = False
+
+    def start(self) -> None:
+        if not sys.platform.startswith("linux"):
+            raise ValueError("scratch mutation guard is unavailable")
+        if self.fd >= 0 or self.root_fd >= 0:
+            raise ValueError("scratch mutation guard is already active")
+        try:
+            if not self.root.is_absolute():
+                raise ValueError("unsupported scratch root")
+            root_status = os.stat(self.root, follow_symlinks=False)
+            if not stat.S_ISDIR(root_status.st_mode):
+                raise ValueError("unsupported scratch root")
+            root_fd = os.open(
+                self.root,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            )
+            self.root_fd = root_fd
+            opened = os.fstat(root_fd)
+            if _signature(opened) != _signature(root_status):
+                raise ValueError("scratch root changed during setup")
+
+            fd, add_watch = _inotify_init()
+            self.fd = fd
+            self.watch_descriptor = _inotify_add_watch(
+                fd, add_watch, self.root,
+                _IN_MUTATIONS | _IN_ONLYDIR | _IN_DONT_FOLLOW | _IN_MASK_CREATE,
+            )
+            self.root_signature = _signature(opened)
+            self._verify_root()
+            self.check_clean()
+        except BaseException:
+            try:
+                self.close()
+            except BaseException:
+                self.failed = True
+                raise ValueError("scratch guard cleanup failed") from None
+            self.failed = True
+            raise ValueError("scratch mutation guard setup failed") from None
+
+    def _verify_root(self) -> None:
+        if self.root_fd < 0 or self.root_signature is None:
+            raise ValueError("scratch mutation guard is unavailable")
+        try:
+            current_path = os.stat(self.root, follow_symlinks=False)
+            current_fd = os.fstat(self.root_fd)
+        except OSError:
+            raise ValueError("scratch root changed") from None
+        if (_signature(current_path) != self.root_signature
+                or _signature(current_fd) != self.root_signature):
+            raise ValueError("scratch root changed")
+
+    def check_clean(self) -> None:
+        if self.failed or self.fd < 0 or self.root_fd < 0:
+            raise ValueError("scratch mutation guard is unavailable")
+        try:
+            self._verify_root()
+        except BaseException:
+            self.failed = True
+            raise ValueError("scratch mutation detected") from None
+        try:
+            clean = _check_inotify_clean(self.fd)
+        except BaseException:
+            self.failed = True
+            raise
+        if clean:
+            try:
+                self._verify_root()
+            except BaseException:
+                self.failed = True
+                raise ValueError("scratch mutation detected") from None
+
+    def close(self) -> None:
+        descriptors = (self.fd, self.root_fd)
+        self.fd = -1
+        self.root_fd = -1
+        self.watch_descriptor = -1
+        self.root_signature = None
+        failed = False
+        for descriptor in descriptors:
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    failed = True
+        if failed:
             self.failed = True
             raise ValueError("scratch guard cleanup failed") from None
 
