@@ -34,7 +34,7 @@ def test_history_reader_cannot_send():
 
 
 @pytest.fixture
-def sale(monkeypatch):
+def sale(monkeypatch, request):
     import test_verify
     signing = test_verify.VerifyProofTests
     signing.setUpClass()
@@ -50,6 +50,11 @@ def sale(monkeypatch):
     claims["submods"]["gce"].update(
         instance_name="gpu-job-19", instance_id="123456789"
     )
+    # Build the entire sale with the selected signed identity. Changing the
+    # token afterward would first break the receipt's proof commitment.
+    if hasattr(request, "param"):
+        field, value = request.param
+        claims["submods"]["gce"][field] = value
     claims.update(iss=ISSUER, aud=AUDIENCE, iat=at-10, exp=at+300,
                   eat_nonce=_nonce(bound_challenge(h, gpu), signer.public_key))
     proof = {"identity": h, "google": signer.make_proof(claims=claims), "gpu": gpu}
@@ -156,16 +161,11 @@ def test_historical_appraisal_rejects_changed_signed_instance_name_or_id(sale, p
     assert not sale.calls
 
 
-@pytest.mark.parametrize("field,value", [
+@pytest.mark.parametrize("sale", [
     ("instance_name", "other-vm"),
     ("instance_id", "987654321"),
-])
-def test_historical_appraisal_rejects_changed_signed_claim_name_or_id(sale, field, value):
-    claims = deepcopy(sale.claims)
-    claims["submods"]["gce"][field] = value
-    sale.proof["google"] = sale.signer.make_proof(claims=claims)
-    sale.auth["proof"] = sale.proof
-
+], indirect=True)
+def test_historical_appraisal_rejects_changed_signed_claim_name_or_id(sale):
     with pytest.raises(ValueError, match="instance pin"):
         sale.audit(expected_instance="gpu-job-19:123456789")
     assert not sale.calls
