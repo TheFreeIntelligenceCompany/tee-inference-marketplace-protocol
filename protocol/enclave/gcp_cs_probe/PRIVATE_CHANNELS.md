@@ -121,4 +121,4 @@ Buyer inputs recorded before launch on the Mac Studio
 | Python 3.12 executable | `b268d9eee13e33cbc544f2d39c2c1c1909606415e668a32952ef067bc2dbcdfd` |
 | Buyer dependency tree, 1,768 files | `c74ad16ca60808802b0629066f5add90fc3a6cf3638e51d2f8bb0114e2d1b68d` |
 
-The dependency digest covers sorted relative POSIX paths encoded in UTF-8, each followed by a zero byte and the 32 binary bytes of the file's SHA-256. These values identify local inputs. They do not establish their trustworthiness or the availability of vendor verification services.
+The dependency digest sorts relative paths by component as Python Path objects do, then encodes each relative POSIX path in UTF-8, followed by a zero byte and the 32 binary bytes of the file's SHA-256. These values identify local inputs. They do not establish their trustworthiness or the availability of vendor verification services.
