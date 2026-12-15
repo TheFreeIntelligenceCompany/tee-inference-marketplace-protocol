@@ -19,6 +19,7 @@ ARG VLLM_BASE_IMAGE=vllm/vllm-openai:v0.8.5
 FROM ${VLLM_BASE_IMAGE}
 
 ARG SOURCE_DATE_EPOCH=0
+ARG TIMP_MODEL_PROFILE=qwen2.5-7b
 
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -28,7 +29,8 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     TRANSFORMERS_OFFLINE=1 \
     HF_DATASETS_OFFLINE=1 \
     VLLM_NO_USAGE_STATS=1 \
-    TIMP_ALLOW_SHARED_NETNS=1
+    TIMP_ALLOW_SHARED_NETNS=1 \
+    TIMP_MODEL_PROFILE=${TIMP_MODEL_PROFILE}
 
 RUN groupadd --gid 10001 --system timp 2>/dev/null || true \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin timp 2>/dev/null || true \
@@ -37,6 +39,7 @@ RUN groupadd --gid 10001 --system timp 2>/dev/null || true \
 COPY --chmod=0444 enclave/verified_loader.py /opt/timp/verified_loader.py
 COPY --chmod=0444 timp/model_manifest.py /opt/timp/model_manifest.py
 COPY --chmod=0444 conformance/qwen-7b-candidate.json /opt/timp/qwen-7b-candidate.json
+COPY --chmod=0444 conformance/qwen4-35b-a3b-fp8-candidate.json /opt/timp/qwen4-35b-a3b-fp8-candidate.json
 
 RUN find /opt/timp -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} + \
     && chmod 0555 /opt/timp

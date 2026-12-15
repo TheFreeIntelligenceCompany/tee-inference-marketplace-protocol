@@ -26,7 +26,7 @@ _QUANTIZATION_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _KEY_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
 _ROLES = {"architecture", "chat-template", "tokenizer", "weights"}
 _NON_MODEL_METADATA = {
-    "readme.md", "license", "license.txt", "notice", "notice.txt", ".gitattributes", ".gitignore",
+    "readme.md", "readme-tokenizer.md", "license", "license.txt", "notice", "notice.txt", ".gitattributes", ".gitignore",
 }
 
 
@@ -156,9 +156,11 @@ def _real_artifacts(root: Path, quantization: str) -> tuple[list[dict[str, Any]]
     if not isinstance(config, dict) or not config:
         raise ValueError("missing architecture configuration")
     template = tokenizer_config.get("chat_template") if isinstance(tokenizer_config, dict) else None
+    compat_template = root / "tokenizer-compat" / "chat_template.jinja"
     if (not isinstance(tokenizer_config, dict)
         or not ((isinstance(template, str) and template.strip())
-                or (root / "chat_template.jinja").is_file())):
+                or (root / "chat_template.jinja").is_file()
+                or compat_template.is_file())):
         raise ValueError("missing chat template")
     if not isinstance(defaults, dict) or not defaults:
         raise ValueError("missing generation defaults")
@@ -169,14 +171,17 @@ def _real_artifacts(root: Path, quantization: str) -> tuple[list[dict[str, Any]]
     validate_quantization_metadata(config, sidecar, sidecar_present=sidecar_present, quantization=quantization)
 
     tokenizer_paths = [name for name in (
-        "tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt",
+        "tokenizer.json", "tokenizer.model", "tiktoken.model", "vocab.json", "merges.txt",
         "special_tokens_map.json", "added_tokens.json",
+        "tokenization_qwen4.py", "encoding_qwen4.py",
+        "tokenizer-compat/tokenizer.json", "tokenizer-compat/vocab.json",
+        "tokenizer-compat/merges.txt", "tokenizer-compat/tokenizer_config.json",
     ) if (root / name).exists()]
-    if not any(name in tokenizer_paths for name in ("tokenizer.json", "tokenizer.model")) and not {
+    if not any(name in tokenizer_paths for name in ("tokenizer.json", "tokenizer.model", "tiktoken.model")) and not {
         "vocab.json", "merges.txt"
     }.issubset(tokenizer_paths):
         raise ValueError("missing tokenizer artifacts")
-    if not tokenizer_config.get("chat_template") and not (root / "chat_template.jinja").is_file():
+    if not tokenizer_config.get("chat_template") and not (root / "chat_template.jinja").is_file() and not compat_template.is_file():
         raise ValueError("missing chat template")
 
     shard_names: set[str] = set()
@@ -196,12 +201,25 @@ def _real_artifacts(root: Path, quantization: str) -> tuple[list[dict[str, Any]]
         ("generation_config.json", "architecture"),
         ("model.safetensors.index.json", "weights"),
     ]
+    for opt_arch in (
+        "configuration.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "video_preprocessor_config.json",
+        "processing_qwen4.py",
+        "qwen4_detector.py",
+    ):
+        if (root / opt_arch).exists():
+            paths.append((opt_arch, "architecture"))
     paths.extend((name, "tokenizer") for name in tokenizer_paths)
     paths.extend((name, "weights") for name in shard_names)
     if (root / "quantization_config.json").exists():
         paths.append(("quantization_config.json", "architecture"))
     if (root / "chat_template.jinja").exists():
         paths.append(("chat_template.jinja", "chat-template"))
+        paths.append(("tokenizer_config.json", "tokenizer"))
+    elif compat_template.is_file():
+        paths.append(("tokenizer-compat/chat_template.jinja", "chat-template"))
         paths.append(("tokenizer_config.json", "tokenizer"))
     elif isinstance(tokenizer_config.get("chat_template"), str) and tokenizer_config["chat_template"].strip():
         paths.append(("tokenizer_config.json", "chat-template"))

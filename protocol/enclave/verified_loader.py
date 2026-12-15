@@ -32,6 +32,39 @@ EXPECTED_MODEL_ID = "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864dd
 EXPECTED_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"
 SOURCE_PATH = Path("/model-snapshot")
 CANDIDATE_PATH = Path("/opt/timp/qwen-7b-candidate.json")
+
+_MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "qwen2.5-7b": {
+        "model_id": EXPECTED_MODEL_ID,
+        "revision": EXPECTED_REVISION,
+        "candidate_path": CANDIDATE_PATH,
+        "served_model_name": "Qwen/Qwen2.5-7B-Instruct",
+        "extra_args": [],
+    },
+    "qwen4-35b-a3b-fp8": {
+        "model_id": "sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982",
+        "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+        "candidate_path": Path("/opt/timp/qwen4-35b-a3b-fp8-candidate.json"),
+        "served_model_name": "Qwen/Qwen4-35B-A3B-FP8",
+        "extra_args": [
+            "--trust-remote-code",
+            "--tensor-parallel-size", "1",
+            "--max-model-len", "131072",
+            "--attention-config.indexer_kv_dtype", "fp8",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "qwen4",
+            "--reasoning-parser", "qwen4",
+        ],
+    },
+}
+
+
+def _active_profile() -> dict[str, Any]:
+    name = os.environ.get("TIMP_MODEL_PROFILE", "qwen2.5-7b").strip() or "qwen2.5-7b"
+    profile = _MODEL_PROFILES.get(name)
+    if profile is None:
+        raise LoaderError(f"unsupported TIMP_MODEL_PROFILE: {name}")
+    return profile
 STAGING_PARENT = Path("/dev/shm")
 COMPILER_CACHE = Path("/run/timp-compiler")
 INFERENCE_UID = 10001
@@ -195,9 +228,10 @@ def _validate_candidate(
         or not _SHA256_RE.fullmatch(expected_model_id)
         or not isinstance(candidate.get("generation_defaults"), dict)):
         raise LoaderError("candidate does not match the expected model ID")
-    if require_qwen_pin and (candidate.get("model_id") != EXPECTED_MODEL_ID
-                             or expected_model_id != EXPECTED_MODEL_ID
-                             or candidate.get("revision") != EXPECTED_REVISION):
+    profile = _active_profile()
+    if require_qwen_pin and (candidate.get("model_id") != profile["model_id"]
+                             or expected_model_id != profile["model_id"]
+                             or candidate.get("revision") != profile["revision"]):
         raise LoaderError("candidate does not match the pinned Qwen model")
     try:
         if model_id(candidate.get("identity")) != expected_model_id:
@@ -399,16 +433,18 @@ def _stage_verified_snapshot(
 
 
 def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
+    profile = _active_profile()
     argv = [
         sys.executable,
         "-m", "vllm.entrypoints.openai.api_server",
         "--model", str(model_path),
-        "--served-model-name", "Qwen/Qwen2.5-7B-Instruct",
+        "--served-model-name", profile["served_model_name"],
         "--host", "127.0.0.1",
         "--port", "8000",
         "--generation-config", "vllm",
         "--disable-log-requests",
         "--no-enable-prefix-caching",
+        *profile["extra_args"],
     ]
     env = {
         "PATH": "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -489,8 +525,9 @@ def main() -> int:
             raise LoaderError("launcher code must be on a read-only mount")
         source = SOURCE_PATH
         _require_source_mount(source)
-        candidate = _load_candidate(CANDIDATE_PATH)
-        stage = _stage_verified_snapshot(source, candidate, EXPECTED_MODEL_ID, STAGING_PARENT)
+        profile = _active_profile()
+        candidate = _load_candidate(profile["candidate_path"])
+        stage = _stage_verified_snapshot(source, candidate, profile["model_id"], STAGING_PARENT)
         _drop_privileges_and_exec(stage)
     except (LoaderError, OSError, ValueError) as exc:
         print(f"verified-loader: {exc}", file=sys.stderr)

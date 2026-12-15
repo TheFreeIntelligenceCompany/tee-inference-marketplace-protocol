@@ -126,15 +126,37 @@ jobs:
             ${{ steps.meta.outputs.vllm_verified }}:latest
             ${{ steps.meta.outputs.vllm_verified }}:sha-${{ github.sha }}
 
+      - name: Build and push timp-vllm-verified (Qwen4-35B-A3B-FP8 on vllm:qwen4)
+        id: build_vllm_qwen4
+        uses: docker/build-push-action@v6
+        with:
+          context: ./protocol
+          file: ./protocol/enclave/Dockerfile.vllm-verified
+          platforms: linux/amd64
+          push: true
+          no-cache: true
+          build-args: |
+            SOURCE_DATE_EPOCH=0
+            VLLM_BASE_IMAGE=vllm/vllm-openai:qwen4
+            TIMP_MODEL_PROFILE=qwen4-35b-a3b-fp8
+          outputs: |
+            type=registry,rewrite-timestamp=true
+          tags: |
+            ${{ steps.meta.outputs.vllm_verified }}:qwen4
+            ${{ steps.meta.outputs.vllm_verified }}:qwen4-${{ github.sha }}
+
       - name: Print pinned GPU enclave digests
         run: |
           PROVIDER_IMG="${{ steps.meta.outputs.provider_gpu }}@${{ steps.build_provider_gpu.outputs.digest }}"
           VLLM_IMG="${{ steps.meta.outputs.vllm_verified }}@${{ steps.build_vllm_verified.outputs.digest }}"
+          VLLM_QWEN4_IMG="${{ steps.meta.outputs.vllm_verified }}@${{ steps.build_vllm_qwen4.outputs.digest }}"
           echo "### Reproducible TIMP GPU TEE Enclave Images" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
           echo "export TIMP_PROVIDER_IMAGE=${PROVIDER_IMG}" >> "$GITHUB_STEP_SUMMARY"
           echo "export VLLM_VERIFIED_IMAGE=${VLLM_IMG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "export VLLM_QWEN4_IMAGE=${VLLM_QWEN4_IMG}" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Pinned provider GPU image: ${PROVIDER_IMG}"
           echo "Pinned verified vLLM image: ${VLLM_IMG}"
+          echo "Pinned verified vLLM Qwen4 image: ${VLLM_QWEN4_IMG}"
