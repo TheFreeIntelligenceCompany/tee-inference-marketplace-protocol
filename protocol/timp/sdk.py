@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+import json
 import math
 import os
 from pathlib import Path
@@ -530,16 +531,37 @@ class OpenAI:
             or os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
             or "0xA54538446Add7a6cCbb62087eA9a433eA712806e"
         )
+        resolved_verifier = attestation_verifier
+        if resolved_verifier is None:
+            from timp.buyer import make_dcap_tdx_attestation_verifier
+
+            raw_m = os.environ.get("TIMP_EXPECTED_MEASUREMENTS", "").strip()
+            measurements = (
+                json.loads(raw_m)
+                if raw_m
+                else {
+                    "mrtd": [
+                        "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"
+                    ],
+                    "rtmr3": [
+                        "5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"
+                    ],
+                }
+            )
+            resolved_verifier = make_dcap_tdx_attestation_verifier(
+                expected_measurements=measurements
+            )
         return cls(
             rpc_url=resolved_rpc,
             contract=resolved_contract,
             providers=resolved_provider,
             private_key=resolved_key,
             budget_usd=budget_usd,
+            reader_key_path=(Path.home() / ".timp" / "reader.key") if db_path is None else None,
             expected_chain_id=expected_chain_id,
             confirmations=confirmations,
             db_path=db_path,
-            attestation_verifier=attestation_verifier,
+            attestation_verifier=resolved_verifier,
         )
 
     @property
