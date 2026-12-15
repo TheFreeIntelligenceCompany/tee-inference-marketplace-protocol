@@ -261,7 +261,7 @@ def _load_candidate(path: Path = CANDIDATE_PATH) -> dict[str, Any]:
             candidate = json.loads(stream.read().decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise LoaderError("trusted candidate file is invalid") from exc
-    return _validate_candidate(candidate, EXPECTED_MODEL_ID, require_qwen_pin=True)
+    return _validate_candidate(candidate, _active_profile()["model_id"], require_qwen_pin=True)
 
 
 def _safe_relative_path(value: Any) -> tuple[str, ...]:
