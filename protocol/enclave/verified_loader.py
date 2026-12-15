@@ -37,6 +37,7 @@ _MODEL_PROFILES: dict[str, dict[str, Any]] = {
     "qwen2.5-7b": {
         "model_id": EXPECTED_MODEL_ID,
         "revision": EXPECTED_REVISION,
+        "quantization": "none",
         "candidate_path": CANDIDATE_PATH,
         "served_model_name": "Qwen/Qwen2.5-7B-Instruct",
         "extra_args": [],
@@ -44,6 +45,7 @@ _MODEL_PROFILES: dict[str, dict[str, Any]] = {
     "qwen4-35b-a3b-fp8": {
         "model_id": "sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982",
         "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+        "quantization": "fp8",
         "candidate_path": Path("/opt/timp/qwen4-35b-a3b-fp8-candidate.json"),
         "served_model_name": "Qwen/Qwen4-35B-A3B-FP8",
         "extra_args": [
@@ -240,7 +242,7 @@ def _validate_candidate(
         raise LoaderError("invalid trusted model candidate identity") from exc
     if (not isinstance(candidate.get("identity"), dict)
         or candidate["identity"].get("version") != 1
-        or candidate["identity"].get("quantization") != "none"):
+        or candidate["identity"].get("quantization") != profile["quantization"]):
         raise LoaderError("candidate has unsupported identity version or quantization")
     return candidate
 
