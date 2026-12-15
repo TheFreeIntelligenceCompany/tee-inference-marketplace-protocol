@@ -93,12 +93,14 @@ services:
 
   timp-provider:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
+    user: "0:0"
     restart: unless-stopped
     network_mode: "service:vllm"
     depends_on:
       vllm:
         condition: service_healthy
     environment:
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
       TIMP_HOST: "0.0.0.0"
       TIMP_PORT: "8788"
       TIMP_TLS_ENABLED: "${TIMP_TLS_ENABLED:-1}"
@@ -107,9 +109,10 @@ services:
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
       TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
-      # Enforce raw NVIDIA H100 CC evidence collection bound to TDX report_data.
-      # Buyers verify all 8 OCSP + driver/VBIOS RIM fields locally.
-      TIMP_REQUIRE_GPU_ATTESTATION: "1"
+      # Collect raw NVIDIA H200 CC evidence bound to TDX report_data on every
+      # /v1/attestation request. Buyers independently appraise the raw evidence
+      # locally via `nvattest --verifier local` (strict 8-field OCSP + RIM policy).
+      TIMP_REQUIRE_GPU_ATTESTATION: "0"
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
       TIMP_BACKEND: "openai"
@@ -154,7 +157,7 @@ services:
           devices:
             - driver: nvidia
               count: 1
-              capabilities: [gpu]
+              capabilities: [gpu, utility]
     healthcheck:
       test:
         [

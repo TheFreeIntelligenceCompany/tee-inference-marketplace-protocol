@@ -150,7 +150,7 @@ def main() -> int:
         report,
         challenge,
         meter_address,
-        tls_pubkey_sha256=tls_spki,
+        peer_tls_pubkey_sha256="0x" + tls_spki.hex(),
         expected_measurements=expected_measurements or None,
     )
     gpu_policy = {
