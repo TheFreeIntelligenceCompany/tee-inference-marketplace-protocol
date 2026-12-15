@@ -489,6 +489,59 @@ class OpenAI:
         self.chat = _Chat(self._client)
         self.models = _Models(self._client)
 
+    @classmethod
+    def connect(
+        cls,
+        *,
+        provider_url: str | None = None,
+        private_key: str | None = None,
+        private_key_file: str | Path | None = None,
+        rpc_url: str | None = None,
+        contract: str | None = None,
+        budget_usd: float = 0.25,
+        expected_chain_id: int | None = 84532,
+        confirmations: int = 16,
+        db_path: str | Path | None = None,
+        attestation_verifier: AttestationVerifier | None = None,
+    ) -> OpenAI:
+        """One-line frictionless constructor targeting the live verified TIMP H200 endpoint.
+
+        Defaults to Base Sepolia (`0xA54538446Add7a6cCbb62087eA9a433eA712806e`) and the
+        live Phala TDX + NVIDIA H200 CVM, loading the buyer key from `private_key`,
+        `private_key_file`, `TIMP_BUYER_PRIVATE_KEY`, or `~/.typo/timp/wallet.key`.
+        """
+        resolved_key = private_key or os.environ.get("TIMP_BUYER_PRIVATE_KEY", "").strip()
+        if not resolved_key:
+            key_path = Path(private_key_file).expanduser() if private_key_file else (Path.home() / ".typo" / "timp" / "wallet.key")
+            if key_path.is_file():
+                resolved_key = key_path.read_text(encoding="utf-8").strip()
+        if not resolved_key:
+            raise ValueError(
+                "No buyer key found (pass private_key=..., set TIMP_BUYER_PRIVATE_KEY, or run `typo timp setup`)"
+            )
+        resolved_provider = (
+            provider_url
+            or os.environ.get("TIMP_PROVIDERS", "").split(",")[0].strip()
+            or "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
+        )
+        resolved_rpc = rpc_url or os.environ.get("TIMP_RPC_URL", "").strip() or "https://sepolia.base.org"
+        resolved_contract = (
+            contract
+            or os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
+            or "0xA54538446Add7a6cCbb62087eA9a433eA712806e"
+        )
+        return cls(
+            rpc_url=resolved_rpc,
+            contract=resolved_contract,
+            providers=resolved_provider,
+            private_key=resolved_key,
+            budget_usd=budget_usd,
+            expected_chain_id=expected_chain_id,
+            confirmations=confirmations,
+            db_path=db_path,
+            attestation_verifier=attestation_verifier,
+        )
+
     @property
     def client(self) -> TimpClient:
         """Underlying `TimpClient` instance."""
