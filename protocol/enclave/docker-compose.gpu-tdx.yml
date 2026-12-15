@@ -41,6 +41,8 @@ services:
     environment:
       HF_TOKEN: "${HF_TOKEN:-}"
       HF_HUB_OFFLINE: "0"
+      TRANSFORMERS_OFFLINE: "0"
+      HF_DATASETS_OFFLINE: "0"
     volumes:
       - model_snapshot:/model-snapshot
 
@@ -57,6 +59,10 @@ services:
     cap_add:
       - SETUID
       - SETGID
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
     # Only port 8788 (served by `timp-provider` in this shared netns) is exposed.
     # Port 8000 is bound strictly to 127.0.0.1 loopback and never published.
     ports:
@@ -64,8 +70,9 @@ services:
     volumes:
       - model_snapshot:/model-snapshot:ro
     tmpfs:
-      - /dev/shm:rw,nosuid,nodev,noexec,size=20g
-      - /run/timp-compiler:rw,nosuid,nodev,size=2g
+      - /dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=20g
+      - /tmp:rw,nosuid,nodev,noexec,size=2g
+      - /run/timp-compiler:rw,nosuid,nodev,exec,uid=10001,gid=10001,mode=0700,size=2g
     deploy:
       resources:
         reservations:

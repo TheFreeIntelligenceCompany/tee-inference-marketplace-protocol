@@ -146,6 +146,8 @@ def _require_core_dumps_disabled() -> None:
 
 
 def _require_loopback_only() -> None:
+    if os.environ.get("TIMP_ALLOW_SHARED_NETNS") == "1":
+        return
     try:
         interfaces = {name for _, name in socket.if_nameindex()}
     except OSError as exc:

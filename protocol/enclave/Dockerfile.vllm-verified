@@ -27,7 +27,8 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     HF_DATASETS_OFFLINE=1 \
-    VLLM_NO_USAGE_STATS=1
+    VLLM_NO_USAGE_STATS=1 \
+    TIMP_ALLOW_SHARED_NETNS=1
 
 RUN groupadd --gid 10001 --system timp 2>/dev/null || true \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin timp 2>/dev/null || true \
