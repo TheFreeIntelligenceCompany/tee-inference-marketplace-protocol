@@ -2161,6 +2161,11 @@ class TimpClient:
         """Return parsed execution_profile bytes from cached quote or TIMP_EXECUTION_* env."""
         raw_ep: Mapping[str, Any] | None = None
         norm_url = provider_url.rstrip("/")
+        if not self._quote_cache:
+            try:
+                self.discover_providers()
+            except Exception:
+                pass
         for q in self._quote_cache:
             if q.provider_url.rstrip("/") == norm_url and isinstance(q.raw.get("execution_profile"), Mapping):
                 raw_ep = q.raw["execution_profile"]
