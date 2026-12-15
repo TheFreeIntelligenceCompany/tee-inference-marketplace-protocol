@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TIMP Live Demo — Verifiable Confidential AI Inference on Intel TDX + NVIDIA H200</title>
+  <meta name="description" content="Set up Typo and TIMP in 5 minutes to run cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware." />
+  <style>
+    :root {
+      --bg: #f8f7f4;
+      --surface: #ffffff;
+      --ink: #121417;
+      --muted: #525866;
+      --line: #e4e2dc;
+      --code-bg: #14171c;
+      --code-ink: #ebedf0;
+      --code-muted: #8b949e;
+      --accent: #0b6b4f;
+      --accent-soft: #e6f4ef;
+      --accent-line: #b7dfd1;
+      --warn-bg: #fef7e6;
+      --warn-ink: #7a4f01;
+      --warn-line: #f3d69b;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      border-bottom: 1px solid var(--accent-line);
+    }
+    a:hover { border-bottom-color: var(--accent); }
+
+    .wrap {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 40px 24px 96px;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 44px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 4px var(--accent-soft);
+      display: inline-block;
+    }
+
+    .nav-links {
+      display: flex;
+      gap: 20px;
+      font-size: 14px;
+    }
+    .nav-links a {
+      color: var(--muted);
+      border-bottom: none;
+    }
+    .nav-links a:hover { color: var(--ink); }
+
+    /* Hero */
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-line);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      font-size: clamp(32px, 5vw, 46px);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 18px;
+      font-weight: 700;
+    }
+
+    .lead {
+      font-size: 18px;
+      color: var(--muted);
+      max-width: 68ch;
+      margin: 0 0 28px;
+    }
+
+    .pill-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 36px;
+    }
+
+    .pill {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 16px;
+    }
+
+    .pill strong {
+      display: block;
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+
+    .pill span {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Callout */
+    .callout {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-line);
+      color: var(--warn-ink);
+      border-radius: 10px;
+      padding: 16px 18px;
+      font-size: 14px;
+      margin-bottom: 44px;
+    }
+    .callout strong { color: #593800; }
+
+    /* Sections */
+    h2 {
+      font-size: 24px;
+      letter-spacing: -0.02em;
+      margin: 52px 0 14px;
+      padding-top: 24px;
+      border-top: 1px solid var(--line);
+    }
+
+    h3 {
+      font-size: 16px;
+      margin: 24px 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--ink);
+      color: #fff;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    p { margin: 0 0 14px; }
+
+    /* Fingerprint Table */
+    .spec-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      overflow: hidden;
+      margin: 20px 0 32px;
+    }
+
+    .spec-row {
+      display: grid;
+      grid-template-columns: 185px 1fr;
+      gap: 12px;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--line);
+      font-size: 13px;
+      align-items: baseline;
+    }
+    .spec-row:last-child { border-bottom: none; }
+    .spec-label {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .spec-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      word-break: break-all;
+      color: var(--ink);
+    }
+
+    /* Code blocks */
+    .code-wrap {
+      position: relative;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border-radius: 10px;
+      margin: 12px 0 22px;
+      overflow: hidden;
+      border: 1px solid #262b33;
+    }
+
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 14px;
+      background: #1c2028;
+      border-bottom: 1px solid #262b33;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--code-muted);
+    }
+
+    .copy-btn {
+      font-family: var(--mono);
+      font-size: 11px;
+      background: #282e38;
+      color: #e6edf3;
+      border: 1px solid #3b4351;
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: #343c49; }
+
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+      background: #eceae4;
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+    pre code {
+      background: none;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    /* Faucet grid */
+    .faucet-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 14px;
+      margin: 16px 0 24px;
+    }
+
+    .faucet-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 16px;
+    }
+
+    .faucet-card h4 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+
+    .faucet-card p {
+      font-size: 13px;
+      color: var(--muted);
+      margin: 0 0 10px;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: -4px;
+    }
+    .tab-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px 8px 0 0;
+      padding: 7px 14px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .tab-btn.active {
+      background: var(--code-bg);
+      color: #fff;
+      border-color: var(--code-bg);
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Checklist */
+    .verify-list {
+      list-style: none;
+      padding: 0;
+      margin: 16px 0 28px;
+      display: grid;
+      gap: 12px;
+    }
+    .verify-list li {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-size: 14px;
+    }
+    .verify-list strong { display: block; margin-bottom: 4px; }
+
+    footer {
+      margin-top: 64px;
+      padding-top: 24px;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 620px) {
+      .spec-row { grid-template-columns: 1fr; gap: 2px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        TIMP · LIVE H200 DEMO
+      </div>
+      <nav class="nav-links">
+        <a href="#quickstart">Setup</a>
+        <a href="#faucets">Testnet USDC</a>
+        <a href="#verify">How to Verify</a>
+        <a href="#sdk">OpenAI URL &amp; SDK</a>
+        <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+    </header>
+
+    <section>
+      <div class="eyebrow">LIVE ON INTEL TDX + NVIDIA H200 · BASE SEPOLIA · FREE TESTNET DEMO</div>
+      <h1>Run verifiable private AI in 5 minutes with Typo.</h1>
+      <p class="lead">
+        This live demo serves <strong>Qwen/Qwen4-35B-A3B-FP8</strong> inside a hardware-isolated Intel TDX + NVIDIA H200 Confidential Computing enclave.
+        Your prompts and completions stay encrypted inside the enclave, every model byte is SHA-256 verified before load, and every response comes with a hardware-attested receipt.
+      </p>
+
+      <div class="pill-row">
+        <div class="pill">
+          <strong>Private from the host</strong>
+          <span>TLS terminates inside the enclave; no SSH, no public logs, no prefix cache sharing.</span>
+        </div>
+        <div class="pill">
+          <strong>Verified model identity</strong>
+          <span>51 artifacts of Qwen4-35B-A3B-FP8 hashed into private tmpfs before vLLM starts.</span>
+        </div>
+        <div class="pill">
+          <strong>Cryptographic receipts</strong>
+          <span>Every turn is signed by the enclave meter binding model hash, runtime, settings &amp; usage.</span>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>Inference costs are covered for now.</strong> This demo runs on <strong>Base Sepolia testnet</strong> using free testnet USDC (and a tiny drop of testnet ETH for opening a channel). You do not need real money—grab free testnet tokens below and test as much as you like.
+      </div>
+    </section>
+
+    <section id="fingerprint">
+      <h2>Live Enclave Fingerprint</h2>
+      <p>
+        Before sending any prompt, your local <code>timp up</code> proxy independently verifies the Intel TDX v4 DCAP quote against Intel PCS and pins the enclave's TLS public key to these exact measurements:
+      </p>
+
+      <div class="spec-card">
+        <div class="spec-row">
+          <div class="spec-label">Enclave Endpoint</div>
+          <div class="spec-val">https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Model</div>
+          <div class="spec-val">Qwen/Qwen4-35B-A3B-FP8 (HF rev 96ea0a8503cae69ab63ba4710bce595e50d2998e)</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Model Manifest ID</div>
+          <div class="spec-val">sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Enclave Meter</div>
+          <div class="spec-val">0x9355166e067b85b745e66006Ec11B1FBE63e1b7D</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Pinned TLS SPKI</div>
+          <div class="spec-val">0x636781c7e0f758048db932a0cd74b93761c85d134909338bfbcdba4303b77629</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Intel TDX MRTD</div>
+          <div class="spec-val">83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Intel TDX RTMR3</div>
+          <div class="spec-val">5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">NVIDIA H200 CC</div>
+          <div class="spec-val">GH100 A01 GSP BROM · driver 595.91.07 · secboot=True · dbgstat=disabled · 8/8 OCSP+RIM checks</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Settlement Contract</div>
+          <div class="spec-val">
+            <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">0xA54538446Add7a6cCbb62087eA9a433eA712806e</a> (Base Sepolia · chainId 84532)
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>Quickstart with Typo</h2>
+
+      <h3><span class="step-num">1</span> Install Typo and the TIMP verifying proxy</h3>
+      <p>Install the Typo coding harness and the Python TIMP client (requires Node.js + Python 3.11+ or <code>uv</code>):</p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>bash — install typo + timp</span>
+          <button class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code># Install Typo (privacy-first coding harness)
+npm install -g free-typo-code
+
+# Clone &amp; install the TIMP verifying proxy + dcap-qvl
+git clone https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol.git
+cd tee-inference-marketplace-protocol/protocol
+uv sync --extra dcap</code></pre>
+      </div>
+
+      <h3><span class="step-num">2</span> Create your local Base Sepolia wallet</h3>
+      <p>This creates a local secp256k1 key at <code>~/.typo/timp/wallet.key</code> (mode <code>0600</code>—never leaves your machine) and displays a QR code and address:</p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>bash — create wallet</span>
+          <button class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>typo timp setup</code></pre>
+      </div>
+
+      <h3 id="faucets"><span class="step-num">3</span> Get free Base Sepolia testnet USDC &amp; ETH</h3>
+      <p>
+        Paste your wallet address from Step 2 into these free faucets. You only need ~<strong>0.005 Base Sepolia ETH</strong> (for one channel-open tx) and <strong>1–10 Base Sepolia USDC</strong> (contract <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
+      </p>
+
+      <div class="faucet-grid">
+        <div class="faucet-card">
+          <h4>Circle Testnet USDC Faucet</h4>
+          <p>Select <strong>Base Sepolia</strong> and paste your wallet address to receive 10 free testnet USDC instantly.</p>
+          <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
+        </div>
+        <div class="faucet-card">
+          <h4>Coinbase CDP Base Sepolia ETH</h4>
+          <p>Free Base Sepolia ETH for channel-open gas (~0.001 ETH is plenty for dozens of sessions).</p>
+          <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">portal.cdp.coinbase.com &rarr;</a>
+        </div>
+        <div class="faucet-card">
+          <h4>Alchemy / Superchain Faucet</h4>
+          <p>Alternative Base Sepolia ETH faucet if you already have an Alchemy or GitHub account.</p>
+          <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">alchemy.com/faucets/base-sepolia &rarr;</a>
+        </div>
+      </div>
+
+      <p>Check that your testnet balances landed:</p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>bash — check balances</span>
+          <button class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>typo timp status</code></pre>
+      </div>
+
+      <h3><span class="step-num">4</span> Start your local verifying proxy (<code>timp up</code>)</h3>
+      <p>
+        Run this in a terminal tab. Before sending any prompt, it verifies the live Intel TDX v4 DCAP quote against the pinned <code>MRTD</code>/<code>RTMR3</code>, pins the enclave TLS SPKI, and opens a Base Sepolia payment channel automatically on your first request:
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>bash — start timp up (pinned to live H200)</span>
+          <button class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>export TIMP_RPC_URL="https://sepolia.base.org"
+export TIMP_CONTRACT_ADDRESS="0xA54538446Add7a6cCbb62087eA9a433eA712806e"
+export TIMP_PROVIDERS="https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
+export TIMP_EXPECTED_CHAIN_ID="84532"
+export TIMP_CONFIRMATIONS="16"
+export TIMP_PROXY_TOKEN="timp-local"
+export TIMP_EXPECTED_MEASUREMENTS='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
+
+cd tee-inference-marketplace-protocol/protocol
+uv run python -m timp up --private-key-file ~/.typo/timp/wallet.key</code></pre>
+      </div>
+
+      <h3><span class="step-num">5</span> Run Typo against the live confidential H200</h3>
+      <p>
+        In a second terminal, launch Typo with the built-in <code>timp</code> provider (defaults to <code>Qwen/Qwen4-35B-A3B-FP8</code>). Your first turn takes ~35s while the Base Sepolia channel confirms; every turn after that runs off-chain at full H200 speed:
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>bash — interactive or headless test</span>
+          <button class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code># Quick one-shot verification
+typo --provider timp --no-tools -p "Explain in one sentence why hardware attestation matters."
+
+# Or start an interactive Typo session (then run /timp and /proof inside!)
+typo --provider timp</code></pre>
+      </div>
+    </section>
+
+    <section id="verify">
+      <h2>How to Independently Verify Everything</h2>
+      <p>Don't take anyone's word for it—run these three checks yourself while testing:</p>
+
+      <ul class="verify-list">
+        <li>
+          <strong>1. Inspect live receipts inside Typo (<code>/proof</code> &amp; <code>/timp</code>)</strong>
+          Inside an interactive Typo session, type <code>/proof</code> to view the pinned enclave TLS SPKI, active Base Sepolia channel, model manifest ID, and latest enclave-signed receipt—or query <code>curl -H "Authorization: Bearer timp-local" http://127.0.0.1:8787/timp/proof</code>.
+        </li>
+        <li>
+          <strong>2. Fetch a fresh hardware quote directly from the H200 enclave</strong>
+          Pass any random 32-byte hex nonce to <code>/v1/attestation</code> and verify that both Intel TDX and NVIDIA H200 CC evidence are bound to the exact same <code>report_data</code>:
+          <div class="code-wrap" style="margin-top:10px;margin-bottom:0;">
+            <div class="code-head">
+              <span>bash — inspect live TDX + H200 attestation</span>
+              <button class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code>NONCE=$(openssl rand -hex 32)
+curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network/v1/attestation?nonce=$NONCE" \
+  | jq '{meter_address, tls_pubkey_sha256, tdx_quote_collected, gpu_collected: .gpu_evidence.collected, tdx_gpu_match: (.report_data == .gpu_evidence.nonce)}'</code></pre>
+          </div>
+        </li>
+        <li>
+          <strong>3. Check on-chain settlement &amp; reclaim unused testnet USDC anytime</strong>
+          Every channel open and settlement is publicly auditable on
+          <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">BaseScan (Base Sepolia)</a>.
+          When you're done testing, reclaim expired channels or withdraw with <code>typo timp withdraw &lt;0xDestination&gt; --dry-run</code>.
+        </li>
+      </ul>
+    </section>
+
+    <section id="sdk">
+      <h2>Drop-in OpenAI URL &amp; Python SDK</h2>
+      <p>
+        With <code>timp up</code> running on <code>http://127.0.0.1:8787/v1</code>, any OpenAI-compatible client works out of the box (both <code>/v1/chat/completions</code> and <code>/v1/responses</code>, streaming and non-streaming):
+      </p>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="curl">curl</button>
+        <button class="tab-btn" data-tab="openai">OpenAI Python SDK</button>
+        <button class="tab-btn" data-tab="timp-sdk">TIMP One-Line SDK</button>
+      </div>
+
+      <div class="tab-pane active" id="tab-curl">
+        <div class="code-wrap" style="border-top-left-radius:0;">
+          <div class="code-head">
+            <span>bash — OpenAI-compatible curl</span>
+            <button class="copy-btn" data-copy>Copy</button>
+          </div>
+          <pre><code>curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer timp-local" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
+    "messages": [{"role": "user", "content": "Say hello from inside an H200 enclave."}],
+    "max_tokens": 512,
+    "temperature": 0.0
+  }'</code></pre>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="tab-openai">
+        <div class="code-wrap" style="border-top-left-radius:0;">
+          <div class="code-head">
+            <span>python — standard openai package</span>
+            <button class="copy-btn" data-copy>Copy</button>
+          </div>
+          <pre><code>from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="timp-local")
+resp = client.chat.completions.create(
+    model="Qwen/Qwen4-35B-A3B-FP8",
+    messages=[{"role": "user", "content": "Write a haiku about confidential GPUs."}],
+    max_tokens=512,
+)
+print(resp.choices[0].message.content)</code></pre>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="tab-timp-sdk">
+        <div class="code-wrap" style="border-top-left-radius:0;">
+          <div class="code-head">
+            <span>python — timp.sdk.OpenAI.connect() (no local proxy needed)</span>
+            <button class="copy-btn" data-copy>Copy</button>
+          </div>
+          <pre><code>from timp.sdk import OpenAI
+
+with OpenAI.connect() as client:
+    resp = client.chat.completions.create(
+        model="Qwen/Qwen4-35B-A3B-FP8",
+        messages=[{"role": "user", "content": "Verify this completion!"}],
+        max_tokens=512,
+    )
+    print(resp.choices[0].message.content)
+    print("Receipt:", resp.timp)</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <strong>Honest trust boundary:</strong> Confidential computing removes trust in the server operator, not in silicon.
+      Verification relies on Intel TDX + NVIDIA H200 CC hardware roots, reproducibly measured open-source enclave images (<code>dstack-0.6.7</code> + GHCR digests), and Base Sepolia settlement.
+      Metadata (request timing, token counts, ciphertext lengths) and exotic physical side channels remain outside TEE guarantees.
+    </footer>
+  </div>
+
+  <script>
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.closest(".code-wrap").querySelector("pre code").textContent;
+        navigator.clipboard.writeText(code).then(() => {
+          const orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(() => (btn.textContent = orig), 1400);
+        });
+      });
+    });
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+      });
+    });
+  </script>
+</body>
+</html>
