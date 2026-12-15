@@ -22,8 +22,9 @@
 
 services:
   model-fetch:
-    # One-shot init container that fetches the pinned Qwen2.5-7B-Instruct
+    # One-shot init container that fetches the pinned Qwen4-35B-A3B-FP8
     # commit into `model_snapshot` and exits before `vllm` starts.
+    # Clears stale files from any previous model before downloading.
     # `vllm` mounts `model_snapshot` strictly read-only and verifies every byte
     # against the baked-in manifest before loading.
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
@@ -32,12 +33,25 @@ services:
       - python3
       - -c
       - |
+        import hashlib, os, shutil
+        from pathlib import Path
         from huggingface_hub import snapshot_download
-        snapshot_download(
-            repo_id="Qwen/Qwen2.5-7B-Instruct",
-            revision="a09a35458c702b33eeacc393d103063234e8bc28",
-            local_dir="/model-snapshot",
-        )
+        repo = os.environ.get("HF_MODEL_REPO", "Qwen/Qwen4-35B-A3B-FP8")
+        rev = os.environ.get("HF_MODEL_REVISION", "96ea0a8503cae69ab63ba4710bce595e50d2998e")
+        exp_cfg = os.environ.get("HF_CONFIG_SHA256", "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f")
+        dst = Path("/model-snapshot")
+        cfg = dst / "config.json"
+        if not (cfg.is_file() and hashlib.sha256(cfg.read_bytes()).hexdigest() == exp_cfg):
+            for entry in dst.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+        snapshot_download(repo_id=repo, revision=rev, local_dir=str(dst))
+        # Remove HF cache metadata dir so verified_loader sees only model artifacts
+        hf_cache = dst / ".cache"
+        if hf_cache.exists():
+            shutil.rmtree(hf_cache)
     environment:
       HF_TOKEN: "${HF_TOKEN:-}"
       HF_HUB_OFFLINE: "0"
@@ -70,9 +84,9 @@ services:
     volumes:
       - model_snapshot:/model-snapshot:ro
     tmpfs:
-      - /dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=20g
-      - /tmp:rw,nosuid,nodev,noexec,size=2g
-      - /run/timp-compiler:rw,nosuid,nodev,exec,uid=10001,gid=10001,mode=0700,size=2g
+      - /dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=70g
+      - /tmp:rw,nosuid,nodev,noexec,size=4g
+      - /run/timp-compiler:rw,nosuid,nodev,exec,uid=10001,gid=10001,mode=0700,size=4g
     deploy:
       resources:
         reservations:
@@ -88,8 +102,8 @@ services:
         ]
       interval: 15s
       timeout: 5s
-      start_period: 360s
-      retries: 25
+      start_period: 600s
+      retries: 40
 
   timp-provider:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
@@ -118,16 +132,16 @@ services:
       TIMP_BACKEND: "openai"
       TIMP_UPSTREAM_URL: "http://127.0.0.1:8000"
       TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"
-      TIMP_MODEL_ID: "${TIMP_MODEL_ID:-Qwen/Qwen2.5-7B-Instruct}"
+      TIMP_MODEL_ID: "${TIMP_MODEL_ID:-Qwen/Qwen4-35B-A3B-FP8}"
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"
       TIMP_ALLOWED_MODEL_ALIASES: "${TIMP_ALLOWED_MODEL_ALIASES:-}"
       TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
       TIMP_STRICT_SETTINGS: "1"
       TIMP_PREFIX_CACHING_ENABLED: "0"
-      TIMP_REASONING_ENABLED: "0"
+      TIMP_REASONING_ENABLED: "${TIMP_REASONING_ENABLED:-1}"
       TIMP_SEND_CACHE_SALT: "0"
       # Signed per-request execution evidence (bound to enclave meter signer):
-      TIMP_EXECUTION_MODEL_ID: "${TIMP_EXECUTION_MODEL_ID:-0x4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7}"
+      TIMP_EXECUTION_MODEL_ID: "${TIMP_EXECUTION_MODEL_ID:-0xf9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982}"
       TIMP_EXECUTION_RUNTIME_ID: "${TIMP_EXECUTION_RUNTIME_ID:?Set 32-byte measured runtime/image digest}"
       TIMP_EXECUTION_POLICY_ID: "${TIMP_EXECUTION_POLICY_ID:?Set 32-byte policy digest}"
       TIMP_EXECUTION_ATTESTATION_REF: "${TIMP_EXECUTION_ATTESTATION_REF:?Set 32-byte attestation reference}"

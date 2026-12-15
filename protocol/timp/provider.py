@@ -2970,7 +2970,7 @@ class ProviderService:
     ) -> dict[str, Any]:
         """Return a meter-signed provider quote (and optional attestation bundle)."""
         now = self.clock()
-        quote_body = {
+        quote_body: dict[str, Any] = {
             "protocol": "TIMP/1",
             "chain_id": self.config.chain_id,
             "contract": self.config.contract_address,
@@ -2986,6 +2986,15 @@ class ProviderService:
             ),
             "quoted_at": now,
         }
+        if self.config.execution_profile is not None:
+            ep = self.config.execution_profile
+            quote_body["execution_profile"] = {
+                "model_id": "0x" + ep.model_id.hex(),
+                "runtime_id": "0x" + ep.runtime_id.hex(),
+                "policy_id": "0x" + ep.policy_id.hex(),
+                "attestation_ref": "0x" + ep.attestation_ref.hex(),
+                "generation": ep.generation,
+            }
         canonical = json.dumps(quote_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
         quote_digest = keccak(b"TIMPQuoteV1/" + canonical)
         quote_sig = self.signer.sign_digest(quote_digest)

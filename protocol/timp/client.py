@@ -59,7 +59,13 @@ from timp.buyer import (
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
 )
+from timp.execution_evidence import (
+    create_job_commitment,
+    decode_execution_package,
+    verify_execution_statement,
+)
 from timp.gpu_verification import verify_gpu_evidence
+from timp.settings import normalize_settings
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -1900,7 +1906,7 @@ class TimpClient:
                 valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
 
             request_salt = secrets.token_bytes(32)
-            bound_job_id = canonical_request_job_id(
+            req_job_id = canonical_request_job_id(
                 request_salt,
                 model=model,
                 messages=messages,
@@ -1911,6 +1917,32 @@ class TimpClient:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            exec_profile = self._resolve_execution_profile(channel.provider_url)
+            exec_settings_digest: bytes | None = None
+            if exec_profile is not None:
+                norm_req: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": float(temperature),
+                }
+                if tools is not None:
+                    norm_req["tools"] = tools
+                if tool_choice is not None:
+                    norm_req["tool_choice"] = tool_choice
+                if parallel_tool_calls is not None:
+                    norm_req["parallel_tool_calls"] = parallel_tool_calls
+                norm = normalize_settings(norm_req, tools=tools)
+                exec_settings_digest = bytes.fromhex(norm.digest)
+                bound_job_id = create_job_commitment(
+                    req_job_id,
+                    model_id=exec_profile["model_id"],
+                    runtime_id=exec_profile["runtime_id"],
+                    settings_id=exec_settings_digest,
+                    policy_id=exec_profile["policy_id"],
+                ).job_id
+            else:
+                bound_job_id = req_job_id
             idem_rec, created = self._wallet.authorize_or_resume_job(
                 idempotency_key=idem_key,
                 request_fingerprint=self._fingerprint_for_entry(
@@ -2076,6 +2108,24 @@ class TimpClient:
         )
         envelope = envelope_from_dict(env_data)
         plaintext, charge = self._wallet.verify_and_decrypt(channel.channel_id, voucher, envelope)
+        if exec_profile is not None and exec_settings_digest is not None:
+            stmt = decode_execution_package(plaintext)
+            verified_result = verify_execution_statement(
+                stmt,
+                expected_context={
+                    "channel": channel.channel_id,
+                    "job_id": voucher.job,
+                    "generation": exec_profile["generation"],
+                    "model_id": exec_profile["model_id"],
+                    "runtime_id": exec_profile["runtime_id"],
+                    "settings_id": exec_settings_digest,
+                    "policy_id": exec_profile["policy_id"],
+                    "attestation_ref": exec_profile["attestation_ref"],
+                },
+                approved_signer=channel.meter_addr,
+                receipt_usage=envelope.receipt.counters,
+            )
+            plaintext = json.dumps(verified_result).encode("utf-8")
         completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
         self._wallet.record_idempotent_delivery(idem_key, completion, charge)
 
@@ -2106,6 +2156,37 @@ class TimpClient:
             witness_sig="0x" + envelope.witness_sig.hex(),
         )
         return res
+
+    def _resolve_execution_profile(self, provider_url: str) -> dict[str, Any] | None:
+        """Return parsed execution_profile bytes from cached quote or TIMP_EXECUTION_* env."""
+        raw_ep: Mapping[str, Any] | None = None
+        norm_url = provider_url.rstrip("/")
+        for q in self._quote_cache:
+            if q.provider_url.rstrip("/") == norm_url and isinstance(q.raw.get("execution_profile"), Mapping):
+                raw_ep = q.raw["execution_profile"]
+                break
+        if raw_ep is None:
+            env_mid = os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip()
+            env_rid = os.environ.get("TIMP_EXECUTION_RUNTIME_ID", "").strip()
+            env_pid = os.environ.get("TIMP_EXECUTION_POLICY_ID", "").strip()
+            env_aref = os.environ.get("TIMP_EXECUTION_ATTESTATION_REF", "").strip()
+            if env_mid and env_rid and env_pid and env_aref:
+                raw_ep = {
+                    "model_id": env_mid,
+                    "runtime_id": env_rid,
+                    "policy_id": env_pid,
+                    "attestation_ref": env_aref,
+                    "generation": int(os.environ.get("TIMP_EXECUTION_GENERATION", "1").strip() or "1"),
+                }
+        if raw_ep is None:
+            return None
+        return {
+            "model_id": _normalize_bytes32(raw_ep["model_id"], "execution_profile.model_id"),
+            "runtime_id": _normalize_bytes32(raw_ep["runtime_id"], "execution_profile.runtime_id"),
+            "policy_id": _normalize_bytes32(raw_ep["policy_id"], "execution_profile.policy_id"),
+            "attestation_ref": _normalize_bytes32(raw_ep["attestation_ref"], "execution_profile.attestation_ref"),
+            "generation": int(raw_ep.get("generation", 1)),
+        }
 
     def chat(
         self,
