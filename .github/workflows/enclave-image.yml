@@ -9,6 +9,12 @@ on:
       - "protocol/pyproject.toml"
       - ".github/workflows/enclave-image.yml"
   workflow_dispatch:
+    inputs:
+      provider_only:
+        description: "Only rebuild timp-provider-gpu (skip 9GB vLLM images)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -110,6 +116,7 @@ jobs:
             ${{ steps.meta.outputs.provider_gpu }}:sha-${{ github.sha }}
 
       - name: Build and push timp-vllm-verified (with verified_loader.py)
+        if: ${{ inputs.provider_only != true }}
         id: build_vllm_verified
         uses: docker/build-push-action@v6
         with:
@@ -127,6 +134,7 @@ jobs:
             ${{ steps.meta.outputs.vllm_verified }}:sha-${{ github.sha }}
 
       - name: Build and push timp-vllm-verified (Qwen4-35B-A3B-FP8 on vllm:qwen4)
+        if: ${{ inputs.provider_only != true }}
         id: build_vllm_qwen4
         uses: docker/build-push-action@v6
         with:

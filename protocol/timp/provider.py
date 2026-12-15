@@ -2986,8 +2986,8 @@ class ProviderService:
             ),
             "quoted_at": now,
         }
-        if self.config.execution_profile is not None:
-            ep = self.config.execution_profile
+        if self.execution_profile is not None:
+            ep = self.execution_profile
             quote_body["execution_profile"] = {
                 "model_id": "0x" + ep.model_id.hex(),
                 "runtime_id": "0x" + ep.runtime_id.hex(),
