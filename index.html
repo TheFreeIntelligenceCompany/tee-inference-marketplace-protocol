@@ -376,11 +376,11 @@
     </section>
 
     <section id="quickstart">
-      <h2>Setup: three steps</h2>
+      <h2>Setup: two commands (auto-funded)</h2>
 
-      <h3><span class="step-num">1</span> Install</h3>
+      <h3><span class="step-num">1</span> Install &amp; auto-fund</h3>
       <p>
-        Paste this into a terminal. It installs Typo, the verifying TIMP proxy, and the <code>timp-demo</code> command, then creates a testnet wallet for you. It uses only your home folder (no <code>sudo</code>) and is safe to re-run.
+        Paste this into a terminal. It installs Typo, the verifying TIMP proxy, and the <code>timp-demo</code> command, creates a local Base Sepolia wallet, and <strong>automatically drips starter testnet ETH + USDC</strong> so you don't need any external faucets. Uses only your home folder (no <code>sudo</code>) and is safe to re-run.
       </p>
       <div class="code-wrap">
         <div class="code-head">
@@ -389,39 +389,12 @@
         </div>
         <pre><code>curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplace-protocol/setup.sh | bash</code></pre>
       </div>
-      <p class="ok"><strong>Done when</strong> you see <code>Setup complete</code> and a wallet address starting with <code>0x</code>. Takes ~1 minute.</p>
-      <p class="muted">Want to cryptographically verify the live H200 before touching any faucets? Run <code>~/.local/bin/timp-demo verify</code> (checks Intel TDX DCAP + pinned <code>MRTD</code>/<code>RTMR3</code> + live TLS SPKI with 0 tokens spent).</p>
+      <p class="ok"><strong>Done when</strong> you see <code>Setup complete — ready to chat right now!</code> Takes ~20 seconds.</p>
+      <p class="muted">Want to cryptographically verify the live H200 before sending a prompt? Run <code>~/.local/bin/timp-demo verify</code> (checks Intel TDX DCAP + pinned <code>MRTD</code>/<code>RTMR3</code> + live TLS SPKI with 0 tokens spent).</p>
 
-      <h3 id="faucets"><span class="step-num">2</span> Get free test tokens</h3>
+      <h3 id="chat"><span class="step-num">2</span> Chat with the live confidential H200</h3>
       <p>
-        Copy the <code>0x…</code> wallet address from step 1 and paste it into both faucets below. To print it again, run <code>~/.local/bin/timp-demo wallet</code>.
-      </p>
-
-      <div class="faucet-grid">
-        <div class="faucet-card">
-          <h4>USDC: pays for the AI</h4>
-          <p>On Circle's faucet, choose <strong>Base Sepolia</strong>, paste your address, and request 10 test USDC. One request covers many chats.</p>
-          <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
-        </div>
-        <div class="faucet-card">
-          <h4>ETH: pays the network fee</h4>
-          <p>Needed once, to open your payment channel. A few thousandths of an ETH (0.005 is plenty) lasts many sessions.</p>
-          <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">Coinbase faucet &rarr;</a>
-          <p class="alt">No Coinbase account? Use <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">Alchemy's faucet</a>.</p>
-        </div>
-      </div>
-      <p class="muted">The USDC test token contract on Base Sepolia is <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>. You don't need to add it anywhere.</p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>terminal · check that the tokens arrived (usually under a minute)</span>
-          <button class="copy-btn" type="button" data-copy>Copy</button>
-        </div>
-        <pre><code>~/.local/bin/timp-demo status</code></pre>
-      </div>
-
-      <h3><span class="step-num">3</span> Chat with the live H200</h3>
-      <p>
-        One command, one terminal. It checks your balance, starts the verifying proxy, checks the enclave's Intel TDX quote against the pinned measurements, and opens Typo. The proxy stops when you quit Typo.
+        One command, one terminal. It verifies the enclave's Intel TDX quote against the pinned measurements, starts the verifying proxy in the background, and opens Typo on <code>Qwen/Qwen4-35B-A3B-FP8</code>. The proxy stops when you quit Typo.
       </p>
       <div class="code-wrap">
         <div class="code-head">
@@ -430,8 +403,30 @@
         </div>
         <pre><code>~/.local/bin/timp-demo</code></pre>
       </div>
-      <p class="ok"><strong>Expect</strong> the first reply to take about 35 seconds while your payment channel opens on Base Sepolia. Replies after that are fast and cost nothing on-chain. Inside Typo, type <code>/proof</code> to see the enclave's signed receipt.</p>
+      <p class="ok"><strong>Expect</strong> the first reply to take ~10–35 seconds while your payment channel opens on Base Sepolia; replies after that take ~2–3 seconds. Inside Typo, try <code>/proof</code> and <code>/wallet</code>.</p>
       <p class="muted">Prefer a single answer with no chat window? Run <code>~/.local/bin/timp-demo -p "Explain in one sentence why hardware attestation matters."</code></p>
+
+      <details id="faucets">
+        <summary>Need more test tokens? (Manual Base Sepolia faucets)</summary>
+        <div>
+          <p>
+            The installer auto-drips <code>0.0005 ETH</code> + <code>0.50 USDC</code> (plenty for 100+ turns). If the auto-faucet is rate-limited or you want more, copy your <code>0x…</code> address from <code>~/.local/bin/timp-demo wallet</code> into both free faucets below (USDC contract: <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
+          </p>
+          <div class="faucet-grid">
+            <div class="faucet-card">
+              <h4>USDC: pays for the AI</h4>
+              <p>On Circle's faucet, choose <strong>Base Sepolia</strong>, paste your address, and request 10 test USDC.</p>
+              <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
+            </div>
+            <div class="faucet-card">
+              <h4>ETH: pays the network fee</h4>
+              <p>Needed once, to open your payment channel (~0.005 ETH lasts many sessions).</p>
+              <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">Coinbase faucet &rarr;</a>
+              <p class="alt">No Coinbase account? Use <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">Alchemy's faucet</a>.</p>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section id="help">
