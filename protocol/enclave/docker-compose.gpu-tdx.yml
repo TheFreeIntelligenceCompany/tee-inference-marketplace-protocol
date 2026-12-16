@@ -36,18 +36,23 @@ services:
         import hashlib, os, shutil
         from pathlib import Path
         from huggingface_hub import snapshot_download
-        repo = os.environ.get("HF_MODEL_REPO", "Qwen/Qwen4-35B-A3B-FP8")
-        rev = os.environ.get("HF_MODEL_REVISION", "96ea0a8503cae69ab63ba4710bce595e50d2998e")
-        exp_cfg = os.environ.get("HF_CONFIG_SHA256", "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f")
+        repo = os.environ.get("HF_MODEL_REPO", "Jaython/Qwen4-35B-A3B-FP8-Uncensored")
+        rev = os.environ.get("HF_MODEL_REVISION", "48d7937b3545e93f8289e683b8aca0e83b1a2456")
+        exp_idx = os.environ.get("HF_INDEX_SHA256", "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28")
         dst = Path("/model-snapshot")
-        cfg = dst / "config.json"
-        if not (cfg.is_file() and hashlib.sha256(cfg.read_bytes()).hexdigest() == exp_cfg):
+        idx = dst / "model.safetensors.index.json"
+        if not (idx.is_file() and hashlib.sha256(idx.read_bytes()).hexdigest() == exp_idx):
             for entry in dst.iterdir():
                 if entry.is_dir() and not entry.is_symlink():
                     shutil.rmtree(entry)
                 else:
                     entry.unlink()
-        snapshot_download(repo_id=repo, revision=rev, local_dir=str(dst))
+        snapshot_download(
+            repo_id=repo,
+            revision=rev,
+            local_dir=str(dst),
+            ignore_patterns=["evals/*", "assets/*", "heretic_adapter*", "*.png"],
+        )
         # Remove HF cache metadata dir so verified_loader sees only model artifacts
         hf_cache = dst / ".cache"
         if hf_cache.exists():
@@ -82,7 +87,7 @@ services:
     ports:
       - "${TIMP_BIND_PORT:-8788}:8788"
     environment:
-      TIMP_MODEL_PROFILE: "${TIMP_MODEL_PROFILE:-qwen4-35b-a3b-fp8}"
+      TIMP_MODEL_PROFILE: "${TIMP_MODEL_PROFILE:-qwen4-35b-a3b-fp8-uncensored}"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
     volumes:
       - model_snapshot:/model-snapshot:ro
@@ -135,7 +140,7 @@ services:
       TIMP_BACKEND: "openai"
       TIMP_UPSTREAM_URL: "http://127.0.0.1:8000"
       TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"
-      TIMP_MODEL_ID: "${TIMP_MODEL_ID:-Qwen/Qwen4-35B-A3B-FP8}"
+      TIMP_MODEL_ID: "${TIMP_MODEL_ID:-Jaython/Qwen4-35B-A3B-FP8-Uncensored}"
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"
       TIMP_ALLOWED_MODEL_ALIASES: "${TIMP_ALLOWED_MODEL_ALIASES:-}"
       TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
@@ -144,7 +149,7 @@ services:
       TIMP_REASONING_ENABLED: "${TIMP_REASONING_ENABLED:-1}"
       TIMP_SEND_CACHE_SALT: "${TIMP_SEND_CACHE_SALT:-1}"
       # Signed per-request execution evidence (bound to enclave meter signer):
-      TIMP_EXECUTION_MODEL_ID: "${TIMP_EXECUTION_MODEL_ID:-0xf9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982}"
+      TIMP_EXECUTION_MODEL_ID: "${TIMP_EXECUTION_MODEL_ID:-0x4cfe1d14ea10e300d0cc1a949adc3f3863d060a35c8625d1fbfc83344d1dd5b0}"
       TIMP_EXECUTION_RUNTIME_ID: "${TIMP_EXECUTION_RUNTIME_ID:?Set 32-byte measured runtime/image digest}"
       TIMP_EXECUTION_POLICY_ID: "${TIMP_EXECUTION_POLICY_ID:?Set 32-byte policy digest}"
       TIMP_EXECUTION_ATTESTATION_REF: "${TIMP_EXECUTION_ATTESTATION_REF:?Set 32-byte attestation reference}"

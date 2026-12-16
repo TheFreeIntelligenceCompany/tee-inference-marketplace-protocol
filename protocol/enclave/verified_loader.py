@@ -58,6 +58,22 @@ _MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "--reasoning-parser", "qwen4",
         ],
     },
+    "qwen4-35b-a3b-fp8-uncensored": {
+        "model_id": "sha256:4cfe1d14ea10e300d0cc1a949adc3f3863d060a35c8625d1fbfc83344d1dd5b0",
+        "revision": "48d7937b3545e93f8289e683b8aca0e83b1a2456",
+        "quantization": "fp8",
+        "candidate_path": Path("/opt/timp/qwen4-35b-a3b-fp8-uncensored-candidate.json"),
+        "served_model_name": "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+        "extra_args": [
+            "--trust-remote-code",
+            "--tensor-parallel-size", "1",
+            "--max-model-len", "131072",
+            "--attention-config.indexer_kv_dtype", "fp8",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "qwen4",
+            "--reasoning-parser", "qwen4",
+        ],
+    },
     "deepseek-r1-32b-abliterated": {
         "model_id": "sha256:6470ea5ec3f57b85af58de4e53a3d0e9860272f5b7ed37399f71fb4dc350ce77",
         "revision": "939b7e288235a393e2aac8a16ddc3d48f9406f03",
