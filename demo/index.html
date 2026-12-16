@@ -43,6 +43,7 @@
       border-bottom: 1px solid var(--accent-line);
     }
     a:hover { border-bottom-color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
     .wrap {
       max-width: 700px;
@@ -55,13 +56,12 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 16px;
-      padding-bottom: 24px;
+      gap: 12px 16px;
+      padding-bottom: 20px;
       border-bottom: 1px solid var(--line);
-      margin-bottom: 44px;
+      margin-bottom: 40px;
       flex-wrap: wrap;
     }
-
     .brand {
       font-family: var(--mono);
       font-weight: 700;
@@ -72,7 +72,6 @@
       align-items: center;
       gap: 10px;
     }
-
     .dot {
       width: 9px;
       height: 9px;
@@ -81,23 +80,13 @@
       box-shadow: 0 0 0 4px var(--accent-soft);
       display: inline-block;
     }
-
-    .nav-links {
-      display: flex;
-      gap: 20px;
-      font-size: 14px;
-    }
-    .nav-links a {
-      color: var(--muted);
-      border-bottom: none;
-    }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; }
+    .nav-links a { color: var(--muted); border-bottom: none; }
     .nav-links a:hover { color: var(--ink); }
 
     /* Hero */
     .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
+      display: inline-block;
       font-family: var(--mono);
       font-size: 12px;
       color: var(--accent);
@@ -107,58 +96,40 @@
       border-radius: 999px;
       margin-bottom: 18px;
     }
-
     h1 {
-      font-size: clamp(32px, 5vw, 46px);
+      font-size: clamp(30px, 5vw, 44px);
       line-height: 1.12;
       letter-spacing: -0.03em;
-      margin: 0 0 18px;
+      margin: 0 0 16px;
       font-weight: 700;
     }
-
-    .lead {
-      font-size: 18px;
-      color: var(--muted);
-      max-width: 68ch;
-      margin: 0 0 28px;
-    }
+    .lead { font-size: 18px; color: var(--muted); margin: 0 0 24px; }
 
     .pill-row {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 12px;
-      margin-bottom: 36px;
+      margin-bottom: 28px;
     }
-
     .pill {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 10px;
-      padding: 16px;
+      padding: 14px 16px;
     }
+    .pill strong { display: block; font-size: 14px; margin-bottom: 4px; }
+    .pill span { font-size: 13px; color: var(--muted); }
 
-    .pill strong {
-      display: block;
-      font-size: 14px;
-      margin-bottom: 4px;
-    }
-
-    .pill span {
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    /* Callout */
     .callout {
       background: var(--warn-bg);
       border: 1px solid var(--warn-line);
       color: var(--warn-ink);
       border-radius: 10px;
-      padding: 16px 18px;
+      padding: 14px 18px;
       font-size: 14px;
-      margin-bottom: 44px;
     }
     .callout strong { color: #593800; }
+    .callout ul { margin: 6px 0 0; padding-left: 18px; }
 
     /* Sections */
     h2 {
@@ -168,15 +139,13 @@
       padding-top: 24px;
       border-top: 1px solid var(--line);
     }
-
     h3 {
-      font-size: 16px;
-      margin: 24px 0 8px;
+      font-size: 17px;
+      margin: 30px 0 8px;
       display: flex;
       align-items: center;
       gap: 10px;
     }
-
     .step-num {
       font-family: var(--mono);
       font-size: 12px;
@@ -190,39 +159,37 @@
       justify-content: center;
       flex-shrink: 0;
     }
-
     p { margin: 0 0 14px; }
+    .muted { color: var(--muted); font-size: 14px; }
+    .ok {
+      font-size: 14px;
+      color: var(--muted);
+      border-left: 3px solid var(--accent-line);
+      padding: 2px 0 2px 12px;
+      margin: -8px 0 18px;
+    }
+    .ok strong { color: var(--accent); }
 
-    /* Fingerprint Table */
+    /* Fingerprint table */
     .spec-card {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 12px;
       overflow: hidden;
-      margin: 20px 0 32px;
+      margin: 16px 0 28px;
     }
-
     .spec-row {
       display: grid;
-      grid-template-columns: 185px 1fr;
+      grid-template-columns: 170px minmax(0, 1fr);
       gap: 12px;
-      padding: 11px 16px;
+      padding: 10px 16px;
       border-bottom: 1px solid var(--line);
       font-size: 13px;
       align-items: baseline;
     }
     .spec-row:last-child { border-bottom: none; }
-    .spec-label {
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .spec-val {
-      font-family: var(--mono);
-      font-size: 12px;
-      word-break: break-all;
-      color: var(--ink);
-    }
+    .spec-label { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+    .spec-val { font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--ink); }
 
     /* Code blocks */
     .code-wrap {
@@ -233,12 +200,14 @@
       margin: 12px 0 22px;
       overflow: hidden;
       border: 1px solid #262b33;
+      min-width: 0;
+      max-width: 100%;
     }
-
     .code-head {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 10px;
       padding: 8px 14px;
       background: #1c2028;
       border-bottom: 1px solid #262b33;
@@ -246,19 +215,19 @@
       font-size: 11px;
       color: var(--code-muted);
     }
-
+    .code-head a { color: var(--code-muted); border-bottom-color: #3b4351; }
     .copy-btn {
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 12px;
       background: #282e38;
       color: #e6edf3;
       border: 1px solid #3b4351;
       border-radius: 6px;
-      padding: 4px 10px;
+      padding: 5px 12px;
       cursor: pointer;
+      flex-shrink: 0;
     }
     .copy-btn:hover { background: #343c49; }
-
     pre {
       margin: 0;
       padding: 14px 16px;
@@ -267,52 +236,52 @@
       font-size: 13px;
       line-height: 1.55;
     }
-
     code {
       font-family: var(--mono);
       font-size: 0.9em;
       background: #eceae4;
       padding: 2px 5px;
       border-radius: 4px;
+      overflow-wrap: anywhere;
     }
-    pre code {
-      background: none;
-      padding: 0;
-      font-size: inherit;
-    }
+    pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+    .c { color: var(--code-muted); }
 
-    /* Faucet grid */
+    /* Faucet cards */
     .faucet-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-      gap: 14px;
-      margin: 16px 0 24px;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin: 14px 0 18px;
     }
-
     .faucet-card {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 10px;
       padding: 16px;
+      min-width: 0;
     }
+    .faucet-card h4 { margin: 0 0 4px; font-size: 15px; }
+    .faucet-card p { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
+    .faucet-card .alt { font-size: 13px; margin: 8px 0 0; }
 
-    .faucet-card h4 {
-      margin: 0 0 6px;
-      font-size: 15px;
+    /* Disclosure */
+    details {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 0 16px;
+      margin: 10px 0;
+      font-size: 14px;
     }
-
-    .faucet-card p {
-      font-size: 13px;
-      color: var(--muted);
-      margin: 0 0 10px;
-    }
+    summary { cursor: pointer; padding: 12px 0; font-weight: 600; }
+    details[open] summary { border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+    details dl { margin: 0 0 14px; }
+    details dt { font-weight: 600; margin-top: 10px; }
+    details dd { margin: 2px 0 0; color: var(--muted); }
 
     /* Tabs */
-    .tabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: -4px;
-    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: -4px; }
     .tab-btn {
       font-family: var(--mono);
       font-size: 12px;
@@ -323,15 +292,11 @@
       cursor: pointer;
       color: var(--muted);
     }
-    .tab-btn.active {
-      background: var(--code-bg);
-      color: #fff;
-      border-color: var(--code-bg);
-    }
-    .tab-pane { display: none; }
-    .tab-pane.active { display: block; }
+    .tab-btn[aria-selected="true"] { background: var(--code-bg); color: #fff; border-color: var(--code-bg); }
+    .tab-pane[hidden] { display: none; }
+    .tab-pane .code-wrap { border-top-left-radius: 0; }
 
-    /* Checklist */
+    /* Verify checks */
     .verify-list {
       list-style: none;
       padding: 0;
@@ -350,8 +315,7 @@
       overflow-wrap: anywhere;
     }
     .verify-list strong { display: block; margin-bottom: 4px; }
-    .pill, .faucet-card, .code-wrap { min-width: 0; max-width: 100%; }
-    code { overflow-wrap: anywhere; }
+    .verify-list .code-wrap { margin: 10px 0 0; }
 
     footer {
       margin-top: 64px;
@@ -362,63 +326,158 @@
     }
 
     @media (max-width: 620px) {
-      .spec-row { grid-template-columns: 1fr; gap: 2px; }
+      .spec-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
     }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header class="topbar">
-      <div class="brand">
-        <span class="dot"></span>
-        TIMP · LIVE H200 DEMO
-      </div>
-      <nav class="nav-links">
+      <div class="brand"><span class="dot"></span>TIMP · LIVE H200 DEMO</div>
+      <nav class="nav-links" aria-label="Sections">
         <a href="#quickstart">Setup</a>
-        <a href="#faucets">Testnet USDC</a>
-        <a href="#verify">How to Verify</a>
-        <a href="#sdk">OpenAI URL &amp; SDK</a>
+        <a href="#help">Help</a>
+        <a href="#verify">Verify</a>
+        <a href="#sdk">Use from code</a>
         <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" target="_blank" rel="noreferrer">GitHub</a>
       </nav>
     </header>
 
     <section>
-      <div class="eyebrow">LIVE ON INTEL TDX + NVIDIA H200 · BASE SEPOLIA · FREE TESTNET DEMO</div>
+      <div class="eyebrow">LIVE · INTEL TDX + NVIDIA H200 · FREE ON TESTNET</div>
       <h1>Run verifiable private AI in 5 minutes with Typo.</h1>
       <p class="lead">
-        This live demo serves <strong>Qwen/Qwen4-35B-A3B-FP8</strong> inside a hardware-isolated Intel TDX + NVIDIA H200 Confidential Computing enclave.
-        Your prompts and completions stay encrypted inside the enclave, every model byte is SHA-256 verified before load, and every response comes with a hardware-attested receipt.
+        Chat with <strong>Qwen/Qwen4-35B-A3B-FP8</strong> running inside a hardware-sealed Intel TDX + NVIDIA H200 enclave.
+        Before your first prompt leaves your machine, a local proxy checks the hardware's proof of what it is running, and every reply comes back with a signed receipt.
       </p>
 
       <div class="pill-row">
         <div class="pill">
           <strong>Private from the host</strong>
-          <span>TLS terminates inside the enclave; no SSH, no public logs, no prefix cache sharing.</span>
+          <span>TLS ends inside the enclave; no SSH, no public logs, no shared prefix cache.</span>
         </div>
         <div class="pill">
-          <strong>Verified model identity</strong>
-          <span>51 artifacts of Qwen4-35B-A3B-FP8 hashed into private tmpfs before vLLM starts.</span>
+          <strong>Verified model</strong>
+          <span>All 51 model files are SHA-256 checked before vLLM starts.</span>
         </div>
         <div class="pill">
-          <strong>Cryptographic receipts</strong>
-          <span>Every turn is signed by the enclave meter binding model hash, runtime, settings &amp; usage.</span>
+          <strong>Signed receipts</strong>
+          <span>The enclave signs each reply, binding model hash, runtime, settings and usage.</span>
         </div>
       </div>
 
       <div class="callout">
-        <strong>Inference costs are covered for now.</strong> This demo runs on <strong>Base Sepolia testnet</strong> using free testnet USDC (and a tiny drop of testnet ETH for opening a channel). You do not need real money—grab free testnet tokens below and test as much as you like.
+        <strong>Free, using practice money.</strong> The demo runs on Base Sepolia, a test network whose tokens have no real value. You get them from free "faucet" websites in step 2.
+        <ul>
+          <li><strong>You need:</strong> macOS or Linux (Windows: use WSL), <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js 20+</a>, and git.</li>
+          <li><strong>You do not need:</strong> a crypto wallet app, real money, or an API key.</li>
+        </ul>
       </div>
     </section>
 
-    <section id="fingerprint">
-      <h2>Live Enclave Fingerprint</h2>
+    <section id="quickstart">
+      <h2>Setup: three steps</h2>
+
+      <h3><span class="step-num">1</span> Install</h3>
       <p>
-        Before sending any prompt, your local <code>timp up</code> proxy independently verifies the Intel TDX v4 DCAP quote against Intel PCS and pins the enclave's TLS public key to these exact measurements:
+        Paste this into a terminal. It installs Typo, the verifying TIMP proxy, and the <code>timp-demo</code> command, then creates a testnet wallet for you. It uses only your home folder (no <code>sudo</code>) and is safe to re-run.
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal · <a href="setup.sh">read setup.sh first</a></span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>curl -fsSL https://arctic-knoll-vr4c.here.now/setup.sh | bash</code></pre>
+      </div>
+      <p class="ok"><strong>Done when</strong> you see <code>Setup complete</code> and a wallet address starting with <code>0x</code>. Takes 2–4 minutes.</p>
+
+      <h3 id="faucets"><span class="step-num">2</span> Get free test tokens</h3>
+      <p>
+        Copy the <code>0x…</code> wallet address from step 1 and paste it into both faucets below. To print it again, run <code>~/.local/bin/timp-demo wallet</code>.
       </p>
 
-      <div class="spec-card">
+      <div class="faucet-grid">
+        <div class="faucet-card">
+          <h4>USDC: pays for the AI</h4>
+          <p>On Circle's faucet, choose <strong>Base Sepolia</strong>, paste your address, and request 10 test USDC. One request covers many chats.</p>
+          <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
+        </div>
+        <div class="faucet-card">
+          <h4>ETH: pays the network fee</h4>
+          <p>Needed once, to open your payment channel. A few thousandths of an ETH (0.005 is plenty) lasts many sessions.</p>
+          <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">Coinbase faucet &rarr;</a>
+          <p class="alt">No Coinbase account? Use <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">Alchemy's faucet</a>.</p>
+        </div>
+      </div>
+      <p class="muted">The USDC test token contract on Base Sepolia is <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>. You don't need to add it anywhere.</p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal · check that the tokens arrived (usually under a minute)</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>~/.local/bin/timp-demo status</code></pre>
+      </div>
+
+      <h3><span class="step-num">3</span> Chat with the live H200</h3>
+      <p>
+        One command, one terminal. It checks your balance, starts the verifying proxy, checks the enclave's Intel TDX quote against the pinned measurements, and opens Typo. The proxy stops when you quit Typo.
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>~/.local/bin/timp-demo</code></pre>
+      </div>
+      <p class="ok"><strong>Expect</strong> the first reply to take about 35 seconds while your payment channel opens on Base Sepolia. Replies after that are fast and cost nothing on-chain. Inside Typo, type <code>/proof</code> to see the enclave's signed receipt.</p>
+      <p class="muted">Prefer a single answer with no chat window? Run <code>~/.local/bin/timp-demo -p "Explain in one sentence why hardware attestation matters."</code></p>
+    </section>
+
+    <section id="help">
+      <h2>If something goes wrong</h2>
+      <details>
+        <summary>Common problems and fixes</summary>
+        <dl>
+          <dt><code>timp-demo: command not found</code></dt>
+          <dd>Use the full path, <code>~/.local/bin/timp-demo</code>. Setup adds <code>~/.local/bin</code> to your PATH, but only new terminal windows pick that up.</dd>
+          <dt>npm fails with <code>EACCES</code> or "permission denied"</dt>
+          <dd>Run <code>npm config set prefix ~/.local</code>, then run the install command again.</dd>
+          <dt>"Your testnet wallet still needs: ETH" (or USDC)</dt>
+          <dd>The faucet hasn't arrived yet, or it went to a different network. Make sure you chose <strong>Base Sepolia</strong>, wait a minute, then run <code>~/.local/bin/timp-demo status</code>.</dd>
+          <dt>"The proxy stopped while starting"</dt>
+          <dd>The last lines of the log are printed with the error. The full log is in <code>~/.timp-demo/proxy.log</code>. If the enclave's quote does not match the pinned measurements, the proxy refuses to connect on purpose.</dd>
+          <dt>"Port 8787 is used by another program"</dt>
+          <dd>Close that program, or run <code>TIMP_PORT=8790 ~/.local/bin/timp-demo</code>.</dd>
+          <dt>Starting over</dt>
+          <dd>Re-running the install command is safe and keeps your wallet. Run <code>~/.local/bin/timp-demo help</code> to list every command.</dd>
+        </dl>
+      </details>
+      <details>
+        <summary>What the crypto words mean</summary>
+        <dl>
+          <dt>Base Sepolia, testnet</dt>
+          <dd>A practice copy of the Base blockchain. Its tokens are free and worthless, so nothing here costs real money.</dd>
+          <dt>Wallet</dt>
+          <dd>A private key file at <code>~/.typo/timp/wallet.key</code> (readable only by you) and its public address (<code>0x…</code>). Never share the key file.</dd>
+          <dt>Payment channel</dt>
+          <dd>Your first request locks a small USDC deposit in the settlement contract. After that, each reply is paid with a signed message instead of a blockchain transaction, which is why later replies are fast and free of fees.</dd>
+          <dt>Gas</dt>
+          <dd>The network fee for a blockchain transaction, paid in ETH. You pay it once, when the channel opens.</dd>
+          <dt>Faucet</dt>
+          <dd>A website that gives out free test tokens.</dd>
+        </dl>
+      </details>
+    </section>
+
+    <section id="verify">
+      <h2>Verify it yourself</h2>
+      <p>
+        You don't have to trust us. Before it sends your first prompt, the <code>timp-demo</code> proxy fetches the enclave's Intel TDX v4 DCAP quote, checks it against Intel PCS, and pins the enclave's TLS public key to these exact measurements:
+      </p>
+
+      <div class="spec-card" id="fingerprint">
         <div class="spec-row">
-          <div class="spec-label">Enclave Endpoint</div>
+          <div class="spec-label">Enclave endpoint</div>
           <div class="spec-val">https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network</div>
         </div>
         <div class="spec-row">
@@ -426,11 +485,11 @@
           <div class="spec-val">Qwen/Qwen4-35B-A3B-FP8 (HF rev 96ea0a8503cae69ab63ba4710bce595e50d2998e)</div>
         </div>
         <div class="spec-row">
-          <div class="spec-label">Model Manifest ID</div>
+          <div class="spec-label">Model manifest ID</div>
           <div class="spec-val">sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982</div>
         </div>
         <div class="spec-row">
-          <div class="spec-label">Enclave Meter</div>
+          <div class="spec-label">Enclave meter</div>
           <div class="spec-val">0x9355166e067b85b745e66006Ec11B1FBE63e1b7D</div>
         </div>
         <div class="spec-row">
@@ -450,106 +509,33 @@
           <div class="spec-val">GH100 A01 GSP BROM · driver 595.91.07 · secboot=True · dbgstat=disabled · 8/8 OCSP+RIM checks</div>
         </div>
         <div class="spec-row">
-          <div class="spec-label">Settlement Contract</div>
+          <div class="spec-label">Settlement contract</div>
           <div class="spec-val">
             <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">0xA54538446Add7a6cCbb62087eA9a433eA712806e</a> (Base Sepolia · chainId 84532)
           </div>
         </div>
       </div>
-    </section>
 
-    <section id="quickstart">
-      <h2>Quickstart with Typo</h2>
-
-      <h3><span class="step-num">1</span> One-command setup (Typo + TIMP proxy + local wallet)</h3>
-      <p>
-        This installs <code>free-typo-code</code>, sets up the Intel TDX-verifying <code>timp-demo</code> proxy pinned to the live H200 measurements, and creates your local Base Sepolia wallet at <code>~/.typo/timp/wallet.key</code> (mode <code>0600</code>):
-      </p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>bash — one-command installer (<a href="setup.sh" style="color:#8b949e;border-bottom-color:#3b4351;">inspect setup.sh</a>)</span>
-          <button class="copy-btn" data-copy>Copy</button>
-        </div>
-        <pre><code>curl -fsSL https://arctic-knoll-vr4c.here.now/setup.sh | bash</code></pre>
-      </div>
-
-      <h3 id="faucets"><span class="step-num">2</span> Get free Base Sepolia testnet USDC &amp; ETH</h3>
-      <p>
-        Paste your wallet address from Step 1 into these free faucets. You only need ~<strong>0.005 Base Sepolia ETH</strong> (for one channel-open tx) and <strong>1–10 Base Sepolia USDC</strong> (contract <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
-      </p>
-
-      <div class="faucet-grid">
-        <div class="faucet-card">
-          <h4>Circle Testnet USDC Faucet</h4>
-          <p>Select <strong>Base Sepolia</strong> and paste your wallet address to receive 10 free testnet USDC instantly.</p>
-          <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
-        </div>
-        <div class="faucet-card">
-          <h4>Coinbase CDP Base Sepolia ETH</h4>
-          <p>Free Base Sepolia ETH for channel-open gas (~0.001 ETH is plenty for dozens of sessions).</p>
-          <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">portal.cdp.coinbase.com &rarr;</a>
-        </div>
-        <div class="faucet-card">
-          <h4>Alchemy / Superchain Faucet</h4>
-          <p>Alternative Base Sepolia ETH faucet if you already have an Alchemy or GitHub account.</p>
-          <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">alchemy.com/faucets/base-sepolia &rarr;</a>
-        </div>
-      </div>
-
-      <p>Check that your testnet balances landed:</p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>bash — check balances</span>
-          <button class="copy-btn" data-copy>Copy</button>
-        </div>
-        <pre><code>typo timp status</code></pre>
-      </div>
-
-      <h3><span class="step-num">3</span> Start your local verifying proxy</h3>
-      <p>
-        Run this in Terminal 1. Before sending any prompt, it verifies the live Intel TDX v4 DCAP quote against the pinned <code>MRTD</code>/<code>RTMR3</code>, pins the enclave TLS SPKI, and opens a Base Sepolia payment channel automatically on your first request:
-      </p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>bash — Terminal 1 (start verifying proxy)</span>
-          <button class="copy-btn" data-copy>Copy</button>
-        </div>
-        <pre><code>~/.local/bin/timp-demo up</code></pre>
-      </div>
-
-      <h3><span class="step-num">4</span> Run Typo against the live confidential H200</h3>
-      <p>
-        In Terminal 2, launch Typo with the built-in <code>timp</code> provider (defaults to <code>Qwen/Qwen4-35B-A3B-FP8</code>). Your first turn takes ~35s while the Base Sepolia channel confirms; every turn after that runs off-chain at full H200 speed:
-      </p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>bash — Terminal 2 (interactive or headless test)</span>
-          <button class="copy-btn" data-copy>Copy</button>
-        </div>
-        <pre><code># Quick one-shot verification
-typo --provider timp --no-tools -p "Explain in one sentence why hardware attestation matters."
-
-# Or start an interactive Typo session (then run /timp and /proof inside!)
-typo --provider timp</code></pre>
-      </div>
-    </section>
-
-    <section id="verify">
-      <h2>How to Independently Verify Everything</h2>
-      <p>Don't take anyone's word for it—run these three checks yourself while testing:</p>
-
+      <p>Three checks you can run while testing:</p>
       <ul class="verify-list">
         <li>
-          <strong>1. Inspect live receipts inside Typo (<code>/proof</code> &amp; <code>/timp</code>)</strong>
-          Inside an interactive Typo session, type <code>/proof</code> to view the pinned enclave TLS SPKI, active Base Sepolia channel, model manifest ID, and latest enclave-signed receipt—or query <code>curl -H "Authorization: Bearer timp-local" http://127.0.0.1:8787/timp/proof</code>.
+          <strong>1. Read the latest signed receipt</strong>
+          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Sepolia channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>):
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>terminal</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+            <pre><code>curl -H "Authorization: Bearer timp-local" http://127.0.0.1:8787/timp/proof</code></pre>
+          </div>
         </li>
         <li>
-          <strong>2. Fetch a fresh hardware quote directly from the H200 enclave</strong>
-          Pass any random 32-byte hex nonce to <code>/v1/attestation</code> and verify that both Intel TDX and NVIDIA H200 CC evidence are bound to the exact same <code>report_data</code>:
-          <div class="code-wrap" style="margin-top:10px;margin-bottom:0;">
+          <strong>2. Ask the H200 enclave for a fresh hardware quote</strong>
+          Send a random 32-byte nonce to <code>/v1/attestation</code> and confirm that the Intel TDX and NVIDIA H200 CC evidence are both bound to the same <code>report_data</code> (<code>tdx_gpu_match: true</code>). Needs <code>jq</code>.
+          <div class="code-wrap">
             <div class="code-head">
-              <span>bash — inspect live TDX + H200 attestation</span>
-              <button class="copy-btn" data-copy>Copy</button>
+              <span>terminal · live TDX + H200 attestation</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
             </div>
             <pre><code>NONCE=$(openssl rand -hex 32)
 curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network/v1/attestation?nonce=$NONCE" \
@@ -557,31 +543,45 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
           </div>
         </li>
         <li>
-          <strong>3. Check on-chain settlement &amp; reclaim unused testnet USDC anytime</strong>
-          Every channel open and settlement is publicly auditable on
+          <strong>3. Audit settlement on-chain, and take back leftover USDC</strong>
+          Every channel open and settlement is public on
           <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">BaseScan (Base Sepolia)</a>.
-          When you're done testing, reclaim expired channels or withdraw with <code>typo timp withdraw &lt;0xDestination&gt; --dry-run</code>.
+          When you're done, preview sending your leftover test USDC to another address, then run it again without <code>--dry-run</code>:
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>terminal · replace 0xYourAddress</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+            <pre><code>~/.local/bin/timp-demo withdraw 0xYourAddress --dry-run</code></pre>
+          </div>
         </li>
       </ul>
     </section>
 
     <section id="sdk">
-      <h2>Drop-in OpenAI URL &amp; Python SDK</h2>
+      <h2>Use it from your own code</h2>
       <p>
-        With <code>timp up</code> running on <code>http://127.0.0.1:8787/v1</code>, any OpenAI-compatible client works out of the box (both <code>/v1/chat/completions</code> and <code>/v1/responses</code>, streaming and non-streaming):
+        Start the proxy on its own and leave that terminal open. It serves an OpenAI-compatible API at <code>http://127.0.0.1:8787/v1</code> (<code>/v1/chat/completions</code> and <code>/v1/responses</code>, streaming and non-streaming) with API key <code>timp-local</code>.
       </p>
-
-      <div class="tabs">
-        <button class="tab-btn active" data-tab="curl">curl</button>
-        <button class="tab-btn" data-tab="openai">OpenAI Python SDK</button>
-        <button class="tab-btn" data-tab="timp-sdk">TIMP One-Line SDK</button>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal 1 · keep running</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>~/.local/bin/timp-demo up</code></pre>
       </div>
 
-      <div class="tab-pane active" id="tab-curl">
-        <div class="code-wrap" style="border-top-left-radius:0;">
+      <div class="tabs" role="tablist" aria-label="Client examples">
+        <button class="tab-btn" type="button" role="tab" id="t-curl" aria-controls="tab-curl" aria-selected="true">curl</button>
+        <button class="tab-btn" type="button" role="tab" id="t-openai" aria-controls="tab-openai" aria-selected="false" tabindex="-1">OpenAI Python SDK</button>
+        <button class="tab-btn" type="button" role="tab" id="t-timp-sdk" aria-controls="tab-timp-sdk" aria-selected="false" tabindex="-1">TIMP SDK (no proxy)</button>
+      </div>
+
+      <div class="tab-pane" id="tab-curl" role="tabpanel" aria-labelledby="t-curl">
+        <div class="code-wrap">
           <div class="code-head">
-            <span>bash — OpenAI-compatible curl</span>
-            <button class="copy-btn" data-copy>Copy</button>
+            <span>terminal 2</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
           <pre><code>curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer timp-local" \
@@ -595,11 +595,11 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
         </div>
       </div>
 
-      <div class="tab-pane" id="tab-openai">
-        <div class="code-wrap" style="border-top-left-radius:0;">
+      <div class="tab-pane" id="tab-openai" role="tabpanel" aria-labelledby="t-openai" hidden>
+        <div class="code-wrap">
           <div class="code-head">
-            <span>python — standard openai package</span>
-            <button class="copy-btn" data-copy>Copy</button>
+            <span>python · needs <code style="background:none;color:inherit;padding:0">pip install openai</code></span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
           <pre><code>from openai import OpenAI
 
@@ -613,11 +613,12 @@ print(resp.choices[0].message.content)</code></pre>
         </div>
       </div>
 
-      <div class="tab-pane" id="tab-timp-sdk">
-        <div class="code-wrap" style="border-top-left-radius:0;">
+      <div class="tab-pane" id="tab-timp-sdk" role="tabpanel" aria-labelledby="t-timp-sdk" hidden>
+        <p class="muted">Skips the proxy: the SDK verifies the enclave itself and uses your <code>~/.typo/timp/wallet.key</code>. Save as <code>hello.py</code> and run it with the Python environment setup installed: <code>uv run --project ~/.timp-demo/protocol python hello.py</code></p>
+        <div class="code-wrap">
           <div class="code-head">
-            <span>python — timp.sdk.OpenAI.connect() (no local proxy needed)</span>
-            <button class="copy-btn" data-copy>Copy</button>
+            <span>python · hello.py</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
           <pre><code>from timp.sdk import OpenAI
 
@@ -642,22 +643,33 @@ with OpenAI.connect() as client:
 
   <script>
     document.querySelectorAll("[data-copy]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const code = btn.closest(".code-wrap").querySelector("pre code").textContent;
-        navigator.clipboard.writeText(code).then(() => {
-          const orig = btn.textContent;
-          btn.textContent = "Copied";
-          setTimeout(() => (btn.textContent = orig), 1400);
-        });
+        let label = "Copied";
+        try { await navigator.clipboard.writeText(code); }
+        catch { label = "Select & copy"; }
+        btn.textContent = label;
+        setTimeout(() => (btn.textContent = "Copy"), 1400);
       });
     });
 
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
-        btn.classList.add("active");
-        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    const select = (tab) => {
+      tabs.forEach((t) => {
+        const on = t === tab;
+        t.setAttribute("aria-selected", on);
+        t.tabIndex = on ? 0 : -1;
+        document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+      });
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => select(tab));
+      tab.addEventListener("keydown", (e) => {
+        const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+        if (!d) return;
+        const next = tabs[(i + d + tabs.length) % tabs.length];
+        select(next);
+        next.focus();
       });
     });
   </script>

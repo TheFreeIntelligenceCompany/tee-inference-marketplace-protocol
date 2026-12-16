@@ -1,81 +1,241 @@
 #!/usr/bin/env bash
-# TIMP Live H200 Demo — One-command setup for Typo + verifying TIMP proxy
+# TIMP Live H200 Demo: one-command setup for Typo + the verifying TIMP proxy.
+#
+#   curl -fsSL https://arctic-knoll-vr4c.here.now/setup.sh | bash
+#
+# Safe to re-run: it updates what is already installed and never replaces an
+# existing wallet. Installs only into your home folder (no sudo):
+#   ~/.timp-demo            TIMP protocol code + Python environment
+#   ~/.local/bin/timp-demo  the launcher you run afterwards
+#   ~/.typo/timp/           your testnet wallet (created by Typo, mode 0600)
 set -euo pipefail
 
 REPO_URL="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol.git"
 REPO_BRANCH="feat/phala-h100-verifiable-inference"
 INSTALL_DIR="${TIMP_DEMO_DIR:-$HOME/.timp-demo}"
 BIN_DIR="$HOME/.local/bin"
+LAUNCHER="$BIN_DIR/timp-demo"
 
-echo "==> 1/4 Installing Typo (free-typo-code)..."
-if ! command -v npm >/dev/null 2>&1; then
-  echo "ERROR: npm is required. Install Node.js 20+ from https://nodejs.org and re-run." >&2
-  exit 1
-fi
-npm install -g free-typo-code
+if [[ -t 1 ]]; then B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; N=$'\033[0m'; else B=; R=; G=; N=; fi
+step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
+die()  { printf '\n%sSetup stopped:%s %s\n\nFix that, then run the same command again. It is safe to re-run.\n' "$R" "$N" "$*" >&2; exit 1; }
 
-echo "==> 2/4 Installing TIMP verifying proxy (with Intel TDX dcap-qvl)..."
-if ! command -v git >/dev/null 2>&1; then
-  echo "ERROR: git is required." >&2
-  exit 1
+# --- 0. Check everything up front, before installing anything --------------
+case "$(uname -s)" in
+  Darwin|Linux) ;;
+  *) die "this installer supports macOS and Linux. On Windows, run it inside WSL (Ubuntu)." ;;
+esac
+
+problems=()
+git --version   >/dev/null 2>&1 || problems+=("git is missing. macOS: run 'xcode-select --install'. Linux: install git with your package manager.")
+command -v curl >/dev/null 2>&1 || problems+=("curl is missing. Install it with your package manager.")
+if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+  problems+=("Node.js 20 or newer is missing. Install it from https://nodejs.org (it includes npm).")
+elif (( $(node -p 'process.versions.node.split(".")[0]') < 20 )); then
+  problems+=("Node.js $(node -v) is too old. Install Node.js 20 or newer from https://nodejs.org.")
 fi
-if ! command -v uv >/dev/null 2>&1; then
-  echo "Installing uv..."
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  export PATH="$HOME/.local/bin:$PATH"
+if ((${#problems[@]})); then
+  printf '\n%sBefore setup can run:%s\n' "$R" "$N" >&2
+  printf '  - %s\n' "${problems[@]}" >&2
+  die "missing prerequisites (listed above)."
 fi
+
+# --- 1. Typo ---------------------------------------------------------------
+step "1/4 Installing Typo (npm package free-typo-code)"
+if ! npm install -g free-typo-code; then
+  die "npm could not install free-typo-code.
+If the error mentions EACCES or 'permission denied', tell npm to install into your home folder:
+    npm config set prefix ~/.local"
+fi
+TYPO_BIN="$(npm prefix -g)/bin/typo"
+[[ -x "$TYPO_BIN" ]] || TYPO_BIN="$(command -v typo || true)"
+[[ -n "$TYPO_BIN" && -x "$TYPO_BIN" ]] || die "Typo installed, but the 'typo' command could not be found. Check 'npm prefix -g'."
+
+# --- 2. TIMP verifying proxy -----------------------------------------------
+step "2/4 Installing the TIMP verifying proxy (with the Intel TDX quote verifier)"
+UV_BIN="$(command -v uv || true)"
+if [[ -z "$UV_BIN" ]]; then
+  echo "Installing uv (Python package manager) into $BIN_DIR ..."
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$BIN_DIR" UV_NO_MODIFY_PATH=1 sh
+  UV_BIN="$BIN_DIR/uv"
+fi
+[[ -x "$UV_BIN" ]] || die "uv could not be installed. See https://docs.astral.sh/uv/ and re-run."
 
 if [[ -d "$INSTALL_DIR/.git" ]]; then
-  git -C "$INSTALL_DIR" fetch origin "$REPO_BRANCH" --depth 1
-  git -C "$INSTALL_DIR" checkout -f FETCH_HEAD
+  git -C "$INSTALL_DIR" fetch --quiet --depth 1 origin "$REPO_BRANCH" \
+    && git -C "$INSTALL_DIR" checkout --quiet -f FETCH_HEAD
 else
-  git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$INSTALL_DIR"
-fi
+  git clone --quiet --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$INSTALL_DIR"
+fi || die "could not download the TIMP code into $INSTALL_DIR. Check your internet connection.
+If $INSTALL_DIR exists but is not a git checkout, move it aside first."
+(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap) \
+  || die "the Python environment in $INSTALL_DIR/protocol could not be built (see the uv error above)."
 
-(cd "$INSTALL_DIR/protocol" && uv sync --extra dcap)
-
-echo "==> 3/4 Installing 'timp-demo' launcher into $BIN_DIR..."
+# --- 3. Launcher -----------------------------------------------------------
+step "3/4 Installing the 'timp-demo' command into $BIN_DIR"
 mkdir -p "$BIN_DIR"
-cat <<'LAUNCHER' > "$BIN_DIR/timp-demo"
-#!/usr/bin/env bash
+{
+  echo '#!/usr/bin/env bash'
+  echo '# Generated by the TIMP demo setup.sh. Re-run setup to update.'
+  printf 'INSTALL_DIR=%q\nTYPO=%q\n' "$INSTALL_DIR" "$TYPO_BIN"
+  cat <<'LAUNCHER'
 set -euo pipefail
-INSTALL_DIR="${TIMP_DEMO_DIR:-$HOME/.timp-demo}"
 
+KEY="$HOME/.typo/timp/wallet.key"
+PORT="${TIMP_PORT:-8787}"
+LOG="$INSTALL_DIR/proxy.log"
+
+# Live H200 enclave on Base Sepolia. The proxy refuses to talk to anything
+# whose Intel TDX quote does not match these exact measurements.
 export TIMP_RPC_URL="${TIMP_RPC_URL:-https://sepolia.base.org}"
 export TIMP_CONTRACT_ADDRESS="${TIMP_CONTRACT_ADDRESS:-0xA54538446Add7a6cCbb62087eA9a433eA712806e}"
 export TIMP_PROVIDERS="${TIMP_PROVIDERS:-https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network}"
 export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-84532}"
 export TIMP_CONFIRMATIONS="${TIMP_CONFIRMATIONS:-16}"
 export TIMP_PROXY_TOKEN="${TIMP_PROXY_TOKEN:-timp-local}"
-export TIMP_EXPECTED_MEASUREMENTS="${TIMP_EXPECTED_MEASUREMENTS:-{\"mrtd\":[\"83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97\"],\"rtmr3\":[\"5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b\"]}}"
+PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
+export TIMP_EXPECTED_MEASUREMENTS="${TIMP_EXPECTED_MEASUREMENTS:-$PINNED}"
+# One Python for everything (has timp, dcap-qvl, eth_account, web3).
+# Typo's wallet helpers find it through TIMP_PYTHON.
+export TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3"
+export TIMP_PROXY_URL="http://127.0.0.1:$PORT/v1"
+export TIMP_API_KEY="$TIMP_PROXY_TOKEN"
 
-CMD="${1:-up}"
-shift || true
+timp() { local cmd="$1"; shift; (cd "$INSTALL_DIR/protocol" && exec "$TIMP_PYTHON" -m timp "$cmd" --private-key-file "$KEY" "$@"); }
+proxy_up() { curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q timp-autopilot-proxy; }
+port_busy() { curl --noproxy '*' -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; }
+ensure_wallet() { [[ -f "$KEY" ]] || "$TYPO" timp setup; }
 
-cd "$INSTALL_DIR/protocol"
-exec uv run python -m timp "$CMD" --private-key-file "$HOME/.typo/timp/wallet.key" "$@"
+check_funds() {
+  local json verdict
+  if ! json="$(timp status --json 2>&1)"; then
+    echo "Note: could not read your balances right now; continuing anyway." >&2
+    return 0
+  fi
+  verdict="$(printf '%s' "$json" | "$TIMP_PYTHON" -c '
+import json, sys
+raw = sys.stdin.read(); s = json.loads(raw[raw.find("{"):])
+need = [n for n, v in (("ETH", s["eth_balance_wei"]), ("USDC", s["usdc_balance_micro"])) if v == 0]
+print(" ".join(need) + " " + s["buyer_address"] if need and s["total_remaining_micro_usdc"] == 0 else "ok")
+' 2>/dev/null || echo ok)"
+  [[ "$verdict" == ok ]] && return 0
+  local addr="${verdict##* }" need="${verdict% *}"
+  cat >&2 <<EOF
+
+Your testnet wallet still needs: ${need// / and }
+  Address: $addr
+
+  Free testnet USDC (choose "Base Sepolia"): https://faucet.circle.com/
+  Free testnet ETH:                          https://portal.cdp.coinbase.com/products/faucet
+                                   or        https://www.alchemy.com/faucets/base-sepolia
+
+These are practice tokens with no real value. Faucets usually arrive in under a minute.
+Check with:  ~/.local/bin/timp-demo status    then run ~/.local/bin/timp-demo again.
+EOF
+  exit 1
+}
+
+start_proxy() {
+  if proxy_up; then return 1; fi   # already running (e.g. 'timp-demo up' in another terminal)
+  if port_busy; then
+    echo "Port $PORT is used by another program. Free it, or pick another port: TIMP_PORT=8790 ~/.local/bin/timp-demo" >&2
+    exit 1
+  fi
+  echo "Starting the verifying proxy in the background (log: $LOG) ..."
+  (cd "$INSTALL_DIR/protocol" && exec nohup "$TIMP_PYTHON" -m timp up \
+      --private-key-file "$KEY" --port "$PORT" >"$LOG" 2>&1) &
+  PROXY_PID=$!
+  trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
+  for _ in $(seq 1 90); do
+    proxy_up && return 0
+    if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+      echo "The proxy stopped while starting. Last lines of $LOG:" >&2
+      tail -n 20 "$LOG" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "The proxy did not answer within 90 seconds. See $LOG" >&2
+  kill "$PROXY_PID" 2>/dev/null || true
+  exit 1
+}
+
+run_typo() {
+  ensure_wallet
+  check_funds
+  start_proxy || true   # returns 1 when a proxy is already running; reuse it
+  echo "Proxy ready. Your first message takes about 35 seconds while the payment channel opens on Base Sepolia; later ones are fast."
+  "$TYPO" --provider timp "$@"
+}
+
+usage() {
+  cat <<'EOF'
+timp-demo: Typo + live confidential H200 (Qwen/Qwen4-35B-A3B-FP8) on Base Sepolia testnet
+
+  timp-demo                    Chat in Typo (starts and stops the verifying proxy for you)
+  timp-demo -p "question"      One-shot answer, then exit (any Typo flags work)
+  timp-demo wallet             Show your wallet address, QR code and balances
+  timp-demo status             Show balances and whether the proxy is running
+  timp-demo up                 Run only the proxy at http://127.0.0.1:8787/v1 (for curl / SDKs)
+  timp-demo withdraw 0xADDR [--dry-run]   Send leftover testnet USDC to 0xADDR
+  timp-demo models | reclaim   Advanced proxy commands
+EOF
+}
+
+case "${1:-}" in
+  help|-h|--help)     usage ;;
+  ""|-*)              run_typo "$@" ;;
+  chat)               shift; run_typo "$@" ;;
+  wallet|fund|setup)  "$TYPO" timp setup ;;
+  status)             "$TYPO" timp status ;;
+  withdraw)           shift; "$TYPO" timp withdraw "$@" ;;
+  up)                 shift; ensure_wallet; timp up --port "$PORT" "$@" ;;
+  *)                  cmd="$1"; shift; timp "$cmd" "$@" ;;
+esac
 LAUNCHER
-chmod +x "$BIN_DIR/timp-demo"
+} >"$LAUNCHER"
+chmod +x "$LAUNCHER"
 
-echo "==> 4/4 Creating local Base Sepolia wallet..."
-typo timp setup || true
+# Make plain 'timp-demo' work in new terminals.
+path_note=""
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    sh_name="${SHELL:-}"
+    case "${sh_name##*/}" in
+      zsh)  rc="$HOME/.zshrc" ;;
+      bash) [[ "$(uname -s)" == Darwin ]] && rc="$HOME/.bash_profile" || rc="$HOME/.bashrc" ;;
+      fish) rc="" ;;
+      *)    rc="$HOME/.profile" ;;
+    esac
+    if [[ -n "$rc" ]]; then
+      line='export PATH="$HOME/.local/bin:$PATH"'
+      grep -qsF "$line" "$rc" || printf '\n# Added by the TIMP demo installer\n%s\n' "$line" >>"$rc"
+      path_note="(Added ~/.local/bin to your PATH in $rc, so new terminals can type just 'timp-demo'.)"
+    else
+      path_note="(fish users: run 'fish_add_path ~/.local/bin' to type just 'timp-demo'.)"
+    fi
+    ;;
+esac
 
-cat <<'DONE'
+# --- 4. Wallet -------------------------------------------------------------
+step "4/4 Creating your Base Sepolia testnet wallet"
+TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3" "$TYPO_BIN" timp setup \
+  || die "Typo could not create your wallet (see the error above)."
 
-====================================================================
-TIMP Live H200 Demo is installed!
-====================================================================
+cat <<DONE
 
-1) Fund your wallet above with FREE Base Sepolia testnet tokens:
-   - Testnet USDC (select Base Sepolia): https://faucet.circle.com/
-   - Testnet ETH (for channel gas):      https://portal.cdp.coinbase.com/products/faucet
+${G}${B}Setup complete.${N} Two steps left:
 
-2) Start the local TDX-verifying proxy (Terminal 1):
-   ~/.local/bin/timp-demo up
+  1. Fund the wallet address printed above with free testnet tokens
+     (practice money, no real value):
+       USDC (choose "Base Sepolia"):  https://faucet.circle.com/
+       ETH  (one-time network fee):   https://portal.cdp.coinbase.com/products/faucet
 
-3) Run Typo against live Qwen4-35B-A3B-FP8 on H200 (Terminal 2):
-   typo --provider timp
+  2. Start chatting with the live confidential H200:
+       ~/.local/bin/timp-demo
 
-   (Inside Typo, type /timp and /proof to inspect live receipts!)
-====================================================================
+  Forgot the address?  ~/.local/bin/timp-demo wallet
+  All commands:        ~/.local/bin/timp-demo help
+  ${path_note}
 DONE
