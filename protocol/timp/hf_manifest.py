@@ -223,6 +223,9 @@ def derive_git_model_identity(
         oid = tree[_path(path, tree)][0]
         content = git.blob(oid)
         if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
+            if role == "tokenizer":
+                files.append(_lfs_descriptor(git, path, role, oid))
+                continue
             raise ValueError(f"unexpected non-shard LFS pointer: {path}")
         files.append({"path": path, "role": role, "size": len(content),
                       "digest": "sha256:" + hashlib.sha256(content).hexdigest()})

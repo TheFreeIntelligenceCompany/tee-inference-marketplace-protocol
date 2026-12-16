@@ -58,6 +58,20 @@ _MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "--reasoning-parser", "qwen4",
         ],
     },
+    "deepseek-r1-32b-abliterated": {
+        "model_id": "sha256:6470ea5ec3f57b85af58de4e53a3d0e9860272f5b7ed37399f71fb4dc350ce77",
+        "revision": "939b7e288235a393e2aac8a16ddc3d48f9406f03",
+        "quantization": "none",
+        "candidate_path": Path("/opt/timp/deepseek-r1-32b-abliterated-candidate.json"),
+        "served_model_name": "huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated",
+        "extra_args": [
+            "--tensor-parallel-size", "1",
+            "--max-model-len", "65536",
+            "--quantization", "fp8",
+            "--enable-reasoning",
+            "--reasoning-parser", "deepseek_r1",
+        ],
+    },
 }
 
 
@@ -441,18 +455,22 @@ def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
         if os.environ.get("TIMP_PREFIX_CACHING_ENABLED", "0").strip() == "1"
         else "--no-enable-prefix-caching"
     )
+    port = os.environ.get("TIMP_VLLM_PORT", "8000").strip() or "8000"
+    gpu_mem = os.environ.get("TIMP_GPU_MEMORY_UTILIZATION", "").strip()
     argv = [
         sys.executable,
         "-m", "vllm.entrypoints.openai.api_server",
         "--model", str(model_path),
         "--served-model-name", profile["served_model_name"],
         "--host", "127.0.0.1",
-        "--port", "8000",
+        "--port", port,
         "--generation-config", "vllm",
         "--disable-log-requests",
         prefix_caching_flag,
         *profile["extra_args"],
     ]
+    if gpu_mem:
+        argv.extend(["--gpu-memory-utilization", gpu_mem])
     env = {
         "PATH": "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/tmp",

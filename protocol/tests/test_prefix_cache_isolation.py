@@ -38,6 +38,23 @@ class PrefixCacheIsolationTests(unittest.TestCase):
         self.assertIn("--enable-prefix-caching", argv)
         self.assertNotIn("--no-enable-prefix-caching", argv)
 
+    def test_verified_loader_deepseek_abliterated_profile_and_dual_model_flags(self) -> None:
+        env = {
+            "TIMP_MODEL_PROFILE": "deepseek-r1-32b-abliterated",
+            "TIMP_PREFIX_CACHING_ENABLED": "1",
+            "TIMP_VLLM_PORT": "8001",
+            "TIMP_GPU_MEMORY_UTILIZATION": "0.42",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            argv, _ = verified_loader._engine_invocation(pathlib.Path("/tmp/ds-model"))
+        self.assertIn("huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated", argv)
+        self.assertIn("--enable-prefix-caching", argv)
+        self.assertIn("--quantization", argv)
+        self.assertIn("fp8", argv)
+        self.assertIn("8001", argv)
+        self.assertIn("--gpu-memory-utilization", argv)
+        self.assertIn("0.42", argv)
+
     def test_provider_refuses_unsalted_prefix_caching(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = {

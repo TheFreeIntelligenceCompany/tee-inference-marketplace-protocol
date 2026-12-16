@@ -40,6 +40,7 @@ COPY --chmod=0444 enclave/verified_loader.py /opt/timp/verified_loader.py
 COPY --chmod=0444 timp/model_manifest.py /opt/timp/model_manifest.py
 COPY --chmod=0444 conformance/qwen-7b-candidate.json /opt/timp/qwen-7b-candidate.json
 COPY --chmod=0444 conformance/qwen4-35b-a3b-fp8-candidate.json /opt/timp/qwen4-35b-a3b-fp8-candidate.json
+COPY --chmod=0444 conformance/deepseek-r1-32b-abliterated-candidate.json /opt/timp/deepseek-r1-32b-abliterated-candidate.json
 
 RUN find /opt/timp -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} + \
     && chmod 0555 /opt/timp
