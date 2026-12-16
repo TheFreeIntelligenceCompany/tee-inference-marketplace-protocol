@@ -1,0 +1,13 @@
+[
+ ["problem", "Every time you ask an AI something, your words go to someone else's computer. You can't see what happens there. Someone could read them. They could quietly swap in a cheaper model. They could charge you whatever they like."],
+ ["title", "We built TIMP: a marketplace for private AI that you can check, instead of trust."],
+ ["vault", "It starts with a sealed room. The AI runs inside a vault built into the processor itself, an Intel secure enclave. Not even the company that owns the machine can see inside."],
+ ["fingerprint", "Before you send a single word, the chip hands you a fingerprint of exactly what is running in that vault, signed by the hardware. Your computer checks it. If anything was changed, the fingerprint won't match, and your words never leave."],
+ ["tunnel", "Then you just talk to it, at full speed. Your message travels through a sealed tunnel that only the vault can open."],
+ ["meter", "Inside the vault, a meter counts every word the AI reads and writes, and signs a receipt. You set a spending limit up front, so you are never charged more than you agreed."],
+ ["tab", "You pay in digital dollars, on the Base network. You fill a prepaid tab once, and after that, there's no waiting on the blockchain for each answer."],
+ ["batch", "Behind the scenes, a helper gathers the receipts and settles eight answers in one transaction, for about a tenth of a cent each. The provider is paid only for work the vault measured and you approved."],
+ ["recover", "And if your connection drops, your answer isn't lost. A locked copy is saved on the blockchain with the payment, and only your key can open it."],
+ ["live", "This is running today: a real Intel enclave serving DeepSeek, paid in dollars on Base. For developers, switching over is one line of code."],
+ ["close", "TIMP. Private AI, proven by the chip, paid by the word."]
+]

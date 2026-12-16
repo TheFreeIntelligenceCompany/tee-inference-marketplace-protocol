@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>TIMP explainer</title>
+<style>
+@font-face { font-family: "Geist"; src: url(fonts/Geist.woff2) format("woff2"); font-weight: 100 900; }
+@font-face { font-family: "Mono"; src: url(fonts/Mono.ttf); }
+html, body { margin: 0; background: #000; } canvas { display: block; width: 100vw; height: auto; }
+</style></head>
+<body><canvas id="c" width="1920" height="1080"></canvas>
+<script src="timing.js"></script><script src="film.js"></script>
+<script>
+// Open in a browser to preview: plays in real time with the voice and music.
+if (!navigator.webdriver) window.ready.then(() => {
+  const a = new Audio('out/mix.m4a'); let t0 = null;
+  addEventListener('click', () => { a.currentTime = 0; a.play(); t0 = performance.now(); });
+  const loop = (now) => { renderAt(t0 ? (now - t0) / 1000 : 0); requestAnimationFrame(loop); }; requestAnimationFrame(loop);
+});
+</script></body></html>
