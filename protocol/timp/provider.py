@@ -52,9 +52,16 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from eth_utils import keccak, to_checksum_address
+from nacl.public import PrivateKey as X25519PrivateKey
 from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
+from timp.e2ee import (
+    format_x25519_pubkey,
+    is_e2ee_messages,
+    open_e2ee_request,
+    seal_e2ee_payload,
+)
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
 from timp.execution_evidence import (
     ConfidentialExecutionProfile,
@@ -2850,6 +2857,8 @@ class ProviderService:
             if config.cache_salt_secret is not None
             else secrets.token_bytes(32)
         )
+        self._e2ee_privkey: X25519PrivateKey = X25519PrivateKey.generate()
+        self.e2ee_pubkey_hex: str = format_x25519_pubkey(self._e2ee_privkey.public_key)
         self._attestation_sem = threading.BoundedSemaphore(max(1, int(config.max_concurrent_attestations)))
         self._attestation_rate_lock = threading.Lock()
         self._attestation_timestamps: deque[float] = deque()
@@ -2984,6 +2993,7 @@ class ProviderService:
             "tls_pubkey_sha256": (
                 "0x" + self._tls_pubkey_sha256.hex() if self._tls_pubkey_sha256 is not None else None
             ),
+            "e2ee_x25519_pubkey": self.e2ee_pubkey_hex,
             "quoted_at": now,
         }
         if self.execution_profile is not None:
@@ -3409,18 +3419,47 @@ class ProviderService:
 
         # 4. Run inference backend; release reservation on any pre-receipt failure
         try:
-            effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, cache_salt)
+            e2ee_req = None
+            eff_messages = tuple(dict(m) for m in messages)
+            eff_tools = tuple(tools) if tools is not None else None
+            eff_tool_choice = tool_choice
+            eff_parallel_tool_calls = parallel_tool_calls
+            eff_temperature = float(temperature) if temperature is not None else None
+            eff_cache_salt_input = cache_salt
+            if is_e2ee_messages(messages):
+                try:
+                    e2ee_req = open_e2ee_request(
+                        enclave_privkey=self._e2ee_privkey,
+                        messages=messages,
+                    )
+                except Exception as exc:
+                    raise ProviderError(
+                        HTTPStatus.BAD_REQUEST,
+                        "invalid_e2ee_envelope",
+                        f"failed to decrypt TIMP-E2EE-v1 request: {exc}",
+                    ) from exc
+                eff_messages = e2ee_req.messages
+                if e2ee_req.tools is not None:
+                    eff_tools = e2ee_req.tools
+                if e2ee_req.tool_choice is not None:
+                    eff_tool_choice = e2ee_req.tool_choice
+                if e2ee_req.parallel_tool_calls is not None:
+                    eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+                if e2ee_req.temperature is not None:
+                    eff_temperature = e2ee_req.temperature
+                eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
+            effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
             inf_req = InferenceRequest(
                 model=model,
-                messages=tuple(dict(m) for m in messages),
+                messages=eff_messages,
                 max_tokens=effective_max_tokens,
-                temperature=float(temperature) if temperature is not None else None,
+                temperature=eff_temperature,
                 cache_salt=effective_cache_salt,
-                tenant=state.buyer,
+                tenant=e2ee_req.client_pubkey_hex if e2ee_req is not None else state.buyer,
                 job_id=voucher.job,
-                tools=tuple(tools) if tools is not None else None,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
+                tools=eff_tools,
+                tool_choice=eff_tool_choice,
+                parallel_tool_calls=eff_parallel_tool_calls,
             )
             if normalized_settings is not None:
                 self._assert_backend_settings(normalized_settings, inf_req)
@@ -3466,21 +3505,48 @@ class ProviderService:
                     "remaining voucher validity window after inference is below min_margin_seconds",
                 )
 
-            delivery_payload: dict[str, Any] = {
-                "model": result.model,
-                "content": result.content,
-                "finish_reason": result.finish_reason,
-                "usage": {
-                    "uncached": result.counts.uncached,
-                    "cached": result.counts.cached,
-                    "visible": result.counts.visible,
-                    "reasoning": result.counts.reasoning,
-                },
-            }
-            if result.reasoning_content is not None:
-                delivery_payload["reasoning_content"] = result.reasoning_content
-            if result.tool_calls is not None:
-                delivery_payload["tool_calls"] = result.tool_calls
+            if e2ee_req is not None:
+                sealed_inner: dict[str, Any] = {
+                    "content": result.content,
+                    "finish_reason": result.finish_reason,
+                }
+                if result.reasoning_content is not None:
+                    sealed_inner["reasoning_content"] = result.reasoning_content
+                if result.tool_calls is not None:
+                    sealed_inner["tool_calls"] = result.tool_calls
+                wire_content = seal_e2ee_payload(
+                    enclave_privkey=self._e2ee_privkey,
+                    client_pubkey=e2ee_req.client_pubkey_hex,
+                    payload=sealed_inner,
+                    chunk=False,
+                )
+                delivery_payload: dict[str, Any] = {
+                    "model": result.model,
+                    "content": wire_content,
+                    "finish_reason": result.finish_reason,
+                    "usage": {
+                        "uncached": result.counts.uncached,
+                        "cached": result.counts.cached,
+                        "visible": result.counts.visible,
+                        "reasoning": result.counts.reasoning,
+                    },
+                }
+            else:
+                delivery_payload = {
+                    "model": result.model,
+                    "content": result.content,
+                    "finish_reason": result.finish_reason,
+                    "usage": {
+                        "uncached": result.counts.uncached,
+                        "cached": result.counts.cached,
+                        "visible": result.counts.visible,
+                        "reasoning": result.counts.reasoning,
+                    },
+                }
+                if result.reasoning_content is not None:
+                    delivery_payload["reasoning_content"] = result.reasoning_content
+                if result.tool_calls is not None:
+                    delivery_payload["tool_calls"] = result.tool_calls
             active_execution = self.execution_profile or self.synthetic_execution
             if active_execution is not None:
                 assert normalized_settings is not None
@@ -3945,18 +4011,48 @@ class ProviderService:
 
             return _replay_generator()
 
-        effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, cache_salt)
+        e2ee_req = None
+        eff_messages = tuple(dict(m) for m in messages)
+        eff_tools = tuple(tools) if tools is not None else None
+        eff_tool_choice = tool_choice
+        eff_parallel_tool_calls = parallel_tool_calls
+        eff_temperature = float(temperature) if temperature is not None else None
+        eff_cache_salt_input = cache_salt
+        if is_e2ee_messages(messages):
+            try:
+                e2ee_req = open_e2ee_request(
+                    enclave_privkey=self._e2ee_privkey,
+                    messages=messages,
+                )
+            except Exception as exc:
+                self.journal.release_reservation(channel, voucher.job, now=self.clock())
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_e2ee_envelope",
+                    f"failed to decrypt TIMP-E2EE-v1 request: {exc}",
+                ) from exc
+            eff_messages = e2ee_req.messages
+            if e2ee_req.tools is not None:
+                eff_tools = e2ee_req.tools
+            if e2ee_req.tool_choice is not None:
+                eff_tool_choice = e2ee_req.tool_choice
+            if e2ee_req.parallel_tool_calls is not None:
+                eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+            if e2ee_req.temperature is not None:
+                eff_temperature = e2ee_req.temperature
+            eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
+        effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
         inf_req = InferenceRequest(
             model=model,
-            messages=tuple(dict(m) for m in messages),
+            messages=eff_messages,
             max_tokens=effective_max_tokens,
-            temperature=float(temperature) if temperature is not None else None,
+            temperature=eff_temperature,
             cache_salt=effective_cache_salt,
-            tenant=state.buyer,
+            tenant=e2ee_req.client_pubkey_hex if e2ee_req is not None else state.buyer,
             job_id=voucher.job,
-            tools=tuple(tools) if tools is not None else None,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
+            tools=eff_tools,
+            tool_choice=eff_tool_choice,
+            parallel_tool_calls=eff_parallel_tool_calls,
         )
         if normalized_settings is not None:
             try:
@@ -4145,6 +4241,18 @@ class ProviderService:
                             emitted_reasoning_parts.append(chunk.delta_reasoning_content)
                             emitted_reasoning_chunks += 1
                             emitted_any_delta = True
+                            delta_obj = (
+                                {
+                                    "content": seal_e2ee_payload(
+                                        enclave_privkey=self._e2ee_privkey,
+                                        client_pubkey=e2ee_req.client_pubkey_hex,
+                                        payload={"reasoning_content": chunk.delta_reasoning_content},
+                                        chunk=True,
+                                    )
+                                }
+                                if e2ee_req is not None
+                                else {"reasoning_content": chunk.delta_reasoning_content}
+                            )
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -4153,7 +4261,7 @@ class ProviderService:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"reasoning_content": chunk.delta_reasoning_content},
+                                        "delta": delta_obj,
                                         "finish_reason": None,
                                     }
                                 ],
@@ -4165,6 +4273,18 @@ class ProviderService:
                             emitted_content_parts.append(chunk.delta_content)
                             emitted_content_chunks += 1
                             emitted_any_delta = True
+                            delta_obj = (
+                                {
+                                    "content": seal_e2ee_payload(
+                                        enclave_privkey=self._e2ee_privkey,
+                                        client_pubkey=e2ee_req.client_pubkey_hex,
+                                        payload={"content": chunk.delta_content},
+                                        chunk=True,
+                                    )
+                                }
+                                if e2ee_req is not None
+                                else {"content": chunk.delta_content}
+                            )
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -4173,7 +4293,7 @@ class ProviderService:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"content": chunk.delta_content},
+                                        "delta": delta_obj,
                                         "finish_reason": None,
                                     }
                                 ],
