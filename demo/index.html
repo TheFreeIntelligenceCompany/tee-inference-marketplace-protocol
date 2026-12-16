@@ -45,9 +45,9 @@
     a:hover { border-bottom-color: var(--accent); }
 
     .wrap {
-      max-width: 880px;
+      max-width: 700px;
       margin: 0 auto;
-      padding: 40px 24px 96px;
+      padding: 36px 20px 88px;
     }
 
     /* Header */
@@ -337,6 +337,7 @@
       padding: 0;
       margin: 16px 0 28px;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: 12px;
     }
     .verify-list li {
@@ -345,8 +346,12 @@
       border-radius: 10px;
       padding: 14px 16px;
       font-size: 14px;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .verify-list strong { display: block; margin-bottom: 4px; }
+    .pill, .faucet-card, .code-wrap { min-width: 0; max-width: 100%; }
+    code { overflow-wrap: anywhere; }
 
     footer {
       margin-top: 64px;
@@ -456,35 +461,21 @@
     <section id="quickstart">
       <h2>Quickstart with Typo</h2>
 
-      <h3><span class="step-num">1</span> Install Typo and the TIMP verifying proxy</h3>
-      <p>Install the Typo coding harness and the Python TIMP client (requires Node.js + Python 3.11+ or <code>uv</code>):</p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>bash — install typo + timp</span>
-          <button class="copy-btn" data-copy>Copy</button>
-        </div>
-        <pre><code># Install Typo (privacy-first coding harness)
-npm install -g free-typo-code
-
-# Clone &amp; install the TIMP verifying proxy + dcap-qvl
-git clone https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol.git
-cd tee-inference-marketplace-protocol/protocol
-uv sync --extra dcap</code></pre>
-      </div>
-
-      <h3><span class="step-num">2</span> Create your local Base Sepolia wallet</h3>
-      <p>This creates a local secp256k1 key at <code>~/.typo/timp/wallet.key</code> (mode <code>0600</code>—never leaves your machine) and displays a QR code and address:</p>
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>bash — create wallet</span>
-          <button class="copy-btn" data-copy>Copy</button>
-        </div>
-        <pre><code>typo timp setup</code></pre>
-      </div>
-
-      <h3 id="faucets"><span class="step-num">3</span> Get free Base Sepolia testnet USDC &amp; ETH</h3>
+      <h3><span class="step-num">1</span> One-command setup (Typo + TIMP proxy + local wallet)</h3>
       <p>
-        Paste your wallet address from Step 2 into these free faucets. You only need ~<strong>0.005 Base Sepolia ETH</strong> (for one channel-open tx) and <strong>1–10 Base Sepolia USDC</strong> (contract <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
+        This installs <code>free-typo-code</code>, sets up the Intel TDX-verifying <code>timp-demo</code> proxy pinned to the live H200 measurements, and creates your local Base Sepolia wallet at <code>~/.typo/timp/wallet.key</code> (mode <code>0600</code>):
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>bash — one-command installer (<a href="setup.sh" style="color:#8b949e;border-bottom-color:#3b4351;">inspect setup.sh</a>)</span>
+          <button class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>curl -fsSL https://arctic-knoll-vr4c.here.now/setup.sh | bash</code></pre>
+      </div>
+
+      <h3 id="faucets"><span class="step-num">2</span> Get free Base Sepolia testnet USDC &amp; ETH</h3>
+      <p>
+        Paste your wallet address from Step 1 into these free faucets. You only need ~<strong>0.005 Base Sepolia ETH</strong> (for one channel-open tx) and <strong>1–10 Base Sepolia USDC</strong> (contract <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
       </p>
 
       <div class="faucet-grid">
@@ -514,34 +505,25 @@ uv sync --extra dcap</code></pre>
         <pre><code>typo timp status</code></pre>
       </div>
 
-      <h3><span class="step-num">4</span> Start your local verifying proxy (<code>timp up</code>)</h3>
+      <h3><span class="step-num">3</span> Start your local verifying proxy</h3>
       <p>
-        Run this in a terminal tab. Before sending any prompt, it verifies the live Intel TDX v4 DCAP quote against the pinned <code>MRTD</code>/<code>RTMR3</code>, pins the enclave TLS SPKI, and opens a Base Sepolia payment channel automatically on your first request:
+        Run this in Terminal 1. Before sending any prompt, it verifies the live Intel TDX v4 DCAP quote against the pinned <code>MRTD</code>/<code>RTMR3</code>, pins the enclave TLS SPKI, and opens a Base Sepolia payment channel automatically on your first request:
       </p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>bash — start timp up (pinned to live H200)</span>
+          <span>bash — Terminal 1 (start verifying proxy)</span>
           <button class="copy-btn" data-copy>Copy</button>
         </div>
-        <pre><code>export TIMP_RPC_URL="https://sepolia.base.org"
-export TIMP_CONTRACT_ADDRESS="0xA54538446Add7a6cCbb62087eA9a433eA712806e"
-export TIMP_PROVIDERS="https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
-export TIMP_EXPECTED_CHAIN_ID="84532"
-export TIMP_CONFIRMATIONS="16"
-export TIMP_PROXY_TOKEN="timp-local"
-export TIMP_EXPECTED_MEASUREMENTS='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
-
-cd tee-inference-marketplace-protocol/protocol
-uv run python -m timp up --private-key-file ~/.typo/timp/wallet.key</code></pre>
+        <pre><code>~/.local/bin/timp-demo up</code></pre>
       </div>
 
-      <h3><span class="step-num">5</span> Run Typo against the live confidential H200</h3>
+      <h3><span class="step-num">4</span> Run Typo against the live confidential H200</h3>
       <p>
-        In a second terminal, launch Typo with the built-in <code>timp</code> provider (defaults to <code>Qwen/Qwen4-35B-A3B-FP8</code>). Your first turn takes ~35s while the Base Sepolia channel confirms; every turn after that runs off-chain at full H200 speed:
+        In Terminal 2, launch Typo with the built-in <code>timp</code> provider (defaults to <code>Qwen/Qwen4-35B-A3B-FP8</code>). Your first turn takes ~35s while the Base Sepolia channel confirms; every turn after that runs off-chain at full H200 speed:
       </p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>bash — interactive or headless test</span>
+          <span>bash — Terminal 2 (interactive or headless test)</span>
           <button class="copy-btn" data-copy>Copy</button>
         </div>
         <pre><code># Quick one-shot verification
