@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -62,6 +63,7 @@ def format_x25519_pubkey(pubkey: X25519PublicKey | bytes) -> str:
 class UnsealedE2EERequest:
     client_pubkey_hex: str
     messages: tuple[dict[str, Any], ...]
+    request_id: str | None = None
     tools: tuple[dict[str, Any], ...] | None = None
     tool_choice: Any = None
     parallel_tool_calls: bool | None = None
@@ -83,6 +85,7 @@ def seal_e2ee_request(
     enclave_pubkey: str | bytes | X25519PublicKey,
     client_privkey: X25519PrivateKey,
     messages: Sequence[Mapping[str, Any]],
+    request_id: str | None = None,
     tools: Sequence[Mapping[str, Any]] | None = None,
     tool_choice: Any = None,
     parallel_tool_calls: bool | None = None,
@@ -92,8 +95,10 @@ def seal_e2ee_request(
 ) -> list[dict[str, str]]:
     """Encrypt an OpenAI chat payload into a single standard OpenAI user message."""
     enc_pub = enclave_pubkey if isinstance(enclave_pubkey, X25519PublicKey) else parse_x25519_pubkey(enclave_pubkey)
+    rid = str(request_id) if request_id is not None else secrets.token_hex(16)
     inner: dict[str, Any] = {
         "v": E2EE_VERSION,
+        "rid": rid,
         "messages": [dict(m) for m in messages],
     }
     if tools is not None:
@@ -146,6 +151,7 @@ def open_e2ee_request(
     return UnsealedE2EERequest(
         client_pubkey_hex=format_x25519_pubkey(client_pub),
         messages=tuple(dict(m) for m in inner_msgs),
+        request_id=str(inner["rid"]) if inner.get("rid") is not None else None,
         tools=tuple(dict(t) for t in tools) if isinstance(tools, list) else None,
         tool_choice=inner.get("tool_choice"),
         parallel_tool_calls=inner.get("parallel_tool_calls"),
@@ -182,6 +188,8 @@ def open_e2ee_payload(
     client_privkey: X25519PrivateKey,
     expected_enclave_pubkey: str | bytes | X25519PublicKey,
     wire_text: str,
+    expected_request_id: str | None = None,
+    expected_seq: int | None = None,
 ) -> dict[str, Any]:
     """Decrypt a TIMP-E2EE-v1 response or chunk on the end-user client, pinning enclave_pubkey."""
     expected_pub = (
@@ -205,4 +213,44 @@ def open_e2ee_payload(
     sealed = _b64u_decode(str(envelope["ct"]))
     box = Box(client_privkey, expected_pub)
     plaintext = box.decrypt(sealed)
-    return json.loads(plaintext.decode("utf-8"))
+    opened = json.loads(plaintext.decode("utf-8"))
+    if expected_request_id is not None and opened.get("rid") != expected_request_id:
+        raise ValueError(
+            f"TIMP-E2EE request_id mismatch: expected {expected_request_id!r}, got {opened.get('rid')!r}"
+        )
+    if expected_seq is not None and opened.get("seq") != expected_seq:
+        raise ValueError(
+            f"TIMP-E2EE chunk sequence mismatch: expected {expected_seq}, got {opened.get('seq')!r}"
+        )
+    return opened
+
+
+class E2EEStreamDecryptor:
+    """Stateful verifier for TIMP-E2EE-v1 SSE chunks (detects drop/reorder/replay/splice)."""
+
+    def __init__(
+        self,
+        *,
+        client_privkey: X25519PrivateKey,
+        expected_enclave_pubkey: str | bytes | X25519PublicKey,
+        expected_request_id: str | None = None,
+    ) -> None:
+        self._client_privkey = client_privkey
+        self._expected_pub = (
+            expected_enclave_pubkey
+            if isinstance(expected_enclave_pubkey, X25519PublicKey)
+            else parse_x25519_pubkey(expected_enclave_pubkey)
+        )
+        self._expected_rid = expected_request_id
+        self._next_seq = 0
+
+    def open_chunk(self, wire_text: str) -> dict[str, Any]:
+        opened = open_e2ee_payload(
+            client_privkey=self._client_privkey,
+            expected_enclave_pubkey=self._expected_pub,
+            wire_text=wire_text,
+            expected_request_id=self._expected_rid,
+            expected_seq=self._next_seq,
+        )
+        self._next_seq += 1
+        return opened

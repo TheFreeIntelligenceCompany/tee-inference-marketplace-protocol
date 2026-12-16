@@ -3020,7 +3020,9 @@ class ProviderService:
 
     def get_attestation(self, nonce: bytes) -> dict[str, Any]:
         """Return a fresh attestation report bound to `nonce` (and TLS SPKI when enabled)."""
-        return self._run_bounded_attestation(nonce)
+        report = dict(self._run_bounded_attestation(nonce))
+        report["e2ee_x25519_pubkey"] = self.e2ee_pubkey_hex
+        return report
 
     def _parse_voucher(self, payload: Mapping[str, Any]) -> tuple[bytes, JobVoucher, bytes, bytes]:
         channel = _from_hex(payload.get("channel"), expected_len=32, name="channel")
@@ -3447,6 +3449,8 @@ class ProviderService:
                     eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
                 if e2ee_req.temperature is not None:
                     eff_temperature = e2ee_req.temperature
+                if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
+                    effective_max_tokens = min(effective_max_tokens, e2ee_req.max_tokens)
                 eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
             effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
             inf_req = InferenceRequest(
@@ -3510,6 +3514,8 @@ class ProviderService:
                     "content": result.content,
                     "finish_reason": result.finish_reason,
                 }
+                if e2ee_req.request_id is not None:
+                    sealed_inner["rid"] = e2ee_req.request_id
                 if result.reasoning_content is not None:
                     sealed_inner["reasoning_content"] = result.reasoning_content
                 if result.tool_calls is not None:
@@ -4040,6 +4046,8 @@ class ProviderService:
                 eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
             if e2ee_req.temperature is not None:
                 eff_temperature = e2ee_req.temperature
+            if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
+                effective_max_tokens = min(effective_max_tokens, e2ee_req.max_tokens)
             eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
         effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
         inf_req = InferenceRequest(
@@ -4072,7 +4080,72 @@ class ProviderService:
             emitted_content_parts: list[str] = []
             emitted_reasoning_parts: list[str] = []
             emitted_tool_calls_acc: dict[int, dict[str, Any]] = {}
+            e2ee_chunk_seq: int = 0
             result: InferenceResult | None = None
+
+            def _seal_stream_chunk(chunk_fields: dict[str, Any]) -> str:
+                nonlocal e2ee_chunk_seq
+                assert e2ee_req is not None
+                inner_chunk = dict(chunk_fields)
+                inner_chunk["seq"] = e2ee_chunk_seq
+                if e2ee_req.request_id is not None:
+                    inner_chunk["rid"] = e2ee_req.request_id
+                e2ee_chunk_seq += 1
+                return seal_e2ee_payload(
+                    enclave_privkey=self._e2ee_privkey,
+                    client_pubkey=e2ee_req.client_pubkey_hex,
+                    payload=inner_chunk,
+                    chunk=True,
+                )
+
+            def _build_stream_delivery_payload(
+                *,
+                d_model: str,
+                d_content: str,
+                d_finish_reason: str,
+                d_counts: MeterCounts,
+                d_reasoning: str | None,
+                d_tool_calls: Any,
+            ) -> dict[str, Any]:
+                usage_obj = {
+                    "uncached": d_counts.uncached,
+                    "cached": d_counts.cached,
+                    "visible": d_counts.visible,
+                    "reasoning": d_counts.reasoning,
+                }
+                if e2ee_req is not None:
+                    sealed_inner: dict[str, Any] = {
+                        "content": d_content,
+                        "finish_reason": d_finish_reason,
+                    }
+                    if e2ee_req.request_id is not None:
+                        sealed_inner["rid"] = e2ee_req.request_id
+                    if d_reasoning is not None:
+                        sealed_inner["reasoning_content"] = d_reasoning
+                    if d_tool_calls is not None:
+                        sealed_inner["tool_calls"] = d_tool_calls
+                    return {
+                        "model": d_model,
+                        "content": seal_e2ee_payload(
+                            enclave_privkey=self._e2ee_privkey,
+                            client_pubkey=e2ee_req.client_pubkey_hex,
+                            payload=sealed_inner,
+                            chunk=False,
+                        ),
+                        "finish_reason": d_finish_reason,
+                        "usage": usage_obj,
+                    }
+                out: dict[str, Any] = {
+                    "model": d_model,
+                    "content": d_content,
+                    "finish_reason": d_finish_reason,
+                    "usage": usage_obj,
+                }
+                if d_reasoning is not None:
+                    out["reasoning_content"] = d_reasoning
+                if d_tool_calls is not None:
+                    out["tool_calls"] = d_tool_calls
+                return out
 
             def _margin_breached() -> bool:
                 now_ts = self.clock()
@@ -4148,21 +4221,14 @@ class ProviderService:
                     if p_charge <= 0 or p_charge > voucher.ceiling:
                         return None
 
-                    p_payload: dict[str, Any] = {
-                        "model": partial_model,
-                        "content": partial_content,
-                        "finish_reason": partial_finish_reason,
-                        "usage": {
-                            "uncached": p_counts.uncached,
-                            "cached": p_counts.cached,
-                            "visible": p_counts.visible,
-                            "reasoning": p_counts.reasoning,
-                        },
-                    }
-                    if partial_reasoning is not None:
-                        p_payload["reasoning_content"] = partial_reasoning
-                    if partial_tool_calls is not None:
-                        p_payload["tool_calls"] = partial_tool_calls
+                    p_payload = _build_stream_delivery_payload(
+                        d_model=partial_model,
+                        d_content=partial_content,
+                        d_finish_reason=partial_finish_reason,
+                        d_counts=p_counts,
+                        d_reasoning=partial_reasoning,
+                        d_tool_calls=partial_tool_calls,
+                    )
                     p_plaintext = json.dumps(
                         p_payload,
                         sort_keys=True,
@@ -4242,14 +4308,7 @@ class ProviderService:
                             emitted_reasoning_chunks += 1
                             emitted_any_delta = True
                             delta_obj = (
-                                {
-                                    "content": seal_e2ee_payload(
-                                        enclave_privkey=self._e2ee_privkey,
-                                        client_pubkey=e2ee_req.client_pubkey_hex,
-                                        payload={"reasoning_content": chunk.delta_reasoning_content},
-                                        chunk=True,
-                                    )
-                                }
+                                {"content": _seal_stream_chunk({"reasoning_content": chunk.delta_reasoning_content})}
                                 if e2ee_req is not None
                                 else {"reasoning_content": chunk.delta_reasoning_content}
                             )
@@ -4274,14 +4333,7 @@ class ProviderService:
                             emitted_content_chunks += 1
                             emitted_any_delta = True
                             delta_obj = (
-                                {
-                                    "content": seal_e2ee_payload(
-                                        enclave_privkey=self._e2ee_privkey,
-                                        client_pubkey=e2ee_req.client_pubkey_hex,
-                                        payload={"content": chunk.delta_content},
-                                        chunk=True,
-                                    )
-                                }
+                                {"content": _seal_stream_chunk({"content": chunk.delta_content})}
                                 if e2ee_req is not None
                                 else {"content": chunk.delta_content}
                             )
@@ -4305,6 +4357,11 @@ class ProviderService:
                             _merge_tool_call_deltas(emitted_tool_calls_acc, chunk.delta_tool_calls)
                             emitted_content_chunks += 1
                             emitted_any_delta = True
+                            delta_obj = (
+                                {"content": _seal_stream_chunk({"tool_calls": chunk.delta_tool_calls})}
+                                if e2ee_req is not None
+                                else {"tool_calls": chunk.delta_tool_calls}
+                            )
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -4313,7 +4370,7 @@ class ProviderService:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"tool_calls": chunk.delta_tool_calls},
+                                        "delta": delta_obj,
                                         "finish_reason": None,
                                     }
                                 ],
@@ -4380,21 +4437,14 @@ class ProviderService:
                         "remaining voucher validity window after inference is below min_margin_seconds",
                     )
 
-                delivery_payload: dict[str, Any] = {
-                    "model": result.model,
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": final_counts.uncached,
-                        "cached": final_counts.cached,
-                        "visible": final_counts.visible,
-                        "reasoning": final_counts.reasoning,
-                    },
-                }
-                if result.reasoning_content is not None:
-                    delivery_payload["reasoning_content"] = result.reasoning_content
-                if result.tool_calls is not None:
-                    delivery_payload["tool_calls"] = result.tool_calls
+                delivery_payload = _build_stream_delivery_payload(
+                    d_model=result.model,
+                    d_content=result.content,
+                    d_finish_reason=result.finish_reason,
+                    d_counts=final_counts,
+                    d_reasoning=result.reasoning_content,
+                    d_tool_calls=result.tool_calls,
+                )
                 plaintext = json.dumps(
                     delivery_payload,
                     sort_keys=True,
@@ -4449,11 +4499,18 @@ class ProviderService:
                 committed = True
                 if idem_key is not None:
                     with self._stream_replay_lock:
-                        self._stream_replay_cache[(channel, idem_key)] = (
-                            result.content,
-                            result.reasoning_content,
-                            result.tool_calls,
-                        )
+                        if e2ee_req is not None:
+                            self._stream_replay_cache[(channel, idem_key)] = (
+                                str(delivery_payload["content"]),
+                                None,
+                                None,
+                            )
+                        else:
+                            self._stream_replay_cache[(channel, idem_key)] = (
+                                result.content,
+                                result.reasoning_content,
+                                result.tool_calls,
+                            )
                         self._stream_replay_cache.move_to_end((channel, idem_key))
                         while len(self._stream_replay_cache) > 512:
                             self._stream_replay_cache.popitem(last=False)

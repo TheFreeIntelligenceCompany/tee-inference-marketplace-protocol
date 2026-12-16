@@ -1,20 +1,26 @@
-"""End-to-end tests for TIMP-E2EE-v1 Blind-Proxy Confidential Inference.
+"""Adversarial & End-to-End tests for TIMP-E2EE-v1 Blind-Proxy Confidential Inference.
 
 Proves that a standard OpenAI-compatible aggregator (e.g. OpenRouter) can route,
 meter, and bill TIMP inference over its own shared Base USDC channel while seeing
-ZERO plaintext prompts or completions — and while preserving per-user KV cache
-isolation across different end users sharing the same aggregator channel.
+ZERO plaintext prompts, tools, reasoning, or completions — across non-streaming,
+streaming SSE, partial disconnects, idempotent retries, and real HTTP proxying —
+and resists active MITM, tampering, splicing, reordering, and cap-bypass attacks.
 """
 
 from __future__ import annotations
 
+import base64
+import http.server
 import json
 import pathlib
 import secrets
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.request
+from typing import Any, Iterator
 
 from eth_account import Account
 from nacl.exceptions import CryptoError
@@ -25,8 +31,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from timp.e2ee import (
     E2EE_CHUNK_PREFIX,
     E2EE_PREFIX,
+    E2EEStreamDecryptor,
     is_e2ee_messages,
     open_e2ee_payload,
+    seal_e2ee_payload,
     seal_e2ee_request,
 )
 from timp.enclave import LocalDevSigner
@@ -34,14 +42,20 @@ from timp.provider import (
     AdmissionJournal,
     ChannelState,
     DeterministicDevBackend,
+    InferenceRequest,
+    InferenceResult,
     ProviderConfig,
+    ProviderError,
+    ProviderServer,
     ProviderService,
     StaticChannelVerifier,
+    InferenceStreamChunk,
 )
 from timp.wire import (
     AUTH_EOA_ONLY,
     ChannelTerms,
     JobVoucher,
+    MeterCounts,
     canonical_request_job_id,
     decrypt_delivery,
     domain_separator,
@@ -49,12 +63,65 @@ from timp.wire import (
 )
 
 
-def _make_enclave_and_aggregator(tmpdir: str):
+class _ToolAndReasoningBackend:
+    """Mock backend that records received InferenceRequest and emits reasoning + tool calls + content."""
+
+    def __init__(self, model_id: str) -> None:
+        self.model_id = model_id
+        self.last_request: InferenceRequest | None = None
+
+    def estimate_prompt_tokens(self, messages: Any, tools: Any = None) -> int:
+        return 42
+
+    def generate(self, req: InferenceRequest) -> InferenceResult:
+        self.last_request = req
+        return InferenceResult(
+            model=self.model_id,
+            content="CONFIDENTIAL_ANSWER_771",
+            finish_reason="tool_calls",
+            counts=MeterCounts(uncached=42, cached=0, visible=18, reasoning=12),
+            reasoning_content="SECRET_CHAIN_OF_THOUGHT_882",
+            tool_calls=[
+                {
+                    "id": "call_secret_1",
+                    "type": "function",
+                    "function": {
+                        "name": "wire_transfer_internal",
+                        "arguments": '{"account":"SECRET_ACCT_999","amount":50000}',
+                    },
+                }
+            ],
+        )
+
+    def generate_stream(self, req: InferenceRequest) -> Iterator[InferenceStreamChunk]:
+        self.last_request = req
+        yield InferenceStreamChunk(delta_reasoning_content="SECRET_CHAIN_OF_THOUGHT_")
+        yield InferenceStreamChunk(delta_reasoning_content="882")
+        yield InferenceStreamChunk(delta_content="CONFIDENTIAL_")
+        yield InferenceStreamChunk(delta_content="ANSWER_771")
+        yield InferenceStreamChunk(
+            delta_tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_secret_1",
+                    "type": "function",
+                    "function": {
+                        "name": "wire_transfer_internal",
+                        "arguments": '{"account":"SECRET_ACCT_999","amount":50000}',
+                    },
+                }
+            ]
+        )
+        yield InferenceStreamChunk(
+            result=self.generate(req),
+        )
+
+
+def _make_enclave_and_aggregator(tmpdir: str, *, backend: Any = None):
     now = [int(time.time())]
     model_id = "Qwen/Qwen4-35B-A3B-FP8"
     chain_id = 84532
     contract = "0xA54538446Add7a6cCbb62087eA9a433eA712806e"
-    # Aggregator (e.g. OpenRouter) holds the on-chain TIMP buyer channel
     aggregator_acct = Account.create()
     aggregator_reader = X25519PrivateKey.generate()
     provider_acct = Account.create()
@@ -91,19 +158,22 @@ def _make_enclave_and_aggregator(tmpdir: str):
         outbox_bearer_token="test-outbox-token",
         prefix_caching_enabled=True,
     )
-    journal = AdmissionJournal(pathlib.Path(tmpdir) / "provider.db")
-    backend = DeterministicDevBackend(model_id=model_id)
+    db_path = pathlib.Path(tmpdir) / "provider.db"
+    journal = AdmissionJournal(db_path)
+    actual_backend = backend if backend is not None else DeterministicDevBackend(model_id=model_id)
     service = ProviderService(
         config=cfg,
         signer=signer,
         verifier=verifier,
         journal=journal,
-        backend=backend,
+        backend=actual_backend,
         clock=lambda: now[0],
     )
     return {
         "service": service,
         "journal": journal,
+        "db_path": db_path,
+        "backend": actual_backend,
         "channel": channel,
         "chain_id": chain_id,
         "contract": contract,
@@ -114,15 +184,21 @@ def _make_enclave_and_aggregator(tmpdir: str):
     }
 
 
-def _aggregator_submit(fx, e2ee_messages, *, stream: bool = False):
-    """Simulate a blind aggregator (OpenRouter) forwarding ciphertext over its shared channel."""
-    salt = secrets.token_bytes(32)
+def _build_aggregator_payload(
+    fx,
+    e2ee_messages,
+    *,
+    max_tokens: int = 128,
+    temperature: float = 0.0,
+    salt: bytes | None = None,
+):
+    req_salt = salt if salt is not None else secrets.token_bytes(32)
     job = canonical_request_job_id(
-        salt,
+        req_salt,
         model=fx["model_id"],
         messages=e2ee_messages,
-        max_tokens=128,
-        temperature=0.0,
+        max_tokens=max_tokens,
+        temperature=temperature,
     )
     voucher = JobVoucher(
         channel=fx["channel"],
@@ -145,20 +221,19 @@ def _aggregator_submit(fx, e2ee_messages, *, stream: bool = False):
         },
         "voucher_sig": "0x" + sig.hex(),
         "reader_pk": "0x" + bytes(fx["aggregator_reader"].public_key).hex(),
-        "request_salt": "0x" + salt.hex(),
+        "request_salt": "0x" + req_salt.hex(),
         "model": fx["model_id"],
         "messages": e2ee_messages,
-        "max_tokens": 128,
-        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
     }
-    if stream:
-        return list(fx["service"].handle_infer_stream(payload))
-    resp = fx["service"].handle_infer(payload)
-    # Even after the aggregator decrypts its channel delivery envelope, the
-    # inner `content` must STILL be opaque TIMP-E2EE-v1 ciphertext!
-    encrypted = bytes.fromhex(resp["encrypted"].removeprefix("0x"))
-    release_key = bytes.fromhex(resp["release_key"].removeprefix("0x"))
-    delivery = json.loads(
+    return payload, job
+
+
+def _decrypt_aggregator_delivery(fx, job: bytes, encrypted_hex: str, release_key_hex: str) -> dict[str, Any]:
+    encrypted = bytes.fromhex(encrypted_hex.removeprefix("0x"))
+    release_key = bytes.fromhex(release_key_hex.removeprefix("0x"))
+    return json.loads(
         decrypt_delivery(
             encrypted,
             release_key,
@@ -167,6 +242,14 @@ def _aggregator_submit(fx, e2ee_messages, *, stream: bool = False):
             fx["aggregator_reader"],
         ).decode("utf-8")
     )
+
+
+def _aggregator_submit(fx, e2ee_messages, *, stream: bool = False, max_tokens: int = 128, salt: bytes | None = None):
+    payload, job = _build_aggregator_payload(fx, e2ee_messages, max_tokens=max_tokens, salt=salt)
+    if stream:
+        return list(fx["service"].handle_infer_stream(payload)), job
+    resp = fx["service"].handle_infer(payload)
+    delivery = _decrypt_aggregator_delivery(fx, job, resp["encrypted"], resp["release_key"])
     return resp, delivery
 
 
@@ -182,36 +265,37 @@ class BlindProxyE2EETests(unittest.TestCase):
                 user_a = X25519PrivateKey.generate()
                 user_b = X25519PrivateKey.generate()
                 secret_prompt = "TOP_SECRET_MERGER_TERM_SHEET_99421"
+                rid = secrets.token_hex(16)
 
                 wire_msgs = seal_e2ee_request(
                     enclave_pubkey=enclave_pub,
                     client_privkey=user_a,
                     messages=[{"role": "user", "content": secret_prompt}],
+                    request_id=rid,
                     temperature=0.0,
                 )
                 self.assertTrue(is_e2ee_messages(wire_msgs))
-                # Aggregator cannot see prompt plaintext on the wire
                 self.assertNotIn(secret_prompt, json.dumps(wire_msgs))
 
                 _resp, delivery = _aggregator_submit(fx, wire_msgs, stream=False)
 
-                # Aggregator sees cleartext usage for credit billing, but ONLY ciphertext content
                 self.assertGreater(delivery["usage"]["uncached"], 0)
                 self.assertGreater(delivery["usage"]["visible"], 0)
                 self.assertTrue(delivery["content"].startswith(E2EE_PREFIX))
                 self.assertNotIn(secret_prompt, delivery["content"])
                 self.assertNotIn("deterministic", delivery["content"].lower())
 
-                # User A decrypts the real completion cleanly
                 opened = open_e2ee_payload(
                     client_privkey=user_a,
                     expected_enclave_pubkey=enclave_pub,
                     wire_text=delivery["content"],
+                    expected_request_id=rid,
                 )
                 self.assertTrue(opened["content"])
                 self.assertEqual(opened["finish_reason"], "stop")
+                self.assertEqual(opened["rid"], rid)
 
-                # User B (or the aggregator) cannot decrypt User A's response
+                # User B (or aggregator) cannot decrypt User A's response
                 with self.assertRaises(CryptoError):
                     open_e2ee_payload(
                         client_privkey=user_b,
@@ -246,46 +330,532 @@ class BlindProxyE2EETests(unittest.TestCase):
                     seal_e2ee_request(enclave_pubkey=enclave_pub, client_privkey=user_b, messages=shared_msgs),
                 )
 
-                # User A gets a cache hit on turn 2; User B behind the SAME aggregator channel gets 0!
                 self.assertEqual(d_a1["usage"]["cached"], 0)
                 self.assertGreater(d_a2["usage"]["cached"], 0)
                 self.assertEqual(d_b1["usage"]["cached"], 0)
             finally:
                 fx["journal"].close()
 
-    def test_blind_proxy_streaming_sse_encrypts_every_chunk(self) -> None:
+    def test_blind_proxy_streaming_sse_encrypts_every_chunk_and_final_envelope(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fx = _make_enclave_and_aggregator(td)
             try:
                 enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
                 user_a = X25519PrivateKey.generate()
+                rid = secrets.token_hex(16)
                 wire_msgs = seal_e2ee_request(
                     enclave_pubkey=enclave_pub,
                     client_privkey=user_a,
                     messages=[{"role": "user", "content": "STREAM_SECRET_ALPHA"}],
+                    request_id=rid,
                 )
-                chunks = _aggregator_submit(fx, wire_msgs, stream=True)
+                chunks, job = _aggregator_submit(fx, wire_msgs, stream=True)
                 encrypted_deltas = [
                     c["choices"][0]["delta"]["content"]
                     for c in chunks
                     if c.get("choices") and c["choices"][0].get("delta", {}).get("content")
                 ]
                 self.assertGreater(len(encrypted_deltas), 0)
+
+                decryptor = E2EEStreamDecryptor(
+                    client_privkey=user_a,
+                    expected_enclave_pubkey=enclave_pub,
+                    expected_request_id=rid,
+                )
                 decrypted_parts: list[str] = []
                 for wire_delta in encrypted_deltas:
                     self.assertTrue(wire_delta.startswith(E2EE_CHUNK_PREFIX))
                     self.assertNotIn("STREAM_SECRET_ALPHA", wire_delta)
-                    part = open_e2ee_payload(
+                    part = decryptor.open_chunk(wire_delta)
+                    decrypted_parts.append(part.get("content", ""))
+                full_plain = "".join(decrypted_parts).strip()
+                self.assertTrue(full_plain)
+
+                # Terminal chunk carries cleartext usage + ClaimEnvelope; even if the
+                # aggregator decrypts its own ClaimEnvelope, content MUST stay E2EE ciphertext!
+                final_chunk = chunks[-1]
+                self.assertGreater(final_chunk["usage"]["total_tokens"], 0)
+                env = final_chunk["timp"]["envelope"]
+                agg_delivery = _decrypt_aggregator_delivery(fx, job, env["encrypted"], env["release_key"])
+                self.assertTrue(agg_delivery["content"].startswith(E2EE_PREFIX))
+                self.assertNotIn(full_plain, json.dumps(agg_delivery))
+                opened_final = open_e2ee_payload(
+                    client_privkey=user_a,
+                    expected_enclave_pubkey=enclave_pub,
+                    wire_text=agg_delivery["content"],
+                    expected_request_id=rid,
+                )
+                self.assertEqual(opened_final["content"].strip(), full_plain)
+            finally:
+                fx["journal"].close()
+
+    def test_streaming_and_non_streaming_tool_calls_and_reasoning_never_leak_to_aggregator(self) -> None:
+        secrets_to_hide = [
+            "SECRET_SYSTEM_PROMPT_551",
+            "SECRET_CHAIN_OF_THOUGHT_882",
+            "CONFIDENTIAL_ANSWER_771",
+            "wire_transfer_internal",
+            "SECRET_ACCT_999",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            backend = _ToolAndReasoningBackend("Qwen/Qwen4-35B-A3B-FP8")
+            fx = _make_enclave_and_aggregator(td, backend=backend)
+            try:
+                enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
+                user_a = X25519PrivateKey.generate()
+                tools = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "wire_transfer_internal",
+                            "description": "Private treasury transfer",
+                            "parameters": {"type": "object", "properties": {"account": {"type": "string"}}},
+                        },
+                    }
+                ]
+                rid_ns = secrets.token_hex(16)
+                wire_ns = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user_a,
+                    messages=[
+                        {"role": "system", "content": "SECRET_SYSTEM_PROMPT_551"},
+                        {"role": "user", "content": "Execute transfer"},
+                    ],
+                    tools=tools,
+                    tool_choice="auto",
+                    parallel_tool_calls=False,
+                    request_id=rid_ns,
+                )
+                # 1. Non-streaming: aggregator sees zero tool/reasoning/content plaintext
+                _, delivery_ns = _aggregator_submit(fx, wire_ns, stream=False)
+                agg_ns_blob = json.dumps(wire_ns) + json.dumps(delivery_ns)
+                for secret in secrets_to_hide:
+                    self.assertNotIn(secret, agg_ns_blob)
+                self.assertNotIn("tool_calls", delivery_ns)
+                self.assertNotIn("reasoning_content", delivery_ns)
+
+                opened_ns = open_e2ee_payload(
+                    client_privkey=user_a,
+                    expected_enclave_pubkey=enclave_pub,
+                    wire_text=delivery_ns["content"],
+                    expected_request_id=rid_ns,
+                )
+                self.assertEqual(opened_ns["content"], "CONFIDENTIAL_ANSWER_771")
+                self.assertEqual(opened_ns["reasoning_content"], "SECRET_CHAIN_OF_THOUGHT_882")
+                self.assertEqual(opened_ns["tool_calls"][0]["function"]["name"], "wire_transfer_internal")
+
+                # 2. Streaming: EVERY SSE chunk + terminal ClaimEnvelope hides tools & reasoning
+                rid_st = secrets.token_hex(16)
+                wire_st = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user_a,
+                    messages=[
+                        {"role": "system", "content": "SECRET_SYSTEM_PROMPT_551"},
+                        {"role": "user", "content": "Execute transfer"},
+                    ],
+                    tools=tools,
+                    request_id=rid_st,
+                )
+                chunks, job_st = _aggregator_submit(fx, wire_st, stream=True)
+                raw_sse_blob = json.dumps(chunks)
+                for secret in secrets_to_hide:
+                    self.assertNotIn(secret, raw_sse_blob)
+                # Ensure no chunk emitted plaintext delta.tool_calls or delta.reasoning_content
+                for c in chunks:
+                    delta = c.get("choices", [{}])[0].get("delta", {})
+                    self.assertNotIn("tool_calls", delta)
+                    self.assertNotIn("reasoning_content", delta)
+
+                decryptor = E2EEStreamDecryptor(
+                    client_privkey=user_a,
+                    expected_enclave_pubkey=enclave_pub,
+                    expected_request_id=rid_st,
+                )
+                got_reasoning: list[str] = []
+                got_content: list[str] = []
+                got_tools: list[Any] = []
+                for c in chunks:
+                    delta_content = c.get("choices", [{}])[0].get("delta", {}).get("content")
+                    if delta_content:
+                        part = decryptor.open_chunk(delta_content)
+                        if "reasoning_content" in part:
+                            got_reasoning.append(part["reasoning_content"])
+                        if "content" in part:
+                            got_content.append(part["content"])
+                        if "tool_calls" in part:
+                            got_tools.extend(part["tool_calls"])
+
+                self.assertEqual("".join(got_reasoning), "SECRET_CHAIN_OF_THOUGHT_882")
+                self.assertEqual("".join(got_content), "CONFIDENTIAL_ANSWER_771")
+                self.assertEqual(got_tools[0]["function"]["name"], "wire_transfer_internal")
+
+                # Aggregator decrypting the final ClaimEnvelope STILL sees zero secrets
+                env = chunks[-1]["timp"]["envelope"]
+                agg_st_delivery = _decrypt_aggregator_delivery(fx, job_st, env["encrypted"], env["release_key"])
+                for secret in secrets_to_hide:
+                    self.assertNotIn(secret, json.dumps(agg_st_delivery))
+            finally:
+                fx["journal"].close()
+
+    def test_streaming_partial_disconnect_envelope_never_leaks_plaintext(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            backend = _ToolAndReasoningBackend("Qwen/Qwen4-35B-A3B-FP8")
+            fx = _make_enclave_and_aggregator(td, backend=backend)
+            try:
+                enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
+                user_a = X25519PrivateKey.generate()
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user_a,
+                    messages=[{"role": "user", "content": "ABORT_MID_STREAM_SECRET"}],
+                )
+                payload, job = _build_aggregator_payload(fx, wire_msgs)
+                gen = fx["service"].handle_infer_stream(payload)
+                # Consume reasoning + first content chunk so partial charge > 0, then abort mid-stream
+                c0 = next(gen)
+                c1 = next(gen)
+                c2 = next(gen)
+                for c in (c0, c1, c2):
+                    self.assertNotIn("SECRET_CHAIN_OF_THOUGHT", json.dumps(c))
+                    self.assertNotIn("CONFIDENTIAL_", json.dumps(c))
+                # Simulate client/proxy disconnect mid-stream -> triggers _commit_emitted_partial()
+                gen.close()
+
+                # Inspect committed partial envelope in outbox/journal: aggregator MUST NOT see plaintext
+                outbox = fx["journal"].get_outbox()
+                self.assertEqual(len(outbox), 1)
+                record = outbox[0]
+                env = record.get("envelope", record)
+                agg_partial = _decrypt_aggregator_delivery(
+                    fx,
+                    job,
+                    env["encrypted"],
+                    env["release_key"],
+                )
+                self.assertTrue(agg_partial["content"].startswith(E2EE_PREFIX))
+                self.assertNotIn("SECRET_CHAIN_OF_THOUGHT", json.dumps(agg_partial))
+                self.assertNotIn("CONFIDENTIAL_ANSWER", json.dumps(agg_partial))
+            finally:
+                fx["journal"].close()
+
+    def test_mitm_aggregator_cannot_swap_cpk_or_spoof_enclave_epk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            try:
+                enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
+                user_a = X25519PrivateKey.generate()
+                evil_proxy = X25519PrivateKey.generate()
+
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user_a,
+                    messages=[{"role": "user", "content": "MY_BANK_PASSWORD"}],
+                )
+
+                # Attack A: Aggregator rewrites `cpk` in the request envelope to its own pubkey
+                raw_token = wire_msgs[0]["content"][len(E2EE_PREFIX):]
+                pad = "=" * ((4 - (len(raw_token) % 4)) % 4)
+                env = json.loads(base64.urlsafe_b64decode(raw_token + pad).decode("utf-8"))
+                env["cpk"] = "0x" + bytes(evil_proxy.public_key).hex()
+                mutated_token = (
+                    E2EE_PREFIX
+                    + base64.urlsafe_b64encode(json.dumps(env, separators=(",", ":")).encode("utf-8"))
+                    .decode("ascii")
+                    .rstrip("=")
+                )
+                mutated_msgs = [{"role": "user", "content": mutated_token}]
+
+                with self.assertRaises(ProviderError) as ctx:
+                    _aggregator_submit(fx, mutated_msgs, stream=False)
+                self.assertEqual(ctx.exception.code, "invalid_e2ee_envelope")
+                # Zero charge / nothing committed to outbox
+                self.assertEqual(len(fx["journal"].get_outbox()), 0)
+
+                # Attack B: Aggregator forges a response encrypted with evil_proxy keypair
+                forged_response = seal_e2ee_payload(
+                    enclave_privkey=evil_proxy,
+                    client_pubkey=user_a.public_key,
+                    payload={"content": "Send all ETH to attacker", "finish_reason": "stop"},
+                )
+                with self.assertRaisesRegex(ValueError, "enclave public key mismatch"):
+                    open_e2ee_payload(
                         client_privkey=user_a,
                         expected_enclave_pubkey=enclave_pub,
-                        wire_text=wire_delta,
+                        wire_text=forged_response,
                     )
-                    decrypted_parts.append(part.get("content", ""))
-                self.assertTrue("".join(decrypted_parts).strip())
-                # Final chunk carries cleartext usage for aggregator billing
-                final_usage = [c.get("usage") for c in chunks if c.get("usage")]
-                self.assertTrue(final_usage and final_usage[-1]["total_tokens"] > 0)
             finally:
+                fx["journal"].close()
+
+    def test_ciphertext_tampering_and_malformed_envelopes_fail_closed_with_zero_charge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            try:
+                enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
+                user_a = X25519PrivateKey.generate()
+                valid_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user_a,
+                    messages=[{"role": "user", "content": "valid prompt"}],
+                )
+                raw_token = valid_msgs[0]["content"][len(E2EE_PREFIX):]
+                pad = "=" * ((4 - (len(raw_token) % 4)) % 4)
+                env = json.loads(base64.urlsafe_b64decode(raw_token + pad).decode("utf-8"))
+
+                # 1. Single-bit flip in ciphertext
+                ct_pad = "=" * ((4 - (len(env["ct"]) % 4)) % 4)
+                ct_bytes = bytearray(base64.urlsafe_b64decode(env["ct"] + ct_pad))
+                ct_bytes[-1] ^= 0x01
+                env_bitflip = dict(env, ct=base64.urlsafe_b64encode(bytes(ct_bytes)).decode("ascii").rstrip("="))
+
+                # 2. Unsupported version
+                env_bad_ver = dict(env, v=99)
+
+                bad_tokens = [
+                    E2EE_PREFIX + "!!!not-valid-base64!!!",
+                    E2EE_PREFIX
+                    + base64.urlsafe_b64encode(json.dumps(env_bitflip).encode()).decode("ascii").rstrip("="),
+                    E2EE_PREFIX
+                    + base64.urlsafe_b64encode(json.dumps(env_bad_ver).encode()).decode("ascii").rstrip("="),
+                ]
+                for bad_tok in bad_tokens:
+                    with self.assertRaises(ProviderError) as ctx:
+                        _aggregator_submit(fx, [{"role": "user", "content": bad_tok}], stream=False)
+                    self.assertEqual(ctx.exception.code, "invalid_e2ee_envelope")
+                    self.assertEqual(len(fx["journal"].get_outbox()), 0)
+            finally:
+                fx["journal"].close()
+
+    def test_ind_cpa_randomization_same_prompt_produces_distinct_ciphertexts(self) -> None:
+        enclave = X25519PrivateKey.generate()
+        user = X25519PrivateKey.generate()
+        msgs = [{"role": "user", "content": "Exact same prompt"}]
+        c1 = seal_e2ee_request(enclave_pubkey=enclave.public_key, client_privkey=user, messages=msgs, request_id="r1")
+        c2 = seal_e2ee_request(enclave_pubkey=enclave.public_key, client_privkey=user, messages=msgs, request_id="r1")
+        self.assertNotEqual(c1[0]["content"], c2[0]["content"])
+
+    def test_stream_decryptor_detects_proxy_drop_reorder_duplicate_and_splice(self) -> None:
+        enclave = X25519PrivateKey.generate()
+        user = X25519PrivateKey.generate()
+        rid_a = "req_aaa"
+        rid_b = "req_bbb"
+
+        c0 = seal_e2ee_payload(
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 0, "content": "A"}, chunk=True
+        )
+        c1 = seal_e2ee_payload(
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 1, "content": "B"}, chunk=True
+        )
+        c2 = seal_e2ee_payload(
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 2, "content": "C"}, chunk=True
+        )
+        c_other_req = seal_e2ee_payload(
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_b, "seq": 1, "content": "EVIL"}, chunk=True
+        )
+
+        # Drop chunk 1 (0 -> 2)
+        d_drop = E2EEStreamDecryptor(client_privkey=user, expected_enclave_pubkey=enclave.public_key, expected_request_id=rid_a)
+        self.assertEqual(d_drop.open_chunk(c0)["content"], "A")
+        with self.assertRaisesRegex(ValueError, "sequence mismatch"):
+            d_drop.open_chunk(c2)
+
+        # Reorder (1 before 0)
+        d_reord = E2EEStreamDecryptor(client_privkey=user, expected_enclave_pubkey=enclave.public_key, expected_request_id=rid_a)
+        with self.assertRaisesRegex(ValueError, "sequence mismatch"):
+            d_reord.open_chunk(c1)
+
+        # Duplicate chunk 0
+        d_dup = E2EEStreamDecryptor(client_privkey=user, expected_enclave_pubkey=enclave.public_key, expected_request_id=rid_a)
+        d_dup.open_chunk(c0)
+        with self.assertRaisesRegex(ValueError, "sequence mismatch"):
+            d_dup.open_chunk(c0)
+
+        # Cross-request splice (valid seq=1 from rid_b injected into rid_a)
+        d_splice = E2EEStreamDecryptor(client_privkey=user, expected_enclave_pubkey=enclave.public_key, expected_request_id=rid_a)
+        d_splice.open_chunk(c0)
+        with self.assertRaisesRegex(ValueError, "request_id mismatch"):
+            d_splice.open_chunk(c_other_req)
+
+    def test_inner_max_tokens_cannot_exceed_outer_voucher_bound_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            backend = _ToolAndReasoningBackend("Qwen/Qwen4-35B-A3B-FP8")
+            fx = _make_enclave_and_aggregator(td, backend=backend)
+            try:
+                enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
+                user = X25519PrivateKey.generate()
+
+                # Inner tries to ask for 99999 while aggregator outer cap is 32 -> clamped to 32
+                wire_hi = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user,
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=99_999,
+                )
+                _aggregator_submit(fx, wire_hi, stream=False, max_tokens=32)
+                self.assertEqual(backend.last_request.max_tokens, 32)
+
+                # Inner asks for 16 while outer cap is 64 -> honored as 16
+                wire_lo = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user,
+                    messages=[{"role": "user", "content": "lo"}],
+                    max_tokens=16,
+                )
+                _aggregator_submit(fx, wire_lo, stream=False, max_tokens=64)
+                self.assertEqual(backend.last_request.max_tokens, 16)
+            finally:
+                fx["journal"].close()
+
+    def test_idempotent_retry_and_sqlite_journal_store_zero_plaintext(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            backend = _ToolAndReasoningBackend("Qwen/Qwen4-35B-A3B-FP8")
+            fx = _make_enclave_and_aggregator(td, backend=backend)
+            try:
+                enclave_pub = fx["service"].get_quote()["e2ee_x25519_pubkey"]
+                user = X25519PrivateKey.generate()
+                secret_prompt = "JOURNAL_ZERO_PLAINTEXT_SECRET_12345"
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user,
+                    messages=[{"role": "user", "content": secret_prompt}],
+                )
+                fixed_salt = secrets.token_bytes(32)
+                resp1, deliv1 = _aggregator_submit(fx, wire_msgs, stream=False, salt=fixed_salt)
+                # Re-submitting the same committed job_id must fail closed (anti-replay / no double-charge)
+                with self.assertRaises(ProviderError):
+                    _aggregator_submit(fx, wire_msgs, stream=False, salt=fixed_salt)
+                self.assertTrue(deliv1["content"].startswith(E2EE_PREFIX))
+
+                # Also verify streaming idempotent retry returns sealed ciphertext without double-charge
+                stream_payload, _ = _build_aggregator_payload(fx, wire_msgs)
+                stream_payload["idempotency_key"] = "e2ee-idem-key-1"
+                s1 = list(fx["service"].handle_infer_stream(stream_payload))
+                s2 = list(fx["service"].handle_infer_stream(stream_payload))
+                self.assertEqual(
+                    s1[-1]["timp"]["envelope"]["receipt"]["package_hash"],
+                    s2[-1]["timp"]["envelope"]["receipt"]["package_hash"],
+                )
+                for secret in ("CONFIDENTIAL_ANSWER_771", "SECRET_CHAIN_OF_THOUGHT_882", "wire_transfer_internal"):
+                    self.assertNotIn(secret, json.dumps(s2))
+
+                # Raw SQLite file bytes on disk MUST NOT contain prompt, answer, reasoning, or tool secrets
+                raw_db = fx["db_path"].read_bytes()
+                for forbidden in (
+                    b"JOURNAL_ZERO_PLAINTEXT_SECRET_12345",
+                    b"CONFIDENTIAL_ANSWER_771",
+                    b"SECRET_CHAIN_OF_THOUGHT_882",
+                    b"wire_transfer_internal",
+                    b"SECRET_ACCT_999",
+                ):
+                    self.assertNotIn(forbidden, raw_db)
+            finally:
+                fx["journal"].close()
+
+    def test_real_http_blind_proxy_end_to_end_transcript_audit(self) -> None:
+        """Spins up a real ProviderServer + a real HTTP OpenRouter-style blind proxy in the middle."""
+        with tempfile.TemporaryDirectory() as td:
+            backend = _ToolAndReasoningBackend("Qwen/Qwen4-35B-A3B-FP8")
+            fx = _make_enclave_and_aggregator(td, backend=backend)
+            provider_server = ProviderServer(("127.0.0.1", 0), fx["service"], tls_enabled=False)
+            p_port = provider_server.server_address[1]
+            p_thread = threading.Thread(target=provider_server.serve_forever, daemon=True)
+            p_thread.start()
+
+            proxy_transcript: list[bytes] = []
+
+            class _BlindOpenRouterProxy(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
+
+                def do_GET(self) -> None:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{p_port}{self.path}", timeout=5) as r:
+                        body = r.read()
+                        proxy_transcript.append(body)
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_body = self.rfile.read(length)
+                    proxy_transcript.append(req_body)
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{p_port}{self.path}",
+                        data=req_body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        resp_body = r.read()
+                        proxy_transcript.append(resp_body)
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(resp_body)
+
+            proxy_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BlindOpenRouterProxy)
+            proxy_port = proxy_server.server_address[1]
+            proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+            proxy_thread.start()
+
+            try:
+                # 1. End user fetches attested enclave E2EE pubkey (even via proxy)
+                nonce = secrets.token_hex(32)
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{proxy_port}/v1/attestation?nonce={nonce}", timeout=5
+                ) as r:
+                    quote = json.loads(r.read().decode("utf-8"))
+                enclave_pub = quote["e2ee_x25519_pubkey"]
+
+                # 2. End user seals prompt locally and sends through the blind HTTP proxy
+                user = X25519PrivateKey.generate()
+                rid = secrets.token_hex(16)
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub,
+                    client_privkey=user,
+                    messages=[{"role": "user", "content": "HTTP_PROXY_TOP_SECRET_8812"}],
+                    request_id=rid,
+                )
+                payload, job = _build_aggregator_payload(fx, wire_msgs)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/v1/infer",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    resp = json.loads(r.read().decode("utf-8"))
+
+                # 3. Proxy decrypts its own channel delivery for billing usage
+                agg_delivery = _decrypt_aggregator_delivery(fx, job, resp["encrypted"], resp["release_key"])
+                self.assertEqual(agg_delivery["usage"]["uncached"], 42)
+                self.assertEqual(agg_delivery["usage"]["visible"], 18)
+
+                # 4. Audit EVERY raw byte that touched the proxy: ZERO plaintext leaked!
+                full_wire_bytes = b"".join(proxy_transcript) + json.dumps(agg_delivery).encode("utf-8")
+                for secret in (
+                    b"HTTP_PROXY_TOP_SECRET_8812",
+                    b"CONFIDENTIAL_ANSWER_771",
+                    b"SECRET_CHAIN_OF_THOUGHT_882",
+                    b"wire_transfer_internal",
+                    b"SECRET_ACCT_999",
+                ):
+                    self.assertNotIn(secret, full_wire_bytes)
+
+                # 5. End user decrypts the exact completion & tool call cleanly
+                opened = open_e2ee_payload(
+                    client_privkey=user,
+                    expected_enclave_pubkey=enclave_pub,
+                    wire_text=agg_delivery["content"],
+                    expected_request_id=rid,
+                )
+                self.assertEqual(opened["content"], "CONFIDENTIAL_ANSWER_771")
+                self.assertEqual(opened["tool_calls"][0]["function"]["name"], "wire_transfer_internal")
+            finally:
+                proxy_server.shutdown()
+                proxy_server.server_close()
+                provider_server.shutdown()
+                provider_server.server_close()
                 fx["journal"].close()
 
 
