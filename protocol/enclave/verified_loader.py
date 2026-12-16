@@ -436,6 +436,11 @@ def _stage_verified_snapshot(
 
 def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
     profile = _active_profile()
+    prefix_caching_flag = (
+        "--enable-prefix-caching"
+        if os.environ.get("TIMP_PREFIX_CACHING_ENABLED", "0").strip() == "1"
+        else "--no-enable-prefix-caching"
+    )
     argv = [
         sys.executable,
         "-m", "vllm.entrypoints.openai.api_server",
@@ -445,7 +450,7 @@ def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
         "--port", "8000",
         "--generation-config", "vllm",
         "--disable-log-requests",
-        "--no-enable-prefix-caching",
+        prefix_caching_flag,
         *profile["extra_args"],
     ]
     env = {

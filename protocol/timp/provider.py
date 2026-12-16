@@ -5597,6 +5597,11 @@ def _build_service_from_env() -> ProviderService:
         )
 
     prefix_caching_enabled = os.environ.get("TIMP_PREFIX_CACHING_ENABLED", "0") == "1"
+    send_cache_salt = os.environ.get("TIMP_SEND_CACHE_SALT", "0") == "1"
+    if prefix_caching_enabled and not send_cache_salt:
+        raise ValueError(
+            "TIMP_PREFIX_CACHING_ENABLED=1 requires TIMP_SEND_CACHE_SALT=1 to isolate KV caches per buyer"
+        )
     reasoning_enabled = os.environ.get("TIMP_REASONING_ENABLED", "0") == "1"
 
     config = ProviderConfig(
@@ -5635,7 +5640,7 @@ def _build_service_from_env() -> ProviderService:
             strict_usage=strict_usage,
             require_cached_tokens=require_cached_tokens,
             require_reasoning_tokens=require_reasoning_tokens,
-            send_cache_salt=os.environ.get("TIMP_SEND_CACHE_SALT", "0") == "1",
+            send_cache_salt=send_cache_salt,
         )
     elif backend_kind == "dev":
         backend = DeterministicDevBackend(model_id=model_id)
