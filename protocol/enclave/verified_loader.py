@@ -68,7 +68,6 @@ _MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "--tensor-parallel-size", "1",
             "--max-model-len", "65536",
             "--quantization", "fp8",
-            "--enable-reasoning",
             "--reasoning-parser", "deepseek_r1",
         ],
     },

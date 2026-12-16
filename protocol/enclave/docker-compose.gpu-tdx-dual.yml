@@ -1,0 +1,317 @@
+# TIMP v1 Dual-Model Confidential GPU Enclave (1x NVIDIA H200 141 GB + Intel TDX / Phala dstack)
+#
+# Serves TWO verified confidential models side-by-side on a single H200 with:
+#   - Per-buyer isolated vLLM prefix caching (`TIMP_PREFIX_CACHING_ENABLED=1` + `TIMP_SEND_CACHE_SALT=1`)
+#   - `TIMP-E2EE-v1` blind-proxy end-to-end encryption
+#   - Joint Intel TDX v4 + NVIDIA H200 CC attestation
+#
+# Ports (Phala L4 SNI TLS passthrough):
+#   - 8788 -> Qwen/Qwen4-35B-A3B-FP8 (0.44 GPU mem, loopback vLLM :8000)
+#   - 8789 -> huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated (0.44 GPU mem, online FP8, loopback vLLM :8001)
+
+services:
+  model-fetch-qwen:
+    image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
+    restart: "no"
+    entrypoint:
+      - python3
+      - -c
+      - |
+        import hashlib, os, shutil
+        from pathlib import Path
+        from huggingface_hub import snapshot_download
+        repo = os.environ.get("HF_MODEL_REPO", "Qwen/Qwen4-35B-A3B-FP8")
+        rev = os.environ.get("HF_MODEL_REVISION", "96ea0a8503cae69ab63ba4710bce595e50d2998e")
+        exp_cfg = os.environ.get("HF_CONFIG_SHA256", "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f")
+        dst = Path("/model-snapshot")
+        cfg = dst / "config.json"
+        if not (cfg.is_file() and hashlib.sha256(cfg.read_bytes()).hexdigest() == exp_cfg):
+            for entry in dst.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+        snapshot_download(repo_id=repo, revision=rev, local_dir=str(dst))
+        hf_cache = dst / ".cache"
+        if hf_cache.exists():
+            shutil.rmtree(hf_cache)
+    environment:
+      HF_TOKEN: "${HF_TOKEN:-}"
+      HF_HUB_OFFLINE: "0"
+      TRANSFORMERS_OFFLINE: "0"
+      HF_DATASETS_OFFLINE: "0"
+    volumes:
+      - model_snapshot_qwen:/model-snapshot
+
+  model-fetch-deepseek:
+    image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
+    restart: "no"
+    entrypoint:
+      - python3
+      - -c
+      - |
+        import hashlib, os, shutil
+        from pathlib import Path
+        from huggingface_hub import snapshot_download
+        repo = os.environ.get("HF_MODEL_REPO", "huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated")
+        rev = os.environ.get("HF_MODEL_REVISION", "939b7e288235a393e2aac8a16ddc3d48f9406f03")
+        exp_cfg = os.environ.get("HF_CONFIG_SHA256", "0526969897498ad344defb0c40d15809f47ad1df1df21bc3c7eda6639a65dbf6")
+        dst = Path("/model-snapshot")
+        cfg = dst / "config.json"
+        if not (cfg.is_file() and hashlib.sha256(cfg.read_bytes()).hexdigest() == exp_cfg):
+            for entry in dst.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+        snapshot_download(repo_id=repo, revision=rev, local_dir=str(dst))
+        hf_cache = dst / ".cache"
+        if hf_cache.exists():
+            shutil.rmtree(hf_cache)
+    environment:
+      HF_TOKEN: "${HF_TOKEN:-}"
+      HF_HUB_OFFLINE: "0"
+      TRANSFORMERS_OFFLINE: "0"
+      HF_DATASETS_OFFLINE: "0"
+    volumes:
+      - model_snapshot_deepseek:/model-snapshot
+
+  vllm-qwen:
+    image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
+    restart: unless-stopped
+    read_only: true
+    depends_on:
+      model-fetch-qwen:
+        condition: service_completed_successfully
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    ports:
+      - "${TIMP_BIND_PORT_QWEN:-8788}:8788"
+      - "${TIMP_BIND_PORT_DEEPSEEK:-8789}:8789"
+    environment:
+      TIMP_MODEL_PROFILE: "qwen4-35b-a3b-fp8"
+      TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
+      TIMP_VLLM_PORT: "8000"
+      TIMP_GPU_MEMORY_UTILIZATION: "${TIMP_GPU_MEM_QWEN:-0.44}"
+    volumes:
+      - model_snapshot_qwen:/model-snapshot:ro
+    tmpfs:
+      - /dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=45g
+      - /tmp:rw,nosuid,nodev,noexec,size=4g
+      - /run/timp-compiler:rw,nosuid,nodev,exec,uid=10001,gid=10001,mode=0700,size=4g
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 600s
+      retries: 40
+
+  vllm-deepseek:
+    image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
+    restart: unless-stopped
+    read_only: true
+    network_mode: "service:vllm-qwen"
+    depends_on:
+      model-fetch-deepseek:
+        condition: service_completed_successfully
+      vllm-qwen:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    environment:
+      TIMP_MODEL_PROFILE: "deepseek-r1-32b-abliterated"
+      TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
+      TIMP_VLLM_PORT: "8001"
+      TIMP_GPU_MEMORY_UTILIZATION: "${TIMP_GPU_MEM_DEEPSEEK:-0.44}"
+    volumes:
+      - model_snapshot_deepseek:/model-snapshot:ro
+    tmpfs:
+      - /dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=72g
+      - /tmp:rw,nosuid,nodev,noexec,size=4g
+      - /run/timp-compiler:rw,nosuid,nodev,exec,uid=10001,gid=10001,mode=0700,size=4g
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 600s
+      retries: 40
+
+  timp-provider-qwen:
+    image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
+    user: "0:0"
+    restart: unless-stopped
+    network_mode: "service:vllm-qwen"
+    depends_on:
+      vllm-qwen:
+        condition: service_healthy
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+      TIMP_HOST: "0.0.0.0"
+      TIMP_PORT: "8788"
+      TIMP_TLS_ENABLED: "${TIMP_TLS_ENABLED:-1}"
+      TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
+      TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
+      TIMP_SIGNER_MODE: "dstack"
+      DSTACK_SOCKET: /var/run/dstack.sock
+      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_REQUIRE_GPU_ATTESTATION: "0"
+      TIMP_ENABLE_GPU_ATTESTATION: "1"
+      TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
+      TIMP_BACKEND: "openai"
+      TIMP_UPSTREAM_URL: "http://127.0.0.1:8000"
+      TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"
+      TIMP_MODEL_ID: "Qwen/Qwen4-35B-A3B-FP8"
+      TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
+      TIMP_STRICT_SETTINGS: "1"
+      TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
+      TIMP_REASONING_ENABLED: "${TIMP_REASONING_ENABLED:-1}"
+      TIMP_SEND_CACHE_SALT: "${TIMP_SEND_CACHE_SALT:-1}"
+      TIMP_EXECUTION_MODEL_ID: "0xf9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982"
+      TIMP_EXECUTION_RUNTIME_ID: "${TIMP_EXECUTION_RUNTIME_ID:?Set 32-byte measured runtime/image digest}"
+      TIMP_EXECUTION_POLICY_ID: "${TIMP_EXECUTION_POLICY_ID:?Set 32-byte policy digest}"
+      TIMP_EXECUTION_ATTESTATION_REF: "${TIMP_EXECUTION_ATTESTATION_REF:?Set 32-byte attestation reference}"
+      TIMP_EXECUTION_GENERATION: "${TIMP_EXECUTION_GENERATION:-1}"
+      TIMP_PROVIDER_ADDRESS: "${TIMP_PROVIDER_ADDRESS:?Set TIMP_PROVIDER_ADDRESS}"
+      TIMP_CHAIN_ID: "${TIMP_CHAIN_ID:?Set TIMP_CHAIN_ID}"
+      TIMP_CONTRACT_ADDRESS: "${TIMP_CONTRACT_ADDRESS:?Set TIMP_CONTRACT_ADDRESS}"
+      TIMP_RPC_URL: "${TIMP_RPC_URL:?Set TIMP_RPC_URL}"
+      TIMP_CONFIRMATIONS: "${TIMP_CONFIRMATIONS:-15}"
+      TIMP_RATES: "${TIMP_RATES:-300000,60000,1200000,1200000}"
+      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-90}"
+      TIMP_OUTBOX_TOKEN: "${TIMP_OUTBOX_TOKEN:?Set TIMP_OUTBOX_TOKEN}"
+      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-64}"
+      TIMP_SOCKET_TIMEOUT_SEC: "${TIMP_SOCKET_TIMEOUT_SEC:-30}"
+      TIMP_HANDSHAKE_TIMEOUT_SEC: "${TIMP_HANDSHAKE_TIMEOUT_SEC:-5}"
+      TIMP_REQUEST_TOTAL_TIMEOUT_SEC: "${TIMP_REQUEST_TOTAL_TIMEOUT_SEC:-15}"
+      TIMP_JOURNAL_PATH: /data/provider.db
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - provider_data_qwen:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, utility]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import os, ssl, urllib.request; tls = os.environ.get('TIMP_TLS_ENABLED', '1') == '1'; url = ('https' if tls else 'http') + '://127.0.0.1:8788/healthz'; ctx = ssl._create_unverified_context() if tls else None; urllib.request.urlopen(url, timeout=3, context=ctx)\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+  timp-provider-deepseek:
+    image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
+    user: "0:0"
+    restart: unless-stopped
+    network_mode: "service:vllm-qwen"
+    depends_on:
+      vllm-deepseek:
+        condition: service_healthy
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+      TIMP_HOST: "0.0.0.0"
+      TIMP_PORT: "8789"
+      TIMP_TLS_ENABLED: "${TIMP_TLS_ENABLED:-1}"
+      TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
+      TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
+      TIMP_SIGNER_MODE: "dstack"
+      DSTACK_SOCKET: /var/run/dstack.sock
+      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_REQUIRE_GPU_ATTESTATION: "0"
+      TIMP_ENABLE_GPU_ATTESTATION: "1"
+      TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
+      TIMP_BACKEND: "openai"
+      TIMP_UPSTREAM_URL: "http://127.0.0.1:8001"
+      TIMP_UPSTREAM_TIMEOUT_SEC: "${TIMP_UPSTREAM_TIMEOUT_SEC:-120}"
+      TIMP_MODEL_ID: "huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated"
+      TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
+      TIMP_STRICT_SETTINGS: "1"
+      TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
+      TIMP_REASONING_ENABLED: "${TIMP_REASONING_ENABLED:-1}"
+      TIMP_SEND_CACHE_SALT: "${TIMP_SEND_CACHE_SALT:-1}"
+      TIMP_EXECUTION_MODEL_ID: "0x6470ea5ec3f57b85af58de4e53a3d0e9860272f5b7ed37399f71fb4dc350ce77"
+      TIMP_EXECUTION_RUNTIME_ID: "${TIMP_EXECUTION_RUNTIME_ID:?Set 32-byte measured runtime/image digest}"
+      TIMP_EXECUTION_POLICY_ID: "${TIMP_EXECUTION_POLICY_ID:?Set 32-byte policy digest}"
+      TIMP_EXECUTION_ATTESTATION_REF: "${TIMP_EXECUTION_ATTESTATION_REF:?Set 32-byte attestation reference}"
+      TIMP_EXECUTION_GENERATION: "${TIMP_EXECUTION_GENERATION:-1}"
+      TIMP_PROVIDER_ADDRESS: "${TIMP_PROVIDER_ADDRESS:?Set TIMP_PROVIDER_ADDRESS}"
+      TIMP_CHAIN_ID: "${TIMP_CHAIN_ID:?Set TIMP_CHAIN_ID}"
+      TIMP_CONTRACT_ADDRESS: "${TIMP_CONTRACT_ADDRESS:?Set TIMP_CONTRACT_ADDRESS}"
+      TIMP_RPC_URL: "${TIMP_RPC_URL:?Set TIMP_RPC_URL}"
+      TIMP_CONFIRMATIONS: "${TIMP_CONFIRMATIONS:-15}"
+      TIMP_RATES: "${TIMP_RATES:-300000,60000,1200000,1200000}"
+      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-90}"
+      TIMP_OUTBOX_TOKEN: "${TIMP_OUTBOX_TOKEN:?Set TIMP_OUTBOX_TOKEN}"
+      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-64}"
+      TIMP_SOCKET_TIMEOUT_SEC: "${TIMP_SOCKET_TIMEOUT_SEC:-30}"
+      TIMP_HANDSHAKE_TIMEOUT_SEC: "${TIMP_HANDSHAKE_TIMEOUT_SEC:-5}"
+      TIMP_REQUEST_TOTAL_TIMEOUT_SEC: "${TIMP_REQUEST_TOTAL_TIMEOUT_SEC:-15}"
+      TIMP_JOURNAL_PATH: /data/provider.db
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - provider_data_deepseek:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, utility]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import os, ssl, urllib.request; tls = os.environ.get('TIMP_TLS_ENABLED', '1') == '1'; url = ('https' if tls else 'http') + '://127.0.0.1:8789/healthz'; ctx = ssl._create_unverified_context() if tls else None; urllib.request.urlopen(url, timeout=3, context=ctx)\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+volumes:
+  model_snapshot_qwen:
+  model_snapshot_deepseek:
+  provider_data_qwen:
+  provider_data_deepseek:
