@@ -344,8 +344,8 @@
     </header>
 
     <section>
-      <div class="eyebrow">LIVE · INTEL TDX + NVIDIA H200 · FREE ON TESTNET</div>
-      <h1>Run verifiable private AI in 5 minutes with Typo.</h1>
+      <div class="eyebrow" id="live-status">LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED ON TESTNET</div>
+      <h1>Run verifiable private AI in 30 seconds with Typo.</h1>
       <p class="lead">
         Chat with <strong>Qwen/Qwen4-35B-A3B-FP8</strong> running inside a hardware-sealed Intel TDX + NVIDIA H200 enclave.
         Before your first prompt leaves your machine, a local proxy checks the hardware's proof of what it is running, and every reply comes back with a signed receipt.
@@ -367,10 +367,10 @@
       </div>
 
       <div class="callout">
-        <strong>Free, using practice money.</strong> The demo runs on Base Sepolia, a test network whose tokens have no real value. You get them from free "faucet" websites in step 2.
+        <strong>Free, auto-funded practice money.</strong> The demo runs on Base Sepolia testnet and automatically drips starter ETH + USDC to your new wallet during Step 1 — no external faucets, logins, or CAPTCHAs required.
         <ul>
-          <li><strong>You need:</strong> macOS or Linux (Windows: use WSL), <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js 20+</a>, and git.</li>
-          <li><strong>You do not need:</strong> a crypto wallet app, real money, or an API key.</li>
+          <li><strong>You need:</strong> macOS or Linux (Windows: use WSL), <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js 20+</a>, and curl.</li>
+          <li><strong>You do not need:</strong> a crypto wallet app, real money, faucets, or an API key.</li>
         </ul>
       </div>
     </section>
@@ -655,6 +655,15 @@ with OpenAI.connect() as client:
   </div>
 
   <script>
+    fetch("https://timp-sepolia-faucet.vercel.app/healthz")
+      .then((r) => r.ok ? r.json() : null)
+      .then((d) => {
+        if (!d || d.status !== "ok") return;
+        const el = document.getElementById("live-status");
+        if (el) el.textContent = `LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED (${d.drips_remaining} DRIPS READY)`;
+      })
+      .catch(() => {});
+
     document.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const code = btn.closest(".code-wrap").querySelector("pre code").textContent;
