@@ -41,7 +41,8 @@ fi
 
 # --- 1. Typo ---------------------------------------------------------------
 step "1/4 Installing Typo (npm package free-typo-code >= 0.1.18)"
-if ! npm install -g "free-typo-code@>=0.1.18"; then
+if ! npm install -g --no-fund --no-audit --loglevel=error --allow-scripts=free-typo-code "free-typo-code@>=0.1.18" 2>/dev/null \
+  && ! npm install -g --no-fund --no-audit --loglevel=error "free-typo-code@>=0.1.18"; then
   die "npm could not install free-typo-code (>= 0.1.18).
 If the error mentions EACCES or 'permission denied', tell npm to install into your home folder:
     npm config set prefix ~/.local"
@@ -177,16 +178,24 @@ start_proxy() {
 run_typo() {
   ensure_wallet
   check_funds
+  if verify_out="$(verify_enclave --short 2>&1)"; then
+    printf '\033[32m✓ %s\033[0m\n' "$verify_out" >&2
+  else
+    printf '\033[31mHardware attestation check failed:\033[0m %s\n' "$verify_out" >&2
+    exit 1
+  fi
   start_proxy || true   # returns 1 when a proxy is already running; reuse it
-  echo "Proxy ready. Your first message takes about 35 seconds while the payment channel opens on Base Sepolia; later ones are fast."
+  echo "Proxy ready (127.0.0.1:$PORT). First message opens a 1h Base Sepolia channel (~10–30s); later turns are ~2–3s." >&2
   "$TYPO" --provider timp "$@"
 }
 
 verify_enclave() {
-  (cd "$INSTALL_DIR/protocol" && "$TIMP_PYTHON" - <<'PY'
-import json, os
+  local short="${1:-}"
+  (cd "$INSTALL_DIR/protocol" && "$TIMP_PYTHON" - "$short" <<'PY'
+import json, os, sys
 from timp.buyer import verify_dcap_tdx_attestation, verify_provider_tls_attestation
 
+short = len(sys.argv) > 1 and sys.argv[1] == "--short"
 url = os.environ["TIMP_PROVIDERS"].split(",")[0].strip()
 expected = json.loads(os.environ["TIMP_EXPECTED_MEASUREMENTS"])
 pin, report = verify_provider_tls_attestation(
@@ -196,11 +205,15 @@ pin, report = verify_provider_tls_attestation(
     ),
     allow_unverified_dev_attestation=False,
 )
+spki = "0x" + pin.hex()
+if short:
+    print(f"Intel TDX + H200 CC quote & TLS SPKI verified ({spki[:10]}...{spki[-6:]})")
+    raise SystemExit(0)
 print("VERIFIED: Intel TDX DCAP quote + pinned MRTD/RTMR3 + live TLS SPKI match (0 tokens spent)")
 print(json.dumps({
     "provider_url": url,
     "meter_address": report.get("meter_address"),
-    "tls_spki_sha256": "0x" + pin.hex(),
+    "tls_spki_sha256": spki,
     "tdx_quote_collected": report.get("tdx_quote_collected"),
     "gpu_collected": (report.get("gpu_evidence") or {}).get("collected"),
     "tdx_gpu_report_data_match": report.get("report_data") == (report.get("gpu_evidence") or {}).get("nonce"),
@@ -271,10 +284,15 @@ case ":$PATH:" in
     ;;
 esac
 
+# Also symlink into /usr/local/bin if writable so plain 'timp-demo' works immediately.
+if [[ -d /usr/local/bin && -w /usr/local/bin && ! -e /usr/local/bin/timp-demo ]]; then
+  ln -sf "$LAUNCHER" /usr/local/bin/timp-demo 2>/dev/null || true
+fi
+
 # --- 4. Wallet + auto-drip -------------------------------------------------
 step "4/4 Creating & funding your Base Sepolia testnet wallet"
 TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3" "$TYPO_BIN" timp setup \
-  | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' \
+  | sed '/^Next steps:/,$d' \
   || die "Typo could not create your wallet (see the error above)."
 
 FAUCET_URL="${TIMP_FAUCET_URL:-https://timp-sepolia-faucet.vercel.app/drip}"
