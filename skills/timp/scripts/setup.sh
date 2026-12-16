@@ -217,6 +217,7 @@ timp-demo: Typo + live confidential H200 (Qwen/Qwen4-35B-A3B-FP8) on Base Sepoli
   timp-demo                    Chat in Typo (starts and stops the verifying proxy for you)
   timp-demo -p "question"      One-shot answer, then exit (any Typo flags work)
   timp-demo wallet             Show your wallet address, QR code and balances
+  timp-demo drip               Request free Base Sepolia ETH + USDC from the TIMP demo faucet
   timp-demo status             Show balances and whether the proxy is running
   timp-demo up                 Run only the proxy at http://127.0.0.1:8787/v1 (for curl / SDKs)
   timp-demo withdraw 0xADDR [--dry-run]   Send leftover testnet USDC to 0xADDR
@@ -230,6 +231,15 @@ case "${1:-}" in
   ""|-*)              run_typo "$@" ;;
   chat)               shift; run_typo "$@" ;;
   wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;
+  drip)
+    ensure_wallet
+    addr="$(awk '{print $1}' "$HOME/.typo/timp/wallet.addr" 2>/dev/null || true)"
+    [[ -n "$addr" ]] || { echo "Wallet address not found; run ~/.local/bin/timp-demo wallet" >&2; exit 1; }
+    curl -sS -X POST "https://timp-sepolia-faucet.vercel.app/drip" \
+      -H "Content-Type: application/json" \
+      -d "{\"address\":\"$addr\"}"
+    echo ""
+    ;;
   status)             "$TYPO" timp status | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g' ;;
   withdraw)           shift; "$TYPO" timp withdraw "$@" ;;
   up)                 shift; ensure_wallet; timp up --port "$PORT" "$@" ;;
@@ -261,12 +271,45 @@ case ":$PATH:" in
     ;;
 esac
 
-# --- 4. Wallet -------------------------------------------------------------
-step "4/4 Creating your Base Sepolia testnet wallet"
+# --- 4. Wallet + auto-drip -------------------------------------------------
+step "4/4 Creating & funding your Base Sepolia testnet wallet"
 TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3" "$TYPO_BIN" timp setup \
   | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' \
   || die "Typo could not create your wallet (see the error above)."
 
+FAUCET_URL="${TIMP_FAUCET_URL:-https://timp-sepolia-faucet.vercel.app/drip}"
+WALLET_ADDR="$(awk '{print $1}' "$HOME/.typo/timp/wallet.addr" 2>/dev/null || true)"
+DRIP_OK=0
+if [[ -n "$WALLET_ADDR" ]]; then
+  echo ""
+  echo "Requesting starter Base Sepolia testnet tokens (0.0005 ETH + 0.50 USDC) for $WALLET_ADDR ..."
+  DRIP_RESP="$(curl -sS -m 45 -X POST "$FAUCET_URL" \
+    -H "Content-Type: application/json" \
+    -d "{\"address\":\"$WALLET_ADDR\"}" 2>/dev/null || true)"
+  if echo "$DRIP_RESP" | grep -qE '"status":"(funded|already_funded)"'; then
+    DRIP_OK=1
+    printf '%s✓ Testnet wallet funded automatically!%s (%s)\n' "$G$B" "$N" "$DRIP_RESP"
+  else
+    echo "Auto-drip unavailable (${DRIP_RESP:-network error}); you can use the free Circle & Coinbase faucets below." >&2
+  fi
+fi
+
+if [[ "$DRIP_OK" == "1" ]]; then
+cat <<DONE
+
+${G}${B}Setup complete — ready to chat right now!${N}
+
+  1. Verify the live H200 hardware attestation (optional, 0 tokens):
+       ~/.local/bin/timp-demo verify
+
+  2. Start chatting with the live confidential H200:
+       ~/.local/bin/timp-demo
+
+  Inside Typo, try /proof and /wallet.
+  All commands: ~/.local/bin/timp-demo help
+  ${path_note}
+DONE
+else
 cat <<DONE
 
 ${G}${B}Setup complete.${N} Two steps left:
@@ -283,3 +326,4 @@ ${G}${B}Setup complete.${N} Two steps left:
   All commands:        ~/.local/bin/timp-demo help
   ${path_note}
 DONE
+fi
