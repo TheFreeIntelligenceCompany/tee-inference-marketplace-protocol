@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # TIMP Live H200 Demo: one-command setup for Typo + the verifying TIMP proxy.
 #
-#   curl -fsSL https://arctic-knoll-vr4c.here.now/setup.sh | bash
+#   curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplace-protocol/setup.sh | bash
 #
 # Safe to re-run: it updates what is already installed and never replaces an
 # existing wallet. Installs only into your home folder (no sudo):
-#   ~/.timp-demo            TIMP protocol code + Python environment
+#   ~/.timp-demo            TIMP protocol + Python environment
 #   ~/.local/bin/timp-demo  the launcher you run afterwards
 #   ~/.typo/timp/           your testnet wallet (created by Typo, mode 0600)
 set -euo pipefail
 
-REPO_URL="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol.git"
-REPO_BRANCH="feat/phala-h100-verifiable-inference"
+PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.1.0-timp/timp-protocol-v0.1.0.tar.gz}"
 INSTALL_DIR="${TIMP_DEMO_DIR:-$HOME/.timp-demo}"
 BIN_DIR="$HOME/.local/bin"
 LAUNCHER="$BIN_DIR/timp-demo"
@@ -77,13 +76,12 @@ if [[ -z "$UV_BIN" ]]; then
 fi
 [[ -x "$UV_BIN" ]] || die "uv could not be installed. See https://docs.astral.sh/uv/ and re-run."
 
-if [[ -d "$INSTALL_DIR/.git" ]]; then
-  git -C "$INSTALL_DIR" fetch --quiet --depth 1 origin "$REPO_BRANCH" \
-    && git -C "$INSTALL_DIR" checkout --quiet -f FETCH_HEAD
-else
-  git clone --quiet --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$INSTALL_DIR"
-fi || die "could not download the TIMP code into $INSTALL_DIR. Check your internet connection.
-If $INSTALL_DIR exists but is not a git checkout, move it aside first."
+mkdir -p "$INSTALL_DIR"
+tmp_proto="$(mktemp /tmp/timp-protocol.XXXXXX.tar.gz)"
+curl -fsSL "$PROTOCOL_TAR_URL" -o "$tmp_proto" \
+  || { rm -f "$tmp_proto"; die "could not download TIMP protocol package from $PROTOCOL_TAR_URL. Check your internet connection."; }
+tar -xzf "$tmp_proto" -C "$INSTALL_DIR"
+rm -f "$tmp_proto"
 (cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap) \
   || die "the Python environment in $INSTALL_DIR/protocol could not be built (see the uv error above)."
 
@@ -184,10 +182,38 @@ run_typo() {
   "$TYPO" --provider timp "$@"
 }
 
+verify_enclave() {
+  (cd "$INSTALL_DIR/protocol" && "$TIMP_PYTHON" - <<'PY'
+import json, os
+from timp.buyer import verify_dcap_tdx_attestation, verify_provider_tls_attestation
+
+url = os.environ["TIMP_PROVIDERS"].split(",")[0].strip()
+expected = json.loads(os.environ["TIMP_EXPECTED_MEASUREMENTS"])
+pin, report = verify_provider_tls_attestation(
+    url,
+    attestation_verifier=lambda r, nonce, meter, spki: verify_dcap_tdx_attestation(
+        r, nonce, meter, spki, expected_measurements=expected
+    ),
+    allow_unverified_dev_attestation=False,
+)
+print("VERIFIED: Intel TDX DCAP quote + pinned MRTD/RTMR3 + live TLS SPKI match (0 tokens spent)")
+print(json.dumps({
+    "provider_url": url,
+    "meter_address": report.get("meter_address"),
+    "tls_spki_sha256": "0x" + pin.hex(),
+    "tdx_quote_collected": report.get("tdx_quote_collected"),
+    "gpu_collected": (report.get("gpu_evidence") or {}).get("collected"),
+    "tdx_gpu_report_data_match": report.get("report_data") == (report.get("gpu_evidence") or {}).get("nonce"),
+}, indent=2))
+PY
+  )
+}
+
 usage() {
   cat <<'EOF'
 timp-demo: Typo + live confidential H200 (Qwen/Qwen4-35B-A3B-FP8) on Base Sepolia testnet
 
+  timp-demo verify             Cryptographically verify H200 TDX quote & TLS pin (0 tokens needed!)
   timp-demo                    Chat in Typo (starts and stops the verifying proxy for you)
   timp-demo -p "question"      One-shot answer, then exit (any Typo flags work)
   timp-demo wallet             Show your wallet address, QR code and balances
@@ -200,6 +226,7 @@ EOF
 
 case "${1:-}" in
   help|-h|--help)     usage ;;
+  verify)             verify_enclave ;;
   ""|-*)              run_typo "$@" ;;
   chat)               shift; run_typo "$@" ;;
   wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;

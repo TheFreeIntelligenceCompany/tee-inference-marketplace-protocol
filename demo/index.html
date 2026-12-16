@@ -387,9 +387,10 @@
           <span>terminal · <a href="setup.sh">read setup.sh first</a></span>
           <button class="copy-btn" type="button" data-copy>Copy</button>
         </div>
-        <pre><code>curl -fsSL https://arctic-knoll-vr4c.here.now/setup.sh | bash</code></pre>
+        <pre><code>curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplace-protocol/setup.sh | bash</code></pre>
       </div>
-      <p class="ok"><strong>Done when</strong> you see <code>Setup complete</code> and a wallet address starting with <code>0x</code>. Takes 2–4 minutes.</p>
+      <p class="ok"><strong>Done when</strong> you see <code>Setup complete</code> and a wallet address starting with <code>0x</code>. Takes ~1 minute.</p>
+      <p class="muted">Want to cryptographically verify the live H200 before touching any faucets? Run <code>~/.local/bin/timp-demo verify</code> (checks Intel TDX DCAP + pinned <code>MRTD</code>/<code>RTMR3</code> + live TLS SPKI with 0 tokens spent).</p>
 
       <h3 id="faucets"><span class="step-num">2</span> Get free test tokens</h3>
       <p>
@@ -632,6 +633,23 @@ with OpenAI.connect() as client:
     print("Receipt:", resp.timp)</code></pre>
         </div>
       </div>
+    </section>
+
+    <section id="skills">
+      <h2>Add TIMP to any coding agent (<code>skills.sh</code>)</h2>
+      <p>
+        Already use Claude Code, Codex, Cursor, Typo, or another coding harness? Install the open-source <strong>TIMP agent skill</strong> (includes <code>SKILL.md</code> and <code>scripts/setup.sh</code>) so your agent can install, verify, fund, and query the confidential H200 enclave directly:
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal · install TIMP skill via skills.sh</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>npx skills add TheFreeIntelligenceCompany/tee-inference-marketplace-protocol --skill timp</code></pre>
+      </div>
+      <p class="muted">
+        Source: <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/master/skills/timp" target="_blank" rel="noreferrer"><code>skills/timp</code> on GitHub</a>.
+      </p>
     </section>
 
     <footer>
