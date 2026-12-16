@@ -520,7 +520,7 @@
       <ul class="verify-list">
         <li>
           <strong>1. Read the latest signed receipt</strong>
-          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Sepolia channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>):
+          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Sepolia channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>) — note that <code>verified_dcap_v3</code> is the proxy's status code for a verified Intel DCAP TDX v4 quote:
           <div class="code-wrap">
             <div class="code-head">
               <span>terminal</span>
@@ -530,8 +530,8 @@
           </div>
         </li>
         <li>
-          <strong>2. Ask the H200 enclave for a fresh hardware quote</strong>
-          Send a random 32-byte nonce to <code>/v1/attestation</code> and confirm that the Intel TDX and NVIDIA H200 CC evidence are both bound to the same <code>report_data</code> (<code>tdx_gpu_match: true</code>). Needs <code>jq</code>.
+          <strong>2. Inspect a fresh hardware quote from the H200 enclave</strong>
+          The local <code>timp-demo</code> proxy already verifies the full Intel TDX DCAP signature chain and TLS SPKI pin before sending any prompt. To inspect a fresh live quote directly with your own random 32-byte nonce and see <code>report_data</code> change and bind to the H200 evidence (<code>tdx_gpu_match: true</code>, needs <code>jq</code>):
           <div class="code-wrap">
             <div class="code-head">
               <span>terminal · live TDX + H200 attestation</span>
@@ -546,7 +546,7 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
           <strong>3. Audit settlement on-chain, and take back leftover USDC</strong>
           Every channel open and settlement is public on
           <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">BaseScan (Base Sepolia)</a>.
-          When you're done, preview sending your leftover test USDC to another address, then run it again without <code>--dry-run</code>:
+          Payment channels expire ~1 hour after opening (unused channel funds can then be reclaimed). Preview sending your free wallet USDC to another address (active channel deposits are reclaimed separately once settled/expired), then run without <code>--dry-run</code>:
           <div class="code-wrap">
             <div class="code-head">
               <span>terminal · replace 0xYourAddress</span>
@@ -588,7 +588,7 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
   -H "Content-Type: application/json" \
   -d '{
     "model": "Qwen/Qwen4-35B-A3B-FP8",
-    "messages": [{"role": "user", "content": "Say hello from inside an H200 enclave."}],
+    "messages": [{"role": "user", "content": "Explain in one sentence why hardware attestation matters."}],
     "max_tokens": 512,
     "temperature": 0.0
   }'</code></pre>

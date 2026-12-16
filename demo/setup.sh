@@ -41,15 +41,31 @@ if ((${#problems[@]})); then
 fi
 
 # --- 1. Typo ---------------------------------------------------------------
-step "1/4 Installing Typo (npm package free-typo-code)"
-if ! npm install -g free-typo-code; then
-  die "npm could not install free-typo-code.
+step "1/4 Installing Typo (npm package free-typo-code >= 0.1.18)"
+if ! npm install -g "free-typo-code@>=0.1.18"; then
+  die "npm could not install free-typo-code (>= 0.1.18).
 If the error mentions EACCES or 'permission denied', tell npm to install into your home folder:
     npm config set prefix ~/.local"
 fi
 TYPO_BIN="$(npm prefix -g)/bin/typo"
 [[ -x "$TYPO_BIN" ]] || TYPO_BIN="$(command -v typo || true)"
 [[ -n "$TYPO_BIN" && -x "$TYPO_BIN" ]] || die "Typo installed, but the 'typo' command could not be found. Check 'npm prefix -g'."
+
+# Guard against stale CDN / older Typo binaries (< 0.1.18) that do not recognize
+# 'typo timp setup' and would treat those words as chat prompts.
+TYPO_VER="$("$TYPO_BIN" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+if [[ -z "$TYPO_VER" ]] || ! node -e '
+  const [a,b,c] = (process.argv[1] || "0.0.0").split(".").map(Number);
+  process.exit((a > 0 || b > 1 || (b === 1 && c >= 18)) ? 0 : 1);
+' "$TYPO_VER"; then
+  die "Found Typo version '${TYPO_VER:-unknown}' at $TYPO_BIN, but >= 0.1.18 is required for TIMP.
+Try clearing npm cache and re-running:  npm install -g free-typo-code@latest"
+fi
+SHADOW_TYPO="$(command -v typo || true)"
+if [[ -n "$SHADOW_TYPO" && "$SHADOW_TYPO" != "$TYPO_BIN" ]]; then
+  echo "Note: '$SHADOW_TYPO' comes earlier in your PATH than '$TYPO_BIN'." >&2
+  echo "      timp-demo always uses '$TYPO_BIN' (v$TYPO_VER), so this demo works fine." >&2
+fi
 
 # --- 2. TIMP verifying proxy -----------------------------------------------
 step "2/4 Installing the TIMP verifying proxy (with the Intel TDX quote verifier)"
@@ -186,8 +202,8 @@ case "${1:-}" in
   help|-h|--help)     usage ;;
   ""|-*)              run_typo "$@" ;;
   chat)               shift; run_typo "$@" ;;
-  wallet|fund|setup)  "$TYPO" timp setup ;;
-  status)             "$TYPO" timp status ;;
+  wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;
+  status)             "$TYPO" timp status | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g' ;;
   withdraw)           shift; "$TYPO" timp withdraw "$@" ;;
   up)                 shift; ensure_wallet; timp up --port "$PORT" "$@" ;;
   *)                  cmd="$1"; shift; timp "$cmd" "$@" ;;
@@ -221,6 +237,7 @@ esac
 # --- 4. Wallet -------------------------------------------------------------
 step "4/4 Creating your Base Sepolia testnet wallet"
 TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3" "$TYPO_BIN" timp setup \
+  | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' \
   || die "Typo could not create your wallet (see the error above)."
 
 cat <<DONE
