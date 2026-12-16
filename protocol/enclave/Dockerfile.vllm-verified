@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1.7
+# TIMP v1 Verified-Model vLLM Inference Container (Intel TDX / Phala dstack + H100 CC)
+#
+# Wraps vLLM with `verified_loader.py` so the container:
+#   1. Verifies the read-only `/model-snapshot` mount against the independently
+#      reproducible Qwen2.5-7B-Instruct manifest (`qwen-7b-candidate.json`).
+#   2. Copies the verified bytes into a private `/dev/shm` tmpfs staging dir
+#      (closing host/volume TOCTOU).
+#   3. Sets `PR_SET_NO_NEW_PRIVS`, permanently drops root/capabilities to
+#      uid/gid 10001:10001, and execs vLLM on loopback `127.0.0.1:8000` with
+#      prefix caching disabled and offline HF mode enabled.
+#
+# Build from `protocol/`:
+#   DOCKER_BUILDKIT=1 SOURCE_DATE_EPOCH=0 docker buildx build \
+#     --no-cache --platform linux/amd64 \
+#     -f enclave/Dockerfile.vllm-verified -t ghcr.io/<org>/timp-vllm-verified:v1 .
+
+ARG VLLM_BASE_IMAGE=vllm/vllm-openai:v0.8.5
+FROM ${VLLM_BASE_IMAGE}
+
+ARG SOURCE_DATE_EPOCH=0
+ARG TIMP_MODEL_PROFILE=qwen2.5-7b
+
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONHASHSEED=0 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    HF_DATASETS_OFFLINE=1 \
+    VLLM_NO_USAGE_STATS=1 \
+    TIMP_ALLOW_SHARED_NETNS=1 \
+    TIMP_MODEL_PROFILE=${TIMP_MODEL_PROFILE}
+
+RUN groupadd --gid 10001 --system timp 2>/dev/null || true \
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin timp 2>/dev/null || true \
+    && mkdir -p /opt/timp /model-snapshot /run/timp-compiler
+
+COPY --chmod=0444 enclave/verified_loader.py /opt/timp/verified_loader.py
+COPY --chmod=0444 timp/model_manifest.py /opt/timp/model_manifest.py
+COPY --chmod=0444 conformance/qwen-7b-candidate.json /opt/timp/qwen-7b-candidate.json
+COPY --chmod=0444 conformance/qwen4-35b-a3b-fp8-candidate.json /opt/timp/qwen4-35b-a3b-fp8-candidate.json
+COPY --chmod=0444 conformance/deepseek-r1-32b-abliterated-candidate.json /opt/timp/deepseek-r1-32b-abliterated-candidate.json
+
+RUN find /opt/timp -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} + \
+    && chmod 0555 /opt/timp
+
+ENTRYPOINT ["python3", "/opt/timp/verified_loader.py"]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+import json
 import math
 import os
 from pathlib import Path
@@ -404,10 +405,17 @@ class OpenAI:
         registry_path: str | Path | None = None,
         registry_url: str | None = None,
         registry_signer: str | None = None,
+        require_gpu_attestation: bool = False,
     ) -> None:
+        if not isinstance(require_gpu_attestation, bool):
+            raise ValueError("require_gpu_attestation must be a boolean")
         if client is not None:
             if not isinstance(client, TimpClient):
                 raise TypeError("client must be a TimpClient instance")
+            if require_gpu_attestation and not client.config.require_gpu_attestation:
+                raise ValueError(
+                    "require_gpu_attestation must be enabled on the supplied TimpClient"
+                )
             self._client = client
             self._owns_client = False
         else:
@@ -464,6 +472,7 @@ class OpenAI:
                 "reader_key_path": reader_key_path,
                 "expected_chain_id": expected_chain_id,
                 "attestation_verifier": attestation_verifier,
+                "require_gpu_attestation": require_gpu_attestation,
                 "allow_unverified_dev_attestation": allow_unverified_dev_attestation,
                 "allow_insecure_http": allow_insecure_http,
                 "confirmations": confirmations,
@@ -480,6 +489,80 @@ class OpenAI:
 
         self.chat = _Chat(self._client)
         self.models = _Models(self._client)
+
+    @classmethod
+    def connect(
+        cls,
+        *,
+        provider_url: str | None = None,
+        private_key: str | None = None,
+        private_key_file: str | Path | None = None,
+        rpc_url: str | None = None,
+        contract: str | None = None,
+        budget_usd: float = 0.25,
+        expected_chain_id: int | None = 84532,
+        confirmations: int = 16,
+        db_path: str | Path | None = None,
+        attestation_verifier: AttestationVerifier | None = None,
+    ) -> OpenAI:
+        """One-line frictionless constructor targeting the live verified TIMP H200 endpoint.
+
+        Defaults to Base Sepolia (`0xA54538446Add7a6cCbb62087eA9a433eA712806e`) and the
+        live Phala TDX + NVIDIA H200 CVM, loading the buyer key from `private_key`,
+        `private_key_file`, `TIMP_BUYER_PRIVATE_KEY`, or `~/.typo/timp/wallet.key`.
+        """
+        resolved_key = private_key or os.environ.get("TIMP_BUYER_PRIVATE_KEY", "").strip()
+        if not resolved_key:
+            key_path = Path(private_key_file).expanduser() if private_key_file else (Path.home() / ".typo" / "timp" / "wallet.key")
+            if key_path.is_file():
+                resolved_key = key_path.read_text(encoding="utf-8").strip()
+        if not resolved_key:
+            raise ValueError(
+                "No buyer key found (pass private_key=..., set TIMP_BUYER_PRIVATE_KEY, or run `typo timp setup`)"
+            )
+        resolved_provider = (
+            provider_url
+            or os.environ.get("TIMP_PROVIDERS", "").split(",")[0].strip()
+            or "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
+        )
+        resolved_rpc = rpc_url or os.environ.get("TIMP_RPC_URL", "").strip() or "https://sepolia.base.org"
+        resolved_contract = (
+            contract
+            or os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
+            or "0xA54538446Add7a6cCbb62087eA9a433eA712806e"
+        )
+        resolved_verifier = attestation_verifier
+        if resolved_verifier is None:
+            from timp.buyer import make_dcap_tdx_attestation_verifier
+
+            raw_m = os.environ.get("TIMP_EXPECTED_MEASUREMENTS", "").strip()
+            measurements = (
+                json.loads(raw_m)
+                if raw_m
+                else {
+                    "mrtd": [
+                        "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"
+                    ],
+                    "rtmr3": [
+                        "5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"
+                    ],
+                }
+            )
+            resolved_verifier = make_dcap_tdx_attestation_verifier(
+                expected_measurements=measurements
+            )
+        return cls(
+            rpc_url=resolved_rpc,
+            contract=resolved_contract,
+            providers=resolved_provider,
+            private_key=resolved_key,
+            budget_usd=budget_usd,
+            reader_key_path=(Path.home() / ".timp" / "reader.key") if db_path is None else None,
+            expected_chain_id=expected_chain_id,
+            confirmations=confirmations,
+            db_path=db_path,
+            attestation_verifier=resolved_verifier,
+        )
 
     @property
     def client(self) -> TimpClient:

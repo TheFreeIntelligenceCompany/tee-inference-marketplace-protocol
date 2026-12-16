@@ -31,6 +31,7 @@ import threading
 import time
 from typing import Any
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -403,6 +404,199 @@ def _parse_sse_body(raw_body: str) -> tuple[list[dict[str, Any]], bool]:
 
 
 class TestDXStreamingAndRegistry(unittest.TestCase):
+    def _gpu_registry_entry(self, url: str, *, required: bool = True) -> ProviderEntry:
+        return ProviderEntry(
+            provider_id="buyer-approved-gpu",
+            url=url,
+            models=[MODEL_ID],
+            chain_id=CHAIN_ID,
+            contract_address=CONTRACT_ADDR,
+            expected_mrtd="0x" + "ab" * 48,
+            expected_rtmr3="0x" + "cd" * 48,
+            expected_meter_address="0x" + "11" * 20,
+            require_gpu_attestation=required,
+            gpu_policy={
+                "ueid": "0x" + "22" * 20,
+                "hwmodel": "NVIDIA H100",
+                "driver_version": "550.90.07",
+                "vbios_version": "96.00.9F.00.01",
+            } if required else None,
+        )
+
+    def _strict_gpu_client(
+        self,
+        workdir: Path,
+        registry: ProviderRegistry,
+        *,
+        provider_urls: tuple[str, ...] = (),
+    ) -> TimpClient:
+        return TimpClient(
+            TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=provider_urls,
+                private_key="0x" + SigningKey().secret.hex(),
+                db_path=workdir / "strict-gpu-wallet.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                attestation_verifier=lambda *_args: None,
+                registry=registry,
+                require_gpu_attestation=True,
+            ),
+            w3=_FakeWeb3(),  # type: ignore[arg-type]
+        )
+
+    def test_required_gpu_selection_intersects_configured_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            selected_url = "https://selected-gpu.example.test"
+            other_gpu_url = "https://other-gpu.example.test"
+            cpu_url = "https://cpu.example.test"
+            registry = ProviderRegistry.from_entries([
+                self._gpu_registry_entry(selected_url),
+                self._gpu_registry_entry(other_gpu_url),
+                self._gpu_registry_entry(cpu_url, required=False),
+            ])
+            with self._strict_gpu_client(
+                workdir, registry, provider_urls=(selected_url, cpu_url)
+            ) as client:
+                candidates = client._resolve_candidates(MODEL_ID)
+                self.assertEqual([url for url, _ in candidates], [selected_url])
+                self.assertEqual(candidates[0][1].url, selected_url)
+
+            with self._strict_gpu_client(
+                workdir, registry, provider_urls=(cpu_url,)
+            ) as client:
+                funded: list[bool] = []
+                client._verify_entry_allowlist = lambda _entry: funded.append(True)  # type: ignore[method-assign]
+                with self.assertRaisesRegex(ValueError, "configured provider URLs"):
+                    client._resolve_candidates(MODEL_ID)
+                with self.assertRaisesRegex(ValueError, "configured provider URLs"):
+                    client.ensure_channel(MODEL_ID, 1)
+                self.assertEqual(funded, [])
+
+    def test_required_gpu_mode_rejects_missing_prerequisites_at_config_time(self) -> None:
+        base = dict(
+            rpc_url="http://127.0.0.1:8545",
+            contract_address=CONTRACT_ADDR,
+            provider_urls=(),
+            private_key="0x" + SigningKey().secret.hex(),
+            db_path=":memory:",
+            reader_private_key=bytes(X25519PrivateKey.generate()),
+            require_gpu_attestation=True,
+        )
+        with self.assertRaisesRegex(ValueError, "registry"):
+            TimpConfig(**base)
+        with self.assertRaisesRegex(ValueError, "attestation_verifier"):
+            TimpConfig(**base, registry=ProviderRegistry.from_entries([]))
+        with self.assertRaisesRegex(ValueError, "dev attestation"):
+            TimpConfig(**base, registry=ProviderRegistry.from_entries([]),
+                       attestation_verifier=lambda *_args: None,
+                       allow_unverified_dev_attestation=True)
+
+    def test_required_gpu_mode_refuses_cpu_and_unregistered_entries_before_funding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            cpu_url = "https://cpu.example.test"
+            gpu_url = "https://gpu.example.test"
+            registry = ProviderRegistry.from_entries([
+                self._gpu_registry_entry(cpu_url, required=False),
+                self._gpu_registry_entry(gpu_url),
+            ])
+            with self._strict_gpu_client(workdir, registry) as client:
+                funded: list[bool] = []
+                sent: list[bool] = []
+                client.ensure_channel = lambda *_a, **_k: funded.append(True)  # type: ignore[method-assign]
+                client._chat_single = lambda **_kwargs: sent.append(True)  # type: ignore[method-assign]
+                for url in (cpu_url, "https://not-registered.example.test"):
+                    with self.subTest(url=url), self.assertRaisesRegex(ValueError, "GPU"):
+                        client.chat(
+                            MODEL_ID,
+                            [{"role": "user", "content": "synthetic prompt"}],
+                            provider_url=url,
+                        )
+                    with self.subTest(stream_url=url), self.assertRaisesRegex(ValueError, "GPU"):
+                        list(client.chat_stream(
+                            MODEL_ID,
+                            [{"role": "user", "content": "synthetic prompt"}],
+                            provider_url=url,
+                        ))
+                self.assertEqual(funded, [])
+                self.assertEqual(sent, [])
+
+    def test_gpu_registry_stream_prerequisites_precede_funding_without_global_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            url = "https://gpu.example.test"
+            entry = self._gpu_registry_entry(url)
+            cfg = TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=(),
+                private_key="0x" + SigningKey().secret.hex(),
+                db_path=workdir / "unverified-gpu-wallet.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                registry=ProviderRegistry.from_entries([entry]),
+            )
+            with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                funded: list[bool] = []
+                client._rates_for_candidate = lambda *_a, **_k: RATES  # type: ignore[method-assign]
+                client.ensure_channel = lambda *_a, **_k: funded.append(True)  # type: ignore[method-assign]
+                with self.assertRaisesRegex(ValueError, "authenticated TDX verification"):
+                    list(client.chat_stream(
+                        MODEL_ID,
+                        [{"role": "user", "content": "synthetic prompt"}],
+                    ))
+                self.assertEqual(funded, [])
+
+    def test_required_gpu_mode_uses_registry_policy_and_local_appraisal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            url = "https://gpu.example.test"
+            entry = self._gpu_registry_entry(url)
+            base_calls: list[tuple[Any, ...]] = []
+            config = TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=(),
+                private_key="0x" + SigningKey().secret.hex(),
+                db_path=workdir / "positive-gpu-wallet.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                attestation_verifier=lambda *args: base_calls.append(args),
+                registry=ProviderRegistry.from_entries([entry]),
+                require_gpu_attestation=True,
+            )
+            with TimpClient(config, w3=_FakeWeb3()) as client, patch(
+                "timp.client.verify_gpu_evidence"
+            ) as verify_gpu:
+                candidates = client._resolve_candidates(MODEL_ID)
+                self.assertEqual(candidates, [(url, entry)])
+                verifier = client._attestation_verifier_for_entry(entry, model=MODEL_ID)
+                self.assertIsNotNone(verifier)
+                assert verifier is not None
+                report = {
+                    "mrtd": "0x" + "ab" * 48,
+                    "rtmr3": "0x" + "cd" * 48,
+                    "meter_address": "0x" + "11" * 20,
+                }
+                verifier(report, b"n" * 32, "0x" + "11" * 20, "0x" + "33" * 32)
+                self.assertEqual(len(base_calls), 1)
+                verify_gpu.assert_called_once_with(
+                    report, b"n" * 32, "0x" + "11" * 20, b"3" * 32,
+                    entry.gpu_policy,
+                )
+                self.assertTrue(client._require_gpu_stream_verification(entry, url, verifier))
+                routed: list[dict[str, Any]] = []
+                client._chat_single = lambda **kwargs: routed.append(kwargs) or "synthetic result"  # type: ignore[method-assign]
+                self.assertEqual(
+                    client.chat(
+                        MODEL_ID,
+                        [{"role": "user", "content": "synthetic request"}],
+                    ),
+                    "synthetic result",
+                )
+                self.assertEqual(len(routed), 1)
+                self.assertTrue(routed[0]["cand_entry"].require_gpu_attestation)
+
     def test_public_exports(self) -> None:
         import timp
 

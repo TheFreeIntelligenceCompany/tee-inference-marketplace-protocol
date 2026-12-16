@@ -384,7 +384,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(401, "invalid or missing bearer token", "authentication_error")
             return
 
-        if path != "/v1/chat/completions":
+        if path not in ("/v1/chat/completions", "/v1/responses"):
             self._send_error_json(404, f"unknown endpoint: {path}")
             return
 
@@ -405,6 +405,10 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         if not isinstance(body, dict):
             self._send_error_json(400, "request body must be a JSON object")
+            return
+
+        if path == "/v1/responses":
+            self._handle_responses_post(body)
             return
 
         model = body.get("model")
@@ -460,7 +464,20 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             else None
         )
 
+        use_buffered_stream = False
         if stream:
+            # Confidential execution_profile binds SignedExecutionStatement over the
+            # complete response; buffer + verify before emitting standard SSE chunks.
+            try:
+                quotes = self.server.client.discover_providers()
+                if any(isinstance(q.raw.get("execution_profile"), Mapping) for q in quotes):
+                    use_buffered_stream = True
+            except Exception:
+                pass
+            if os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip():
+                use_buffered_stream = True
+
+        if stream and not use_buffered_stream:
             stream_iter: Any = None
             try:
                 stream_iter = self.server.client.chat_stream(
@@ -579,6 +596,218 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             recovered_from_chain=result.recovered_from_chain,
             stream=stream,
         )
+
+    def _handle_responses_post(self, body: dict[str, Any]) -> None:
+        """OpenAI Responses API (`/v1/responses`) bridge over verified TIMP `chat()`."""
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip():
+            self._send_error_json(400, "missing or invalid 'model'")
+            return
+        model_id = model.strip()
+        if model_id.startswith("timp/"):
+            model_id = model_id[len("timp/"):]
+
+        messages: list[dict[str, Any]] = []
+        instructions = body.get("instructions")
+        if isinstance(instructions, str) and instructions.strip():
+            messages.append({"role": "system", "content": instructions})
+
+        raw_input = body.get("input")
+        if isinstance(raw_input, str):
+            messages.append({"role": "user", "content": raw_input})
+        elif isinstance(raw_input, list):
+            for item in raw_input:
+                if not isinstance(item, dict):
+                    continue
+                itype = item.get("type")
+                if itype == "function_call":
+                    messages.append({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": str(item.get("call_id") or item.get("id") or "call_0"),
+                            "type": "function",
+                            "function": {
+                                "name": str(item.get("name") or ""),
+                                "arguments": str(item.get("arguments") or "{}"),
+                            },
+                        }],
+                    })
+                elif itype == "function_call_output":
+                    out = item.get("output")
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": str(item.get("call_id") or ""),
+                        "content": out if isinstance(out, str) else json.dumps(out),
+                    })
+                else:
+                    role = str(item.get("role") or "user")
+                    if role == "developer":
+                        role = "system"
+                    content = item.get("content", "")
+                    if isinstance(content, list):
+                        parts = []
+                        for p in content:
+                            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                                parts.append(p["text"])
+                            elif isinstance(p, str):
+                                parts.append(p)
+                        content = "\n".join(parts)
+                    messages.append({"role": role, "content": str(content)})
+        if not messages:
+            self._send_error_json(400, "missing or invalid 'input'")
+            return
+
+        stream = bool(body.get("stream", False))
+        raw_max = body.get("max_output_tokens") or body.get("max_tokens") or self.server.default_max_tokens
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= 0:
+            raw_max = self.server.default_max_tokens
+        raw_temp = body.get("temperature", 0.0)
+        if raw_temp is None or isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+            raw_temp = 0.0
+
+        # Convert Responses API function tools into Chat Completions function tools
+        chat_tools: list[dict[str, Any]] | None = None
+        if isinstance(body.get("tools"), list):
+            converted: list[dict[str, Any]] = []
+            for t in body["tools"]:
+                if not isinstance(t, dict) or t.get("type") != "function":
+                    continue
+                if isinstance(t.get("function"), dict):
+                    converted.append(t)
+                elif isinstance(t.get("name"), str):
+                    converted.append({
+                        "type": "function",
+                        "function": {
+                            "name": t["name"],
+                            "description": t.get("description", ""),
+                            "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                        },
+                    })
+            if converted:
+                chat_tools = converted
+
+        try:
+            result = self.server.client.chat(
+                model=model_id,
+                messages=messages,
+                max_tokens=int(raw_max),
+                temperature=float(raw_temp),
+                tools=chat_tools,
+            )
+        except Exception as exc:
+            self._send_error_json(502, str(exc), "upstream_error")
+            return
+
+        resp_id = f"resp_{result.job_id_hex[2:18]}"
+        msg_id = f"msg_{result.job_id_hex[2:18]}"
+        created_at = int(time.time())
+        output_items: list[dict[str, Any]] = []
+
+        choice_msg: dict[str, Any] = {}
+        choices = result.raw_response.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            m = choices[0].get("message")
+            if isinstance(m, dict):
+                choice_msg = m
+
+        text_content = choice_msg.get("content")
+        if isinstance(text_content, str) and text_content:
+            output_items.append({
+                "id": msg_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text_content, "annotations": []}],
+            })
+
+        raw_tcs = choice_msg.get("tool_calls")
+        if isinstance(raw_tcs, list):
+            for idx, tc in enumerate(raw_tcs):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                call_id = str(tc.get("id") or f"call_{idx}")
+                output_items.append({
+                    "id": f"fc_{idx}_{result.job_id_hex[2:10]}",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": call_id,
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or "{}"),
+                })
+
+        if not output_items:
+            output_items.append({
+                "id": msg_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "", "annotations": []}],
+            })
+
+        usage_raw = result.raw_response.get("usage") if isinstance(result.raw_response.get("usage"), dict) else {}
+        in_tok = int(usage_raw.get("prompt_tokens", 0) or 0)
+        out_tok = int(usage_raw.get("completion_tokens", 0) or 0)
+        response_obj: dict[str, Any] = {
+            "id": resp_id,
+            "object": "response",
+            "created_at": created_at,
+            "status": "completed",
+            "model": result.model,
+            "output": output_items,
+            "output_text": text_content if isinstance(text_content, str) else "",
+            "usage": {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+            },
+        }
+        timp_headers = {
+            "x-timp-channel": result.channel_id_hex,
+            "x-timp-job": result.job_id_hex,
+            "x-timp-charge": str(result.charge_micro_usdc),
+        }
+        if not stream:
+            self._send_json(200, response_obj, extra_headers=timp_headers)
+            return
+
+        events: list[tuple[str, dict[str, Any]]] = [
+            ("response.created", {"type": "response.created", "response": {**response_obj, "status": "in_progress", "output": []}}),
+        ]
+        for idx, item in enumerate(output_items):
+            events.append(("response.output_item.added", {"type": "response.output_item.added", "output_index": idx, "item": item}))
+            if item["type"] == "message" and isinstance(text_content, str) and text_content:
+                events.append(("response.output_text.delta", {
+                    "type": "response.output_text.delta",
+                    "item_id": item["id"],
+                    "output_index": idx,
+                    "content_index": 0,
+                    "delta": text_content,
+                }))
+                events.append(("response.output_text.done", {
+                    "type": "response.output_text.done",
+                    "item_id": item["id"],
+                    "output_index": idx,
+                    "content_index": 0,
+                    "text": text_content,
+                }))
+            events.append(("response.output_item.done", {"type": "response.output_item.done", "output_index": idx, "item": item}))
+        events.append(("response.completed", {"type": "response.completed", "response": response_obj}))
+
+        body_bytes = b"".join(
+            f"event: {ev}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
+            for ev, payload in events
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body_bytes)))
+        for k, v in timp_headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body_bytes)
+        self.wfile.flush()
 
 
 class AutoPilotProxyServer(ThreadingHTTPServer):

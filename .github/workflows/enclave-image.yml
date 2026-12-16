@@ -9,6 +9,12 @@ on:
       - "protocol/pyproject.toml"
       - ".github/workflows/enclave-image.yml"
   workflow_dispatch:
+    inputs:
+      provider_only:
+        description: "Only rebuild timp-provider-gpu (skip 9GB vLLM images)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -63,3 +69,102 @@ jobs:
           echo "export TIMP_PROVIDER_IMAGE=${IMAGE}" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Pinned image: ${IMAGE}"
+
+  build-gpu-enclave:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space for vLLM base image
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache /usr/local/share/boost
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase GHCR image names
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "provider_gpu=ghcr.io/${OWNER_LOWER}/timp-provider-gpu" >> "$GITHUB_OUTPUT"
+          echo "vllm_verified=ghcr.io/${OWNER_LOWER}/timp-vllm-verified" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push timp-provider-gpu (with verified nvattest 2.1.0)
+        id: build_provider_gpu
+        uses: docker/build-push-action@v6
+        with:
+          context: ./protocol
+          file: ./protocol/enclave/Dockerfile.gpu-provider
+          platforms: linux/amd64
+          push: true
+          no-cache: true
+          build-args: |
+            SOURCE_DATE_EPOCH=0
+          outputs: |
+            type=registry,rewrite-timestamp=true
+          tags: |
+            ${{ steps.meta.outputs.provider_gpu }}:latest
+            ${{ steps.meta.outputs.provider_gpu }}:sha-${{ github.sha }}
+
+      - name: Build and push timp-vllm-verified (with verified_loader.py)
+        if: ${{ inputs.provider_only != true }}
+        id: build_vllm_verified
+        uses: docker/build-push-action@v6
+        with:
+          context: ./protocol
+          file: ./protocol/enclave/Dockerfile.vllm-verified
+          platforms: linux/amd64
+          push: true
+          no-cache: true
+          build-args: |
+            SOURCE_DATE_EPOCH=0
+          outputs: |
+            type=registry,rewrite-timestamp=true
+          tags: |
+            ${{ steps.meta.outputs.vllm_verified }}:latest
+            ${{ steps.meta.outputs.vllm_verified }}:sha-${{ github.sha }}
+
+      - name: Build and push timp-vllm-verified (Qwen4-35B-A3B-FP8 on vllm:qwen4)
+        if: ${{ inputs.provider_only != true }}
+        id: build_vllm_qwen4
+        uses: docker/build-push-action@v6
+        with:
+          context: ./protocol
+          file: ./protocol/enclave/Dockerfile.vllm-verified
+          platforms: linux/amd64
+          push: true
+          no-cache: true
+          build-args: |
+            SOURCE_DATE_EPOCH=0
+            VLLM_BASE_IMAGE=vllm/vllm-openai:qwen4
+            TIMP_MODEL_PROFILE=qwen4-35b-a3b-fp8
+          outputs: |
+            type=registry,rewrite-timestamp=true
+          tags: |
+            ${{ steps.meta.outputs.vllm_verified }}:qwen4
+            ${{ steps.meta.outputs.vllm_verified }}:qwen4-${{ github.sha }}
+
+      - name: Print pinned GPU enclave digests
+        run: |
+          PROVIDER_IMG="${{ steps.meta.outputs.provider_gpu }}@${{ steps.build_provider_gpu.outputs.digest }}"
+          VLLM_IMG="${{ steps.meta.outputs.vllm_verified }}@${{ steps.build_vllm_verified.outputs.digest }}"
+          VLLM_QWEN4_IMG="${{ steps.meta.outputs.vllm_verified }}@${{ steps.build_vllm_qwen4.outputs.digest }}"
+          echo "### Reproducible TIMP GPU TEE Enclave Images" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
+          echo "export TIMP_PROVIDER_IMAGE=${PROVIDER_IMG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "export VLLM_VERIFIED_IMAGE=${VLLM_IMG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "export VLLM_QWEN4_IMAGE=${VLLM_QWEN4_IMG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pinned provider GPU image: ${PROVIDER_IMG}"
+          echo "Pinned verified vLLM image: ${VLLM_IMG}"
+          echo "Pinned verified vLLM Qwen4 image: ${VLLM_QWEN4_IMG}"
