@@ -106,6 +106,7 @@
       letter-spacing: -0.03em;
       margin: 0 0 16px;
       font-weight: 700;
+      text-wrap: balance;
     }
     .lead { font-size: 18px; color: var(--muted); margin: 0 0 24px; }
 
@@ -122,7 +123,7 @@
       padding: 14px 16px;
     }
     .pill strong { display: block; font-size: 14px; margin-bottom: 4px; }
-    .pill span { font-size: 13px; color: var(--muted); }
+    .pill span { font-size: 13px; color: var(--muted); text-wrap: pretty; }
 
     .callout {
       background: var(--warn-bg);
@@ -142,6 +143,7 @@
       margin: 52px 0 14px;
       padding-top: 24px;
       border-top: 1px solid var(--line);
+      text-wrap: balance;
     }
     h3 {
       font-size: 17px;
@@ -193,7 +195,7 @@
     }
     .spec-row:last-child { border-bottom: none; }
     .spec-label { font-family: var(--mono); font-size: 12px; color: var(--muted); }
-    .spec-val { font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--ink); }
+    .spec-val { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; color: var(--ink); }
 
     /* Code blocks */
     .code-wrap {
@@ -285,20 +287,19 @@
     details dd { margin: 2px 0 0; color: var(--muted); }
 
     /* Tabs */
-    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: -4px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
     .tab-btn {
       font-family: var(--mono);
       font-size: 12px;
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 8px 8px 0 0;
+      border-radius: 8px;
       padding: 7px 14px;
       cursor: pointer;
       color: var(--muted);
     }
     .tab-btn[aria-selected="true"] { background: var(--code-bg); color: #fff; border-color: var(--code-bg); }
     .tab-pane[hidden] { display: none; }
-    .tab-pane .code-wrap { border-top-left-radius: 0; }
 
     /* Verify checks */
     .verify-list {
@@ -385,6 +386,7 @@
       border: 1px solid var(--line);
       background: var(--bg);
       color: var(--muted);
+      line-height: 1.35;
       cursor: pointer;
     }
     .w3-seg[aria-pressed="true"] {
@@ -404,7 +406,8 @@
       background: var(--bg);
       border: 1px solid var(--line);
       border-radius: 8px;
-      padding: 8px 11px;
+      padding: 0 11px;
+      height: 34px;
       min-width: 0;
     }
     .w3-input { flex: 1 1 240px; }
@@ -417,6 +420,8 @@
       width: 100%;
       resize: vertical;
       min-height: 76px;
+      height: auto;
+      padding: 8px 11px;
       background: var(--surface);
     }
 
@@ -424,7 +429,8 @@
       font-family: var(--sans);
       font-size: 13px;
       font-weight: 600;
-      padding: 8px 14px;
+      padding: 0 14px;
+      min-height: 34px;
       border-radius: 8px;
       border: 1px solid var(--accent);
       background: var(--accent);
@@ -437,14 +443,14 @@
       text-decoration: none;
     }
     .w3-btn:hover:not(:disabled) { background: #08553e; border-color: #08553e; }
-    .w3-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .w3-btn:disabled, .w3-btn-ghost:disabled { background: #f2f1ed; border-color: var(--line); color: #6b707b; cursor: not-allowed; }
     .w3-btn-ghost {
       background: var(--surface);
       color: var(--ink);
       border-color: var(--line);
     }
     .w3-btn-ghost:hover:not(:disabled) { background: #f2f1ed; border-color: #cfccc4; }
-    .w3-btn-sm { font-size: 12px; padding: 6px 11px; }
+    .w3-btn-sm { font-size: 12px; padding: 0 11px; min-height: 30px; }
 
     .w3-status {
       margin-top: 12px;
@@ -465,7 +471,7 @@
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
       gap: 10px;
-      margin: 12px 0 14px;
+      margin: 0 0 12px;
     }
     .w3-bal-tile {
       background: var(--bg);
@@ -490,7 +496,7 @@
       overflow-wrap: anywhere;
     }
     .w3-bal-sub {
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
       margin-top: 2px;
     }
@@ -523,6 +529,7 @@
       padding: 18px 8px;
     }
     .w3-empty strong { color: var(--ink); display: block; margin-bottom: 6px; font-size: 14px; }
+    .w3-empty p { margin: 0; }
     .w3-msg {
       border-radius: 10px;
       padding: 11px 14px;
@@ -541,7 +548,7 @@
     }
     .w3-msg-head {
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
       margin-bottom: 4px;
     }
@@ -553,12 +560,18 @@
     }
     .w3-msg-meta {
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 12px;
       color: var(--accent);
       margin-top: 8px;
       padding-top: 6px;
       border-top: 1px solid var(--line);
     }
+    .w3-card details[open] summary { margin-bottom: 0; }
+    .w3-card details .spec-card { border: 0; border-radius: 0; margin: 0 -16px; background: transparent; }
+    .w3-deposit-row { margin-bottom: 8px; }
+    .w3-card-head-chat { flex-wrap: nowrap; align-items: flex-start; }
+    .w3-card-head-chat > .w3-action-row { flex: 1 1 auto; min-width: 0; padding-top: 2px; }
+    .w3-card-head-chat > .w3-btn { flex-shrink: 0; }
     .w3-reasoning {
       background: var(--bg);
       margin: 6px 0 8px;
@@ -587,11 +600,21 @@
     }
 
     @media (max-width: 620px) {
+      .nav-links { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; gap: 6px 20px; }
+      .eyebrow { border-radius: 8px; }
+      .w3-deposit-row .w3-btn { flex: 1 1 100%; }
+      .w3-secondary-row .w3-btn { flex: 1 1 100%; }
+      .w3-card-head-chat { flex-wrap: wrap; align-items: center; }
+      .w3-card-head-chat > .w3-action-row { display: contents; }
+      .w3-card-head-chat > .w3-btn { order: 1; margin-left: auto; }
+      #w3-chat-model { order: 2; }
       .spec-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
       .w3-card { padding: 14px; }
       .w3-msg { max-width: 100%; }
       .w3-input { flex: 1 1 100%; width: 100%; }
       .w3-input-sm { flex: 1 1 90px; width: auto; }
+      .w3-select { flex: 1 1 90px; }
+      .w3-composer-foot .w3-select { flex: 0 0 auto; }
       .w3-endpoint-row .w3-btn { width: 100%; }
       .w3-seg { flex: 1 1 140px; text-align: center; }
     }
@@ -626,7 +649,7 @@
         </div>
         <div class="pill">
           <strong>Verified model</strong>
-          <span>All 51 model files are SHA-256 checked before vLLM starts.</span>
+          <span>All 51 model files are SHA&#8209;256 checked before vLLM starts.</span>
         </div>
         <div class="pill">
           <strong>Signed receipts</strong>
@@ -677,7 +700,7 @@
 
         <details style="margin-top:12px">
           <summary>Live measurements &amp; E2EE keys</summary>
-          <div class="spec-card" style="margin:10px 0 14px">
+          <div class="spec-card">
             <div class="spec-row">
               <div class="spec-label">Intel TDX MRTD</div>
               <div class="spec-val" id="w3-attest-mrtd">Pinned: 83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
@@ -736,7 +759,7 @@
           </div>
         </div>
 
-        <div class="w3-action-row">
+        <div class="w3-action-row w3-deposit-row">
           <label for="w3-deposit-amount" class="w3-sr-only">Deposit amount in USDC</label>
           <input
             type="number"
@@ -753,7 +776,9 @@
             <option value="21600">6 hours</option>
             <option value="86400">24 hours</option>
           </select>
-          <button type="button" class="w3-btn w3-btn-sm" id="w3-deposit-btn" disabled>Deposit &amp; Open Channel</button>
+          <button type="button" class="w3-btn" id="w3-deposit-btn" disabled>Deposit &amp; Open Channel</button>
+        </div>
+        <div class="w3-action-row w3-secondary-row">
           <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-withdraw-btn" disabled>Withdraw Credit to Wallet</button>
           <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-drip-btn" disabled>Drip Testnet ETH + USDC</button>
         </div>
@@ -763,7 +788,7 @@
 
       <!-- 3. Encrypted Chat Interface -->
       <div class="w3-card">
-        <div class="w3-card-head">
+        <div class="w3-card-head w3-card-head-chat">
           <div class="w3-action-row">
             <span class="w3-badge w3-badge-ok">E2EE · TIMP-E2EE-v1</span>
             <span class="w3-badge w3-badge-muted" id="w3-chat-model">Jaython/Qwen4-35B-A3B-FP8-Uncensored</span>
