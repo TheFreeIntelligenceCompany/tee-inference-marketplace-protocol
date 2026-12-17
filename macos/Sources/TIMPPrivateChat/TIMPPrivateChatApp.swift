@@ -19,7 +19,7 @@ struct TIMPPrivateChatApp: App {
     @StateObject private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("TIMP Private Chat") {
+        WindowGroup("Freepi Private") {
             ContentView(viewModel: viewModel)
                 .frame(minWidth: 960, minHeight: 640)
                 .preferredColorScheme(.dark)

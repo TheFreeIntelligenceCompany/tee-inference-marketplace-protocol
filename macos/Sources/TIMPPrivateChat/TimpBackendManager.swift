@@ -337,6 +337,19 @@ final class TimpBackendManager: @unchecked Sendable {
         import json, os, sys
         from timp.cli import build_config_from_args, build_parser
         from timp.client import TimpClient
+        from timp import buyer as _buyer
+
+        # Auto-fallback from Phala PCCS to Intel official PCS on transient collateral errors.
+        _orig_verify = _buyer.verify_dcap_tdx_attestation
+        def _resilient_verify(*a, **kw):
+            try:
+                return _orig_verify(*a, **kw)
+            except Exception as exc:
+                if "Failed to get collateral" in str(exc) and kw.get("pccs_url") is None:
+                    kw["pccs_url"] = "https://api.trustedservices.intel.com/sgx/certification/v4/"
+                    return _orig_verify(*a, **kw)
+                raise
+        _buyer.verify_dcap_tdx_attestation = _resilient_verify
 
         model = sys.argv[1]
         deposit_micro = int(sys.argv[2])
@@ -373,8 +386,12 @@ final class TimpBackendManager: @unchecked Sendable {
             }
             return CommandActionResult(ok: true, message: "Channel funded with \(String(format: "%.2f", usdcAmount)) USDC.")
         }
-        let err = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        return CommandActionResult(ok: false, message: err.isEmpty ? "Deposit failed (exit \(code))." : String(err.suffix(260)))
+        let errLines = stderr
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let cleanErr = errLines.last ?? "Deposit failed (exit \(code))."
+        return CommandActionResult(ok: false, message: cleanErr)
     }
 
     func withdrawAndReclaim() async -> CommandActionResult {

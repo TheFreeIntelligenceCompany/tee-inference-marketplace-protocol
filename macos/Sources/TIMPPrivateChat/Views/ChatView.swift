@@ -5,7 +5,7 @@ struct ChatView: View {
     @FocusState private var composerFocused: Bool
 
     private let bg = Color(red: 0.055, green: 0.062, blue: 0.078)
-    private let emerald = Color(red: 0.16, green: 0.80, blue: 0.52)
+    private let emerald = Freepi.live
     /// Reading column width shared by the transcript and the composer so their edges line up.
     private let columnWidth: CGFloat = 760
 
@@ -196,8 +196,8 @@ struct ChatView: View {
                     }
                 }
                 .frame(width: 28, height: 28)
-                .foregroundStyle(canSend ? Color.black : Color.white.opacity(0.35))
-                .background(Circle().fill(canSend ? emerald : Color.white.opacity(0.08)))
+                .foregroundStyle(canSend ? Color.white : Color.white.opacity(0.35))
+                .background(Circle().fill(canSend ? Freepi.blueStrong : Color.white.opacity(0.08)))
             }
             .buttonStyle(.plain)
             .help("Send")
@@ -244,7 +244,11 @@ private struct ChatBubbleView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .background(Color(red: 0.13, green: 0.17, blue: 0.23))
+                .background(Freepi.blue.opacity(0.22))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Freepi.blue.opacity(0.35), lineWidth: 1)
+                )
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
@@ -339,7 +343,7 @@ private struct ChatBubbleView: View {
 
     private var roleAccent: Color {
         switch message.role {
-        case .user: return .cyan
+        case .user: return Freepi.blue
         case .assistant: return emerald
         case .system: return .orange
         }

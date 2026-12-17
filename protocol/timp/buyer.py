@@ -427,11 +427,24 @@ def verify_dcap_tdx_attestation(
             collateral = collateral_provider(quote_bytes)
             verified = dcap_qvl.verify(quote_bytes, collateral, ts)
         elif hasattr(dcap_qvl, "get_collateral_and_verify"):
+            def _run_qvl(url: str | None) -> Any:
+                res = (
+                    dcap_qvl.get_collateral_and_verify(quote_bytes, url)
+                    if url is not None
+                    else dcap_qvl.get_collateral_and_verify(quote_bytes)
+                )
+                return asyncio.run(res) if asyncio.iscoroutine(res) else res
+
             if pccs_url is not None:
-                res = dcap_qvl.get_collateral_and_verify(quote_bytes, pccs_url)
+                verified = _run_qvl(pccs_url)
             else:
-                res = dcap_qvl.get_collateral_and_verify(quote_bytes)
-            verified = asyncio.run(res) if asyncio.iscoroutine(res) else res
+                try:
+                    verified = _run_qvl(None)
+                except Exception as first_exc:
+                    if "Failed to get collateral" in str(first_exc):
+                        verified = _run_qvl("https://api.trustedservices.intel.com/sgx/certification/v4/")
+                    else:
+                        raise
         else:
             raise ValueError(
                 "dcap_qvl lacks get_collateral_and_verify and no collateral_provider was supplied"

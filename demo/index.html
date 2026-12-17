@@ -3,21 +3,37 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TIMP Live Demo — Verifiable Confidential AI Inference on Intel TDX + NVIDIA H200</title>
-  <meta name="description" content="Set up Typo and TIMP in 5 minutes to run cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware." />
+  <title>Freepi Private · Powered by TIMP — Verifiable Confidential AI on Intel TDX + NVIDIA H200</title>
+  <meta name="description" content="Freepi Private, powered by TIMP: cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware. Set up in 5 minutes." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23ffffff'/%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M216 245L204 379' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M332 245V335Q332 383 372 383' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M146 181H398' stroke='%23F5A03C' stroke-width='148'/%3E%3Cpath d='M184 217L172 351' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M300 217V307Q300 355 340 355' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M114 153H366' stroke='%233B82F6' stroke-width='148'/%3E%3Cpath d='M182 121L220 153L182 185' stroke='%23ffffff' stroke-width='26'/%3E%3C/g%3E%3Crect x='260' y='115' width='40' height='76' rx='20' fill='%2307152B'/%3E%3C/svg%3E" />
   <style>
     :root {
-      --bg: #f8f7f4;
+      /* Freepi quiet light-mode tokens (free-pi/apps/web/app/globals.css). */
+      --fp-canvas: #fff;
+      --fp-ink: #050505;
+      --fp-hairline: #e6e6e3;
+      --fp-wash: #f5f5f3;
+      --fp-wash-hover: #fafaf9;
+      --fp-pill: #eeeeee;
+      --fp-text-2: #666666;
+      --fp-focus: #2563eb;
+      --fp-focus-soft: rgba(37, 99, 235, .18);
+      --fp-live: rgba(62, 197, 168, .14);
+      --fp-live-ink: #1c7a68;
+      --fp-radius-quiet: 14px;
+      --fp-radius-card: 24px;
+
+      --bg: var(--fp-wash);
       --surface: #ffffff;
-      --ink: #121417;
-      --muted: #525866;
-      --line: #e4e2dc;
-      --code-bg: #14171c;
-      --code-ink: #ebedf0;
-      --code-muted: #8b949e;
-      --accent: #0b6b4f;
-      --accent-soft: #e6f4ef;
-      --accent-line: #b7dfd1;
+      --ink: var(--fp-ink);
+      --muted: var(--fp-text-2);
+      --line: var(--fp-hairline);
+      --code-bg: var(--fp-wash);
+      --code-ink: var(--fp-ink);
+      --code-muted: var(--fp-text-2);
+      --accent: var(--fp-focus);
+      --accent-soft: #eef3fe;
+      --accent-line: #c7d7fb;
       --warn-bg: #fef7e6;
       --warn-ink: #7a4f01;
       --warn-line: #f3d69b;
@@ -25,7 +41,7 @@
       --err-ink: #8c1d1d;
       --err-line: #f3c1c1;
       --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --sans: Arial, Helvetica, sans-serif;
     }
 
     * { box-sizing: border-box; }
@@ -33,7 +49,7 @@
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--bg);
+      background: var(--fp-canvas);
       color: var(--ink);
       font-family: var(--sans);
       line-height: 1.6;
@@ -47,7 +63,8 @@
       border-bottom: 1px solid var(--accent-line);
     }
     a:hover { border-bottom-color: var(--accent); }
-    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    :focus-visible { outline: 3px solid var(--fp-focus); outline-offset: 2px; }
+    ::selection { background: #050505; color: #fff; }
 
     .wrap {
       max-width: 700px;
@@ -67,23 +84,22 @@
       flex-wrap: wrap;
     }
     .brand {
-      font-family: var(--mono);
       font-weight: 700;
-      font-size: 14px;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
+      font-size: 16px;
+      letter-spacing: -0.01em;
       display: flex;
       align-items: center;
       gap: 10px;
+      color: var(--ink);
+      border-bottom: none;
     }
-    .dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--accent);
-      box-shadow: 0 0 0 4px var(--accent-soft);
-      display: inline-block;
-    }
+    .brand:hover { color: var(--ink); }
+    .brand-sub { font-weight: 400; color: var(--muted); font-size: 14px; }
+    .logo-mark { width: 28px; height: 28px; flex-shrink: 0; border-radius: 7px; box-shadow: 0 0 0 1px var(--line); }
+    .hero-brand { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+    .hero-brand .logo-mark { width: 56px; height: 56px; border-radius: var(--fp-radius-quiet); }
+    .hero-brand-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+    .hero-brand-name span { display: block; font-size: 14px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
     .nav-links { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; }
     .nav-links a { color: var(--muted); border-bottom: none; }
     .nav-links a:hover { color: var(--ink); }
@@ -93,12 +109,25 @@
       display: inline-block;
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--accent);
-      background: var(--accent-soft);
-      border: 1px solid var(--accent-line);
-      padding: 4px 10px;
+      font-weight: 600;
+      color: var(--fp-live-ink);
+      background: var(--fp-live);
+      padding: 5px 12px 5px 26px;
       border-radius: 999px;
       margin-bottom: 18px;
+      position: relative;
+      max-width: 100%;
+    }
+    .eyebrow::before {
+      content: "";
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      width: 7px;
+      height: 7px;
+      margin-top: -3.5px;
+      border-radius: 50%;
+      background: var(--fp-live-ink);
     }
     h1 {
       font-size: clamp(30px, 5vw, 44px);
@@ -119,21 +148,20 @@
     .pill {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 14px 16px;
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 18px;
     }
     .pill strong { display: block; font-size: 14px; margin-bottom: 4px; }
     .pill span { font-size: 13px; color: var(--muted); text-wrap: pretty; }
 
     .callout {
-      background: var(--warn-bg);
-      border: 1px solid var(--warn-line);
-      color: var(--warn-ink);
-      border-radius: 10px;
-      padding: 14px 18px;
+      background: var(--fp-wash);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 20px;
       font-size: 14px;
     }
-    .callout strong { color: #593800; }
     .callout ul { margin: 6px 0 0; padding-left: 18px; }
 
     /* Sections */
@@ -159,7 +187,7 @@
       color: #fff;
       width: 24px;
       height: 24px;
-      border-radius: 6px;
+      border-radius: 7px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -170,17 +198,17 @@
     .ok {
       font-size: 14px;
       color: var(--muted);
-      border-left: 3px solid var(--accent-line);
+      border-left: 3px solid #9fd9cb;
       padding: 2px 0 2px 12px;
       margin: -8px 0 18px;
     }
-    .ok strong { color: var(--accent); }
+    .ok strong { color: var(--fp-live-ink); }
 
     /* Fingerprint table */
     .spec-card {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 12px;
+      border-radius: var(--fp-radius-quiet);
       overflow: hidden;
       margin: 16px 0 28px;
     }
@@ -202,10 +230,10 @@
       position: relative;
       background: var(--code-bg);
       color: var(--code-ink);
-      border-radius: 10px;
+      border-radius: var(--fp-radius-quiet);
       margin: 12px 0 22px;
       overflow: hidden;
-      border: 1px solid #262b33;
+      border: 1px solid var(--line);
       min-width: 0;
       max-width: 100%;
     }
@@ -215,25 +243,25 @@
       align-items: center;
       gap: 10px;
       padding: 8px 14px;
-      background: #1c2028;
-      border-bottom: 1px solid #262b33;
+      background: var(--fp-wash-hover);
+      border-bottom: 1px solid var(--line);
       font-family: var(--mono);
       font-size: 11px;
       color: var(--code-muted);
     }
-    .code-head a { color: var(--code-muted); border-bottom-color: #3b4351; }
+    .code-head a { color: var(--accent); }
     .copy-btn {
       font-family: var(--mono);
       font-size: 12px;
-      background: #282e38;
-      color: #e6edf3;
-      border: 1px solid #3b4351;
-      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 8px;
       padding: 5px 12px;
       cursor: pointer;
       flex-shrink: 0;
     }
-    .copy-btn:hover { background: #343c49; }
+    .copy-btn:hover { background: var(--fp-wash); border-color: #cfcfcb; }
     pre {
       margin: 0;
       padding: 14px 16px;
@@ -245,7 +273,7 @@
     code {
       font-family: var(--mono);
       font-size: 0.9em;
-      background: #eceae4;
+      background: var(--fp-pill);
       padding: 2px 5px;
       border-radius: 4px;
       overflow-wrap: anywhere;
@@ -263,8 +291,8 @@
     .faucet-card {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 16px;
+      border-radius: var(--fp-radius-quiet);
+      padding: 18px;
       min-width: 0;
     }
     .faucet-card h4 { margin: 0 0 4px; font-size: 15px; }
@@ -275,7 +303,7 @@
     details {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
+      border-radius: var(--fp-radius-quiet);
       padding: 0 16px;
       margin: 10px 0;
       font-size: 14px;
@@ -298,7 +326,7 @@
       cursor: pointer;
       color: var(--muted);
     }
-    .tab-btn[aria-selected="true"] { background: var(--code-bg); color: #fff; border-color: var(--code-bg); }
+    .tab-btn[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
     .tab-pane[hidden] { display: none; }
 
     /* Verify checks */
@@ -313,8 +341,8 @@
     .verify-list li {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 14px 16px;
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 18px;
       font-size: 14px;
       min-width: 0;
       overflow-wrap: anywhere;
@@ -334,8 +362,8 @@
     .w3-card {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 18px;
+      border-radius: var(--fp-radius-card);
+      padding: 22px;
       margin: 14px 0 18px;
       min-width: 0;
       max-width: 100%;
@@ -367,10 +395,10 @@
       max-width: 100%;
       overflow-wrap: anywhere;
     }
-    .w3-badge-ok { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+    .w3-badge-ok { background: var(--fp-live); color: var(--fp-live-ink); border-color: transparent; }
     .w3-badge-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
     .w3-badge-err { background: var(--err-bg); color: var(--err-ink); border-color: var(--err-line); }
-    .w3-badge-muted { background: #f2f1ed; color: var(--muted); border-color: var(--line); }
+    .w3-badge-muted { background: var(--fp-pill); color: #555555; border-color: transparent; }
 
     .w3-mode-row {
       display: flex;
@@ -442,26 +470,26 @@
       gap: 6px;
       text-decoration: none;
     }
-    .w3-btn:hover:not(:disabled) { background: #08553e; border-color: #08553e; }
-    .w3-btn:disabled, .w3-btn-ghost:disabled { background: #f2f1ed; border-color: var(--line); color: #6b707b; cursor: not-allowed; }
+    .w3-btn:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+    .w3-btn:disabled, .w3-btn-ghost:disabled { background: var(--fp-wash); border-color: var(--line); color: #6b6b6b; cursor: not-allowed; }
     .w3-btn-ghost {
       background: var(--surface);
       color: var(--ink);
       border-color: var(--line);
     }
-    .w3-btn-ghost:hover:not(:disabled) { background: #f2f1ed; border-color: #cfccc4; }
+    .w3-btn-ghost:hover:not(:disabled) { background: var(--fp-wash); border-color: #cfcfcb; }
     .w3-btn-sm { font-size: 12px; padding: 0 11px; min-height: 30px; }
 
     .w3-status {
       margin-top: 12px;
       padding: 11px 14px;
-      border-radius: 9px;
+      border-radius: 12px;
       font-size: 13px;
       line-height: 1.5;
       border: 1px solid var(--line);
     }
-    .w3-status-info { background: #f3f5f7; color: #24303f; border-color: #d7dee6; }
-    .w3-status-ok { background: var(--accent-soft); color: #074b37; border-color: var(--accent-line); }
+    .w3-status-info { background: var(--fp-wash); color: #1f1f1f; border-color: var(--line); }
+    .w3-status-ok { background: var(--fp-live); color: #145a4c; border-color: #bfe8dd; }
     .w3-status-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
     .w3-status-err { background: var(--err-bg); color: var(--err-ink); border-color: var(--err-line); }
     .w3-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
@@ -476,8 +504,8 @@
     .w3-bal-tile {
       background: var(--bg);
       border: 1px solid var(--line);
-      border-radius: 9px;
-      padding: 10px 12px;
+      border-radius: 12px;
+      padding: 12px 14px;
       min-width: 0;
     }
     .w3-bal-label {
@@ -510,7 +538,7 @@
     .w3-chat-log {
       background: var(--bg);
       border: 1px solid var(--line);
-      border-radius: 10px;
+      border-radius: var(--fp-radius-quiet);
       padding: 14px;
       min-height: 220px;
       max-height: 440px;
@@ -531,7 +559,7 @@
     .w3-empty strong { color: var(--ink); display: block; margin-bottom: 6px; font-size: 14px; }
     .w3-empty p { margin: 0; }
     .w3-msg {
-      border-radius: 10px;
+      border-radius: var(--fp-radius-quiet);
       padding: 11px 14px;
       max-width: 92%;
       border: 1px solid var(--line);
@@ -561,13 +589,14 @@
     .w3-msg-meta {
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--accent);
+      color: var(--fp-live-ink);
       margin-top: 8px;
       padding-top: 6px;
       border-top: 1px solid var(--line);
     }
     .w3-card details[open] summary { margin-bottom: 0; }
     .w3-card details .spec-card { border: 0; border-radius: 0; margin: 0 -16px; background: transparent; }
+    .w3-input:focus-visible, .w3-select:focus-visible, .w3-textarea:focus-visible { outline: 3px solid var(--fp-focus-soft); outline-offset: 0; border-color: var(--fp-focus); }
     .w3-deposit-row { margin-bottom: 8px; }
     .w3-card-head-chat { flex-wrap: nowrap; align-items: flex-start; }
     .w3-card-head-chat > .w3-action-row { flex: 1 1 auto; min-width: 0; padding-top: 2px; }
@@ -609,7 +638,7 @@
       .w3-card-head-chat > .w3-btn { order: 1; margin-left: auto; }
       #w3-chat-model { order: 2; }
       .spec-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-      .w3-card { padding: 14px; }
+      .w3-card { padding: 16px; border-radius: 20px; }
       .w3-msg { max-width: 100%; }
       .w3-input { flex: 1 1 100%; width: 100%; }
       .w3-input-sm { flex: 1 1 90px; width: auto; }
@@ -621,9 +650,9 @@
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="wrap" id="top">
     <header class="topbar">
-      <div class="brand"><span class="dot"></span>TIMP · LIVE H200 DEMO</div>
+      <a class="brand" href="#top" aria-label="Freepi Private, powered by TIMP"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><span>Freepi Private</span><span class="brand-sub">· Powered by TIMP</span></a>
       <nav class="nav-links" aria-label="Sections">
         <a href="#web3-chat">Web3 Chat</a>
         <a href="#quickstart">Setup</a>
@@ -635,6 +664,7 @@
     </header>
 
     <section>
+      <div class="hero-brand"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><div class="hero-brand-name">Freepi Private<span>Powered by TIMP</span></div></div>
       <div class="eyebrow" id="live-status">LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED ON TESTNET</div>
       <h1>Run verifiable private AI in 30 seconds with Typo.</h1>
       <p class="lead">

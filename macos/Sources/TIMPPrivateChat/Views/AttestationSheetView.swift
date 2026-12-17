@@ -5,7 +5,7 @@ struct AttestationSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copiedField: String?
 
-    private let emerald = Color(red: 0.16, green: 0.80, blue: 0.52)
+    private let emerald = Freepi.live
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

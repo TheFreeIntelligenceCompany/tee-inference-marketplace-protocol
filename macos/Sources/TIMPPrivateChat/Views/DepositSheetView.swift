@@ -6,7 +6,7 @@ struct DepositSheetView: View {
     @State private var amountText: String = "0.25"
 
     private let presets: [Double] = [0.10, 0.25, 0.50, 1.00]
-    private let emerald = Color(red: 0.16, green: 0.80, blue: 0.52)
+    private let emerald = Freepi.live
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -47,7 +47,7 @@ struct DepositSheetView: View {
                             amountText = label
                         }
                         .buttonStyle(.bordered)
-                        .tint(amountText == label ? emerald : .secondary)
+                        .tint(amountText == label ? Freepi.blue : .secondary)
                     }
                 }
 
@@ -73,7 +73,7 @@ struct DepositSheetView: View {
                     Task { await viewModel.depositUSDC(amount: val) }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(emerald)
+                .tint(Freepi.blueStrong)
                 .disabled((Double(amountText) ?? 0) <= 0 || viewModel.isWalletBusy)
                 .keyboardShortcut(.defaultAction)
             }

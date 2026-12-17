@@ -8,12 +8,11 @@ struct SidebarView: View {
 
     private let surface = Color(red: 0.095, green: 0.105, blue: 0.13)
     private let border = Color.white.opacity(0.08)
-    private let emerald = Color(red: 0.16, green: 0.80, blue: 0.52)
+    private let emerald = Freepi.live
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                headerBrand
                 teeShieldCard
                 walletCard
                 localProxyCard
@@ -21,42 +20,37 @@ struct SidebarView: View {
             .padding(16)
         }
         .background(Color(red: 0.065, green: 0.073, blue: 0.092))
+        // Brand sits in the sidebar's titlebar row, between the traffic lights and the sidebar toggle,
+        // instead of a body header. Toolbar placements put it in the detail column, so it is overlaid.
+        .overlay(alignment: .topLeading) {
+            titlebarBrand
+                .padding(.leading, 90)
+                .padding(.trailing, 50)
+                .frame(height: 52)
+                .allowsHitTesting(false) // keep the titlebar draggable
+                .ignoresSafeArea(edges: .top)
+        }
     }
 
-    // MARK: - Brand Header
+    // MARK: - Titlebar Brand
 
-    private var headerBrand: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [emerald.opacity(0.28), Color.cyan.opacity(0.18)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(emerald.opacity(0.45), lineWidth: 1)
-                    )
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(emerald)
-            }
-            .frame(width: 34, height: 34)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("TIMP Private Chat")
-                    .font(.system(size: 13, weight: .semibold))
+    private var titlebarBrand: some View {
+        HStack(spacing: 8) {
+            FreepiLogoMark(size: 22)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Freepi Private")
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
-                Text("Confidential TEE Inference")
-                    .font(.system(size: 11))
+                Text("Powered by TIMP · Hardware TEE")
+                    .font(.system(size: 10))
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(.secondary)
             }
-            Spacer()
+            .lineLimit(1)
         }
-        .padding(.bottom, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Freepi Private, powered by TIMP hardware TEE")
     }
 
     // MARK: - Verified Hardware TEE Shield Card
@@ -264,7 +258,7 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .tint(emerald)
+                    .tint(Freepi.blueStrong)
                     .disabled(viewModel.isWalletBusy)
 
                     Button {
@@ -286,7 +280,7 @@ struct SidebarView: View {
                         .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.cyan)
+                .foregroundStyle(Freepi.blue)
                 .disabled(viewModel.isWalletBusy)
                 .help("Request free Base Sepolia ETH + USDC from the TIMP faucet")
             }
@@ -354,7 +348,7 @@ struct SidebarView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .tint(emerald)
+                .tint(Freepi.blue)
             }
 
             HStack(spacing: 10) {
@@ -404,7 +398,7 @@ struct SidebarView: View {
                     .font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(copiedCurl ? emerald : .cyan)
+            .foregroundStyle(copiedCurl ? emerald : Freepi.blue)
             .help("Copy a ready-to-run curl request against the local proxy")
         }
         .padding(14)
