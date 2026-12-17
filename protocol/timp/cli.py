@@ -271,6 +271,23 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         provided = self.headers.get("Authorization", "")
         return secrets.compare_digest(provided, expected)
 
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header(
+            "Access-Control-Expose-Headers",
+            "x-timp-channel, x-timp-job, x-timp-charge, x-timp-recovered",
+        )
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Max-Age", "86400")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send_json(
         self,
         status: int,
@@ -279,6 +296,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
     ) -> None:
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
+        self._send_cors_headers()
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         if extra_headers:
@@ -319,6 +337,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         body_bytes = b"".join(_completion_to_sse_chunks(completion))
         self.send_response(200)
+        self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(body_bytes)))
