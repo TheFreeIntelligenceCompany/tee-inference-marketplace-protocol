@@ -5820,11 +5820,21 @@ def _build_service_from_env() -> ProviderService:
     journal = AdmissionJournal(journal_path)
 
     backend_kind = os.environ.get("TIMP_BACKEND", "dev").lower()
+    require_cached_tokens: bool | None = None
+    require_reasoning_tokens: bool | None = None
     if backend_kind == "openai":
         upstream_url = os.environ.get("TIMP_UPSTREAM_URL", "http://vllm:8000")
         strict_usage = os.environ.get("TIMP_STRICT_USAGE", "0") == "1"
-        require_cached_tokens = not strict_usage and rates[0] != rates[1] and prefix_caching_enabled
-        require_reasoning_tokens = not strict_usage and rates[2] != rates[3] and reasoning_enabled
+        req_cached_env = os.environ.get("TIMP_REQUIRE_CACHED_TOKENS", "").strip()
+        if req_cached_env in ("0", "1"):
+            require_cached_tokens = req_cached_env == "1"
+        else:
+            require_cached_tokens = not strict_usage and rates[0] != rates[1] and prefix_caching_enabled
+        req_reasoning_env = os.environ.get("TIMP_REQUIRE_REASONING_TOKENS", "").strip()
+        if req_reasoning_env in ("0", "1"):
+            require_reasoning_tokens = req_reasoning_env == "1"
+        else:
+            require_reasoning_tokens = not strict_usage and rates[2] != rates[3] and reasoning_enabled
         backend: InferenceBackend = OpenAICompatBackend(
             upstream_url,
             upstream_model=os.environ.get("TIMP_UPSTREAM_MODEL") or model_id,
@@ -5884,6 +5894,8 @@ def _build_service_from_env() -> ProviderService:
         journal=journal,
         backend=backend,
         verifier=verifier,
+        require_cached_tokens=require_cached_tokens,
+        require_reasoning_tokens=require_reasoning_tokens,
         strict_settings=strict_settings,
         execution_profile=execution_profile,
     )

@@ -1453,6 +1453,19 @@ class PreInfraHardeningTests(unittest.TestCase):
                 finally:
                     service.journal.close()
 
+            # Explicit TIMP_REQUIRE_CACHED_TOKENS=0 opt-out for vLLM (which omits
+            # prompt_tokens_details on 0-cached-token misses via exclude_none=True).
+            with mock.patch.dict(
+                os.environ, {**env, "TIMP_REQUIRE_CACHED_TOKENS": "0"}, clear=True
+            ):
+                service_vllm = _build_service_from_env()
+                try:
+                    assert isinstance(service_vllm.backend, OpenAICompatBackend)
+                    self.assertFalse(service_vllm.require_cached_tokens)
+                    self.assertFalse(service_vllm.backend.require_cached_tokens)
+                finally:
+                    service_vllm.journal.close()
+
         with self.assertRaisesRegex(ValueError, "cached_tokens is required"):
             OpenAICompatBackend.parse_usage(
                 {"prompt_tokens": 25, "completion_tokens": 10},

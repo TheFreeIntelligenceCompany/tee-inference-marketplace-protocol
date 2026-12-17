@@ -144,6 +144,9 @@ services:
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"
       TIMP_ALLOWED_MODEL_ALIASES: "${TIMP_ALLOWED_MODEL_ALIASES:-}"
       TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
+      # vLLM omits prompt_tokens_details when cached_tokens==0 (exclude_none=True)
+      # and emits {"cached_tokens": N} on every prefix-cache hit.
+      TIMP_REQUIRE_CACHED_TOKENS: "${TIMP_REQUIRE_CACHED_TOKENS:-0}"
       TIMP_STRICT_SETTINGS: "1"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
       TIMP_REASONING_ENABLED: "${TIMP_REASONING_ENABLED:-1}"
