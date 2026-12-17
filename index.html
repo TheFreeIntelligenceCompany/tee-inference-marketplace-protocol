@@ -3,26 +3,45 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TIMP Live Demo — Verifiable Confidential AI Inference on Intel TDX + NVIDIA H200</title>
-  <meta name="description" content="Set up Typo and TIMP in 5 minutes to run cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware." />
+  <title>Freepi Private · Powered by TIMP — Verifiable Confidential AI on Intel TDX + NVIDIA H200</title>
+  <meta name="description" content="Freepi Private, powered by TIMP: cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware. Set up in 5 minutes." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23ffffff'/%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M216 245L204 379' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M332 245V335Q332 383 372 383' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M146 181H398' stroke='%23F5A03C' stroke-width='148'/%3E%3Cpath d='M184 217L172 351' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M300 217V307Q300 355 340 355' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M114 153H366' stroke='%233B82F6' stroke-width='148'/%3E%3Cpath d='M182 121L220 153L182 185' stroke='%23ffffff' stroke-width='26'/%3E%3C/g%3E%3Crect x='260' y='115' width='40' height='76' rx='20' fill='%2307152B'/%3E%3C/svg%3E" />
   <style>
     :root {
-      --bg: #f8f7f4;
+      /* Freepi quiet light-mode tokens (free-pi/apps/web/app/globals.css). */
+      --fp-canvas: #fff;
+      --fp-ink: #050505;
+      --fp-hairline: #e6e6e3;
+      --fp-wash: #f5f5f3;
+      --fp-wash-hover: #fafaf9;
+      --fp-pill: #eeeeee;
+      --fp-text-2: #666666;
+      --fp-focus: #2563eb;
+      --fp-focus-soft: rgba(37, 99, 235, .18);
+      --fp-live: rgba(62, 197, 168, .14);
+      --fp-live-ink: #1c7a68;
+      --fp-radius-quiet: 14px;
+      --fp-radius-card: 24px;
+
+      --bg: var(--fp-wash);
       --surface: #ffffff;
-      --ink: #121417;
-      --muted: #525866;
-      --line: #e4e2dc;
-      --code-bg: #14171c;
-      --code-ink: #ebedf0;
-      --code-muted: #8b949e;
-      --accent: #0b6b4f;
-      --accent-soft: #e6f4ef;
-      --accent-line: #b7dfd1;
+      --ink: var(--fp-ink);
+      --muted: var(--fp-text-2);
+      --line: var(--fp-hairline);
+      --code-bg: var(--fp-wash);
+      --code-ink: var(--fp-ink);
+      --code-muted: var(--fp-text-2);
+      --accent: var(--fp-focus);
+      --accent-soft: #eef3fe;
+      --accent-line: #c7d7fb;
       --warn-bg: #fef7e6;
       --warn-ink: #7a4f01;
       --warn-line: #f3d69b;
+      --err-bg: #fef1f1;
+      --err-ink: #8c1d1d;
+      --err-line: #f3c1c1;
       --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --sans: Arial, Helvetica, sans-serif;
     }
 
     * { box-sizing: border-box; }
@@ -30,11 +49,12 @@
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--bg);
+      background: var(--fp-canvas);
       color: var(--ink);
       font-family: var(--sans);
       line-height: 1.6;
       -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
     }
 
     a {
@@ -43,7 +63,8 @@
       border-bottom: 1px solid var(--accent-line);
     }
     a:hover { border-bottom-color: var(--accent); }
-    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    :focus-visible { outline: 3px solid var(--fp-focus); outline-offset: 2px; }
+    ::selection { background: #050505; color: #fff; }
 
     .wrap {
       max-width: 700px;
@@ -63,23 +84,22 @@
       flex-wrap: wrap;
     }
     .brand {
-      font-family: var(--mono);
       font-weight: 700;
-      font-size: 14px;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
+      font-size: 16px;
+      letter-spacing: -0.01em;
       display: flex;
       align-items: center;
       gap: 10px;
+      color: var(--ink);
+      border-bottom: none;
     }
-    .dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--accent);
-      box-shadow: 0 0 0 4px var(--accent-soft);
-      display: inline-block;
-    }
+    .brand:hover { color: var(--ink); }
+    .brand-sub { font-weight: 400; color: var(--muted); font-size: 14px; }
+    .logo-mark { width: 28px; height: 28px; flex-shrink: 0; border-radius: 7px; box-shadow: 0 0 0 1px var(--line); }
+    .hero-brand { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+    .hero-brand .logo-mark { width: 56px; height: 56px; border-radius: var(--fp-radius-quiet); }
+    .hero-brand-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+    .hero-brand-name span { display: block; font-size: 14px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
     .nav-links { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; }
     .nav-links a { color: var(--muted); border-bottom: none; }
     .nav-links a:hover { color: var(--ink); }
@@ -89,12 +109,25 @@
       display: inline-block;
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--accent);
-      background: var(--accent-soft);
-      border: 1px solid var(--accent-line);
-      padding: 4px 10px;
+      font-weight: 600;
+      color: var(--fp-live-ink);
+      background: var(--fp-live);
+      padding: 5px 12px 5px 26px;
       border-radius: 999px;
       margin-bottom: 18px;
+      position: relative;
+      max-width: 100%;
+    }
+    .eyebrow::before {
+      content: "";
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      width: 7px;
+      height: 7px;
+      margin-top: -3.5px;
+      border-radius: 50%;
+      background: var(--fp-live-ink);
     }
     h1 {
       font-size: clamp(30px, 5vw, 44px);
@@ -102,6 +135,7 @@
       letter-spacing: -0.03em;
       margin: 0 0 16px;
       font-weight: 700;
+      text-wrap: balance;
     }
     .lead { font-size: 18px; color: var(--muted); margin: 0 0 24px; }
 
@@ -114,21 +148,20 @@
     .pill {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 14px 16px;
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 18px;
     }
     .pill strong { display: block; font-size: 14px; margin-bottom: 4px; }
-    .pill span { font-size: 13px; color: var(--muted); }
+    .pill span { font-size: 13px; color: var(--muted); text-wrap: pretty; }
 
     .callout {
-      background: var(--warn-bg);
-      border: 1px solid var(--warn-line);
-      color: var(--warn-ink);
-      border-radius: 10px;
-      padding: 14px 18px;
+      background: var(--fp-wash);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 20px;
       font-size: 14px;
     }
-    .callout strong { color: #593800; }
     .callout ul { margin: 6px 0 0; padding-left: 18px; }
 
     /* Sections */
@@ -138,6 +171,7 @@
       margin: 52px 0 14px;
       padding-top: 24px;
       border-top: 1px solid var(--line);
+      text-wrap: balance;
     }
     h3 {
       font-size: 17px;
@@ -153,7 +187,7 @@
       color: #fff;
       width: 24px;
       height: 24px;
-      border-radius: 6px;
+      border-radius: 7px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -164,17 +198,17 @@
     .ok {
       font-size: 14px;
       color: var(--muted);
-      border-left: 3px solid var(--accent-line);
+      border-left: 3px solid #9fd9cb;
       padding: 2px 0 2px 12px;
       margin: -8px 0 18px;
     }
-    .ok strong { color: var(--accent); }
+    .ok strong { color: var(--fp-live-ink); }
 
     /* Fingerprint table */
     .spec-card {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 12px;
+      border-radius: var(--fp-radius-quiet);
       overflow: hidden;
       margin: 16px 0 28px;
     }
@@ -189,17 +223,17 @@
     }
     .spec-row:last-child { border-bottom: none; }
     .spec-label { font-family: var(--mono); font-size: 12px; color: var(--muted); }
-    .spec-val { font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--ink); }
+    .spec-val { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; color: var(--ink); }
 
     /* Code blocks */
     .code-wrap {
       position: relative;
       background: var(--code-bg);
       color: var(--code-ink);
-      border-radius: 10px;
+      border-radius: var(--fp-radius-quiet);
       margin: 12px 0 22px;
       overflow: hidden;
-      border: 1px solid #262b33;
+      border: 1px solid var(--line);
       min-width: 0;
       max-width: 100%;
     }
@@ -209,25 +243,25 @@
       align-items: center;
       gap: 10px;
       padding: 8px 14px;
-      background: #1c2028;
-      border-bottom: 1px solid #262b33;
+      background: var(--fp-wash-hover);
+      border-bottom: 1px solid var(--line);
       font-family: var(--mono);
       font-size: 11px;
       color: var(--code-muted);
     }
-    .code-head a { color: var(--code-muted); border-bottom-color: #3b4351; }
+    .code-head a { color: var(--accent); }
     .copy-btn {
       font-family: var(--mono);
       font-size: 12px;
-      background: #282e38;
-      color: #e6edf3;
-      border: 1px solid #3b4351;
-      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 8px;
       padding: 5px 12px;
       cursor: pointer;
       flex-shrink: 0;
     }
-    .copy-btn:hover { background: #343c49; }
+    .copy-btn:hover { background: var(--fp-wash); border-color: #cfcfcb; }
     pre {
       margin: 0;
       padding: 14px 16px;
@@ -239,7 +273,7 @@
     code {
       font-family: var(--mono);
       font-size: 0.9em;
-      background: #eceae4;
+      background: var(--fp-pill);
       padding: 2px 5px;
       border-radius: 4px;
       overflow-wrap: anywhere;
@@ -257,8 +291,8 @@
     .faucet-card {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 16px;
+      border-radius: var(--fp-radius-quiet);
+      padding: 18px;
       min-width: 0;
     }
     .faucet-card h4 { margin: 0 0 4px; font-size: 15px; }
@@ -269,7 +303,7 @@
     details {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
+      border-radius: var(--fp-radius-quiet);
       padding: 0 16px;
       margin: 10px 0;
       font-size: 14px;
@@ -281,20 +315,19 @@
     details dd { margin: 2px 0 0; color: var(--muted); }
 
     /* Tabs */
-    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: -4px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
     .tab-btn {
       font-family: var(--mono);
       font-size: 12px;
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 8px 8px 0 0;
+      border-radius: 8px;
       padding: 7px 14px;
       cursor: pointer;
       color: var(--muted);
     }
-    .tab-btn[aria-selected="true"] { background: var(--code-bg); color: #fff; border-color: var(--code-bg); }
+    .tab-btn[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
     .tab-pane[hidden] { display: none; }
-    .tab-pane .code-wrap { border-top-left-radius: 0; }
 
     /* Verify checks */
     .verify-list {
@@ -308,8 +341,8 @@
     .verify-list li {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 14px 16px;
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 18px;
       font-size: 14px;
       min-width: 0;
       overflow-wrap: anywhere;
@@ -325,16 +358,303 @@
       color: var(--muted);
     }
 
+    /* Web3 Private Encrypted Chat */
+    .w3-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-card);
+      padding: 22px;
+      margin: 14px 0 18px;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .w3-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px 14px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .w3-card-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .w3-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      display: inline-block;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+    .w3-badge-ok { background: var(--fp-live); color: var(--fp-live-ink); border-color: transparent; }
+    .w3-badge-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
+    .w3-badge-err { background: var(--err-bg); color: var(--err-ink); border-color: var(--err-line); }
+    .w3-badge-muted { background: var(--fp-pill); color: #555555; border-color: transparent; }
+
+    .w3-mode-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .w3-seg {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--muted);
+      line-height: 1.35;
+      cursor: pointer;
+    }
+    .w3-seg[aria-pressed="true"] {
+      background: var(--ink);
+      color: #ffffff;
+      border-color: var(--ink);
+    }
+    .w3-endpoint-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .w3-input, .w3-select, .w3-textarea {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0 11px;
+      height: 34px;
+      min-width: 0;
+    }
+    .w3-input { flex: 1 1 240px; }
+    .w3-input-sm { flex: 0 1 110px; width: 110px; }
+    .w3-select { font-family: var(--sans); font-size: 13px; }
+    .w3-textarea {
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      width: 100%;
+      resize: vertical;
+      min-height: 76px;
+      height: auto;
+      padding: 8px 11px;
+      background: var(--surface);
+    }
+
+    .w3-btn {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0 14px;
+      min-height: 34px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    .w3-btn:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+    .w3-btn:disabled, .w3-btn-ghost:disabled { background: var(--fp-wash); border-color: var(--line); color: #6b6b6b; cursor: not-allowed; }
+    .w3-btn-ghost {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--line);
+    }
+    .w3-btn-ghost:hover:not(:disabled) { background: var(--fp-wash); border-color: #cfcfcb; }
+    .w3-btn-sm { font-size: 12px; padding: 0 11px; min-height: 30px; }
+
+    .w3-status {
+      margin-top: 12px;
+      padding: 11px 14px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      border: 1px solid var(--line);
+    }
+    .w3-status-info { background: var(--fp-wash); color: #1f1f1f; border-color: var(--line); }
+    .w3-status-ok { background: var(--fp-live); color: #145a4c; border-color: #bfe8dd; }
+    .w3-status-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
+    .w3-status-err { background: var(--err-bg); color: var(--err-ink); border-color: var(--err-line); }
+    .w3-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .w3-micro { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+    .w3-bal-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin: 0 0 12px;
+    }
+    .w3-bal-tile {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px 14px;
+      min-width: 0;
+    }
+    .w3-bal-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .w3-bal-val {
+      font-family: var(--mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 3px;
+      overflow-wrap: anywhere;
+    }
+    .w3-bal-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .w3-action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .w3-chat-log {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      padding: 14px;
+      min-height: 220px;
+      max-height: 440px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .w3-empty {
+      margin: auto;
+      text-align: center;
+      max-width: 480px;
+      color: var(--muted);
+      font-size: 13px;
+      padding: 18px 8px;
+    }
+    .w3-empty strong { color: var(--ink); display: block; margin-bottom: 6px; font-size: 14px; }
+    .w3-empty p { margin: 0; }
+    .w3-msg {
+      border-radius: var(--fp-radius-quiet);
+      padding: 11px 14px;
+      max-width: 92%;
+      border: 1px solid var(--line);
+    }
+    .w3-msg-user {
+      align-self: flex-end;
+      background: var(--accent-soft);
+      border-color: var(--accent-line);
+    }
+    .w3-msg-assistant {
+      align-self: flex-start;
+      background: var(--surface);
+      border-color: var(--line);
+    }
+    .w3-msg-head {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .w3-msg-body {
+      font-size: 14px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: var(--ink);
+    }
+    .w3-msg-meta {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--fp-live-ink);
+      margin-top: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--line);
+    }
+    .w3-card details[open] summary { margin-bottom: 0; }
+    .w3-card details .spec-card { border: 0; border-radius: 0; margin: 0 -16px; background: transparent; }
+    .w3-input:focus-visible, .w3-select:focus-visible, .w3-textarea:focus-visible { outline: 3px solid var(--fp-focus-soft); outline-offset: 0; border-color: var(--fp-focus); }
+    .w3-deposit-row { margin-bottom: 8px; }
+    .w3-card-head-chat { flex-wrap: nowrap; align-items: flex-start; }
+    .w3-card-head-chat > .w3-action-row { flex: 1 1 auto; min-width: 0; padding-top: 2px; }
+    .w3-card-head-chat > .w3-btn { flex-shrink: 0; }
+    .w3-reasoning {
+      background: var(--bg);
+      margin: 6px 0 8px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+    .w3-reasoning summary { padding: 7px 0; font-size: 12px; color: var(--muted); }
+    .w3-composer-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+    .w3-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     @media (max-width: 620px) {
+      .nav-links { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; gap: 6px 20px; }
+      .eyebrow { border-radius: 8px; }
+      .w3-deposit-row .w3-btn { flex: 1 1 100%; }
+      .w3-secondary-row .w3-btn { flex: 1 1 100%; }
+      .w3-card-head-chat { flex-wrap: wrap; align-items: center; }
+      .w3-card-head-chat > .w3-action-row { display: contents; }
+      .w3-card-head-chat > .w3-btn { order: 1; margin-left: auto; }
+      #w3-chat-model { order: 2; }
       .spec-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+      .w3-card { padding: 16px; border-radius: 20px; }
+      .w3-msg { max-width: 100%; }
+      .w3-input { flex: 1 1 100%; width: 100%; }
+      .w3-input-sm { flex: 1 1 90px; width: auto; }
+      .w3-select { flex: 1 1 90px; }
+      .w3-composer-foot .w3-select { flex: 0 0 auto; }
+      .w3-endpoint-row .w3-btn { width: 100%; }
+      .w3-seg { flex: 1 1 140px; text-align: center; }
     }
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="wrap" id="top">
     <header class="topbar">
-      <div class="brand"><span class="dot"></span>TIMP · LIVE H200 DEMO</div>
+      <a class="brand" href="#top" aria-label="Freepi Private, powered by TIMP"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><span>Freepi Private</span><span class="brand-sub">· Powered by TIMP</span></a>
       <nav class="nav-links" aria-label="Sections">
+        <a href="#web3-chat">Web3 Chat</a>
         <a href="#quickstart">Setup</a>
         <a href="#help">Help</a>
         <a href="#verify">Verify</a>
@@ -344,6 +664,7 @@
     </header>
 
     <section>
+      <div class="hero-brand"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><div class="hero-brand-name">Freepi Private<span>Powered by TIMP</span></div></div>
       <div class="eyebrow" id="live-status">LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED ON TESTNET</div>
       <h1>Run verifiable private AI in 30 seconds with Typo.</h1>
       <p class="lead">
@@ -358,7 +679,7 @@
         </div>
         <div class="pill">
           <strong>Verified model</strong>
-          <span>All 51 model files are SHA-256 checked before vLLM starts.</span>
+          <span>All 51 model files are SHA&#8209;256 checked before vLLM starts.</span>
         </div>
         <div class="pill">
           <strong>Signed receipts</strong>
@@ -372,6 +693,161 @@
           <li><strong>You need:</strong> macOS or Linux (Windows: use WSL), <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js 20+</a>, and curl.</li>
           <li><strong>You do not need:</strong> a crypto wallet app, real money, faucets, or an API key.</li>
         </ul>
+      </div>
+    </section>
+
+    <section id="web3-chat" aria-labelledby="web3-chat-heading">
+      <h2 id="web3-chat-heading">Private Encrypted Chat (Web3 · In-Browser)</h2>
+      <p class="muted">
+        Connect any Base Sepolia wallet, deposit testnet USDC into the TIMP <code>DeliveryChannel</code>, verify the live Intel TDX + NVIDIA H200 attestation quote, and chat end-to-end encrypted with <code>TIMP-E2EE-v1</code> (NaCl Box X25519 + XSalsa20-Poly1305) directly from your browser.
+      </p>
+
+      <!-- 1. Enclave Connection & Hardware Attestation -->
+      <div class="w3-card">
+        <div class="w3-card-head">
+          <h3 class="w3-card-title" style="margin:0">Hardware TEE Attestation</h3>
+          <span class="w3-badge w3-badge-muted" id="w3-attest-badge">Not checked</span>
+        </div>
+
+        <div class="w3-mode-row" role="group" aria-label="Enclave transport mode">
+          <button type="button" class="w3-seg" id="w3-mode-direct" aria-pressed="true">Blind HTTPS Relay (Zero-Install)</button>
+          <button type="button" class="w3-seg" id="w3-mode-proxy" aria-pressed="false">Local Proxy (127.0.0.1:8787)</button>
+        </div>
+
+        <div class="w3-endpoint-row">
+          <label for="w3-endpoint-url" class="w3-sr-only">Enclave or local proxy URL</label>
+          <input
+            type="url"
+            id="w3-endpoint-url"
+            class="w3-input"
+            value="https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
+            spellcheck="false"
+          />
+          <button type="button" class="w3-btn w3-btn-ghost" id="w3-verify-btn">Verify &amp; Connect</button>
+        </div>
+
+        <div id="w3-attest-note" class="w3-status w3-status-info" hidden></div>
+
+        <details style="margin-top:12px">
+          <summary>Live measurements &amp; E2EE keys</summary>
+          <div class="spec-card">
+            <div class="spec-row">
+              <div class="spec-label">Intel TDX MRTD</div>
+              <div class="spec-val" id="w3-attest-mrtd">Pinned: 83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Intel TDX RTMR3</div>
+              <div class="spec-val" id="w3-attest-rtmr3">Pinned: 16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Enclave E2EE key</div>
+              <div class="spec-val" id="w3-attest-e2ee">Awaiting /v1/quote…</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">NVIDIA H200 CC</div>
+              <div class="spec-val" id="w3-attest-gpu">Awaiting /v1/attestation…</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Browser X25519 key</div>
+              <div class="spec-val" id="w3-attest-client-pk">Generating local keypair…</div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- 2. Web3 Wallet & Base Sepolia USDC Channel -->
+      <div class="w3-card">
+        <div class="w3-card-head">
+          <h3 class="w3-card-title" style="margin:0">Base Sepolia Wallet &amp; Payment Channel</h3>
+          <div class="w3-action-row">
+            <span class="w3-badge w3-badge-muted" id="w3-net-badge">Not connected</span>
+            <button type="button" class="w3-btn w3-btn-sm" id="w3-connect-btn">Connect Wallet</button>
+            <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-refresh-btn">Refresh</button>
+          </div>
+        </div>
+
+        <div class="w3-bal-grid">
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Wallet ETH (Gas)</div>
+            <div class="w3-bal-val" id="w3-bal-eth">—</div>
+            <div class="w3-bal-sub">Base Sepolia</div>
+          </div>
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Wallet USDC</div>
+            <div class="w3-bal-val" id="w3-bal-usdc">—</div>
+            <div class="w3-bal-sub">ERC-20 · 6 dec</div>
+          </div>
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Active Channel</div>
+            <div class="w3-bal-val" id="w3-bal-chan">—</div>
+            <div class="w3-bal-sub" id="w3-bal-chan-meta">Connect wallet</div>
+          </div>
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Withdrawable</div>
+            <div class="w3-bal-val" id="w3-bal-credit">—</div>
+            <div class="w3-bal-sub">Expired + credit</div>
+          </div>
+        </div>
+
+        <div class="w3-action-row w3-deposit-row">
+          <label for="w3-deposit-amount" class="w3-sr-only">Deposit amount in USDC</label>
+          <input
+            type="number"
+            id="w3-deposit-amount"
+            class="w3-input w3-input-sm"
+            value="0.25"
+            min="0.01"
+            step="0.05"
+            aria-label="Deposit USDC amount"
+          />
+          <label for="w3-deposit-duration" class="w3-sr-only">Channel duration</label>
+          <select id="w3-deposit-duration" class="w3-select" aria-label="Channel duration">
+            <option value="3600" selected>1 hour</option>
+            <option value="21600">6 hours</option>
+            <option value="86400">24 hours</option>
+          </select>
+          <button type="button" class="w3-btn" id="w3-deposit-btn" disabled>Deposit &amp; Open Channel</button>
+        </div>
+        <div class="w3-action-row w3-secondary-row">
+          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-withdraw-btn" disabled>Withdraw Credit to Wallet</button>
+          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-drip-btn" disabled>Drip Testnet ETH + USDC</button>
+        </div>
+
+        <div id="w3-tx-status" class="w3-status w3-status-info" hidden aria-live="polite"></div>
+      </div>
+
+      <!-- 3. Encrypted Chat Interface -->
+      <div class="w3-card">
+        <div class="w3-card-head w3-card-head-chat">
+          <div class="w3-action-row">
+            <span class="w3-badge w3-badge-ok">E2EE · TIMP-E2EE-v1</span>
+            <span class="w3-badge w3-badge-muted" id="w3-chat-model">Jaython/Qwen4-35B-A3B-FP8-Uncensored</span>
+          </div>
+          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-clear-btn">Clear chat</button>
+        </div>
+
+        <div class="w3-chat-log" id="w3-chat-log" role="log" aria-live="polite" aria-label="Encrypted chat transcript"></div>
+
+        <form id="w3-chat-form">
+          <label for="w3-chat-input" class="w3-sr-only">Encrypted prompt message</label>
+          <textarea
+            id="w3-chat-input"
+            class="w3-textarea"
+            placeholder="Ask Qwen4-35B privately… (Enter to encrypt &amp; send, Shift+Enter for newline)"
+            rows="3"
+          ></textarea>
+          <div class="w3-composer-foot">
+            <div class="w3-action-row">
+              <label for="w3-max-tokens" class="muted" style="font-size:12px">Max tokens:</label>
+              <select id="w3-max-tokens" class="w3-select">
+                <option value="256">256</option>
+                <option value="512" selected>512</option>
+                <option value="1024">1024</option>
+              </select>
+            </div>
+            <button type="submit" class="w3-btn" id="w3-send-btn">Encrypt &amp; Send</button>
+          </div>
+        </form>
       </div>
     </section>
 
@@ -478,7 +954,7 @@
         </div>
         <div class="spec-row">
           <div class="spec-label">Model</div>
-          <div class="spec-val">Qwen/Qwen4-35B-A3B-FP8 (HF rev 96ea0a8503cae69ab63ba4710bce595e50d2998e)</div>
+          <div class="spec-val">Jaython/Qwen4-35B-A3B-FP8-Uncensored</div>
         </div>
         <div class="spec-row">
           <div class="spec-label">Model manifest ID</div>
@@ -498,7 +974,7 @@
         </div>
         <div class="spec-row">
           <div class="spec-label">Intel TDX RTMR3</div>
-          <div class="spec-val">5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b</div>
+          <div class="spec-val">16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
         </div>
         <div class="spec-row">
           <div class="spec-label">NVIDIA H200 CC</div>
@@ -695,5 +1171,6 @@ with OpenAI.connect() as client:
       });
     });
   </script>
+  <script type="module" src="timp-web3-chat.js"></script>
 </body>
 </html>
