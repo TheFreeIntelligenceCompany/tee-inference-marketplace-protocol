@@ -1354,8 +1354,6 @@ async function sendChatMessage(promptText) {
         messages: wireMessages,
         max_tokens: maxTokens,
         temperature,
-        tool_choice: "none",
-        parallel_tool_calls: false,
       }),
     });
     const inferData = await inferRes.json();
