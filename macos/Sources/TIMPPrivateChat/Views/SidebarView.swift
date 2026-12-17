@@ -12,13 +12,13 @@ struct SidebarView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 headerBrand
                 teeShieldCard
                 walletCard
                 localProxyCard
             }
-            .padding(14)
+            .padding(16)
         }
         .background(Color(red: 0.065, green: 0.073, blue: 0.092))
     }
@@ -48,7 +48,7 @@ struct SidebarView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("TIMP Private Chat")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                 Text("Confidential TEE Inference")
                     .font(.system(size: 11))
@@ -56,7 +56,7 @@ struct SidebarView: View {
             }
             Spacer()
         }
-        .padding(.bottom, 2)
+        .padding(.bottom, 4)
     }
 
     // MARK: - Verified Hardware TEE Shield Card
@@ -65,7 +65,7 @@ struct SidebarView: View {
         Button {
             viewModel.showAttestationSheet = true
         } label: {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: shieldIconName)
                         .font(.system(size: 15, weight: .semibold))
@@ -94,7 +94,7 @@ struct SidebarView: View {
 
                 Divider().overlay(border)
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 8) {
                     attestationMiniRow(
                         label: "MRTD",
                         value: HexCodec.short(viewModel.attestation.mrtd ?? TIMPConfig.pinnedMRTD, head: 10, tail: 6),
@@ -113,10 +113,10 @@ struct SidebarView: View {
                 }
 
                 Text("Inspect hardware quote, RTMR3 & E2EE key")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            .padding(12)
+            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(surface)
             .overlay(
@@ -124,19 +124,21 @@ struct SidebarView: View {
                     .stroke(statusColor.opacity(viewModel.attestation.status == .verified ? 0.35 : 0.16), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
     private func attestationMiniRow(label: String, value: String, ok: Bool) -> some View {
-        HStack {
+        HStack(spacing: 6) {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
             Spacer()
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
             Image(systemName: ok ? "checkmark.circle.fill" : "circle.dashed")
                 .font(.system(size: 11))
                 .foregroundStyle(ok ? emerald : .secondary)
@@ -165,10 +167,10 @@ struct SidebarView: View {
     // MARK: - Base Sepolia Wallet & Channel Card
 
     private var walletCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Base Sepolia Wallet", systemImage: "wallet.pass.fill")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
                 Button {
@@ -183,7 +185,7 @@ struct SidebarView: View {
             }
 
             if let addr = viewModel.wallet.address {
-                HStack(spacing: 6) {
+                HStack(spacing: 10) {
                     Text(HexCodec.short(addr, head: 10, tail: 8))
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.88))
@@ -209,10 +211,10 @@ struct SidebarView: View {
                         .help("View on Base Sepolia Basescan")
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .background(Color.black.opacity(0.28))
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
                 Text("No local wallet yet (~/.typo/timp/wallet.key)")
                     .font(.system(size: 11))
@@ -220,12 +222,13 @@ struct SidebarView: View {
             }
 
             // Balances Grid
-            VStack(spacing: 7) {
-                balanceRow(title: "Wallet ETH", value: "\(viewModel.wallet.ethBalanceFormatted) ETH")
-                balanceRow(title: "Wallet USDC", value: "\(viewModel.wallet.usdcFormatted) USDC")
+            VStack(spacing: 8) {
+                balanceRow(title: "Wallet ETH", amount: viewModel.wallet.ethBalanceFormatted, unit: "ETH")
+                balanceRow(title: "Wallet USDC", amount: viewModel.wallet.usdcFormatted, unit: "USDC")
                 balanceRow(
                     title: "Active Channel",
-                    value: "\(viewModel.wallet.channelFormatted) USDC",
+                    amount: viewModel.wallet.channelFormatted,
+                    unit: "USDC",
                     accent: viewModel.wallet.activeChannelRemainingMicro > 0 ? emerald : nil,
                     subtitle: viewModel.wallet.activeChannelTTLSeconds > 0
                         ? formatTTL(viewModel.wallet.activeChannelTTLSeconds)
@@ -233,7 +236,8 @@ struct SidebarView: View {
                 )
                 balanceRow(
                     title: "Withdrawable Credit",
-                    value: "\(viewModel.wallet.creditFormatted) USDC"
+                    amount: viewModel.wallet.creditFormatted,
+                    unit: "USDC"
                 )
             }
 
@@ -245,59 +249,49 @@ struct SidebarView: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background((banner.isError ? Color.red : emerald).opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            // Action Buttons
-            VStack(spacing: 7) {
-                Button {
-                    Task { await viewModel.dripFaucet() }
-                } label: {
-                    HStack {
-                        Image(systemName: "drop.fill")
-                        Text("Drip Faucet (Free Testnet)")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered)
-                .tint(.cyan)
-                .disabled(viewModel.isWalletBusy)
-
-                HStack(spacing: 7) {
+            // Action Buttons: Deposit is the one primary action; faucet is a quiet utility link.
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         viewModel.showDepositSheet = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.down.circle.fill")
-                            Text("Deposit")
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        Label("Deposit", systemImage: "arrow.down.circle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .tint(emerald)
                     .disabled(viewModel.isWalletBusy)
 
                     Button {
                         Task { await viewModel.withdrawCredit() }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.circle")
-                            Text("Withdraw")
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        Label("Withdraw", systemImage: "arrow.up.circle")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.large)
                     .disabled(viewModel.isWalletBusy)
                 }
+
+                Button {
+                    Task { await viewModel.dripFaucet() }
+                } label: {
+                    Label("Drip free testnet funds", systemImage: "drop.fill")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.cyan)
+                .disabled(viewModel.isWalletBusy)
+                .help("Request free Base Sepolia ETH + USDC from the TIMP faucet")
             }
         }
-        .padding(12)
+        .padding(14)
         .background(surface)
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -306,33 +300,40 @@ struct SidebarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private func balanceRow(title: String, value: String, accent: Color? = nil, subtitle: String? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 11.5))
+    /// One balance line: label (+ optional inline note) left, tabular amount + muted unit right.
+    private func balanceRow(title: String, amount: String, unit: String, accent: Color? = nil, subtitle: String? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary.opacity(0.8))
-                }
+                    .lineLimit(1)
             }
-            Spacer()
-            Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            Spacer(minLength: 8)
+            Text(amount)
+                .font(.system(size: 12.5, weight: .semibold))
+                .monospacedDigit()
                 .foregroundStyle(accent ?? .white.opacity(0.92))
+            Text(unit)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, alignment: .leading)
         }
     }
 
     // MARK: - Local Verifying Proxy Card
 
     private var localProxyCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Local OpenAI Proxy")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                     HStack(spacing: 5) {
                         Circle()
@@ -352,12 +353,13 @@ struct SidebarView: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .controlSize(.small)
                 .tint(emerald)
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 10) {
                 Text(TIMPConfig.localProxyOpenAIBaseURL)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.85))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -374,14 +376,14 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .help("Copy OpenAI base URL")
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(Color.black.opacity(0.28))
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             if case .error(let msg) = viewModel.proxyState {
                 Text(msg)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.red.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -397,17 +399,15 @@ struct SidebarView: View {
                 copiedCurl = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedCurl = false }
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: copiedCurl ? "checkmark" : "terminal")
-                    Text(copiedCurl ? "Copied curl example" : "Copy curl Example")
-                }
-                .font(.system(size: 11, weight: .medium))
-                .frame(maxWidth: .infinity)
+                Label(copiedCurl ? "Copied curl example" : "Copy curl example",
+                      systemImage: copiedCurl ? "checkmark" : "terminal")
+                    .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.plain)
+            .foregroundStyle(copiedCurl ? emerald : .cyan)
+            .help("Copy a ready-to-run curl request against the local proxy")
         }
-        .padding(12)
+        .padding(14)
         .background(surface)
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
