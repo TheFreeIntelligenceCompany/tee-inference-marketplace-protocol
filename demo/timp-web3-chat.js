@@ -28,6 +28,8 @@ const CONFIG = {
   usdcAddress: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
   contractAddress: "0xA54538446Add7a6cCbb62087eA9a433eA712806e",
   defaultEnclaveUrl:
+    "https://timp-sepolia-faucet.vercel.app/relay",
+  directEnclaveUrl:
     "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network",
   defaultProxyUrl: "http://127.0.0.1:8787",
   defaultProxyToken: "timp-local",
@@ -39,7 +41,7 @@ const CONFIG = {
   pinnedMrtd:
     "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97",
   pinnedRtmr3:
-    "756f32f7ab1e2b660a0691621d57126e39ff9704353e212dc527333180756a44cd4f2ef812808cf6164e92a6e447a102",
+    "16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4",
   rateDenominator: 1_000_000,
   e2eePrefix: "TIMP-E2EE-v1:",
   deliveryFrame: "InferenceDeliveryV1/",
