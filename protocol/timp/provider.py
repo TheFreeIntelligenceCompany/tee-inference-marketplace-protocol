@@ -1731,12 +1731,19 @@ class OpenAICompatBackend(InferenceBackend):
             usage.get("completion_tokens"), "usage.completion_tokens"
         )
 
+        has_prompt_details_key = "prompt_tokens_details" in usage
         prompt_details = usage.get("prompt_tokens_details")
         cached_raw = prompt_details.get("cached_tokens") if isinstance(prompt_details, Mapping) else None
         if cached_raw is None:
             if strict:
                 raise ValueError("strict usage mode requires prompt_tokens_details.cached_tokens")
-            if require_cached_tokens:
+            if require_cached_tokens and not (
+                has_prompt_details_key
+                and (
+                    prompt_details is None
+                    or (isinstance(prompt_details, Mapping) and "cached_tokens" in prompt_details)
+                )
+            ):
                 raise ValueError(
                     "prompt_tokens_details.cached_tokens is required when cached/uncached rates differ"
                 )
@@ -1746,6 +1753,7 @@ class OpenAICompatBackend(InferenceBackend):
                 cached_raw, "usage.prompt_tokens_details.cached_tokens"
             )
 
+        has_completion_details_key = "completion_tokens_details" in usage
         completion_details = usage.get("completion_tokens_details")
         detail_reasoning = (
             completion_details.get("reasoning_tokens")
@@ -1765,7 +1773,16 @@ class OpenAICompatBackend(InferenceBackend):
                 raise ValueError(
                     "strict usage mode requires completion_tokens_details.reasoning_tokens"
                 )
-            if require_reasoning_tokens:
+            if require_reasoning_tokens and not (
+                has_completion_details_key
+                and (
+                    completion_details is None
+                    or (
+                        isinstance(completion_details, Mapping)
+                        and "reasoning_tokens" in completion_details
+                    )
+                )
+            ):
                 raise ValueError(
                     "completion_tokens_details.reasoning_tokens is required when visible/reasoning rates differ"
                 )
