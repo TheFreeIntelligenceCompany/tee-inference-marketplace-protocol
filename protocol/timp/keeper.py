@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import argparse
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field, is_dataclass, replace
 from email.utils import parsedate_to_datetime
 try:
     import fcntl
@@ -68,6 +68,8 @@ DEFAULT_MAX_FEE_BUMPS = 3
 DEFAULT_FEE_BUMP_FACTOR = 1.25
 DEFAULT_TX_RECEIPT_TIMEOUT_SEC = 120.0
 DEFAULT_UNCONFIRMED_INTENT_GRACE_SEC = 15.0
+# Voucher lifetime: once a stuck tx is this old its batch can no longer be rebuilt or paid.
+DEFAULT_STUCK_TX_REPLACE_SEC = 300.0
 DEFAULT_FALLBACK_PRIORITY_FEE_WEI = 1_000_000_000  # 1 gwei
 DEFAULT_MAX_FEE_PER_GAS_WEI = 50_000_000_000  # 50 gwei
 DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI = 5_000_000_000  # 5 gwei
@@ -771,10 +773,13 @@ def _envelope_fingerprint(env: ClaimEnvelope) -> str:
 
 
 def _estimate_entry_gas(env: ClaimEnvelope) -> int:
-    """Conservative upper-bound gas estimate for a single `DeliveryChannel.Entry`."""
+    """Conservative upper-bound gas estimate for a single `DeliveryChannel.Entry`.
+
+    Per package byte: 16 calldata + 12 reserved by `settleMany` for later rows + 4 for memory.
+    """
     return (
         280_000
-        + len(env.encrypted) * 24
+        + len(env.encrypted) * 32
         + len(env.voucher_sig) * 16
         + len(env.witness_sig) * 16
     )
@@ -1160,6 +1165,7 @@ class KeeperService:
         max_fee_bumps: int = DEFAULT_MAX_FEE_BUMPS,
         tx_receipt_timeout_sec: float = DEFAULT_TX_RECEIPT_TIMEOUT_SEC,
         unconfirmed_intent_grace_sec: float = DEFAULT_UNCONFIRMED_INTENT_GRACE_SEC,
+        stuck_tx_replace_sec: float = DEFAULT_STUCK_TX_REPLACE_SEC,
         max_fee_per_gas_wei: int = DEFAULT_MAX_FEE_PER_GAS_WEI,
         max_priority_fee_per_gas_wei: int = DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
         expected_chain_id: int | None = None,
@@ -1193,6 +1199,9 @@ class KeeperService:
             raise ValueError("tx_receipt_timeout_sec must be positive")
         if unconfirmed_intent_grace_sec < 0:
             raise ValueError("unconfirmed_intent_grace_sec must be non-negative")
+        if stuck_tx_replace_sec < 0:
+            raise ValueError("stuck_tx_replace_sec must be non-negative")
+        self.stuck_tx_replace_sec = float(stuck_tx_replace_sec)
         if isinstance(max_fee_per_gas_wei, bool) or max_fee_per_gas_wei <= 0:
             raise ValueError("max_fee_per_gas_wei must be a positive integer")
         if isinstance(max_priority_fee_per_gas_wei, bool) or max_priority_fee_per_gas_wei <= 0:
@@ -2779,6 +2788,8 @@ class KeeperService:
         - If still pending with DIFFERENT calldata, refuses to replace it and raises
           `PendingTxConflictError` (unless `broadcast_confirmed` is False and the node confirms
           the tx is absent and both confirmed and pending nonces still equal `intent.nonce`).
+          Once the pending tx is `stuck_tx_replace_sec` old, the new calldata replaces it at the
+          same nonce, so one unmined tx cannot halt settlement. Only one of the two can mine.
         - If still pending with the SAME calldata, enforces the lifetime per-nonce `max_fee_bumps`
           limit and absolute fee caps (`max_fee_per_gas_wei`, `max_priority_fee_per_gas_wei`),
           raising `KeeperTxPausedError` without broadcasting if either ceiling is reached.
@@ -2882,27 +2893,48 @@ class KeeperService:
                             inflight = None
 
                 if inflight is not None:
-                    if (
-                        inflight.chain_id != chain_id
-                        or inflight.sender.lower() != self.sender.lower()
-                        or inflight.calldata_hash != calldata_hash
-                    ):
-                        raise PendingTxConflictError(
-                            f"pending tx at nonce={inflight.nonce} (chain={inflight.chain_id}, "
-                            f"calldata={inflight.calldata_hash[:18]}) blocks unrelated tx "
-                            f"(chain={chain_id}, calldata={calldata_hash[:18]})"
+                    same_account = (
+                        inflight.chain_id == chain_id
+                        and inflight.sender.lower() == self.sender.lower()
+                    )
+                    replacing = False
+                    if not same_account or inflight.calldata_hash != calldata_hash:
+                        if same_account and inflight.created_at <= 0:
+                            # Legacy WAL without a timestamp: start its clock now.
+                            inflight = replace(inflight, created_at=time.time())
+                            self._set_inflight_tx(inflight)
+                        replacing = (
+                            same_account
+                            and confirmed_nonce == inflight.nonce
+                            and time.time() - inflight.created_at >= self.stuck_tx_replace_sec
                         )
-                    if inflight.bump_count >= max_fee_bumps:
-                        raise KeeperTxPausedError(
-                            f"nonce={inflight.nonce} reached lifetime max_fee_bumps "
-                            f"({inflight.bump_count}/{max_fee_bumps}); manual intervention required"
-                        )
-                    reuse_nonce = inflight.nonce
-                    sent_hashes = list(inflight.tx_hashes)
-                    cur_bump_count = inflight.bump_count + 1
-                    min_max_fee = self._bump_fee(inflight.max_fee)
-                    min_priority_fee = self._bump_fee(inflight.max_priority_fee)
-                    prior_broadcast_confirmed = bool(inflight.broadcast_confirmed)
+                        if not replacing:
+                            raise PendingTxConflictError(
+                                f"pending tx at nonce={inflight.nonce} (chain={inflight.chain_id}, "
+                                f"calldata={inflight.calldata_hash[:18]}) blocks unrelated tx "
+                                f"(chain={chain_id}, calldata={calldata_hash[:18]})"
+                            )
+                    if replacing:
+                        reuse_nonce = inflight.nonce
+                        # Bump only over a tx the node still holds; a dropped one has no fee floor,
+                        # and bumping it anyway would climb to the fee cap while unfunded.
+                        if self._try_get_nonce("pending") != inflight.nonce:
+                            min_max_fee = self._bump_fee(inflight.max_fee)
+                            min_priority_fee = self._bump_fee(inflight.max_priority_fee)
+                        prior_broadcast_confirmed = True
+                        logger.warning("Replacing stuck tx at nonce=%d with a new batch", reuse_nonce)
+                    else:
+                        if inflight.bump_count >= max_fee_bumps:
+                            raise KeeperTxPausedError(
+                                f"nonce={inflight.nonce} reached lifetime max_fee_bumps "
+                                f"({inflight.bump_count}/{max_fee_bumps}); manual intervention required"
+                            )
+                        reuse_nonce = inflight.nonce
+                        sent_hashes = list(inflight.tx_hashes)
+                        cur_bump_count = inflight.bump_count + 1
+                        min_max_fee = self._bump_fee(inflight.max_fee)
+                        min_priority_fee = self._bump_fee(inflight.max_priority_fee)
+                        prior_broadcast_confirmed = bool(inflight.broadcast_confirmed)
 
             if reuse_nonce is not None:
                 nonce: int | None = reuse_nonce

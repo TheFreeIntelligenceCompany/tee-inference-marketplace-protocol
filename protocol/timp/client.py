@@ -74,6 +74,8 @@ from timp.recovery import (
     RecoveryReader,
 )
 from timp.registry import (
+    FULL_MEASUREMENT_CHAIN_IDS,
+    TDX_REGISTERS,
     ProviderEntry,
     ProviderRegistry,
     _normalize_hex,
@@ -168,6 +170,8 @@ class TimpConfig:
     registry_signer: Optional[str] = None
     registry: Optional[ProviderRegistry] = None
     require_gpu_attestation: bool = False
+    # Highest rate this buyer will fund on any token class (micro-USDC per 1M tokens).
+    max_price_per_1m_micro_usdc: int = 100_000_000
 
     def __post_init__(self) -> None:
         if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
@@ -193,6 +197,12 @@ class TimpConfig:
             or self.budget_micro_usdc <= 0
         ):
             raise ValueError("budget_micro_usdc must be a positive integer")
+        if (
+            isinstance(self.max_price_per_1m_micro_usdc, bool)
+            or not isinstance(self.max_price_per_1m_micro_usdc, int)
+            or self.max_price_per_1m_micro_usdc <= 0
+        ):
+            raise ValueError("max_price_per_1m_micro_usdc must be a positive integer")
         if (
             isinstance(self.channel_deadline_sec, bool)
             or not isinstance(self.channel_deadline_sec, int)
@@ -436,6 +446,15 @@ class TimpClient:
                 f"rpc_chain_id_mismatch: expected {int(config.expected_chain_id)}, got {self.chain_id}"
             )
 
+        pinned = getattr(config.attestation_verifier, "pinned_registers", None)
+        if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and pinned is not None:
+            missing = [r for r in TDX_REGISTERS if r not in pinned]
+            if missing:
+                raise ValueError(
+                    f"attestation policy on chain {self.chain_id} must pin every TDX register; "
+                    f"missing {', '.join(missing)}"
+                )
+
         self._contract = self._w3.eth.contract(
             address=config.contract_address,
             abi=DELIVERY_CHANNEL_ABI,
@@ -470,6 +489,9 @@ class TimpClient:
 
         self._open_locks_guard = threading.Lock()
         self._open_locks: dict[tuple[str, str], threading.Lock] = {}
+        # ponytail: in-process only; two processes sharing one wallet.db can each spend the
+        # remaining budget. Reserve it in SQLite if that becomes a real setup.
+        self._funding_lock = threading.Lock()
 
         self._token_lock = threading.Lock()
         self._token_address: str | None = None
@@ -1348,6 +1370,68 @@ class TimpClient:
             f"(checked {len(self.config.provider_urls)} provider URL(s))"
         )
 
+    def _check_quote_price(self, quote: ProviderQuote, entry: ProviderEntry | None) -> None:
+        """Refuse to fund rates above the buyer's cap or the provider's published price."""
+        cap = self.config.max_price_per_1m_micro_usdc
+        listed_in = entry.price_per_1m_input_micro_usdc if entry is not None else None
+        listed_out = entry.price_per_1m_output_micro_usdc if entry is not None else None
+        limits = (listed_in, listed_in, listed_out, listed_out)
+        for name, rate, listed in zip(("uncached", "cached", "visible", "reasoning"), quote.rates, limits):
+            limit = cap if listed is None else min(cap, listed)
+            if rate > limit:
+                raise ValueError(
+                    f"provider {quote.provider_url!r} quoted {rate} micro-USDC per 1M {name} tokens, "
+                    f"above the allowed {limit}"
+                )
+
+    def _settle_earlier_opens(self) -> None:
+        """Adopt already-broadcast opens and release expired unpaid vouchers before funding more."""
+        try:
+            if self._unfinished_opens():
+                self._wallet.resume_open_intents(
+                    self._w3,
+                    expected_chain_id=self.chain_id,
+                    tx_timeout=self.config.tx_timeout_sec,
+                    wait_for_confirmations=True,
+                    track_only=True,
+                )
+            if any(
+                self._wallet.outstanding_ceiling(ch.channel_id)
+                for ch in self._wallet.list_channels(active_only=False)
+                if ch.chain_id == self.chain_id
+            ):
+                self._wallet.reconcile_expired(self._w3, expected_chain_id=self.chain_id)
+        except Exception as exc:
+            # Unresolved opens and vouchers stay counted at their full amount below.
+            _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
+
+    def _unfinished_opens(self) -> list[Any]:
+        return [
+            intent
+            for intent in self._wallet.list_open_intents()
+            if intent.chain_id == self.chain_id
+            and to_checksum_address(intent.contract) == self.config.contract_address
+            and intent.status not in ("confirmed", "failed", "abandoned")
+            and (intent.open_tx_hash or intent.open_tx_hashes)
+        ]
+
+    def _committed_budget(self) -> int:
+        """Micro-USDC counted against the budget: live deposits, unconfirmed opens, past spending."""
+        now = int(time.time())
+        total = sum(int(intent.deposit) for intent in self._unfinished_opens())
+        for ch in self._wallet.list_channels(active_only=False):
+            if (
+                ch.chain_id != self.chain_id
+                or to_checksum_address(ch.contract) != self.config.contract_address
+            ):
+                continue
+            if not ch.closed and ch.deadline > now:
+                total += int(ch.deposit)
+            else:
+                # The unspent remainder is refundable to the buyer, so only vouchers count.
+                total += int(ch.deposit) - self._wallet.channel_capacity(ch.channel_id)
+        return total
+
     def ensure_channel(
         self,
         model: str,
@@ -1409,16 +1493,19 @@ class TimpClient:
             quote = self._find_provider_quote(model)
         open_lock = self._get_open_lock(model, quote.provider_url)
 
-        with open_lock:
+        if entry is None:
+            entry = self._entry_for_url(quote.provider_url, model=model)
+        self._check_quote_price(quote, entry)
+
+        with open_lock, self._funding_lock:
+            self._settle_earlier_opens()
             existing = self._find_usable_channel(
                 model, min_capacity, provider_url=quote.provider_url
             )
             if existing is not None:
                 return existing
 
-            already_committed = sum(
-                int(ch.deposit) for ch in self._wallet.list_channels(active_only=True)
-            )
+            already_committed = self._committed_budget()
             remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
             if min_capacity > remaining_budget:
                 raise InsufficientBudgetError(
@@ -2791,6 +2878,8 @@ class TimpClient:
         withdrawn_micro_usdc = 0
         withdraw_tx_hash: str | None = None
 
+        with self._funding_lock:
+            self._settle_earlier_opens()
         all_channels = self._wallet.list_channels(active_only=False)
         for ch in all_channels:
             if ch.closed or ch.deadline > now:

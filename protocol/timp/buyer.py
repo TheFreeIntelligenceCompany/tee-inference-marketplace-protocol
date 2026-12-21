@@ -407,10 +407,10 @@ def verify_dcap_tdx_attestation(
                 )
     else:
         assert normalized_flat is not None
-        candidates = {parsed_quote["mrtd"].lower(), parsed_quote["rtmr3"].lower()}
-        if not (candidates & normalized_flat):
+        # MRTD alone is shared by every app on the same firmware, so both must be approved.
+        if not {parsed_quote["mrtd"].lower(), parsed_quote["rtmr3"].lower()} <= normalized_flat:
             raise ValueError(
-                "TDX quote measurements (mrtd/rtmr3) are not in expected_measurements"
+                "TDX quote measurements (mrtd/rtmr3) are not both in expected_measurements"
             )
 
     try:
@@ -462,7 +462,7 @@ def verify_dcap_tdx_attestation(
         if allow_sw_hardening
         else _ACCEPTABLE_DCAP_STATUSES
     )
-    if status is not None and str(status) not in allowed_statuses:
+    if status is None or str(status) not in allowed_statuses:
         raise ValueError(f"Intel TDX DCAP quote verification status rejected: {status!r}")
 
 
@@ -494,6 +494,12 @@ def make_dcap_tdx_attestation_verifier(
             allow_sw_hardening=allow_sw_hardening,
         )
 
+    # Lets TimpClient refuse a partial policy on real-money chains.
+    _verifier.pinned_registers = (  # type: ignore[attr-defined]
+        frozenset(str(k).strip().lower() for k in expected_measurements)
+        if isinstance(expected_measurements, Mapping)
+        else frozenset({"mrtd", "rtmr3"})
+    )
     return _verifier
 
 
@@ -2693,6 +2699,7 @@ class BuyerWallet:
         tx_timeout: int = 120,
         wait_for_confirmations: bool = False,
         rebroadcast_unseen: bool = False,
+        track_only: bool = False,
     ) -> dict[str, int]:
         """Resume unfinished `channel_open_intents` for the RPC's chain ID.
 
@@ -2719,6 +2726,8 @@ class BuyerWallet:
           (tx absent from node/mempool and `latest_nonce == recorded_nonce`), marks `'needs_rebroadcast'`
           (or cleanly re-broadcasts with the exact same salt/terms/deposit when `rebroadcast_unseen=True`).
         - Never mints a duplicate random salt when an intent is already journaled.
+        - With `track_only=True`, never sends a transaction: only opens that were already
+          broadcast are followed to completion, so an abandoned attempt cannot lock new funds.
         """
         if confirmations is not None and (
             isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0
@@ -2797,6 +2806,12 @@ class BuyerWallet:
                 if anchor_state == "funded":
                     self._activate_open_intent(intent)
                     confirmed_count += 1
+                    continue
+
+                if track_only and not self._candidate_tx_hashes(
+                    intent.open_tx_hashes, intent.open_tx_hash
+                ):
+                    pending_count += 1
                     continue
 
                 channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
@@ -6161,6 +6176,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
                     expected_chain_id=expected_chain_id,
                     confirmations=self.reconcile_confirmations,
                     wait_for_confirmations=False,
+                    track_only=True,
                 )
             except Exception as exc:
                 self._reconcile_error_count += 1

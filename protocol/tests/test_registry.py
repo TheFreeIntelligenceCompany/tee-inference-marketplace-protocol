@@ -407,6 +407,7 @@ def test_health_ttl_failover_recovery_and_all_unhealthy_fallback() -> None:
 
 def test_verify_measurement_allowlist_passes_and_rejects_mismatches() -> None:
     entry = _make_entry(
+        chain_id=84532,
         expected_mrtd=MRTD_A,
         expected_rtmr3=RTMR3_A,
         expected_tls_pubkey_sha256=TLS_PIN_A,
@@ -454,7 +455,7 @@ def test_verify_measurement_allowlist_passes_and_rejects_mismatches() -> None:
 
 
 def test_verify_measurement_allowlist_nested_and_tdx_quote() -> None:
-    entry = _make_entry(expected_mrtd=MRTD_A, expected_rtmr3=RTMR3_A)
+    entry = _make_entry(chain_id=84532, expected_mrtd=MRTD_A, expected_rtmr3=RTMR3_A)
 
     # Nested measurements object
     verify_measurement_allowlist(
@@ -472,7 +473,7 @@ def test_verify_measurement_allowlist_nested_and_tdx_quote() -> None:
         verify_measurement_allowlist(entry, {"mrtd": MRTD_A, "tdx_quote": bad_quote_hex})
 
     # Entry with no allowlist expectations permits arbitrary mapping report
-    unpinned = _make_entry()
+    unpinned = _make_entry(chain_id=84532)
     verify_measurement_allowlist(unpinned, {})
 
 

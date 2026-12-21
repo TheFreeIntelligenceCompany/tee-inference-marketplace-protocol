@@ -52,6 +52,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify a live Phala GPU TEE TIMP provider.")
     parser.add_argument("provider_url", help="Base URL, e.g. https://<app-id>-8788s.<gateway>")
     parser.add_argument("--expected-mrtd", action="append", default=[], help="Approved Intel TDX MRTD hex (repeatable)")
+    for register in ("rtmr0", "rtmr1", "rtmr2"):
+        parser.add_argument(f"--expected-{register}", action="append", default=[])
     parser.add_argument("--expected-rtmr3", action="append", default=[], help="Approved Intel TDX RTMR3 hex (repeatable)")
     parser.add_argument("--gpu-ueid", required=True, help="Pinned NVIDIA GPU UEID")
     parser.add_argument("--gpu-hwmodel", required=True, help="Pinned NVIDIA GPU hardware model")
@@ -72,6 +74,9 @@ def main() -> int:
     expected_measurements: dict[str, list[str]] = {}
     if args.expected_mrtd:
         expected_measurements["mrtd"] = args.expected_mrtd
+    for register in ("rtmr0", "rtmr1", "rtmr2"):
+        if getattr(args, f"expected_{register}"):
+            expected_measurements[register] = getattr(args, f"expected_{register}")
     if args.expected_rtmr3:
         expected_measurements["rtmr3"] = args.expected_rtmr3
 

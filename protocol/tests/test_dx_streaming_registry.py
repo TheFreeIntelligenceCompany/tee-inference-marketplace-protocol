@@ -697,7 +697,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                     expected_tls_pubkey_sha256=prov["tls_spki_hex"],
                     expected_meter_address=prov["meter_addr"],
                     price_per_1m_input_micro_usdc=RATES[0],
-                    price_per_1m_output_micro_usdc=RATES[2],
+                    price_per_1m_output_micro_usdc=max(RATES[2:]),
                     priority=10,
                 )
                 signed = sign_manifest(
@@ -987,7 +987,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                     chain_id=CHAIN_ID,
                     contract_address=CONTRACT_ADDR,
                     price_per_1m_input_micro_usdc=RATES[0],
-                    price_per_1m_output_micro_usdc=RATES[2],
+                    price_per_1m_output_micro_usdc=max(RATES[2:]),
                 )
                 signed = sign_manifest(
                     RegistryManifest(providers=[entry]).to_dict(include_signature=False),

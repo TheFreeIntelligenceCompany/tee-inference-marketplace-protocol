@@ -528,6 +528,10 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         "registry_signer": registry_signer,
     }
 
+    max_price = source.get("TIMP_MAX_PRICE_PER_1M_USD", "").strip()
+    if max_price:
+        kwargs["max_price_per_1m_micro_usdc"] = round(float(max_price) * 1_000_000)
+
     db_path = source.get("TIMP_DB_PATH", "").strip()
     if db_path:
         kwargs["db_path"] = db_path

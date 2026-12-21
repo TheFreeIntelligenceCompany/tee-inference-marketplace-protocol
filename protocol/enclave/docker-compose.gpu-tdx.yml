@@ -19,6 +19,8 @@
 #       https://<app-id>-8788s.<gateway>
 #   - Pin BOTH `TIMP_PROVIDER_IMAGE` and `VLLM_VERIFIED_IMAGE` by `@sha256:...`
 #     digest in production so buyers reproduce every layer measured into RTMR3.
+# Render with `enclave/render_compose.py` before deploying so every non-secret value is
+# measured into RTMR3 (see DSTACK_SPIKE.md section 6).
 
 services:
   model-fetch:

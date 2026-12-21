@@ -77,3 +77,21 @@ Once the Phala Cloud workspace is upgraded to GPU CVM access, `protocol/enclave/
 - **Loopback-only local `vllm`:** `vllm` binds strictly to `127.0.0.1:8000` (`--no-enable-prefix-caching` enabled by default for M-12 tenant isolation) with no published port 8000.
 - **Shared netns & enclave TLS:** `timp-provider` attaches via `network_mode: "service:vllm"`, sends prompts to `http://127.0.0.1:8000`, and exposes only port `8788` (`-8788s` L4 SNI TLS passthrough).
 - **Mandatory GPU attestation (`nvattest`):** Sets `TIMP_REQUIRE_GPU_ATTESTATION=1` and `TIMP_ENABLE_GPU_ATTESTATION=1` so startup fails fast unless NVIDIA `nvattest` is available (baked into a GPU-CC image variant or bind-mounted from `/usr/local/bin/nvattest`), binding live H100 CC evidence into `/v1/attestation` alongside the Intel TDX quote.
+
+---
+
+## 6. Deploying With Every Value Measured
+
+`RTMR3` covers the text of the compose file, not the values of `${VAR}` placeholders. Render the template first so image digests, the upstream URL, the model and the rates are part of the measured text. Only `HF_TOKEN`, `TIMP_OUTBOX_TOKEN`, `TIMP_RPC_URL` and `TIMP_UPSTREAM_API_KEY` stay as placeholders for Phala's encrypted environment. Rendering fails if an image is not pinned by `@sha256`.
+
+```bash
+python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml > compose.rendered.yml
+```
+
+Pass `compose.rendered.yml` to `phala deploy`. Then pin all five registers from the live quote. `MRTD` is the firmware, `RTMR0` the VM configuration, `RTMR1` the kernel, `RTMR2` the kernel command line and root filesystem, and `RTMR3` the application. A guest with a modified kernel can write any value into `RTMR3`, so `MRTD` + `RTMR3` alone does not identify the software.
+
+- Registry entries take `expected_mrtd` and `expected_rtmr0` to `expected_rtmr3`.
+- `TIMP_EXPECTED_MEASUREMENTS` takes the keys `mrtd` and `rtmr0` to `rtmr3`.
+- On Base mainnet (chain 8453), clients refuse a policy that is missing any of the five.
+
+Changing the instance size changes `RTMR0`; changing the dstack OS image changes `RTMR1` and `RTMR2`. Update the registry entry in both cases.

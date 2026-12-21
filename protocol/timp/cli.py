@@ -192,6 +192,13 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         env_conf = os.environ.get("TIMP_CONFIRMATIONS")
         confirmations = int(env_conf.strip()) if env_conf and env_conf.strip() else 2
 
+    env_max_price = os.environ.get("TIMP_MAX_PRICE_PER_1M_USD", "").strip()
+    price_cap = (
+        {"max_price_per_1m_micro_usdc": round(float(env_max_price) * 1_000_000)}
+        if env_max_price
+        else {}
+    )
+
     allow_dev_attestation = bool(getattr(args, "allow_unverified_dev_attestation", False)) or _env_flag(
         "TIMP_ALLOW_UNVERIFIED_DEV_ATTESTATION"
     )
@@ -222,7 +229,7 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
                 if registry_path
                 else ProviderRegistry.from_url(str(registry_url), expected_signer=registry_signer)
             )
-            reg_entries = reg.select_providers()
+            reg_entries = reg.select_providers(chain_id=expected_chain_id)
             mrtds = sorted({p.expected_mrtd for p in reg_entries if p.expected_mrtd})
             rtmr3s = sorted({p.expected_rtmr3 for p in reg_entries if p.expected_rtmr3})
             reg_measurements: dict[str, list[str]] = {}
@@ -230,6 +237,10 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
                 reg_measurements["mrtd"] = mrtds
             if rtmr3s:
                 reg_measurements["rtmr3"] = rtmr3s
+            for register in ("rtmr0", "rtmr1", "rtmr2"):
+                pins = [getattr(p, f"expected_{register}") for p in reg_entries]
+                if pins and all(pins):
+                    reg_measurements[register] = sorted(set(pins))
             if reg_measurements:
                 attestation_verifier = make_dcap_tdx_attestation_verifier(
                     expected_measurements=reg_measurements
@@ -252,6 +263,7 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         registry_path=registry_path,
         registry_url=registry_url,
         registry_signer=registry_signer,
+        **price_cap,
     )
 
 
