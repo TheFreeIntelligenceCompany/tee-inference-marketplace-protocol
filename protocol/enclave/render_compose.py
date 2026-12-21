@@ -18,7 +18,7 @@ import re
 import sys
 
 SECRETS = frozenset({"HF_TOKEN", "TIMP_OUTBOX_TOKEN", "TIMP_RPC_URL", "TIMP_UPSTREAM_API_KEY"})
-_PLACEHOLDER = re.compile(r"\$\{([A-Z0-9_]+)(?::([-?])([^}]*))?\}")
+_PLACEHOLDER = re.compile(r"(?<!\$)\$\{([A-Z0-9_]+)(?::([-?])([^}]*))?\}")
 _IMAGE = re.compile(r"^\s*image:\s*(\S+)", re.MULTILINE)
 
 
@@ -42,6 +42,10 @@ def render(template: str, env: Mapping[str, str]) -> str:
         for line in template.splitlines(keepends=True)
     ]
     rendered = "".join(lines)
+    for line in rendered.splitlines():
+        rest = _PLACEHOLDER.sub("", line).replace("$$", "")
+        if "$" in rest and not line.lstrip().startswith("#"):
+            raise ValueError(f"unsupported placeholder would stay unmeasured: {line.strip()!r}")
     for image in _IMAGE.findall(rendered):
         if not re.search(r"@sha256:[0-9a-f]{64}$", image):
             raise ValueError(f"image must be pinned by @sha256 digest, got {image!r}")

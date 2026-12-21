@@ -6,7 +6,6 @@ import dataclasses
 import importlib.util
 from pathlib import Path
 import sys
-import threading
 import time
 import types
 from types import SimpleNamespace
@@ -15,8 +14,8 @@ from unittest import mock
 import pytest
 
 from timp.buyer import make_dcap_tdx_attestation_verifier, verify_dcap_tdx_attestation
-from timp.client import InsufficientBudgetError, TimpClient, TimpConfig
-from timp.keeper import KeeperService, PendingTxConflictError
+from timp.client import QuotePriceError, TimpClient, TimpClientError, TimpConfig, _is_failover_error
+from timp.keeper import KeeperService, KeeperTxPausedError, PendingTxConflictError, _estimate_entry_gas
 from timp.registry import ProviderEntry, _verify_measurement_allowlist
 
 from tests.test_audit_round5 import TestAuditRound5
@@ -54,6 +53,15 @@ def test_mainnet_requires_every_register_and_testnet_does_not() -> None:
     with pytest.raises(ValueError, match="missing rtmr0, rtmr1, rtmr2"):
         _verify_measurement_allowlist(_entry(**partial), _all_registers())
     _verify_measurement_allowlist(_entry(**partial, chain_id=84532), _all_registers())
+
+
+def test_every_register_counts_in_entry_checks() -> None:
+    assert TimpClient._entry_has_allowlist(_entry())
+    assert not TimpClient._entry_has_allowlist(_entry(chain_id=84532))
+    pinned = _entry(chain_id=84532, expected_rtmr1="ab" * 48)
+    assert TimpClient._entry_has_allowlist(pinned)
+    other = _entry(chain_id=84532, expected_rtmr1="cd" * 48)
+    assert TimpClient._entry_cache_key(pinned) != TimpClient._entry_cache_key(other)
 
 
 def test_unset_registers_stay_out_of_the_signed_payload() -> None:
@@ -94,6 +102,11 @@ def test_client_refuses_partial_policy_on_mainnet() -> None:
 
 
 # --- price -----------------------------------------------------------------
+
+
+def test_overpriced_quote_fails_over_to_the_next_provider() -> None:
+    assert _is_failover_error(QuotePriceError("too expensive"))
+    assert not _is_failover_error(ValueError("measurement mismatch"))
 
 
 def test_quote_above_listed_price_or_buyer_cap_is_not_funded() -> None:
@@ -142,11 +155,33 @@ def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
             assert channel.deposit == deposited
             assert before - balance() == deposited, "retry must not deposit twice"
 
-            # Vouchers on an expired channel still count against the budget.
-            with mock.patch.object(client._wallet, "channel_capacity", return_value=deposited - 150_000 if deposited > 150_000 else 0):
-                spent = min(deposited, 150_000)
-                with mock.patch("timp.client.time.time", return_value=channel.deadline + 1):
-                    assert client._committed_budget() == spent
+            # Only the spent part of an expired channel counts against the budget.
+            spent = deposited // 4
+            with (
+                mock.patch.object(client._wallet, "channel_capacity", return_value=deposited - spent),
+                mock.patch("timp.client.time.time", return_value=channel.deadline + 1),
+            ):
+                assert client._committed_budget() == spent
+
+
+@pytest.mark.parametrize("status,blocked", [("open_sent", True), ("needs_rebroadcast", False)])
+def test_pending_open_blocks_new_deposit_but_unsent_open_does_not(status: str, blocked: bool) -> None:
+    intent = SimpleNamespace(
+        chain_id=8453, contract=CONTRACT, status=status, deposit=700, open_tx_hash="0x1", open_tx_hashes=None
+    )
+    client = TimpClient.__new__(TimpClient)
+    client.chain_id, client._w3 = 8453, None
+    client.config = SimpleNamespace(contract_address=CONTRACT, tx_timeout_sec=1)
+    client._wallet = mock.Mock()
+    client._wallet.list_open_intents.return_value = [intent]
+    client._wallet.list_channels.return_value = []
+    if blocked:
+        with pytest.raises(TimpClientError, match="still pending"):
+            client._settle_earlier_opens()
+    else:
+        client._settle_earlier_opens()
+    assert client._committed_budget() == (700 if blocked else 0)
+    assert client._wallet.resume_open_intents.call_args.kwargs["track_only"] is True
 
 
 def test_background_resume_never_sends_an_unsent_open(tmp_path) -> None:
@@ -231,6 +266,35 @@ def test_stuck_tx_is_replaced_at_the_same_nonce(pending_nonce: int, bumped: bool
         assert sent[1]["maxFeePerGas"] == sent[0]["maxFeePerGas"]
 
 
+def test_unchanged_stuck_batch_resumes_and_refused_replacement_keeps_the_old_tx() -> None:
+    keeper, sent, TimeExhausted = _keeper(8)
+    keeper.w3.eth.get_transaction_count = lambda _a, tag="pending": 7
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    keeper.w3.eth.get_transaction_count = lambda _a, tag="pending": 7 if tag == "latest" else 8
+    with pytest.raises(KeeperTxPausedError):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    keeper._inflight_tx = dataclasses.replace(keeper._inflight_tx, created_at=time.time() - 301)
+    old = keeper._inflight_tx
+
+    accept = keeper.w3.eth.send_raw_transaction
+    keeper.w3.eth.send_raw_transaction = mock.Mock(side_effect=ValueError("insufficient funds for gas"))
+    with pytest.raises(ValueError, match="insufficient funds"):
+        keeper._broadcast_tx(_Fn(b"\xbb"), 200_000)
+    assert keeper._inflight_tx == old
+
+    keeper.w3.eth.send_raw_transaction = accept
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    assert sent[-1]["nonce"] == 7 and sent[-1]["maxFeePerGas"] > old.max_fee
+
+
+def test_entry_gas_matches_the_formula_checked_against_the_contract() -> None:
+    # Same numbers as testKeeperBatchGasSettlesEveryRow in DeliveryChannel.t.sol; change both together.
+    env = SimpleNamespace(encrypted=b"x" * 32_768, voucher_sig=b"v" * 65, witness_sig=b"w" * 65)
+    assert _estimate_entry_gas(env) == 280_000 + 32_768 * 32 + 130 * 16
+
+
 # --- Phala compose ---------------------------------------------------------
 
 
@@ -257,3 +321,9 @@ def test_rendered_compose_leaves_only_secrets_unmeasured(name: str) -> None:
     env[next(n for n in env if n.endswith("IMAGE"))] = "ghcr.io/x/y:latest"
     with pytest.raises(ValueError, match="pinned by @sha256"):
         module.render(text, env)
+
+
+@pytest.mark.parametrize("value", ["$IMAGE", "${VAR-x}", "${lower}", "${A:-${B}}"])
+def test_render_rejects_placeholders_it_cannot_fill(value: str) -> None:
+    with pytest.raises(ValueError):
+        _render().render(f"services:\n  a:\n    command: {value}\n", {})

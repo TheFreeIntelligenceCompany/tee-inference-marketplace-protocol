@@ -928,7 +928,7 @@ class BuyerWallet:
                     meter_addr      TEXT NOT NULL,
                     tls_spki_sha256 BLOB NOT NULL,
                     appraisal_mode  TEXT NOT NULL CHECK(
-                        appraisal_mode IN ('verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                        appraisal_mode IN ('verified_dcap_v4', 'verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
                     ),
                     updated_at      INTEGER NOT NULL,
                     PRIMARY KEY (provider_url, meter_addr)
@@ -1057,12 +1057,12 @@ class BuyerWallet:
                 )
 
             # H-2 / H4: Rebuild pre-existing provider_tls_pins table if its CHECK constraint lacks
-            # 'verified_dcap_v3'. Legacy 'verified_dcap' and 'verified_dcap_v2' rows are preserved
-            # in place and automatically demoted because strict verification requires 'verified_dcap_v3'.
+            # 'verified_dcap_v4'. Older 'verified_dcap*' rows are preserved
+            # in place and automatically demoted because strict verification requires 'verified_dcap_v4'.
             pins_ddl_row = self._db.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_tls_pins'"
             ).fetchone()
-            if pins_ddl_row is not None and "verified_dcap_v3" not in str(pins_ddl_row["sql"]):
+            if pins_ddl_row is not None and "verified_dcap_v4" not in str(pins_ddl_row["sql"]):
                 self._db.execute("ALTER TABLE provider_tls_pins RENAME TO provider_tls_pins_old")
                 self._db.execute(
                     """
@@ -1071,7 +1071,7 @@ class BuyerWallet:
                         meter_addr      TEXT NOT NULL,
                         tls_spki_sha256 BLOB NOT NULL,
                         appraisal_mode  TEXT NOT NULL CHECK(
-                            appraisal_mode IN ('verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                            appraisal_mode IN ('verified_dcap_v4', 'verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
                         ),
                         updated_at      INTEGER NOT NULL,
                         PRIMARY KEY (provider_url, meter_addr)
@@ -1494,8 +1494,8 @@ class BuyerWallet:
             and str(report.get("mode", "")).strip() != "dev-software"
             and _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is not None
         )
-        new_appraisal_mode = "verified_dcap_v3" if is_verified_dcap else "dev_unverified"
-        if not allow_dev and new_appraisal_mode != "verified_dcap_v3":
+        new_appraisal_mode = "verified_dcap_v4" if is_verified_dcap else "dev_unverified"
+        if not allow_dev and new_appraisal_mode != "verified_dcap_v4":
             raise ValueError(
                 "cryptographic attestation_verifier verification with hardware quote is required "
                 "when allow_unverified_dev_attestation=False"
@@ -1533,7 +1533,7 @@ class BuyerWallet:
                     existing_mode = "legacy_unverified"
 
             pin_changed = existing_pin is not None and not secrets.compare_digest(existing_pin, spki)
-            if pin_changed and new_appraisal_mode != "verified_dcap_v3":
+            if pin_changed and new_appraisal_mode != "verified_dcap_v4":
                 # M-22 / H-2: Authenticated pin rotation requires cryptographic quote verification
                 # by a configured attestation_verifier for the exact same meter_address.
                 raise ValueError(
@@ -1542,8 +1542,8 @@ class BuyerWallet:
                 )
 
             effective_mode = new_appraisal_mode
-            if not pin_changed and existing_mode == "verified_dcap_v3" and new_appraisal_mode != "verified_dcap_v3":
-                effective_mode = "verified_dcap_v3"
+            if not pin_changed and existing_mode == "verified_dcap_v4" and new_appraisal_mode != "verified_dcap_v4":
+                effective_mode = "verified_dcap_v4"
 
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -1638,7 +1638,7 @@ class BuyerWallet:
         if rec is None:
             return None
         spki, mode = rec
-        if require_verified and mode != "verified_dcap_v3":
+        if require_verified and mode != "verified_dcap_v4":
             return None
         return spki
 
@@ -2853,6 +2853,8 @@ class BuyerWallet:
                                 needs_rebroadcast_count += 1
                                 continue
                         else:
+                            if intent.status == "needs_rebroadcast":
+                                self._update_open_intent(intent.intent_id, status="open_sent")
                             pending_count += 1
                             continue
                     if not rebroadcast_now:
@@ -4223,7 +4225,7 @@ class BuyerWallet:
             if (
                 pin is None
                 or force_fresh_gpu_attestation
-                or (not allow_dev and appraisal_mode != "verified_dcap_v3")
+                or (not allow_dev and appraisal_mode != "verified_dcap_v4")
             ):
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
@@ -5456,7 +5458,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         """Enforce HTTPS + SPKI attestation pinning before forwarding prompts.
 
         When `allow_unverified_dev_attestation=False` (default), refuses to trust or reuse
-        any pin whose persisted `appraisal_mode != "verified_dcap_v3"` and forces fresh full
+        any pin whose persisted `appraisal_mode != "verified_dcap_v4"` and forces fresh full
         cryptographic appraisal via `attestation_verifier` before sending any prompt.
         """
         scheme = urlsplit(channel.provider_url).scheme.lower()
@@ -5481,7 +5483,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
                 pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,

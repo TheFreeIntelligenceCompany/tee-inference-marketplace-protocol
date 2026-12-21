@@ -1597,7 +1597,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 journal.close()
 
     def test_h4_legacy_verified_dcap_v2_pin_rejected_and_reappraised_to_v3(self) -> None:
-        """H4: Pre-existing 'verified_dcap_v2' SQLite pin MUST be rejected/re-appraised in strict mode, while fresh 'verified_dcap_v3' is accepted."""
+        """H4: Pre-existing 'verified_dcap_v2' SQLite pin MUST be rejected/re-appraised in strict mode, while fresh 'verified_dcap_v4' is accepted."""
         good_mrtd = "0x" + ("12" * 48)
         good_rtmr3 = "0x" + ("34" * 48)
 
@@ -1662,7 +1662,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 reader_sk = bytes(X25519PrivateKey.generate())
 
                 # 1. Seed a legacy SQLite DB containing a pre-existing 'verified_dcap_v2' pin
-                #    under the old Round 1 CHECK constraint (lacking 'verified_dcap_v3').
+                #    under the old Round 1 CHECK constraint (lacking 'verified_dcap_v4').
                 conn = sqlite3.connect(db_path)
                 conn.execute(
                     """
@@ -1736,7 +1736,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         strict_client._ensure_provider_transport_pinned(ch)
 
                 # 3. Strict mode with a cryptographic attestation_verifier MUST force fresh
-                #    appraisal, upgrade the pin to 'verified_dcap_v3', and then accept/reuse it.
+                #    appraisal, upgrade the pin to 'verified_dcap_v4', and then accept/reuse it.
                 verifier_calls = 0
 
                 def _cryptographic_verifier(
@@ -1768,7 +1768,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         verified_client.wallet.get_pin_appraisal_mode(
                             server.base_url, signer.address
                         ),
-                        "verified_dcap_v3",
+                        "verified_dcap_v4",
                     )
                     self.assertEqual(
                         verified_client.wallet.get_pinned_spki(
@@ -1780,7 +1780,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         verified_client._find_pinned_spki_for_url(server.base_url),
                         server.tls_pubkey_sha256,
                     )
-                    # Second call MUST accept the persisted 'verified_dcap_v3' pin without re-appraising.
+                    # Second call MUST accept the persisted 'verified_dcap_v4' pin without re-appraising.
                     pin_again = verified_client._ensure_provider_transport_pinned(ch)
                     self.assertEqual(pin_again, server.tls_pubkey_sha256)
                     self.assertEqual(verifier_calls, 1)

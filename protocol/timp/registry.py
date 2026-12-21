@@ -46,6 +46,13 @@ _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # ---------------------------------------------------------------------------
 
 
+def lacks_required_registers(entry: "ProviderEntry") -> bool:
+    """Return True when `entry` is on a real-money chain but does not pin every TDX register."""
+    return entry.chain_id in FULL_MEASUREMENT_CHAIN_IDS and any(
+        getattr(entry, f"expected_{r}") is None for r in TDX_REGISTERS
+    )
+
+
 def _validate_registry_url(url: str, *, allow_localhost_http: bool = True) -> tuple[str, bool]:
     """Validate that a registry URL uses HTTPS (or localhost HTTP if permitted).
 
@@ -540,7 +547,7 @@ def _verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any
     quote_measurements: Optional[dict[str, str]] = None
     pinned = {r: getattr(entry, f"expected_{r}") for r in TDX_REGISTERS}
     missing = [r for r, value in pinned.items() if value is None]
-    if missing and entry.chain_id in FULL_MEASUREMENT_CHAIN_IDS:
+    if lacks_required_registers(entry):
         raise ValueError(
             f"provider {entry.provider_id!r} on chain {entry.chain_id} must pin every TDX "
             f"register; missing {', '.join(missing)}"

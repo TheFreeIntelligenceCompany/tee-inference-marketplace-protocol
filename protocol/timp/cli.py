@@ -222,14 +222,21 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
             pass
         else:
             from timp.buyer import make_dcap_tdx_attestation_verifier
-            from timp.registry import ProviderRegistry
+            from timp.registry import ProviderRegistry, lacks_required_registers
 
             reg = (
                 ProviderRegistry.from_file(registry_path, expected_signer=registry_signer)
                 if registry_path
                 else ProviderRegistry.from_url(str(registry_url), expected_signer=registry_signer)
             )
-            reg_entries = reg.select_providers(chain_id=expected_chain_id)
+            # Verification refuses under-pinned mainnet entries, so they must not weaken the policy
+            # or stop the client (and `reclaim`) from starting.
+            reg_entries = [
+                p
+                for p in reg.select_providers(chain_id=expected_chain_id)
+                if p.contract_address.lower() == str(contract).strip().lower()
+                and not lacks_required_registers(p)
+            ]
             mrtds = sorted({p.expected_mrtd for p in reg_entries if p.expected_mrtd})
             rtmr3s = sorted({p.expected_rtmr3 for p in reg_entries if p.expected_rtmr3})
             reg_measurements: dict[str, list[str]] = {}

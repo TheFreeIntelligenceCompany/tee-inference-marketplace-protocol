@@ -2833,6 +2833,7 @@ class KeeperService:
             min_max_fee = 0
             min_priority_fee = 0
             prior_broadcast_confirmed = False
+            replaced_intent: PendingTxIntent | None = None
 
             if inflight is not None:
                 # Check receipts for ALL candidate hashes first.
@@ -2916,6 +2917,8 @@ class KeeperService:
                             )
                     if replacing:
                         reuse_nonce = inflight.nonce
+                        replaced_intent = inflight
+                        cur_bump_count = inflight.bump_count
                         # Bump only over a tx the node still holds; a dropped one has no fee floor,
                         # and bumping it anyway would climb to the fee cap while unfunded.
                         if self._try_get_nonce("pending") != inflight.nonce:
@@ -2924,7 +2927,13 @@ class KeeperService:
                         prior_broadcast_confirmed = True
                         logger.warning("Replacing stuck tx at nonce=%d with a new batch", reuse_nonce)
                     else:
-                        if inflight.bump_count >= max_fee_bumps:
+                        # The limit stops rapid bumping. Once the tx is stuck, allow one more bump per
+                        # `stuck_tx_replace_sec` up to the fee caps, or an unchanged batch halts forever.
+                        stuck = (
+                            inflight.created_at > 0
+                            and time.time() - inflight.created_at >= self.stuck_tx_replace_sec
+                        )
+                        if inflight.bump_count >= max_fee_bumps and not stuck:
                             raise KeeperTxPausedError(
                                 f"nonce={inflight.nonce} reached lifetime max_fee_bumps "
                                 f"({inflight.bump_count}/{max_fee_bumps}); manual intervention required"
@@ -3025,6 +3034,9 @@ class KeeperService:
                         confirmed_nonce = self._try_get_nonce("latest")
                         if confirmed_nonce is not None and confirmed_nonce > nonce:
                             self._set_inflight_tx(None)
+                        elif replaced_intent is not None and self._is_definite_pre_acceptance_rejection(exc):
+                            # The node refused the replacement, so the old tx and its fee still stand.
+                            self._set_inflight_tx(replaced_intent)
                         elif (
                             not prior_broadcast_confirmed
                             and len(sent_hashes) == 1

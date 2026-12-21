@@ -75,6 +75,7 @@ from timp.recovery import (
 )
 from timp.registry import (
     FULL_MEASUREMENT_CHAIN_IDS,
+    lacks_required_registers,
     TDX_REGISTERS,
     ProviderEntry,
     ProviderRegistry,
@@ -113,6 +114,10 @@ class InsufficientBudgetError(TimpClientError):
 
 class InsufficientBalanceError(TimpClientError):
     """Raised when the buyer's on-chain USDC balance cannot fund a required channel."""
+
+
+class QuotePriceError(ValueError):
+    """Raised when a provider quotes more than its listed price or the buyer's cap."""
 
 
 class ProviderNotFoundError(TimpClientError):
@@ -358,6 +363,8 @@ def _is_failover_error(exc: BaseException) -> bool:
     channel-open transport/5xx failures). `ProviderInferenceError` is never
     failover-eligible because it is raised after voucher persistence/transmission.
     """
+    if isinstance(exc, QuotePriceError):
+        return True
     if isinstance(
         exc,
         (
@@ -573,7 +580,7 @@ class TimpClient:
             pin_rec = self._wallet.get_pinned_spki_record(ch.provider_url, ch.meter_addr)
             if pin_rec is not None:
                 pin, appraisal_mode = pin_rec
-                if self.config.allow_unverified_dev_attestation or appraisal_mode == "verified_dcap_v3":
+                if self.config.allow_unverified_dev_attestation or appraisal_mode == "verified_dcap_v4":
                     return pin
             elif ch.tls_spki_sha256 is not None and self.config.allow_unverified_dev_attestation:
                 return ch.tls_spki_sha256
@@ -651,8 +658,7 @@ class TimpClient:
                 return (
                     entry.require_gpu_attestation,
                     entry.gpu_policy,
-                    entry.expected_mrtd,
-                    entry.expected_rtmr3,
+                    *(getattr(entry, f"expected_{r}") for r in TDX_REGISTERS),
                     entry.expected_tls_pubkey_sha256,
                     entry.expected_meter_address,
                 )
@@ -666,11 +672,11 @@ class TimpClient:
 
     @staticmethod
     def _entry_has_allowlist(entry: ProviderEntry) -> bool:
-        return entry.require_gpu_attestation or any(
+        # Mainnet entries always go through the check, so one without pins is refused.
+        return entry.require_gpu_attestation or entry.chain_id in FULL_MEASUREMENT_CHAIN_IDS or any(
             v is not None
             for v in (
-                entry.expected_mrtd,
-                entry.expected_rtmr3,
+                *(getattr(entry, f"expected_{r}") for r in TDX_REGISTERS),
                 entry.expected_tls_pubkey_sha256,
                 entry.expected_meter_address,
             )
@@ -679,20 +685,10 @@ class TimpClient:
     @staticmethod
     def _entry_cache_key(
         entry: ProviderEntry,
-    ) -> tuple[
-        str,
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        bool,
-        str | None,
-        tuple[tuple[str, str], ...] | None,
-    ]:
+    ) -> tuple[Any, ...]:
         return (
             entry.url.rstrip("/"),
-            entry.expected_mrtd,
-            entry.expected_rtmr3,
+            *(getattr(entry, f"expected_{r}") for r in TDX_REGISTERS),
             entry.expected_tls_pubkey_sha256,
             entry.expected_meter_address,
             bool(entry.require_gpu_attestation),
@@ -762,6 +758,10 @@ class TimpClient:
             ),
             "channel_meter_address": to_checksum_address(channel.meter_addr),
         }
+        for name in ("expected_rtmr0", "expected_rtmr1", "expected_rtmr2"):
+            # Added only when pinned, so hashes stored for older entries stay valid.
+            if getattr(entry, name):
+                context[name] = _normalize_hex(getattr(entry, name), field_name=name)
         canonical = json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(
             b"timp.idempotency.gpu-policy-context.v1\x00" + canonical
@@ -791,7 +791,7 @@ class TimpClient:
         base_verifier = self.config.attestation_verifier
         # Never mask a missing cryptographic DCAP verifier with an allowlist-only
         # wrapper (doing so would cause BuyerWallet to persist appraisal_mode as
-        # "verified_dcap_v3" in dev mode when no cryptographic appraisal ran).
+        # "verified_dcap_v4" in dev mode when no cryptographic appraisal ran).
         if base_verifier is None:
             return None
         if entry is None or not self._entry_has_allowlist(entry):
@@ -1004,12 +1004,13 @@ class TimpClient:
     def _select_registry_candidates(self, model: str) -> list[ProviderEntry]:
         if self._registry is None:
             return []
-        candidates = self._registry.select_providers(model=model, chain_id=self.chain_id)
-        return [
+        candidates = [
             entry
-            for entry in candidates
+            for entry in self._registry.select_providers(model=model, chain_id=self.chain_id)
             if entry.contract_address == self.config.contract_address
         ]
+        # Skip entries that verification would refuse. If all are, keep them so its error is shown.
+        return [e for e in candidates if not lacks_required_registers(e)] or candidates
 
     def _select_strict_gpu_candidates(self, model: str) -> list[ProviderEntry]:
         """Select GPU registry entries allowed by the configured provider URL scope."""
@@ -1379,22 +1380,33 @@ class TimpClient:
         for name, rate, listed in zip(("uncached", "cached", "visible", "reasoning"), quote.rates, limits):
             limit = cap if listed is None else min(cap, listed)
             if rate > limit:
-                raise ValueError(
+                raise QuotePriceError(
                     f"provider {quote.provider_url!r} quoted {rate} micro-USDC per 1M {name} tokens, "
                     f"above the allowed {limit}"
                 )
 
     def _settle_earlier_opens(self) -> None:
-        """Adopt already-broadcast opens and release expired unpaid vouchers before funding more."""
+        """Adopt already-broadcast opens and release expired unpaid vouchers before funding more.
+
+        Raises if an earlier open may still be mined, because opening again would deposit twice.
+        """
+        if self._unfinished_opens():
+            self._wallet.resume_open_intents(
+                self._w3,
+                expected_chain_id=self.chain_id,
+                tx_timeout=self.config.tx_timeout_sec,
+                wait_for_confirmations=True,
+                track_only=True,
+            )
+        # `needs_rebroadcast` means the node does not hold the tx and its nonce is still free. The
+        # next transaction takes that nonce, so that open can no longer add a second deposit.
+        pending = [i for i in self._unfinished_opens() if i.status != "needs_rebroadcast"]
+        if pending:
+            raise TimpClientError(
+                f"an earlier channel deposit of {pending[0].deposit} micro-USDC is still pending "
+                f"(tx {pending[0].open_tx_hash}); retry once it is mined"
+            )
         try:
-            if self._unfinished_opens():
-                self._wallet.resume_open_intents(
-                    self._w3,
-                    expected_chain_id=self.chain_id,
-                    tx_timeout=self.config.tx_timeout_sec,
-                    wait_for_confirmations=True,
-                    track_only=True,
-                )
             if any(
                 self._wallet.outstanding_ceiling(ch.channel_id)
                 for ch in self._wallet.list_channels(active_only=False)
@@ -1402,7 +1414,7 @@ class TimpClient:
             ):
                 self._wallet.reconcile_expired(self._w3, expected_chain_id=self.chain_id)
         except Exception as exc:
-            # Unresolved opens and vouchers stay counted at their full amount below.
+            # Unresolved vouchers stay counted at their full amount below.
             _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
 
     def _unfinished_opens(self) -> list[Any]:
@@ -1418,7 +1430,11 @@ class TimpClient:
     def _committed_budget(self) -> int:
         """Micro-USDC counted against the budget: live deposits, unconfirmed opens, past spending."""
         now = int(time.time())
-        total = sum(int(intent.deposit) for intent in self._unfinished_opens())
+        total = sum(
+            int(intent.deposit)
+            for intent in self._unfinished_opens()
+            if intent.status != "needs_rebroadcast"
+        )
         for ch in self._wallet.list_channels(active_only=False):
             if (
                 ch.chain_id != self.chain_id
@@ -1495,6 +1511,8 @@ class TimpClient:
 
         if entry is None:
             entry = self._entry_for_url(quote.provider_url, model=model)
+            if entry is not None:
+                self._verify_entry_allowlist(entry)
         self._check_quote_price(quote, entry)
 
         with open_lock, self._funding_lock:
@@ -1510,7 +1528,8 @@ class TimpClient:
             if min_capacity > remaining_budget:
                 raise InsufficientBudgetError(
                     f"required capacity {min_capacity} micro-USDC exceeds remaining cumulative "
-                    f"budget ({remaining_budget} of {self.config.budget_micro_usdc} micro-USDC)"
+                    f"budget ({remaining_budget} of {self.config.budget_micro_usdc} micro-USDC); "
+                    "past spending counts, so raise the budget to continue"
                 )
 
             target_deposit = min(
@@ -1598,7 +1617,7 @@ class TimpClient:
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
                 pin, _ = self._enroll_pin_for_entry(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
