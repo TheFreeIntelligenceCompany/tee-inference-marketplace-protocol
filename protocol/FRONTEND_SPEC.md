@@ -227,19 +227,20 @@ Served with `Access-Control-Allow-Origin: *` by `protocol/keeper/runner.py`:
 ```ts
 export const DELIVERY_CHANNEL_READ_ABI = [
   {
-    name: "providerCredits",
+    name: "credit",
     type: "function",
     stateMutability: "view",
-    inputs: [{ name: "provider", type: "address" }],
+    inputs: [{ name: "account", type: "address" }],
     outputs: [{ name: "", type: "uint256" }],
   },
   {
     name: "Delivered",
     type: "event",
     inputs: [
-      { name: "channelId", type: "bytes32", indexed: true },
-      { name: "jobId", type: "bytes32", indexed: true },
-      { name: "amount", type: "uint256", indexed: false },
+      { name: "channel", type: "bytes32", indexed: true },
+      { name: "job", type: "bytes32", indexed: true },
+      { name: "packageHash", type: "bytes32", indexed: false },
+      { name: "amount", type: "uint128", indexed: false },
     ],
   },
 ] as const;
