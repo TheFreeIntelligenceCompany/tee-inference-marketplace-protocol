@@ -611,6 +611,7 @@ class TimpClient:
             and any(entry.require_gpu_attestation for entry in entries)
         ):
             raise ValueError("requested model does not match the funded GPU-attested channel model")
+        entries = [e for e in entries if not lacks_required_registers(e)] or entries
         requested_model = model or (channel.model if channel is not None else None)
         if requested_model:
             model_entries = [entry for entry in entries if requested_model in entry.models]
@@ -1385,10 +1386,11 @@ class TimpClient:
                     f"above the allowed {limit}"
                 )
 
-    def _settle_earlier_opens(self) -> None:
+    def _settle_earlier_opens(self) -> int | None:
         """Adopt already-broadcast opens and release expired unpaid vouchers before funding more.
 
         Raises if an earlier open may still be mined, because opening again would deposit twice.
+        Returns the nonce a new open must start at to displace an unsent one, or None.
         """
         if self._unfinished_opens():
             self._wallet.resume_open_intents(
@@ -1398,9 +1400,10 @@ class TimpClient:
                 wait_for_confirmations=True,
                 track_only=True,
             )
-        # `needs_rebroadcast` means the node does not hold the tx and its nonce is still free. The
-        # next transaction takes that nonce, so that open can no longer add a second deposit.
-        pending = [i for i in self._unfinished_opens() if i.status != "needs_rebroadcast"]
+        # `needs_rebroadcast` means the node does not hold the tx and its nonce is still free. A new
+        # open that starts at that nonce displaces it; `open_channel` enforces this via `max_nonce`.
+        unfinished = self._unfinished_opens()
+        pending = [i for i in unfinished if i.status != "needs_rebroadcast" or i.open_nonce is None]
         if pending:
             raise TimpClientError(
                 f"an earlier channel deposit of {pending[0].deposit} micro-USDC is still pending "
@@ -1416,6 +1419,7 @@ class TimpClient:
         except Exception as exc:
             # Unresolved vouchers stay counted at their full amount below.
             _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
+        return min((int(i.open_nonce) for i in unfinished), default=None)
 
     def _unfinished_opens(self) -> list[Any]:
         return [
@@ -1516,7 +1520,7 @@ class TimpClient:
         self._check_quote_price(quote, entry)
 
         with open_lock, self._funding_lock:
-            self._settle_earlier_opens()
+            max_nonce = self._settle_earlier_opens()
             existing = self._find_usable_channel(
                 model, min_capacity, provider_url=quote.provider_url
             )
@@ -1559,6 +1563,7 @@ class TimpClient:
                 confirmations=self.config.confirmations,
                 tx_timeout=self.config.tx_timeout_sec,
                 expected_chain_id=self.chain_id,
+                max_nonce=max_nonce,
             )
             return self._wallet.get_channel(ch_id)
 
@@ -2897,8 +2902,12 @@ class TimpClient:
         withdrawn_micro_usdc = 0
         withdraw_tx_hash: str | None = None
 
-        with self._funding_lock:
-            self._settle_earlier_opens()
+        try:
+            with self._funding_lock:
+                self._settle_earlier_opens()
+        except Exception as exc:
+            # A deposit still in flight must not stop refunds from other channels.
+            errors.append(f"earlier opens: {exc}")
         all_channels = self._wallet.list_channels(active_only=False)
         for ch in all_channels:
             if ch.closed or ch.deadline > now:

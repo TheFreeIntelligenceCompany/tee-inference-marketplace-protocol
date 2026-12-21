@@ -2833,7 +2833,8 @@ class KeeperService:
             min_max_fee = 0
             min_priority_fee = 0
             prior_broadcast_confirmed = False
-            replaced_intent: PendingTxIntent | None = None
+            # The last tx the node accepted at this nonce, restored if it refuses a replacement.
+            last_accepted: PendingTxIntent | None = None
 
             if inflight is not None:
                 # Check receipts for ALL candidate hashes first.
@@ -2917,7 +2918,7 @@ class KeeperService:
                             )
                     if replacing:
                         reuse_nonce = inflight.nonce
-                        replaced_intent = inflight
+                        last_accepted = inflight
                         cur_bump_count = inflight.bump_count
                         # Bump only over a tx the node still holds; a dropped one has no fee floor,
                         # and bumping it anyway would climb to the fee cap while unfunded.
@@ -2944,6 +2945,7 @@ class KeeperService:
                         min_max_fee = self._bump_fee(inflight.max_fee)
                         min_priority_fee = self._bump_fee(inflight.max_priority_fee)
                         prior_broadcast_confirmed = bool(inflight.broadcast_confirmed)
+                        last_accepted = inflight if prior_broadcast_confirmed else None
 
             if reuse_nonce is not None:
                 nonce: int | None = reuse_nonce
@@ -3034,9 +3036,14 @@ class KeeperService:
                         confirmed_nonce = self._try_get_nonce("latest")
                         if confirmed_nonce is not None and confirmed_nonce > nonce:
                             self._set_inflight_tx(None)
-                        elif replaced_intent is not None and self._is_definite_pre_acceptance_rejection(exc):
-                            # The node refused the replacement, so the old tx and its fee still stand.
-                            self._set_inflight_tx(replaced_intent)
+                        elif last_accepted is not None and self._is_definite_pre_acceptance_rejection(exc):
+                            # The node refused this attempt, so the last accepted tx still stands.
+                            if "underpriced" in str(exc).lower():
+                                # The node wants a higher fee than we recorded; bump from this one next.
+                                last_accepted = replace(
+                                    last_accepted, max_fee=cur_max_fee, max_priority_fee=cur_priority_fee
+                                )
+                            self._set_inflight_tx(last_accepted)
                         elif (
                             not prior_broadcast_confirmed
                             and len(sent_hashes) == 1
@@ -3085,6 +3092,7 @@ class KeeperService:
                         )
                     )
                 prior_broadcast_confirmed = True
+                last_accepted = getattr(self, "_inflight_tx", None)
 
                 try:
                     receipt = self.w3.eth.wait_for_transaction_receipt(

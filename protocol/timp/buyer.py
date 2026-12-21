@@ -2403,6 +2403,7 @@ class BuyerWallet:
         tx_timeout: int = 120,
         intent_id: str | None = None,
         expected_chain_id: int | None = None,
+        max_nonce: int | None = None,
     ) -> bytes:
         """Durably journal intent, pin provider TLS attestation, approve ERC-20 `deposit`,
         call `DeliveryChannel.open(...)`, verify confirmation depth + on-chain `state(channel)`,
@@ -2549,6 +2550,14 @@ class BuyerWallet:
 
             if not resume_in_flight and open_block_num is None:
                 nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
+                if max_nonce is not None and nonce > max_nonce:
+                    # `max_nonce` belongs to an earlier open that looked unsent. It has been used
+                    # since, possibly by that open, so opening now could deposit twice.
+                    self._update_open_intent(resolved_intent_id, status="abandoned")
+                    raise RuntimeError(
+                        f"an earlier channel open at nonce {max_nonce} may have been mined; "
+                        "retry to check it before depositing again"
+                    )
 
                 # 1. Check ERC-20 allowance; skip approve if already >= deposit.
                 open_nonce, approve_ok, approve_tx_hex = self._ensure_erc20_allowance(
@@ -2807,6 +2816,12 @@ class BuyerWallet:
                     self._activate_open_intent(intent)
                     confirmed_count += 1
                     continue
+                if anchor_state == "other":
+                    # Mined, then closed after its deadline before this wallet adopted it. No voucher
+                    # was ever signed for it, and the full deposit is refundable through `credit`.
+                    self._update_open_intent(intent.intent_id, status="abandoned")
+                    abandoned_count += 1
+                    continue
 
                 if track_only and not self._candidate_tx_hashes(
                     intent.open_tx_hashes, intent.open_tx_hash
@@ -2864,8 +2879,10 @@ class BuyerWallet:
                             failed_count += 1
                             continue
                         receipt_block = int(receipt["blockNumber"])
-                        if intent.opened_block is None:
-                            self._update_open_intent(intent.intent_id, opened_block=receipt_block)
+                        # Also clears `needs_rebroadcast`: this open is mined and its nonce is used.
+                        self._update_open_intent(
+                            intent.intent_id, status="open_sent", opened_block=receipt_block
+                        )
                         wait_open_receipt_block = receipt_block
                         wait_effective_confs = effective_confs
 
@@ -6609,6 +6626,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     confirmations=args.confirmations,
                     wait_for_confirmations=bool(args.wait),
                     rebroadcast_unseen=bool(args.rebroadcast_unseen),
+                    # Without the flag, only follow opens that were already sent.
+                    track_only=not args.rebroadcast_unseen,
                 )
                 intents = [
                     {

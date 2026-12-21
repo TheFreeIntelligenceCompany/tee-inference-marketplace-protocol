@@ -164,24 +164,85 @@ def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
                 assert client._committed_budget() == spent
 
 
-@pytest.mark.parametrize("status,blocked", [("open_sent", True), ("needs_rebroadcast", False)])
-def test_pending_open_blocks_new_deposit_but_unsent_open_does_not(status: str, blocked: bool) -> None:
-    intent = SimpleNamespace(
-        chain_id=8453, contract=CONTRACT, status=status, deposit=700, open_tx_hash="0x1", open_tx_hashes=None
+def _open_but_do_not_adopt(client) -> int:
+    before = client._get_usdc_balance()
+    with mock.patch.object(client._wallet, "_wait_for_confirmations", return_value=False):
+        with pytest.raises(RuntimeError):
+            client.ensure_channel(MODEL_ID, 1_000)
+    return before - client._get_usdc_balance()
+
+
+def _client(stack, key, tmp_path) -> TimpClient:
+    return TimpClient(
+        TimpConfig(
+            rpc_url=stack.rpc_url, contract_address=stack.channel_contract.address,
+            provider_urls=(stack.provider_url,), private_key=key, db_path=tmp_path / "w.db",
+            expected_chain_id=31337, budget_micro_usdc=200_000, channel_deadline_sec=600,
+            confirmations=1, allow_unverified_dev_attestation=True,
+        )
     )
-    client = TimpClient.__new__(TimpClient)
-    client.chain_id, client._w3 = 8453, None
-    client.config = SimpleNamespace(contract_address=CONTRACT, tx_timeout_sec=1)
-    client._wallet = mock.Mock()
-    client._wallet.list_open_intents.return_value = [intent]
-    client._wallet.list_channels.return_value = []
-    if blocked:
-        with pytest.raises(TimpClientError, match="still pending"):
-            client._settle_earlier_opens()
-    else:
-        client._settle_earlier_opens()
-    assert client._committed_budget() == (700 if blocked else 0)
-    assert client._wallet.resume_open_intents.call_args.kwargs["track_only"] is True
+
+
+def test_open_that_looked_unsent_but_mined_never_allows_a_second_deposit(tmp_path) -> None:
+    with _live_stack() as stack:
+        key, _ = stack.fund_buyer(1_000_000)
+        with _client(stack, key, tmp_path) as client:
+            start = client._get_usdc_balance()
+            deposited = _open_but_do_not_adopt(client)
+            intent = client._unfinished_opens()[0]
+            client._wallet._update_open_intent(intent.intent_id, status="needs_rebroadcast")
+
+            # The receipt is found, but confirmations are not reached yet.
+            with mock.patch.object(client._wallet, "_wait_for_confirmations", return_value=False):
+                with mock.patch.object(client._wallet, "_check_onchain_channel_at_anchor", return_value="empty"):
+                    with pytest.raises(TimpClientError, match="still pending"):
+                        client.ensure_channel(MODEL_ID, 1_000)
+            assert client._committed_budget() == deposited
+
+            # It mines after the check but before the new open picks a nonce.
+            with mock.patch.object(client, "_settle_earlier_opens", return_value=int(intent.open_nonce)):
+                with pytest.raises(RuntimeError, match="may have been mined"):
+                    client.ensure_channel(MODEL_ID, 1_000)
+            assert start - client._get_usdc_balance() == deposited
+
+            assert client.ensure_channel(MODEL_ID, 1_000).deposit == deposited
+            assert start - client._get_usdc_balance() == deposited
+
+
+def test_unadopted_channel_closed_by_someone_else_is_refunded(tmp_path) -> None:
+    with _live_stack() as stack:
+        key, _ = stack.fund_buyer(1_000_000)
+        with _client(stack, key, tmp_path) as client:
+            start = client._get_usdc_balance()
+            deposited = _open_but_do_not_adopt(client)
+            intent = client._unfinished_opens()[0]
+            w3 = client._w3
+            w3.provider.make_request("evm_increaseTime", [700])
+            w3.provider.make_request("evm_mine", [])
+            tx = stack.channel_contract.functions.close(intent.expected_channel_id).transact(
+                {"from": w3.eth.accounts[0]}
+            )
+            assert w3.eth.wait_for_transaction_receipt(tx).status == 1
+            w3.provider.make_request("evm_mine", [])
+
+            result = client.reclaim()
+            assert result.errors == []
+            assert result.withdrawn_micro_usdc == deposited
+            assert client._get_usdc_balance() == start
+            assert client._unfinished_opens() == [] and client._committed_budget() == 0
+
+
+def test_reclaim_continues_when_an_earlier_open_is_unresolved(tmp_path) -> None:
+    with _live_stack() as stack:
+        key, _ = stack.fund_buyer(1_000_000)
+        with _client(stack, key, tmp_path) as client:
+            channel = client.ensure_channel(MODEL_ID, 1_000)
+            client._w3.provider.make_request("evm_increaseTime", [700])
+            client._w3.provider.make_request("evm_mine", [])
+            with mock.patch.object(client, "_settle_earlier_opens", side_effect=TimpClientError("pending")):
+                result = client.reclaim()
+            assert result.errors == ["earlier opens: pending"]
+            assert result.withdrawn_micro_usdc == channel.deposit
 
 
 def test_background_resume_never_sends_an_unsent_open(tmp_path) -> None:
@@ -293,6 +354,35 @@ def test_entry_gas_matches_the_formula_checked_against_the_contract() -> None:
     # Same numbers as testKeeperBatchGasSettlesEveryRow in DeliveryChannel.t.sol; change both together.
     env = SimpleNamespace(encrypted=b"x" * 32_768, voucher_sig=b"v" * 65, witness_sig=b"w" * 65)
     assert _estimate_entry_gas(env) == 280_000 + 32_768 * 32 + 130 * 16
+
+
+def test_refused_bump_keeps_the_accepted_replacement_and_its_fee() -> None:
+    keeper, sent, TimeExhausted = _keeper(8)
+    keeper.w3.eth.get_transaction_count = lambda _a, tag="pending": 7
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    keeper.w3.eth.get_transaction_count = lambda _a, tag="pending": 7 if tag == "latest" else 8
+    keeper._inflight_tx = dataclasses.replace(keeper._inflight_tx, created_at=time.time() - 301)
+    keeper.max_fee_bumps = 1
+
+    # The replacement is accepted and times out, then its fee bump is refused.
+    accept = keeper.w3.eth.send_raw_transaction
+    refuse = ValueError("insufficient funds for gas")
+    keeper.w3.eth.send_raw_transaction = mock.Mock(side_effect=[b"\x0b" * 32, refuse])
+    with pytest.raises(ValueError, match="insufficient funds"):
+        keeper._broadcast_tx(_Fn(b"\xbb"), 200_000)
+    kept = keeper._inflight_tx
+    assert kept.calldata_hash == keeper._compute_calldata_hash(_Fn(b"\xbb"))
+    assert kept.tx_hashes[-1] == "0x" + "0b" * 32
+    assert kept.max_fee == sent[1]["maxFeePerGas"]
+
+    # Further refused bumps of the same batch do not raise the recorded fee.
+    keeper.w3.eth.send_raw_transaction = mock.Mock(side_effect=refuse)
+    for _ in range(3):
+        with pytest.raises(ValueError, match="insufficient funds"):
+            keeper._broadcast_tx(_Fn(b"\xbb"), 200_000)
+    assert keeper._inflight_tx == kept
+    keeper.w3.eth.send_raw_transaction = accept
 
 
 # --- Phala compose ---------------------------------------------------------
