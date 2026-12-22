@@ -857,25 +857,26 @@ async function verifyEnclave() {
       const registers = matchRegisters(proof.expected_measurements);
       const policyOk = REGISTERS.every((r) => registers[r].match);
       const enclaveUrl = CONFIG.directEnclaveUrl.replace(/\/+$/, "");
-      const checked = (proof.pinned_providers || []).some(
-        (p) =>
-          p.url === enclaveUrl &&
-          p.trust_level === "verified_dcap_v4" &&
-          String(p.tls_pubkey_sha256).toLowerCase() === CONFIG.pinnedTlsSpkiSha256.toLowerCase()
-      );
+      const seen = (proof.pinned_providers || []).find((p) => p.url === enclaveUrl);
+      const wrongTls =
+        Boolean(seen) &&
+        String(seen.tls_pubkey_sha256).toLowerCase() !== CONFIG.pinnedTlsSpkiSha256.toLowerCase();
+      const checked = seen?.trust_level === "verified_dcap_v4";
       state.enclaveE2eePkHex = null;
       state.attestation = {
         registers,
         gpuSummary: "Checked by the local TIMP proxy",
       };
-      state.attestationStatus = !policyOk ? "mismatch" : checked ? "verified" : "idle";
+      state.attestationStatus = !policyOk || wrongTls ? "mismatch" : checked ? "verified" : "idle";
       state.attestationMessage = !policyOk
         ? "The local proxy is not enforcing the measurements pinned by this page. Re-run setup to update it."
+        : wrongTls
+        ? "The local proxy connected to an enclave whose TLS key does not match this page's pin."
         : checked
           ? "Local proxy verified the Intel TDX quote, all five measurements and the TLS key."
           : "Local proxy connected. It verifies the enclave before sending your first message.";
       renderAttestation();
-      return true;
+      return policyOk && !wrongTls;
     } catch (err) {
       state.attestationStatus = "error";
       state.attestationMessage = `Could not reach local proxy at ${baseUrl}. Start it with "~/.local/bin/timp-demo up" (ensure latest CLI with CORS). (${err.message})`;
@@ -953,7 +954,7 @@ async function verifyEnclave() {
     const allOk = REGISTERS.every((r) => registers[r].match) && reportDataMatch && gpuMatch;
     state.attestationStatus = allOk ? "verified" : "mismatch";
     state.attestationMessage = allOk
-      ? `Live Intel TDX v${parsed.version} quote matched all five pinned measurements, the TLS key, and the fresh nonce↔H200 binding.`
+      ? "The enclave's signature, all five measurements, the TLS key and the fresh H200 binding match the release verified with Intel."
       : "Hardware quote measurements, nonce report_data binding, or H200 evidence did not match pinned values.";
     renderAttestation();
     renderModeControls();
@@ -1060,6 +1061,9 @@ async function refreshBalances() {
             reader: String(ch.terms.reader),
             localSpentMicro: Math.max(Number(ch.spent), Number(item.localSpentMicro || 0)),
           });
+        } else {
+          // The RPC node may not have seen the open yet. Keep the ID, or the deposit is lost.
+          updated.push(item);
         }
       } catch {
         // Preserve stored channel on transient RPC failures so reclaim IDs are never lost.
@@ -1139,12 +1143,7 @@ async function depositAndOpenChannel() {
 
     setTxStatus(`Step 2/2: Confirm openChannel (${amountStr} USDC) in your wallet…`, "info");
     const openTx = await channelWrite.open(saltHex, terms, depositMicro);
-    setTxStatus(
-      `Opening channel: <a href="${CONFIG.explorerUrl}/tx/${openTx.hash}" target="_blank" rel="noreferrer">${shortHex(openTx.hash, 10, 6)}</a>. Waiting for confirmation…`,
-      "info"
-    );
-    await openTx.wait();
-
+    // Save before waiting: the channel ID is the only way to use or reclaim this deposit.
     state.channels.unshift({
       id: channelId,
       deposited: depositMicro,
@@ -1155,6 +1154,19 @@ async function depositAndOpenChannel() {
       localSpentMicro: 0,
     });
     saveStoredChannels(state.walletAddress, state.channels);
+    setTxStatus(
+      `Opening channel: <a href="${CONFIG.explorerUrl}/tx/${openTx.hash}" target="_blank" rel="noreferrer">${shortHex(openTx.hash, 10, 6)}</a>. Waiting for confirmation…`,
+      "info"
+    );
+    try {
+      await openTx.wait();
+    } catch (err) {
+      if (err.receipt?.status === 0) {
+        state.channels = state.channels.filter((c) => c.id !== channelId);
+        saveStoredChannels(state.walletAddress, state.channels);
+      }
+      throw err;
+    }
     await refreshBalances();
 
     setTxStatus(
@@ -1412,18 +1424,16 @@ async function sendChatMessage(promptText) {
 
     let content = result.content || "";
     let reasoning = result.reasoning_content || null;
-    let e2eeVerified = false;
-    if (content.startsWith(CONFIG.e2eePrefix)) {
-      const opened = openE2EEPayload({
-        clientKeypair: kp,
-        expectedEnclavePubHex: state.enclaveE2eePkHex,
-        wireText: content,
-        expectedRid: rid,
-      });
-      content = opened.content || "";
-      reasoning = opened.reasoning_content || null;
-      e2eeVerified = true;
-    }
+    // Throws unless the enclave sealed the reply, so a relay cannot substitute its own text.
+    const opened = openE2EEPayload({
+      clientKeypair: kp,
+      expectedEnclavePubHex: state.enclaveE2eePkHex,
+      wireText: content,
+      expectedRid: rid,
+    });
+    content = opened.content || "";
+    reasoning = opened.reasoning_content || null;
+    const e2eeVerified = true;
 
     const chargeMicro = Number(inferData.charge || 0);
     const u = inferData.usage || result.usage || {};

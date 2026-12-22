@@ -232,10 +232,9 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
             if path in ("/", "/healthz"):
                 snap = telemetry.snapshot()
                 metrics = snap["metrics"]
-                unhealthy = (
-                    (metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3)
-                    or bool(snap["low_gas"])
-                )
+                # `low_gas` is reported but is not a failure: a keeper below the warning level can
+                # still settle, and a 503 would make Railway reject the deployment.
+                unhealthy = metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3
                 status_code = 503 if unhealthy else 200
                 self._send_json(
                     status_code,

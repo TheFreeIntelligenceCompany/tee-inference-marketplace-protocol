@@ -106,6 +106,11 @@ def main() -> int:
             raise SystemExit(f"pinned_{register} must be 96 hex characters, got {value!r}")
     mrtd = pins["mrtd"]
     spki = _norm_hex(cfg["pinned_tls_spki_sha256"], prefix=True)
+    if not re.fullmatch(r"0x[0-9a-f]{64}", spki):
+        raise SystemExit(f"pinned_tls_spki_sha256 must be 0x + 64 hex characters, got {spki!r}")
+    for name in ("delivery_channel", "provider_address", "meter_address"):
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", cfg[name].strip()):
+            raise SystemExit(f"{name} must be 0x + 40 hex characters, got {cfg[name]!r}")
     model_id = cfg["model_id"].strip()
     usdc = cfg.get("usdc_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").strip()
     rpc_url = cfg.get("rpc_url", "https://mainnet.base.org").strip()

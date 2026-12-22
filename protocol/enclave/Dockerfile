@@ -9,7 +9,7 @@
 #     --build-arg SOURCE_DATE_EPOCH=0 \
 #     -f enclave/Dockerfile -t timp-provider:v1 .
 #
-# The base image and every Python package are pinned by digest.
+# The base image and every runtime Python package are pinned by digest.
 #
 # NVIDIA Confidential Computing GPU attestation prerequisite (`nvattest`):
 #   This minimal CPU base image does NOT bundle the NVIDIA `nvattest` CLI.

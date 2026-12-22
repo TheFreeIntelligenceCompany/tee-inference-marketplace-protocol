@@ -239,13 +239,15 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
             let enclaveURL = TIMPConfig.enclaveBaseURL.absoluteString
             let providers = json["pinned_providers"] as? [[String: Any]] ?? []
             let checked = providers.first {
-                ($0["url"] as? String) == enclaveURL && ($0["trust_level"] as? String) == "verified_dcap_v4"
+                ($0["url"] as? String) == enclaveURL
             }
             snap.observedSPKISHA256 = checked?["tls_pubkey_sha256"] as? String
             snap.spkiMatchesPin = snap.observedSPKISHA256?.lowercased() == TIMPConfig.pinnedTLSSPKISHA256.lowercased()
             snap.gpuSummary = "Checked by the local TIMP proxy"
             if snap.measurementsMatchPins {
-                if snap.spkiMatchesPin {
+                if checked != nil && !snap.spkiMatchesPin {
+                    snap.summary = "The local proxy connected to an enclave whose TLS key does not match this app's pin."
+                } else if (checked?["trust_level"] as? String) == "verified_dcap_v4" {
                     snap.status = .verified
                     snap.summary = "Local proxy verified the Intel TDX quote, all five measurements and the TLS key."
                 } else {

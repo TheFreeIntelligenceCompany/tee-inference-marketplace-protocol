@@ -197,6 +197,9 @@ from timp.buyer import verify_dcap_tdx_attestation, verify_provider_tls_attestat
 short = len(sys.argv) > 1 and sys.argv[1] == "--short"
 url = os.environ["TIMP_PROVIDERS"].split(",")[0].strip()
 expected = json.loads(os.environ["TIMP_EXPECTED_MEASUREMENTS"])
+missing = [r for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3") if not expected.get(r)]
+if missing:
+    raise SystemExit("not all five measurements are pinned (missing: " + ", ".join(missing) + ")")
 pin, report = verify_provider_tls_attestation(
     url,
     attestation_verifier=lambda r, nonce, meter, spki: verify_dcap_tdx_attestation(

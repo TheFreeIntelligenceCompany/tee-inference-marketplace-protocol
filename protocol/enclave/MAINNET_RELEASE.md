@@ -33,11 +33,17 @@ npx phala deploy --name timp-mainnet --compose compose.rendered.yml --env /path/
 ## 4. Record and apply the measurements
 
 ```bash
-uv run --extra dcap python scripts/dump_enclave_pins.py --enclave-url https://<app-id>-8788s.<gateway> --provider-address <address> --relay-url https://<relay-domain>/relay
+npx phala cvms attestation timp-mainnet --json > attestation.json
+uv run --extra dcap python scripts/dump_enclave_pins.py \
+  --enclave-url https://<app-id>-8788s.<gateway> \
+  --provider-address <address> \
+  --relay-url https://<relay-domain>/relay \
+  --compose compose.rendered.yml \
+  --attestation-json attestation.json
 python3 scripts/apply_mainnet_pins.py --config deployments/base-mainnet-release.json
 ```
 
-The first command checks the quote with Intel before it writes anything. The second updates the SDK, installers, web chat, relay, Mac app and skill. Until it runs, those clients refuse to connect to mainnet because `RTMR0` to `RTMR2` are not set. Commit the result.
+`dump_enclave_pins.py` checks the quote with Intel, and checks that the machine runs exactly `compose.rendered.yml`, before it writes anything. `apply_mainnet_pins.py` updates the SDK, installers, web chat, relay, Mac app and skill. Until it runs, those clients refuse to connect to mainnet because `RTMR0` to `RTMR2` are not set. Commit the result.
 
 ## 5. Publish the client package
 
@@ -52,4 +58,4 @@ gh release create v0.2.0-timp timp-protocol-v0.2.0.tar.gz -R TheFreeIntelligence
 
 ## 6. Start the keeper, then the relay and site
 
-`dump_enclave_pins.py` prints the keeper's environment variables. Fund the keeper address with Base ETH first; it refuses to start with none. Run one paid request and confirm its settlement before publishing `demo/` to GitHub Pages.
+`dump_enclave_pins.py` prints the keeper's environment variables. Fund the keeper address with Base ETH first. It refuses to start with none and reports `low_gas` below 0.001 ETH. Run one paid request and confirm its settlement before publishing `demo/` to GitHub Pages.

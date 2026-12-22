@@ -6,13 +6,16 @@ fetches `/v1/attestation?nonce=<32B>` and `/v1/quote` over the same SPKI-verifie
 parses `mrtd` and `rtmr0`-`rtmr3` directly from the raw Intel TDX v4/v5 DCAP quote bytes, runs full
 Intel PCS DCAP verification via `timp.buyer.verify_dcap_tdx_attestation()`, cross-checks
 `/v1/quote` against `base-mainnet.json` and `--provider-address`, and writes the verified
-release manifest for `protocol/scripts/apply_mainnet_pins.py`.
+release manifest for `protocol/scripts/apply_mainnet_pins.py`. It also replays RTMR3 to prove that
+the machine runs exactly the compose file that was rendered for this release.
 
 Usage:
   cd protocol && uv run python scripts/dump_enclave_pins.py \
     --enclave-url https://<app-id>-8788s.dstack-pha1-use1.phala.network \
     --provider-address 0xYourProviderPayoutAddress \
     --relay-url https://<your-relay-domain>/relay \
+    --compose compose.rendered.yml \
+    --attestation-json attestation.json \
     --out deployments/base-mainnet-release.json
 """
 
@@ -39,6 +42,8 @@ from timp.buyer import (
 
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
+# `defaultRates` in demo/timp-web3-chat.js. The web chat refuses any other rates.
+CLIENT_RATES = [300000, 60000, 1200000, 1200000]
 
 
 def _https_get_json_with_spki(base_url: str, path: str, timeout: float = 30.0) -> tuple[dict[str, Any], bytes]:
@@ -74,11 +79,47 @@ def _https_get_json_with_spki(base_url: str, path: str, timeout: float = 30.0) -
         conn.close()
 
 
+def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -> None:
+    """Prove that RTMR3 measures `app_compose`, and that it holds exactly our compose file.
+
+    Uses dstack's V1 runtime event digest (dstack/cc-eventlog/src/runtime_events.rs). Any other
+    format fails the replay.
+    """
+    events = json.loads(raw_events) if isinstance(raw_events, str) else raw_events or []
+    register = bytes(48)
+    compose_hash: str | None = None
+    booted = False
+    for event in events:
+        if event.get("imr") != 3:
+            continue
+        name, payload = str(event["event"]), bytes.fromhex(event["event_payload"])
+        preimage = (0x08000001).to_bytes(4, "little") + b":" + name.encode() + b":" + payload
+        register = hashlib.sha384(register + hashlib.sha384(preimage).digest()).digest()
+        booted = booted or name == "system-ready"
+        if name == "compose-hash" and not booted:
+            if compose_hash is not None:
+                raise SystemExit("FAIL: event log has two compose-hash events")
+            compose_hash = payload.hex()
+    if register.hex() != rtmr3:
+        raise SystemExit("FAIL: the event log does not reproduce RTMR3")
+    if compose_hash != hashlib.sha256(app_compose.encode()).hexdigest():
+        raise SystemExit("FAIL: RTMR3 does not measure this app-compose document")
+    if json.loads(app_compose).get("docker_compose_file", "").strip() != compose.strip():
+        raise SystemExit("FAIL: the machine runs a different compose file from --compose")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extract and verify live pins from a Phala TIMP enclave.")
     parser.add_argument("--enclave-url", required=True, help="Live L4 TLS passthrough URL (https://<app-id>-8788s...)")
     parser.add_argument("--provider-address", required=True, help="Expected Base Mainnet provider USDC payout address")
     parser.add_argument("--relay-url", required=True, help="Public Blind WebPKI Relay URL (https://.../relay)")
+    parser.add_argument("--compose", type=Path, required=True, help="Rendered compose file that was deployed")
+    parser.add_argument(
+        "--attestation-json",
+        type=Path,
+        required=True,
+        help="Output of `phala cvms attestation <name> --json`; supplies the measured app-compose document",
+    )
     for register in REGISTERS:
         parser.add_argument(
             f"--expected-{register}",
@@ -127,7 +168,7 @@ def main() -> int:
     if not meter_address:
         raise SystemExit("FAIL: /v1/attestation missing meter_address")
 
-    raw_quote = _decode_quote_bytes(report.get("quote"))
+    raw_quote = _decode_quote_bytes(report.get("tdx_quote"))
     if not raw_quote:
         raise SystemExit("FAIL: /v1/attestation missing raw Intel TDX quote bytes")
     parsed_quote = _parse_tdx_quote_body(raw_quote)
@@ -145,6 +186,14 @@ def main() -> int:
         peer_tls_pubkey_sha256=spki_hex,
         expected_measurements=policy,
     )
+
+    tcb_info = json.loads(args.attestation_json.read_text("utf-8")).get("tcb_info") or {}
+    if not tcb_info.get("app_compose"):
+        raise SystemExit(f"FAIL: {args.attestation_json} has no tcb_info.app_compose")
+    check_compose(
+        report.get("event_log"), observed["rtmr3"], tcb_info["app_compose"], args.compose.read_text("utf-8")
+    )
+    print("[dump-pins] RTMR3 matches the rendered compose file")
 
     print(f"[dump-pins] Fetching {enclave_url}/v1/quote to cross-check payout & contract ...")
     quote_resp, spki_sha256_q = _https_get_json_with_spki(enclave_url, "/v1/quote")
@@ -172,6 +221,11 @@ def main() -> int:
         raise SystemExit(
             f"FAIL: /v1/quote chain_id ({live_chain_id}) != base-mainnet.json chain_id ({expected_chain_id})"
         )
+
+    if quote_resp.get("model_id") != args.model_id.strip():
+        raise SystemExit(f"FAIL: /v1/quote model_id ({quote_resp.get('model_id')}) != {args.model_id}")
+    if quote_resp.get("rates") != CLIENT_RATES:
+        raise SystemExit(f"FAIL: /v1/quote rates ({quote_resp.get('rates')}) != client rates ({CLIENT_RATES})")
 
     release = {
         "network": dep.get("network", "base-mainnet"),
