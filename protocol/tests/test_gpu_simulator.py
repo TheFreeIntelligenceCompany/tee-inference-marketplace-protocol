@@ -172,6 +172,7 @@ def test_every_streaming_client_gets_the_reply(running: Any) -> None:
     chunks = list(stack.buyer_proxy.client.chat_stream(stack.model_id, ask, max_tokens=32))
     text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
     assert text == "Simulated reply to: stream this"
+    assert int(chunks[-1]["timp"]["actual_charge"]) > 0
 
 
 def test_recovered_evidence_must_match_the_approved_job() -> None:

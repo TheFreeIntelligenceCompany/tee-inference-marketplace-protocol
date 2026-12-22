@@ -47,7 +47,7 @@ from timp.buyer import (
     TLSPinMismatchError,
     _build_pinned_ssl_context,
     _normalize_bytes32,
-    _completion_to_sse_chunks,
+    _completion_to_sse_chunk_dicts,
     _normalize_completion_payload,
     _parse_x25519_privkey,
     _read_bounded,
@@ -2508,7 +2508,7 @@ class TimpClient:
 
         raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
 
-    def _must_buffer_stream(self, existing: Any) -> bool:
+    def _must_buffer_stream(self, existing: Any, model: str, provider_url: str | None) -> bool:
         """An execution profile signs the whole reply, so its provider refuses to stream.
 
         With no provider reachable, a pending job can only be answered by `chat()`'s chain recovery.
@@ -2521,7 +2521,12 @@ class TimpClient:
             return False  # the normal path reports the error
         if not quotes:
             return existing is not None and existing.status != "delivered"
-        return any(isinstance(q.raw.get("execution_profile"), Mapping) for q in quotes)
+        return any(
+            isinstance(q.raw.get("execution_profile"), Mapping)
+            for q in quotes
+            if q.model == model
+            and (provider_url is None or q.provider_url.rstrip("/") == provider_url.rstrip("/"))
+        )
 
     def chat_stream(
         self,
@@ -2573,7 +2578,7 @@ class TimpClient:
             else None
         )
         resumed_existing_voucher = existing_caller_idem is not None
-        if self._must_buffer_stream(existing_caller_idem):
+        if self._must_buffer_stream(existing_caller_idem, model, provider_url):
             result = self.chat(
                 model,
                 messages,
@@ -2586,10 +2591,12 @@ class TimpClient:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
-            for frame in _completion_to_sse_chunks(result.raw_response):
-                data = frame.decode("utf-8").removeprefix("data: ").strip()
-                if data != "[DONE]":
-                    yield json.loads(data)
+            yield from _completion_to_sse_chunk_dicts(
+                result.raw_response,
+                channel_id=bytes.fromhex(result.channel_id_hex.removeprefix("0x")),
+                job_id=bytes.fromhex(result.job_id_hex.removeprefix("0x")),
+                actual_charge=result.charge_micro_usdc,
+            )
             return
         if existing_caller_idem is not None:
             existing_ch = self._wallet.get_channel(existing_caller_idem.channel_id)
