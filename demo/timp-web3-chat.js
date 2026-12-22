@@ -461,6 +461,23 @@ function assertQuoteSignedByMeter(quote) {
   }
 }
 
+/**
+ * Check that Intel hardware signed this quote: certificate chain to Intel's root, quoting enclave,
+ * revocation and patch level. Without this, a relay could invent a quote with the right values.
+ */
+async function assertQuoteSignedByIntel(quoteBytes, nowSecs = Math.floor(Date.now() / 1000), collateral = null) {
+  let qvl;
+  try {
+    const mod = await import("https://esm.sh/@phala/dcap-qvl@0.7.5");
+    qvl = mod.default ?? mod;
+    collateral ??= await qvl.getCollateral(qvl.PHALA_PCCS_URL, quoteBytes);
+  } catch (err) {
+    throw new Error(`Intel certificates are unavailable, try again (${err.message.replace(/failed to fetch/i, "no response")})`);
+  }
+  const { status } = await qvl.verify(quoteBytes, collateral, nowSecs);
+  if (status !== "UpToDate") throw new Error(`Intel reports this hardware as ${status}`);
+}
+
 function parseTdxQuoteMeasurements(tdxQuoteHex) {
   const quote = hexToBytes(tdxQuoteHex);
   if (quote.length < 48) {
@@ -914,6 +931,7 @@ async function verifyEnclave() {
     const att = await attRes.json();
 
     const parsed = parseTdxQuoteMeasurements(att.tdx_quote);
+    await assertQuoteSignedByIntel(hexToBytes(att.tdx_quote));
     const registers = matchRegisters(parsed);
 
     // Independently compute expected report_data = sha256("timp.attest.v1\0" || pinnedMeter || pinnedSPKI || nonce)
@@ -954,7 +972,7 @@ async function verifyEnclave() {
     const allOk = REGISTERS.every((r) => registers[r].match) && reportDataMatch && gpuMatch;
     state.attestationStatus = allOk ? "verified" : "mismatch";
     state.attestationMessage = allOk
-      ? "The enclave's signature, all five measurements, the TLS key and the fresh H200 binding match the release verified with Intel."
+      ? "Intel's signature, all five measurements, the TLS key and the fresh H200 binding verified."
       : "Hardware quote measurements, nonce report_data binding, or H200 evidence did not match pinned values.";
     renderAttestation();
     renderModeControls();
