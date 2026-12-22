@@ -60,6 +60,7 @@ from timp.buyer import (
     verify_provider_tls_attestation,
 )
 from timp.execution_evidence import (
+    EXECUTION_PACKAGE_FORMAT,
     create_job_commitment,
     decode_execution_package,
     verify_execution_statement,
@@ -428,6 +429,33 @@ def _load_or_create_reader_key(
     except FileExistsError:
         # Another process created the key concurrently; read the existing file.
         return _resolve_reader_private_key(str(resolved_path))
+
+
+def _open_execution_package(plaintext: bytes, channel: ChannelRecord, job_id: bytes) -> bytes:
+    """Return the result inside signed execution evidence, or `plaintext` if it is not evidence.
+
+    For resumed and recovered jobs. The provider may have a new execution profile by then, so this
+    checks the meter signature, channel and job. The voucher's job ID already commits to the model,
+    runtime, settings and policy that the buyer approved.
+    """
+    try:
+        package = json.loads(plaintext)
+    except ValueError:
+        return plaintext
+    if not isinstance(package, dict) or package.get("format") != EXECUTION_PACKAGE_FORMAT:
+        return plaintext
+    statement = decode_execution_package(plaintext)
+    fields = ("generation", "model_id", "runtime_id", "settings_id", "policy_id", "attestation_ref")
+    result = verify_execution_statement(
+        statement,
+        approved_signer=channel.meter_addr,
+        expected_context={
+            **{name: getattr(statement, name) for name in fields},
+            "channel": channel.channel_id,
+            "job_id": job_id,
+        },
+    )
+    return json.dumps(result).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1907,6 +1935,8 @@ class TimpClient:
         voucher_sig: bytes | None = None
         pinned_spki: bytes | None = None
         resumed_existing_voucher = False
+        exec_profile: dict[str, Any] | None = None
+        exec_settings_digest: bytes | None = None
 
         # 1. Check logical-request idempotency BEFORE any network call or new voucher.
         existing = self._wallet.get_idempotency_record(idem_key)
@@ -1949,7 +1979,9 @@ class TimpClient:
             if recovered is not None:
                 self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
                 completion = _normalize_completion_payload(
-                    recovered.plaintext, model=model, job_id=existing.job_id
+                    _open_execution_package(recovered.plaintext, channel, existing.job_id),
+                    model=model,
+                    job_id=existing.job_id,
                 )
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
@@ -2029,7 +2061,6 @@ class TimpClient:
                 parallel_tool_calls=parallel_tool_calls,
             )
             exec_profile = self._resolve_execution_profile(channel.provider_url)
-            exec_settings_digest: bytes | None = None
             if exec_profile is not None:
                 norm_req: dict[str, Any] = {
                     "model": model,
@@ -2179,7 +2210,9 @@ class TimpClient:
             if recovered is not None:
                 self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 completion = _normalize_completion_payload(
-                    recovered.plaintext, model=model, job_id=voucher.job
+                    _open_execution_package(recovered.plaintext, channel, voucher.job),
+                    model=model,
+                    job_id=voucher.job,
                 )
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
@@ -2237,6 +2270,8 @@ class TimpClient:
                 receipt_usage=envelope.receipt.counters,
             )
             plaintext = json.dumps(verified_result).encode("utf-8")
+        else:
+            plaintext = _open_execution_package(plaintext, channel, voucher.job)
         completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
         self._wallet.record_idempotent_delivery(idem_key, completion, charge)
 

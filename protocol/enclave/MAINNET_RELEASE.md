@@ -18,6 +18,12 @@ The run prints the pinned digests. Put them in `enclave/base-mainnet.env`: `timp
 (set -a; . enclave/base-mainnet.env; python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml) > compose.rendered.yml
 ```
 
+Test the provider with these settings on a simulated H200 before paying for a real one. It covers payment, settlement and recovery, but not the model, GPU evidence or Intel signatures:
+
+```bash
+uv run python scripts/gpu_simulator.py --smoke
+```
+
 ## 3. Deploy the H200 on Phala
 
 Put `TIMP_RPC_URL` (a dedicated Base mainnet RPC), `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` in a local file outside the repository. Phala encrypts them for the machine. An `h200.small` costs $5.50 an hour (December 2026).

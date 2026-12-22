@@ -532,6 +532,8 @@ def launch_devnet(
 
 def _recovered_matches_http(http_content: str, recovered_plaintext: bytes) -> bool:
     recovered_json = json.loads(recovered_plaintext.decode("utf-8"))
+    if "statement" in recovered_json:  # signed execution evidence
+        recovered_json = recovered_json["statement"]["result"]
     if http_content == recovered_json.get("content"):
         return True
     try:
