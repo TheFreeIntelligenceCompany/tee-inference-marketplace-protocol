@@ -20,7 +20,15 @@ Set `TIMP_PROVIDER_ADDRESS` in `enclave/base-mainnet.env` to the address that re
 
 ## 3. Deploy the H200 on Phala
 
-Deploy `compose.rendered.yml` with `phala deploy`. Put `TIMP_RPC_URL` (a dedicated Base mainnet RPC), `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` in Phala's encrypted environment. A new app gets a new URL, meter key and TLS key.
+Put `TIMP_RPC_URL` (a dedicated Base mainnet RPC), `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` in a local file outside the repository. Phala encrypts them for the machine. An `h200.small` costs $5.50 an hour (December 2026).
+
+```bash
+npx phala deploy --name timp-mainnet --compose compose.rendered.yml --env /path/to/secrets.env \
+  --instance-type h200.small --image dstack-0.6.7 --disk-size 200G \
+  --no-dev-os --no-public-logs --public-tcbinfo --secure-time --wait
+```
+
+`--no-public-logs` matters: Phala publishes container logs by default. A new app gets a new URL, meter key and TLS key.
 
 ## 4. Record and apply the measurements
 

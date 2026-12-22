@@ -104,7 +104,7 @@ def main() -> int:
     for register, value in pins.items():
         if not re.fullmatch(r"[0-9a-f]{96}", value):
             raise SystemExit(f"pinned_{register} must be 96 hex characters, got {value!r}")
-    mrtd, rtmr3 = pins["mrtd"], pins["rtmr3"]
+    mrtd = pins["mrtd"]
     spki = _norm_hex(cfg["pinned_tls_spki_sha256"], prefix=True)
     model_id = cfg["model_id"].strip()
     usdc = cfg.get("usdc_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").strip()
@@ -302,8 +302,10 @@ def main() -> int:
                 s = _sub_required(s, r'(enabled:\s*)(?:false|true)', r'\g<1>true', label="freepi enabled")
             s = _sub_required(s, r'(enclaveUrl:\s*)"[^"]+"', rf'\g<1>"{enclave_url}"', label="freepi enclaveUrl")
             s = _sub_required(s, r'(modelId:\s*)"[^"]+"', rf'\g<1>"{model_id}"', label="freepi modelId")
-            s = _sub_required(s, r'(expectedMrtd:\s*\[)"[^"]+"(\])', rf'\g<1>"{mrtd}"\g<2>', label="freepi expectedMrtd")
-            s = _sub_required(s, r'(expectedRtmr3:\s*\[)"[^"]+"(\])', rf'\g<1>"{rtmr3}"\g<2>', label="freepi expectedRtmr3")
+            for r in REGISTERS:
+                s = _sub_required(
+                    s, rf'(expected{r.capitalize()}:\s*\[)[^\]]*(\])', rf'\g<1>"{pins[r]}"\g<2>', label=f"freepi {r}"
+                )
             s = _sub_required(s, r'(deliveryChannelAddress:\s*)"[^"]+"', rf'\g<1>"{contract}"', label="freepi deliveryChannelAddress")
             s = _sub_required(s, r'(usdcAddress:\s*)"[^"]+"', rf'\g<1>"{usdc}"', label="freepi usdcAddress")
             return s
