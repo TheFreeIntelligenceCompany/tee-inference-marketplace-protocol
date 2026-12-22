@@ -52,10 +52,30 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from eth_utils import keccak, to_checksum_address
+from nacl.public import PrivateKey as X25519PrivateKey
 from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
+from timp.e2ee import (
+    format_x25519_pubkey,
+    is_e2ee_messages,
+    open_e2ee_request,
+    seal_e2ee_payload,
+)
 from timp.enclave import DstackTdxSigner, LocalDevSigner, MeterSigner
+from timp.execution_evidence import (
+    ConfidentialExecutionProfile,
+    SignedExecutionStatement,
+    create_job_commitment,
+    encrypted_execution_package_size,
+)
+from timp.settings import (
+    NormalizedSettings,
+    SettingsValidationError,
+    STRICT_PROFILE_MAX_TOKENS,
+    compare_settings,
+    normalize_settings,
+)
 from timp.wire import (
     AUTH_EOA_ONLY,
     MAX_PACKAGE,
@@ -75,6 +95,7 @@ from timp.wire import (
     terms_to_dict,
     verify_voucher,
 )
+from timp.synthetic_execution import SyntheticExecutionProfile
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 DELIVERED_EVENT_TOPIC0: bytes = keccak(text="Delivered(bytes32,bytes32,bytes32,uint128)")
@@ -1554,6 +1575,29 @@ class DeterministicDevBackend(InferenceBackend):
                 total += max(1, (len(tool_json.encode("utf-8")) + 2) // 3)
         return total
 
+    def preview_output(self, request: InferenceRequest) -> tuple[str, str, int, int]:
+        """Purely render the deterministic answer without changing cache or generation state."""
+        prompt_digest = hashlib.sha256(
+            json.dumps(request.messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        last_content = str(request.messages[-1].get("content", "")) if request.messages else ""
+        preview = " ".join(last_content.split()[:8])
+        full_words = [
+            f"[timp-dev:{prompt_digest}]",
+            "Deterministic",
+            "response",
+            "for:",
+            *(preview.split() or ["empty"]),
+        ]
+        max_out = max(1, int(request.max_tokens))
+        reasoning = int(max_out * self.reasoning_ratio)
+        visible_budget = max(1, max_out - reasoning)
+        emitted_words = full_words[:visible_budget]
+        content = " ".join(emitted_words)
+        visible = len(emitted_words)
+        finish_reason = "stop" if len(full_words) <= visible_budget else "length"
+        return content, finish_reason, reasoning, visible
+
     def generate(self, request: InferenceRequest) -> InferenceResult:
         prompt_tokens = self._estimate_tokens(request.messages)
         cached = 0
@@ -1574,25 +1618,7 @@ class DeterministicDevBackend(InferenceBackend):
 
         uncached = prompt_tokens - cached
 
-        prompt_digest = hashlib.sha256(
-            json.dumps(request.messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
-        last_content = str(request.messages[-1].get("content", "")) if request.messages else ""
-        preview = " ".join(last_content.split()[:8])
-        full_words = [
-            f"[timp-dev:{prompt_digest}]",
-            "Deterministic",
-            "response",
-            "for:",
-            *(preview.split() or ["empty"]),
-        ]
-        max_out = max(1, int(request.max_tokens))
-        reasoning = int(max_out * self.reasoning_ratio)
-        visible_budget = max(1, max_out - reasoning)
-        emitted_words = full_words[:visible_budget]
-        content = " ".join(emitted_words)
-        visible = len(emitted_words)
-        finish_reason = "stop" if len(full_words) <= visible_budget else "length"
+        content, finish_reason, reasoning, visible = self.preview_output(request)
 
         counts = MeterCounts(
             uncached=uncached,
@@ -1705,12 +1731,19 @@ class OpenAICompatBackend(InferenceBackend):
             usage.get("completion_tokens"), "usage.completion_tokens"
         )
 
+        has_prompt_details_key = "prompt_tokens_details" in usage
         prompt_details = usage.get("prompt_tokens_details")
         cached_raw = prompt_details.get("cached_tokens") if isinstance(prompt_details, Mapping) else None
         if cached_raw is None:
             if strict:
                 raise ValueError("strict usage mode requires prompt_tokens_details.cached_tokens")
-            if require_cached_tokens:
+            if require_cached_tokens and not (
+                has_prompt_details_key
+                and (
+                    prompt_details is None
+                    or (isinstance(prompt_details, Mapping) and "cached_tokens" in prompt_details)
+                )
+            ):
                 raise ValueError(
                     "prompt_tokens_details.cached_tokens is required when cached/uncached rates differ"
                 )
@@ -1720,6 +1753,7 @@ class OpenAICompatBackend(InferenceBackend):
                 cached_raw, "usage.prompt_tokens_details.cached_tokens"
             )
 
+        has_completion_details_key = "completion_tokens_details" in usage
         completion_details = usage.get("completion_tokens_details")
         detail_reasoning = (
             completion_details.get("reasoning_tokens")
@@ -1739,7 +1773,16 @@ class OpenAICompatBackend(InferenceBackend):
                 raise ValueError(
                     "strict usage mode requires completion_tokens_details.reasoning_tokens"
                 )
-            if require_reasoning_tokens:
+            if require_reasoning_tokens and not (
+                has_completion_details_key
+                and (
+                    completion_details is None
+                    or (
+                        isinstance(completion_details, Mapping)
+                        and "reasoning_tokens" in completion_details
+                    )
+                )
+            ):
                 raise ValueError(
                     "completion_tokens_details.reasoning_tokens is required when visible/reasoning rates differ"
                 )
@@ -2770,12 +2813,42 @@ class ProviderService:
         verify_domain_on_init: bool = True,
         require_cached_tokens: bool | None = None,
         require_reasoning_tokens: bool | None = None,
+        strict_settings: bool = False,
+        synthetic_execution: SyntheticExecutionProfile | None = None,
+        execution_profile: ConfidentialExecutionProfile | None = None,
     ) -> None:
         self.config = config
+        self.strict_settings = bool(strict_settings)
         self.signer = signer
         self.journal = journal
         self.backend = backend
         self.verifier = verifier
+        if synthetic_execution is not None and execution_profile is not None:
+            raise ValueError("synthetic_execution and execution_profile are mutually exclusive")
+        if synthetic_execution is not None:
+            if not isinstance(synthetic_execution, SyntheticExecutionProfile):
+                raise ValueError("synthetic_execution must be a SyntheticExecutionProfile")
+            if (
+                not self.strict_settings
+                or config.chain_id != 31337
+                or type(signer) is not LocalDevSigner
+                or type(backend) is not DeterministicDevBackend
+                or signer.model_id != config.model_id
+                or backend.model_id != config.model_id
+            ):
+                raise ValueError(
+                    "synthetic execution requires strict settings, chain 31337, "
+                    "a matching LocalDevSigner, and DeterministicDevBackend"
+                )
+        if execution_profile is not None:
+            if not isinstance(execution_profile, ConfidentialExecutionProfile):
+                raise ValueError("execution_profile must be a ConfidentialExecutionProfile")
+            if not self.strict_settings:
+                raise ValueError("execution_profile requires strict_settings=True")
+            if execution_profile.execution_signer != signer.address:
+                raise ValueError("execution_profile signer must match the provider meter signer")
+        self.synthetic_execution = synthetic_execution
+        self.execution_profile = execution_profile
         self.require_cached_tokens = bool(
             require_cached_tokens
             if require_cached_tokens is not None
@@ -2801,6 +2874,8 @@ class ProviderService:
             if config.cache_salt_secret is not None
             else secrets.token_bytes(32)
         )
+        self._e2ee_privkey: X25519PrivateKey = X25519PrivateKey.generate()
+        self.e2ee_pubkey_hex: str = format_x25519_pubkey(self._e2ee_privkey.public_key)
         self._attestation_sem = threading.BoundedSemaphore(max(1, int(config.max_concurrent_attestations)))
         self._attestation_rate_lock = threading.Lock()
         self._attestation_timestamps: deque[float] = deque()
@@ -2921,7 +2996,7 @@ class ProviderService:
     ) -> dict[str, Any]:
         """Return a meter-signed provider quote (and optional attestation bundle)."""
         now = self.clock()
-        quote_body = {
+        quote_body: dict[str, Any] = {
             "protocol": "TIMP/1",
             "chain_id": self.config.chain_id,
             "contract": self.config.contract_address,
@@ -2935,8 +3010,18 @@ class ProviderService:
             "tls_pubkey_sha256": (
                 "0x" + self._tls_pubkey_sha256.hex() if self._tls_pubkey_sha256 is not None else None
             ),
+            "e2ee_x25519_pubkey": self.e2ee_pubkey_hex,
             "quoted_at": now,
         }
+        if self.execution_profile is not None:
+            ep = self.execution_profile
+            quote_body["execution_profile"] = {
+                "model_id": "0x" + ep.model_id.hex(),
+                "runtime_id": "0x" + ep.runtime_id.hex(),
+                "policy_id": "0x" + ep.policy_id.hex(),
+                "attestation_ref": "0x" + ep.attestation_ref.hex(),
+                "generation": ep.generation,
+            }
         canonical = json.dumps(quote_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
         quote_digest = keccak(b"TIMPQuoteV1/" + canonical)
         quote_sig = self.signer.sign_digest(quote_digest)
@@ -2952,7 +3037,9 @@ class ProviderService:
 
     def get_attestation(self, nonce: bytes) -> dict[str, Any]:
         """Return a fresh attestation report bound to `nonce` (and TLS SPKI when enabled)."""
-        return self._run_bounded_attestation(nonce)
+        report = dict(self._run_bounded_attestation(nonce))
+        report["e2ee_x25519_pubkey"] = self.e2ee_pubkey_hex
+        return report
 
     def _parse_voucher(self, payload: Mapping[str, Any]) -> tuple[bytes, JobVoucher, bytes, bytes]:
         channel = _from_hex(payload.get("channel"), expected_len=32, name="channel")
@@ -3023,6 +3110,47 @@ class ProviderService:
 
         return tools, tool_choice, parallel_tool_calls
 
+    def _normalize_strict_settings(
+        self,
+        payload: Mapping[str, Any],
+        tools: Sequence[Mapping[str, Any]] | None,
+    ) -> NormalizedSettings | None:
+        """Normalize local strict-profile settings once for either admission path."""
+        if not self.strict_settings:
+            return None
+        try:
+            return normalize_settings(
+                payload,
+                max_token_limit=STRICT_PROFILE_MAX_TOKENS,
+                tools=tools,
+            )
+        except SettingsValidationError as exc:
+            raise ProviderError(HTTPStatus.BAD_REQUEST, "strict_settings_invalid", str(exc)) from exc
+
+    @staticmethod
+    def _assert_backend_settings(
+        authorized: NormalizedSettings,
+        request: InferenceRequest,
+    ) -> None:
+        """Ensure the request about to enter a backend matches the authorized profile."""
+        try:
+            compare_settings(
+                authorized,
+                {
+                    "max_tokens": request.max_tokens,
+                    "temperature": request.temperature,
+                    "tool_choice": request.tool_choice,
+                    "parallel_tool_calls": request.parallel_tool_calls,
+                    "tools": list(request.tools) if request.tools is not None else None,
+                },
+            )
+        except SettingsValidationError as exc:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "strict_settings_mismatch",
+                str(exc),
+            ) from exc
+
     def _estimate_prompt_tokens_safe(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -3071,11 +3199,20 @@ class ProviderService:
                 HTTPStatus.BAD_REQUEST, "invalid_cache_salt", "cache_salt must be a string"
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
-
-        # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
-        if self.config.require_request_binding:
+        normalized_settings = self._normalize_strict_settings(payload, tools)
+        if self.synthetic_execution is not None and (
+            isinstance(tool_choice, Mapping) or tool_choice == "required"
+        ):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "synthetic_execution_tool_choice_unsupported",
+                "the deterministic synthetic backend cannot honor named or required tool choices",
+            )
+        # 0. Verify the private request job. Synthetic mode then commits that
+        # job to the separately approved model, runtime, settings, and policy IDs.
+        if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
-            expected_job = canonical_request_job_id(
+            request_job = canonical_request_job_id(
                 request_salt,
                 model=model,
                 messages=messages,
@@ -3086,12 +3223,30 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            expected_job = request_job
+            active_execution = self.execution_profile or self.synthetic_execution
+            if active_execution is not None:
+                assert normalized_settings is not None
+                commitment = create_job_commitment(
+                    request_job,
+                    model_id=active_execution.model_id,
+                    runtime_id=active_execution.runtime_id,
+                    settings_id=bytes.fromhex(normalized_settings.digest),
+                    policy_id=active_execution.bound_policy_id,
+                )
+                expected_job = commitment.job_id
             if expected_job != voucher.job:
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
                     "request_binding_mismatch",
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
+
+        if normalized_settings is not None:
+            max_tokens = normalized_settings.max_tokens
+            temperature = normalized_settings.temperature
+            tool_choice = normalized_settings.tool_choice
+            parallel_tool_calls = normalized_settings.parallel_tool_calls
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
@@ -3119,21 +3274,71 @@ class ProviderService:
                 )
             effective_max_tokens = min(effective_max_tokens, affordable_out)
 
-        # Cap output tokens so serialized + encrypted delivery payload cannot exceed MAX_PACKAGE (M-1)
-        available_content_bytes = (
-            MAX_PACKAGE
-            - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
-            - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
-            - len(model.encode("utf-8"))
-        )
-        package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
-        if package_max_tokens <= 0:
+        if self.synthetic_execution is None:
+            # Legacy backends retain the conservative token-to-byte estimate.
+            # Synthetic mode sizes its exact preview and signed execution record below.
+            available_content_bytes = (
+                MAX_PACKAGE
+                - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES
+                - _DELIVERY_JSON_ENVELOPE_OVERHEAD_BYTES
+                - len(model.encode("utf-8"))
+            )
+            package_max_tokens = available_content_bytes // self.config.bytes_per_output_token
+            if package_max_tokens <= 0:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    "model metadata leaves no payload budget within MAX_PACKAGE",
+                )
+            effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
             raise ProviderError(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
-                "package_size_out_of_bounds",
-                "model metadata leaves no payload budget within MAX_PACKAGE",
+                "strict_settings_unavailable",
+                f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
             )
-        effective_max_tokens = min(effective_max_tokens, package_max_tokens)
+
+        if self.synthetic_execution is not None:
+            assert normalized_settings is not None
+            preview_request = InferenceRequest(
+                model=model,
+                messages=tuple(dict(message) for message in messages),
+                max_tokens=effective_max_tokens,
+            )
+            preview_content, preview_finish_reason, _reasoning, _visible = self.backend.preview_output(
+                preview_request
+            )
+            placeholder_statement = SignedExecutionStatement(
+                channel=channel,
+                job_id=voucher.job,
+                generation=self.synthetic_execution.generation,
+                model_id=self.synthetic_execution.model_id,
+                runtime_id=self.synthetic_execution.runtime_id,
+                settings_id=bytes.fromhex(normalized_settings.digest),
+                policy_id=self.synthetic_execution.bound_policy_id,
+                attestation_ref=self.synthetic_execution.attestation_ref,
+                result={
+                    "status": "complete",
+                    "model": model,
+                    "content": preview_content,
+                    "finish_reason": preview_finish_reason,
+                    "usage": {
+                        "uncached": (1 << 32) - 1,
+                        "cached": (1 << 32) - 1,
+                        "visible": (1 << 32) - 1,
+                        "reasoning": (1 << 32) - 1,
+                    },
+                },
+                signer=self.synthetic_execution.execution_signer,
+                signature=bytes(65),
+            )
+            if encrypted_execution_package_size(placeholder_statement) > MAX_PACKAGE:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    "worst-case synthetic execution delivery exceeds MAX_PACKAGE",
+                )
 
         max_possible_counts = MeterCounts(
             uncached=est_prompt_tokens if self.config.rates[0] >= self.config.rates[1] else 0,
@@ -3233,19 +3438,52 @@ class ProviderService:
 
         # 4. Run inference backend; release reservation on any pre-receipt failure
         try:
-            effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, cache_salt)
+            e2ee_req = None
+            eff_messages = tuple(dict(m) for m in messages)
+            eff_tools = tuple(tools) if tools is not None else None
+            eff_tool_choice = tool_choice
+            eff_parallel_tool_calls = parallel_tool_calls
+            eff_temperature = float(temperature) if temperature is not None else None
+            eff_cache_salt_input = cache_salt
+            if is_e2ee_messages(messages):
+                try:
+                    e2ee_req = open_e2ee_request(
+                        enclave_privkey=self._e2ee_privkey,
+                        messages=messages,
+                    )
+                except Exception as exc:
+                    raise ProviderError(
+                        HTTPStatus.BAD_REQUEST,
+                        "invalid_e2ee_envelope",
+                        f"failed to decrypt TIMP-E2EE-v1 request: {exc}",
+                    ) from exc
+                eff_messages = e2ee_req.messages
+                if e2ee_req.tools is not None:
+                    eff_tools = e2ee_req.tools
+                if e2ee_req.tool_choice is not None:
+                    eff_tool_choice = e2ee_req.tool_choice
+                if e2ee_req.parallel_tool_calls is not None:
+                    eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+                if e2ee_req.temperature is not None:
+                    eff_temperature = e2ee_req.temperature
+                if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
+                    effective_max_tokens = min(effective_max_tokens, e2ee_req.max_tokens)
+                eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
+            effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
             inf_req = InferenceRequest(
                 model=model,
-                messages=tuple(dict(m) for m in messages),
+                messages=eff_messages,
                 max_tokens=effective_max_tokens,
-                temperature=float(temperature) if temperature is not None else None,
+                temperature=eff_temperature,
                 cache_salt=effective_cache_salt,
-                tenant=state.buyer,
+                tenant=e2ee_req.client_pubkey_hex if e2ee_req is not None else state.buyer,
                 job_id=voucher.job,
-                tools=tuple(tools) if tools is not None else None,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
+                tools=eff_tools,
+                tool_choice=eff_tool_choice,
+                parallel_tool_calls=eff_parallel_tool_calls,
             )
+            if normalized_settings is not None:
+                self._assert_backend_settings(normalized_settings, inf_req)
             result = self.backend.generate(inf_req)
 
             # Verify upstream returned model matches configured model or approved aliases (M-10)
@@ -3288,26 +3526,72 @@ class ProviderService:
                     "remaining voucher validity window after inference is below min_margin_seconds",
                 )
 
-            delivery_payload: dict[str, Any] = {
-                "model": result.model,
-                "content": result.content,
-                "finish_reason": result.finish_reason,
-                "usage": {
-                    "uncached": result.counts.uncached,
-                    "cached": result.counts.cached,
-                    "visible": result.counts.visible,
-                    "reasoning": result.counts.reasoning,
-                },
-            }
-            if result.reasoning_content is not None:
-                delivery_payload["reasoning_content"] = result.reasoning_content
-            if result.tool_calls is not None:
-                delivery_payload["tool_calls"] = result.tool_calls
-            plaintext = json.dumps(
-                delivery_payload,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
+            if e2ee_req is not None:
+                sealed_inner: dict[str, Any] = {
+                    "content": result.content,
+                    "finish_reason": result.finish_reason,
+                }
+                if e2ee_req.request_id is not None:
+                    sealed_inner["rid"] = e2ee_req.request_id
+                if result.reasoning_content is not None:
+                    sealed_inner["reasoning_content"] = result.reasoning_content
+                if result.tool_calls is not None:
+                    sealed_inner["tool_calls"] = result.tool_calls
+                wire_content = seal_e2ee_payload(
+                    enclave_privkey=self._e2ee_privkey,
+                    client_pubkey=e2ee_req.client_pubkey_hex,
+                    payload=sealed_inner,
+                    chunk=False,
+                )
+                delivery_payload: dict[str, Any] = {
+                    "model": result.model,
+                    "content": wire_content,
+                    "finish_reason": result.finish_reason,
+                    "usage": {
+                        "uncached": result.counts.uncached,
+                        "cached": result.counts.cached,
+                        "visible": result.counts.visible,
+                        "reasoning": result.counts.reasoning,
+                    },
+                }
+            else:
+                delivery_payload = {
+                    "model": result.model,
+                    "content": result.content,
+                    "finish_reason": result.finish_reason,
+                    "usage": {
+                        "uncached": result.counts.uncached,
+                        "cached": result.counts.cached,
+                        "visible": result.counts.visible,
+                        "reasoning": result.counts.reasoning,
+                    },
+                }
+                if result.reasoning_content is not None:
+                    delivery_payload["reasoning_content"] = result.reasoning_content
+                if result.tool_calls is not None:
+                    delivery_payload["tool_calls"] = result.tool_calls
+            active_execution = self.execution_profile or self.synthetic_execution
+            if active_execution is not None:
+                assert normalized_settings is not None
+                try:
+                    plaintext = active_execution.encode_result(
+                        channel=channel,
+                        job_id=voucher.job,
+                        settings_id=bytes.fromhex(normalized_settings.digest),
+                        result={"status": "complete", **delivery_payload},
+                    )
+                except ValueError as exc:
+                    raise ProviderError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        "package_size_out_of_bounds",
+                        str(exc),
+                    ) from exc
+            else:
+                plaintext = json.dumps(
+                    delivery_payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
 
             try:
                 encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
@@ -3414,6 +3698,18 @@ class ProviderService:
         and SQLite WAL capacity reservation execute synchronously BEFORE this method returns,
         so callers can emit standard JSON HTTP errors before committing to HTTP 200 SSE.
         """
+        if self.synthetic_execution is not None:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "synthetic_execution_stream_unsupported",
+                "the synthetic execution profile only supports non-streaming requests",
+            )
+        if self.execution_profile is not None:
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "execution_profile_stream_unsupported",
+                "strict confidential execution evidence requires non-streaming requests",
+            )
         channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
 
         model = str(payload.get("model") or self.config.model_id)
@@ -3449,11 +3745,13 @@ class ProviderService:
             )
         tools, tool_choice, parallel_tool_calls = self._parse_tool_params(payload)
 
+        normalized_settings = self._normalize_strict_settings(payload, tools)
+
         raw_idem = idempotency_key if idempotency_key is not None else payload.get("idempotency_key")
         idem_key = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
 
         # 0. Verify cryptographic request binding (job_id == request_id(request_salt, policy, prompt))
-        if self.config.require_request_binding:
+        if self.config.require_request_binding or normalized_settings is not None:
             request_salt = _from_hex(payload.get("request_salt"), expected_len=32, name="request_salt")
             expected_job = canonical_request_job_id(
                 request_salt,
@@ -3472,6 +3770,12 @@ class ProviderService:
                     "request_binding_mismatch",
                     "voucher job_id does not match canonical hash of inference request parameters",
                 )
+
+        if normalized_settings is not None:
+            max_tokens = normalized_settings.max_tokens
+            temperature = normalized_settings.temperature
+            tool_choice = normalized_settings.tool_choice
+            parallel_tool_calls = normalized_settings.parallel_tool_calls
 
         # 0b. Pre-flight ceiling affordability check, MAX_PACKAGE output cap, & zero-charge guard
         est_prompt_tokens = self._estimate_prompt_tokens_safe(messages, tools)
@@ -3582,6 +3886,16 @@ class ProviderService:
                         )
                     replay_record = stored
                     break
+
+            # Apply the current-generation token cap only after checking for an
+            # authenticated replay. Existing completed work must remain replayable
+            # after provider capacity or package policy changes.
+            if normalized_settings is not None and effective_max_tokens != normalized_settings.max_tokens:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "strict_settings_unavailable",
+                    f"requested max_tokens={normalized_settings.max_tokens} exceeds the supportable limit {effective_max_tokens}",
+                )
 
             if state.paid_job:
                 raise ProviderError(
@@ -3720,19 +4034,57 @@ class ProviderService:
 
             return _replay_generator()
 
-        effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, cache_salt)
+        e2ee_req = None
+        eff_messages = tuple(dict(m) for m in messages)
+        eff_tools = tuple(tools) if tools is not None else None
+        eff_tool_choice = tool_choice
+        eff_parallel_tool_calls = parallel_tool_calls
+        eff_temperature = float(temperature) if temperature is not None else None
+        eff_cache_salt_input = cache_salt
+        if is_e2ee_messages(messages):
+            try:
+                e2ee_req = open_e2ee_request(
+                    enclave_privkey=self._e2ee_privkey,
+                    messages=messages,
+                )
+            except Exception as exc:
+                self.journal.release_reservation(channel, voucher.job, now=self.clock())
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_e2ee_envelope",
+                    f"failed to decrypt TIMP-E2EE-v1 request: {exc}",
+                ) from exc
+            eff_messages = e2ee_req.messages
+            if e2ee_req.tools is not None:
+                eff_tools = e2ee_req.tools
+            if e2ee_req.tool_choice is not None:
+                eff_tool_choice = e2ee_req.tool_choice
+            if e2ee_req.parallel_tool_calls is not None:
+                eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+            if e2ee_req.temperature is not None:
+                eff_temperature = e2ee_req.temperature
+            if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
+                effective_max_tokens = min(effective_max_tokens, e2ee_req.max_tokens)
+            eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
+        effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
         inf_req = InferenceRequest(
             model=model,
-            messages=tuple(dict(m) for m in messages),
+            messages=eff_messages,
             max_tokens=effective_max_tokens,
-            temperature=float(temperature) if temperature is not None else None,
+            temperature=eff_temperature,
             cache_salt=effective_cache_salt,
-            tenant=state.buyer,
+            tenant=e2ee_req.client_pubkey_hex if e2ee_req is not None else state.buyer,
             job_id=voucher.job,
-            tools=tuple(tools) if tools is not None else None,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
+            tools=eff_tools,
+            tool_choice=eff_tool_choice,
+            parallel_tool_calls=eff_parallel_tool_calls,
         )
+        if normalized_settings is not None:
+            try:
+                self._assert_backend_settings(normalized_settings, inf_req)
+            except ProviderError:
+                self.journal.release_reservation(channel, voucher.job, now=self.clock())
+                raise
         created_ts = int(self.clock())
 
         def _live_generator() -> Iterator[dict[str, Any]]:
@@ -3745,7 +4097,72 @@ class ProviderService:
             emitted_content_parts: list[str] = []
             emitted_reasoning_parts: list[str] = []
             emitted_tool_calls_acc: dict[int, dict[str, Any]] = {}
+            e2ee_chunk_seq: int = 0
             result: InferenceResult | None = None
+
+            def _seal_stream_chunk(chunk_fields: dict[str, Any]) -> str:
+                nonlocal e2ee_chunk_seq
+                assert e2ee_req is not None
+                inner_chunk = dict(chunk_fields)
+                inner_chunk["seq"] = e2ee_chunk_seq
+                if e2ee_req.request_id is not None:
+                    inner_chunk["rid"] = e2ee_req.request_id
+                e2ee_chunk_seq += 1
+                return seal_e2ee_payload(
+                    enclave_privkey=self._e2ee_privkey,
+                    client_pubkey=e2ee_req.client_pubkey_hex,
+                    payload=inner_chunk,
+                    chunk=True,
+                )
+
+            def _build_stream_delivery_payload(
+                *,
+                d_model: str,
+                d_content: str,
+                d_finish_reason: str,
+                d_counts: MeterCounts,
+                d_reasoning: str | None,
+                d_tool_calls: Any,
+            ) -> dict[str, Any]:
+                usage_obj = {
+                    "uncached": d_counts.uncached,
+                    "cached": d_counts.cached,
+                    "visible": d_counts.visible,
+                    "reasoning": d_counts.reasoning,
+                }
+                if e2ee_req is not None:
+                    sealed_inner: dict[str, Any] = {
+                        "content": d_content,
+                        "finish_reason": d_finish_reason,
+                    }
+                    if e2ee_req.request_id is not None:
+                        sealed_inner["rid"] = e2ee_req.request_id
+                    if d_reasoning is not None:
+                        sealed_inner["reasoning_content"] = d_reasoning
+                    if d_tool_calls is not None:
+                        sealed_inner["tool_calls"] = d_tool_calls
+                    return {
+                        "model": d_model,
+                        "content": seal_e2ee_payload(
+                            enclave_privkey=self._e2ee_privkey,
+                            client_pubkey=e2ee_req.client_pubkey_hex,
+                            payload=sealed_inner,
+                            chunk=False,
+                        ),
+                        "finish_reason": d_finish_reason,
+                        "usage": usage_obj,
+                    }
+                out: dict[str, Any] = {
+                    "model": d_model,
+                    "content": d_content,
+                    "finish_reason": d_finish_reason,
+                    "usage": usage_obj,
+                }
+                if d_reasoning is not None:
+                    out["reasoning_content"] = d_reasoning
+                if d_tool_calls is not None:
+                    out["tool_calls"] = d_tool_calls
+                return out
 
             def _margin_breached() -> bool:
                 now_ts = self.clock()
@@ -3821,21 +4238,14 @@ class ProviderService:
                     if p_charge <= 0 or p_charge > voucher.ceiling:
                         return None
 
-                    p_payload: dict[str, Any] = {
-                        "model": partial_model,
-                        "content": partial_content,
-                        "finish_reason": partial_finish_reason,
-                        "usage": {
-                            "uncached": p_counts.uncached,
-                            "cached": p_counts.cached,
-                            "visible": p_counts.visible,
-                            "reasoning": p_counts.reasoning,
-                        },
-                    }
-                    if partial_reasoning is not None:
-                        p_payload["reasoning_content"] = partial_reasoning
-                    if partial_tool_calls is not None:
-                        p_payload["tool_calls"] = partial_tool_calls
+                    p_payload = _build_stream_delivery_payload(
+                        d_model=partial_model,
+                        d_content=partial_content,
+                        d_finish_reason=partial_finish_reason,
+                        d_counts=p_counts,
+                        d_reasoning=partial_reasoning,
+                        d_tool_calls=partial_tool_calls,
+                    )
                     p_plaintext = json.dumps(
                         p_payload,
                         sort_keys=True,
@@ -3914,6 +4324,11 @@ class ProviderService:
                             emitted_reasoning_parts.append(chunk.delta_reasoning_content)
                             emitted_reasoning_chunks += 1
                             emitted_any_delta = True
+                            delta_obj = (
+                                {"content": _seal_stream_chunk({"reasoning_content": chunk.delta_reasoning_content})}
+                                if e2ee_req is not None
+                                else {"reasoning_content": chunk.delta_reasoning_content}
+                            )
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -3922,7 +4337,7 @@ class ProviderService:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"reasoning_content": chunk.delta_reasoning_content},
+                                        "delta": delta_obj,
                                         "finish_reason": None,
                                     }
                                 ],
@@ -3934,6 +4349,11 @@ class ProviderService:
                             emitted_content_parts.append(chunk.delta_content)
                             emitted_content_chunks += 1
                             emitted_any_delta = True
+                            delta_obj = (
+                                {"content": _seal_stream_chunk({"content": chunk.delta_content})}
+                                if e2ee_req is not None
+                                else {"content": chunk.delta_content}
+                            )
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -3942,7 +4362,7 @@ class ProviderService:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"content": chunk.delta_content},
+                                        "delta": delta_obj,
                                         "finish_reason": None,
                                     }
                                 ],
@@ -3954,6 +4374,11 @@ class ProviderService:
                             _merge_tool_call_deltas(emitted_tool_calls_acc, chunk.delta_tool_calls)
                             emitted_content_chunks += 1
                             emitted_any_delta = True
+                            delta_obj = (
+                                {"content": _seal_stream_chunk({"tool_calls": chunk.delta_tool_calls})}
+                                if e2ee_req is not None
+                                else {"tool_calls": chunk.delta_tool_calls}
+                            )
                             yield {
                                 "id": comp_id,
                                 "object": "chat.completion.chunk",
@@ -3962,7 +4387,7 @@ class ProviderService:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"tool_calls": chunk.delta_tool_calls},
+                                        "delta": delta_obj,
                                         "finish_reason": None,
                                     }
                                 ],
@@ -4029,21 +4454,14 @@ class ProviderService:
                         "remaining voucher validity window after inference is below min_margin_seconds",
                     )
 
-                delivery_payload: dict[str, Any] = {
-                    "model": result.model,
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": final_counts.uncached,
-                        "cached": final_counts.cached,
-                        "visible": final_counts.visible,
-                        "reasoning": final_counts.reasoning,
-                    },
-                }
-                if result.reasoning_content is not None:
-                    delivery_payload["reasoning_content"] = result.reasoning_content
-                if result.tool_calls is not None:
-                    delivery_payload["tool_calls"] = result.tool_calls
+                delivery_payload = _build_stream_delivery_payload(
+                    d_model=result.model,
+                    d_content=result.content,
+                    d_finish_reason=result.finish_reason,
+                    d_counts=final_counts,
+                    d_reasoning=result.reasoning_content,
+                    d_tool_calls=result.tool_calls,
+                )
                 plaintext = json.dumps(
                     delivery_payload,
                     sort_keys=True,
@@ -4098,11 +4516,18 @@ class ProviderService:
                 committed = True
                 if idem_key is not None:
                     with self._stream_replay_lock:
-                        self._stream_replay_cache[(channel, idem_key)] = (
-                            result.content,
-                            result.reasoning_content,
-                            result.tool_calls,
-                        )
+                        if e2ee_req is not None:
+                            self._stream_replay_cache[(channel, idem_key)] = (
+                                str(delivery_payload["content"]),
+                                None,
+                                None,
+                            )
+                        else:
+                            self._stream_replay_cache[(channel, idem_key)] = (
+                                result.content,
+                                result.reasoning_content,
+                                result.tool_calls,
+                            )
                         self._stream_replay_cache.move_to_end((channel, idem_key))
                         while len(self._stream_replay_cache) > 512:
                             self._stream_replay_cache.popitem(last=False)
@@ -5027,9 +5452,22 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         if os.environ.get("TIMP_HTTP_LOG"):
             super().log_message(format, *args)
 
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key")
+        self.send_header("Access-Control-Max-Age", "86400")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send_json(self, status: int, body: Mapping[str, Any]) -> None:
         raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
+        self._send_cors_headers()
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -5241,6 +5679,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         try:
             self.close_connection = True
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
@@ -5366,6 +5805,11 @@ def _build_service_from_env() -> ProviderService:
         )
 
     prefix_caching_enabled = os.environ.get("TIMP_PREFIX_CACHING_ENABLED", "0") == "1"
+    send_cache_salt = os.environ.get("TIMP_SEND_CACHE_SALT", "0") == "1"
+    if prefix_caching_enabled and not send_cache_salt:
+        raise ValueError(
+            "TIMP_PREFIX_CACHING_ENABLED=1 requires TIMP_SEND_CACHE_SALT=1 to isolate KV caches per buyer"
+        )
     reasoning_enabled = os.environ.get("TIMP_REASONING_ENABLED", "0") == "1"
 
     config = ProviderConfig(
@@ -5390,11 +5834,21 @@ def _build_service_from_env() -> ProviderService:
     journal = AdmissionJournal(journal_path)
 
     backend_kind = os.environ.get("TIMP_BACKEND", "dev").lower()
+    require_cached_tokens: bool | None = None
+    require_reasoning_tokens: bool | None = None
     if backend_kind == "openai":
         upstream_url = os.environ.get("TIMP_UPSTREAM_URL", "http://vllm:8000")
         strict_usage = os.environ.get("TIMP_STRICT_USAGE", "0") == "1"
-        require_cached_tokens = not strict_usage and rates[0] != rates[1] and prefix_caching_enabled
-        require_reasoning_tokens = not strict_usage and rates[2] != rates[3] and reasoning_enabled
+        req_cached_env = os.environ.get("TIMP_REQUIRE_CACHED_TOKENS", "").strip()
+        if req_cached_env in ("0", "1"):
+            require_cached_tokens = req_cached_env == "1"
+        else:
+            require_cached_tokens = not strict_usage and rates[0] != rates[1] and prefix_caching_enabled
+        req_reasoning_env = os.environ.get("TIMP_REQUIRE_REASONING_TOKENS", "").strip()
+        if req_reasoning_env in ("0", "1"):
+            require_reasoning_tokens = req_reasoning_env == "1"
+        else:
+            require_reasoning_tokens = not strict_usage and rates[2] != rates[3] and reasoning_enabled
         backend: InferenceBackend = OpenAICompatBackend(
             upstream_url,
             upstream_model=os.environ.get("TIMP_UPSTREAM_MODEL") or model_id,
@@ -5404,7 +5858,7 @@ def _build_service_from_env() -> ProviderService:
             strict_usage=strict_usage,
             require_cached_tokens=require_cached_tokens,
             require_reasoning_tokens=require_reasoning_tokens,
-            send_cache_salt=os.environ.get("TIMP_SEND_CACHE_SALT", "0") == "1",
+            send_cache_salt=send_cache_salt,
         )
     elif backend_kind == "dev":
         backend = DeterministicDevBackend(model_id=model_id)
@@ -5424,12 +5878,40 @@ def _build_service_from_env() -> ProviderService:
     else:
         verifier = StaticChannelVerifier()
 
+    strict_settings = os.environ.get("TIMP_STRICT_SETTINGS", "0") == "1"
+    execution_profile: ConfidentialExecutionProfile | None = None
+    exec_model_hex = os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip()
+    exec_runtime_hex = os.environ.get("TIMP_EXECUTION_RUNTIME_ID", "").strip()
+    exec_policy_hex = os.environ.get("TIMP_EXECUTION_POLICY_ID", "").strip()
+    exec_attestation_hex = os.environ.get("TIMP_EXECUTION_ATTESTATION_REF", "").strip()
+    if any((exec_model_hex, exec_runtime_hex, exec_policy_hex, exec_attestation_hex)):
+        if not all((exec_model_hex, exec_runtime_hex, exec_policy_hex, exec_attestation_hex)):
+            raise ValueError(
+                "TIMP_EXECUTION_MODEL_ID, TIMP_EXECUTION_RUNTIME_ID, "
+                "TIMP_EXECUTION_POLICY_ID, and TIMP_EXECUTION_ATTESTATION_REF must all be set together"
+            )
+        strict_settings = True
+        execution_profile = ConfidentialExecutionProfile(
+            model_id=_from_hex(exec_model_hex, expected_len=32, name="TIMP_EXECUTION_MODEL_ID"),
+            runtime_id=_from_hex(exec_runtime_hex, expected_len=32, name="TIMP_EXECUTION_RUNTIME_ID"),
+            policy_id=_from_hex(exec_policy_hex, expected_len=32, name="TIMP_EXECUTION_POLICY_ID"),
+            generation=int(os.environ.get("TIMP_EXECUTION_GENERATION", "1")),
+            attestation_ref=_from_hex(
+                exec_attestation_hex, expected_len=32, name="TIMP_EXECUTION_ATTESTATION_REF"
+            ),
+            signer=signer,
+        )
+
     return ProviderService(
         config,
         signer=signer,
         journal=journal,
         backend=backend,
         verifier=verifier,
+        require_cached_tokens=require_cached_tokens,
+        require_reasoning_tokens=require_reasoning_tokens,
+        strict_settings=strict_settings,
+        execution_profile=execution_profile,
     )
 
 

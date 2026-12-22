@@ -301,6 +301,11 @@ class RecoveredDelivery:
     block_number: int
     block_hash: bytes
 
+    @property
+    def assurance(self) -> str:
+        """State the assurance of v1 recovery without implying private execution verification."""
+        return "v1_delivery_only_execution_unverified"
+
 
 def _normalize_bytes32(value: bytes | str, name: str) -> bytes:
     if isinstance(value, str):

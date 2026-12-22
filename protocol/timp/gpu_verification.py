@@ -1,0 +1,268 @@
+"""Buyer-local NVIDIA GPU evidence appraisal.
+
+This module treats the provider's GPU status fields as transport metadata only.
+Acceptance requires NVIDIA's local ``nvattest`` verifier to appraise the raw
+evidence and a buyer-selected profile to match the resulting claims.
+
+This T07 implementation supports exactly one NVIDIA GPU and the evidence
+shape consumed by ``nvattest``'s local verifier. It does not establish that the
+GPU is attached to this TLS session, that a protected device session reaches
+the measured workload, or that all workers are inventoried; those are T08/T09
+deployment properties and must remain unqualified until separately measured.
+The exact profile (UEID, hardware model, driver and VBIOS) must come from
+buyer-controlled policy. Tests use synthetic appraiser output and are not
+hardware qualification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from collections.abc import Mapping
+from typing import Any
+
+_POLICY_FIELDS = ("ueid", "hwmodel", "driver_version", "vbios_version")
+_VERIFIED_CLAIMS = (
+    "attestation-report-nonce-match",
+    "attestation-report-signature-verified",
+    "attestation-report-cert-chain-fwid-match",
+    "driver-rim-signature-verified",
+    "vbios-rim-signature-verified",
+    "driver-rim-version-match",
+    "vbios-rim-version-match",
+)
+_CERT_CHAINS = ("attestation-report", "driver-rim", "vbios-rim")
+
+
+def _decode_hex(value: Any, name: str, expected_length: int) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError(f"GPU attestation {name} must be hex")
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    try:
+        raw = bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"GPU attestation {name} is invalid hex") from exc
+    if len(raw) != expected_length:
+        raise ValueError(f"GPU attestation {name} must be {expected_length} bytes")
+    return raw
+
+
+def gpu_report_data(meter_address: str, tls_spki_sha256: bytes, challenge: bytes) -> bytes:
+    """Recompute the nonce NVIDIA evidence must carry, bound to TIMP v1 TDX data."""
+    if not isinstance(meter_address, str) or not meter_address.startswith("0x"):
+        raise ValueError("GPU attestation meter address is invalid")
+    try:
+        meter = bytes.fromhex(meter_address[2:])
+    except ValueError as exc:
+        raise ValueError("GPU attestation meter address is invalid") from exc
+    if len(meter) != 20:
+        raise ValueError("GPU attestation meter address must be 20 bytes")
+    if not isinstance(tls_spki_sha256, bytes) or len(tls_spki_sha256) != 32:
+        raise ValueError("GPU attestation TLS SPKI must be 32 bytes")
+    if not isinstance(challenge, bytes) or not 1 <= len(challenge) <= 64:
+        raise ValueError("GPU attestation challenge must be 1 to 64 bytes")
+    return hashlib.sha256(
+        b"timp.attest.v1\x00" + meter + tls_spki_sha256 + challenge
+    ).digest()
+
+
+def _claim(claims: Mapping[str, Any], suffix: str) -> Any:
+    return claims.get(f"x-nvidia-gpu-{suffix}")
+
+
+def _require(condition: bool, detail: str) -> None:
+    if not condition:
+        raise ValueError(f"NVIDIA GPU evidence rejected: {detail}")
+
+
+def _appraise_with_nvattest(
+    evidence: list[Any], nonce: bytes, nvattest_bin: str
+) -> list[Mapping[str, Any]]:
+    binary = shutil.which(nvattest_bin)
+    if binary is None:
+        raise RuntimeError(
+            f"buyer-local NVIDIA GPU verification requires {nvattest_bin!r} on PATH"
+        )
+    with tempfile.TemporaryDirectory(prefix="timp-gpu-evidence-") as directory:
+        evidence_path = Path(directory) / "gpu-evidence.json"
+        evidence_path.write_text(json.dumps(evidence, separators=(",", ":")), encoding="utf-8")
+        command = [
+            binary,
+            "attest",
+            "--device",
+            "gpu",
+            "--verifier",
+            "local",
+            "--gpu-evidence-source",
+            "file",
+            "--gpu-evidence-file",
+            str(evidence_path),
+            "--nonce",
+            nonce.hex(),
+            "--format",
+            "json",
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"buyer-local nvattest execution failed: {exc}") from exc
+    if completed.returncode != 0:
+        raise RuntimeError("buyer-local nvattest rejected GPU evidence")
+    try:
+        result = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("buyer-local nvattest returned malformed JSON") from exc
+    if not isinstance(result, Mapping) or type(result.get("result_code")) is not int:
+        raise RuntimeError("buyer-local nvattest returned an invalid result")
+    if result["result_code"] != 0:
+        raise RuntimeError("buyer-local nvattest did not successfully appraise GPU evidence")
+    claims = result.get("claims")
+    if not isinstance(claims, list) or len(claims) != 1 or not isinstance(claims[0], Mapping):
+        raise RuntimeError("buyer-local nvattest did not return exactly one GPU claim set")
+    return claims
+
+
+def _verify_appraised_claims(
+    claims: Mapping[str, Any], expected_nonce: bytes, policy: Mapping[str, Any]
+) -> None:
+    _require(claims.get("x-nvidia-device-type") == "gpu", "evidence is not a GPU")
+    expected = {
+        "ueid": policy["ueid"],
+        "hwmodel": policy["hwmodel"],
+        "x-nvidia-gpu-driver-version": policy["driver_version"],
+        "x-nvidia-gpu-vbios-version": policy["vbios_version"],
+    }
+    for name, value in expected.items():
+        _require(type(claims.get(name)) is type(value) and claims.get(name) == value, name)
+    _require(claims.get("secboot") is True, "GPU secure boot is not enabled")
+    _require(claims.get("dbgstat") == "disabled", "GPU debug mode is enabled")
+    _require(claims.get("measres") == "success", "GPU measurements do not match vendor RIM")
+    _require(
+        claims.get("eat_nonce") in (expected_nonce.hex(), "0x" + expected_nonce.hex()),
+        "GPU signed nonce mismatch",
+    )
+    for warning_key in (
+        "x-nvidia-attestation-warning",
+        "x-nvidia-gpu-attestation-warning",
+    ):
+        warning = claims.get(warning_key)
+        _require(
+            warning is None or (type(warning) is bool and warning is False),
+            "NVIDIA attestation warning",
+        )
+    for suffix in _VERIFIED_CLAIMS:
+        _require(_claim(claims, suffix) is True, f"local verification claim {suffix}")
+    for component in _CERT_CHAINS:
+        chain = _claim(claims, f"{component}-cert-chain")
+        _require(isinstance(chain, Mapping), f"missing {component} certificate status")
+        _require(chain.get("x-nvidia-cert-status") == "valid", f"{component} certificate invalid")
+        _require(
+            chain.get("x-nvidia-cert-ocsp-status") == "good",
+            f"{component} revocation status not good",
+        )
+        for signal in (
+            "x-nvidia-cert-ocsp-nonce-matches",
+            "x-nvidia-cert-ocsp-response-valid",
+        ):
+            reason = (
+                "OCSP nonce freshness check failed"
+                if signal.endswith("nonce-matches")
+                else "OCSP response validity check failed"
+            )
+            _require(chain.get(signal) is True, f"{component} {reason}")
+
+
+def verify_collected_gpu_evidence(
+    collected: Mapping[str, Any],
+    expected_nonce: bytes,
+    policy: Mapping[str, Any],
+    *,
+    nvattest_bin: str = "nvattest",
+) -> None:
+    """Locally appraise raw NVIDIA collection output for one pinned GPU.
+
+    ``nvattest_bin`` is a local verifier choice. It must never be taken from
+    the provider's evidence or registry metadata.
+    """
+    if not isinstance(policy, Mapping) or set(policy) != set(_POLICY_FIELDS) or any(
+        not isinstance(policy.get(field), str) or not policy[field].strip()
+        for field in _POLICY_FIELDS
+    ):
+        raise ValueError("buyer GPU policy must pin UEID, hardware model, driver and VBIOS")
+    if not isinstance(nvattest_bin, str) or not nvattest_bin.strip():
+        raise ValueError("nvattest_bin must be a non-empty local executable name")
+    if not isinstance(expected_nonce, bytes) or len(expected_nonce) != 32:
+        raise ValueError("NVIDIA GPU appraisal nonce must be exactly 32 bytes")
+    if not isinstance(collected, Mapping) or type(collected.get("result_code")) is not int:
+        raise ValueError("provider GPU evidence has an invalid collection result")
+    if collected["result_code"] != 0:
+        raise ValueError("provider GPU evidence collection failed")
+    devices = collected.get("evidences")
+    if not isinstance(devices, list) or len(devices) != 1 or not isinstance(devices[0], Mapping):
+        raise ValueError("single-GPU policy requires exactly one GPU evidence item")
+    claims = _appraise_with_nvattest(devices, expected_nonce, nvattest_bin)[0]
+    _verify_appraised_claims(claims, expected_nonce, policy)
+
+
+def verify_gpu_evidence(
+    report: Mapping[str, Any],
+    challenge: bytes,
+    meter_address: str,
+    tls_spki_sha256: bytes,
+    policy: Mapping[str, Any] | None,
+    *,
+    nvattest_bin: str = "nvattest",
+) -> None:
+    """Locally appraise one GPU evidence item against an explicit buyer policy.
+
+    The caller must run this only after authenticating the TDX quote which binds
+    the same fresh challenge, meter address and live TLS SPKI.
+    """
+    if not isinstance(report, Mapping):
+        raise ValueError("GPU attestation report must be a mapping")
+    if not isinstance(policy, Mapping) or set(policy) != set(_POLICY_FIELDS):
+        raise ValueError("buyer GPU policy must be configured")
+
+    if not isinstance(challenge, bytes):
+        raise ValueError("GPU attestation challenge must be bytes")
+    challenge_b = challenge
+    expected_nonce = gpu_report_data(meter_address, tls_spki_sha256, challenge_b)
+    if _decode_hex(report.get("nonce"), "challenge", len(challenge_b)) != challenge_b:
+        raise ValueError("GPU evidence is not bound to the fresh buyer challenge")
+    try:
+        report_meter = report.get("meter_address")
+        from eth_utils import to_checksum_address
+
+        if to_checksum_address(str(report_meter)) != to_checksum_address(meter_address):
+            raise ValueError("GPU evidence meter does not match authenticated TDX meter")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("GPU evidence meter does not match authenticated TDX meter") from exc
+    if _decode_hex(report.get("tls_pubkey_sha256"), "TLS SPKI", 32) != tls_spki_sha256:
+        raise ValueError("GPU evidence TLS key does not match the live TLS peer")
+
+    gpu_evidence = report.get("gpu_evidence")
+    if not isinstance(gpu_evidence, Mapping) or gpu_evidence.get("collected") is not True:
+        raise ValueError("provider did not supply raw GPU evidence")
+    # Deliberately ignore gpu_evidence['verified']; it is an unauthenticated
+    # provider assertion and cannot authorize a strict buyer connection.
+    if _decode_hex(gpu_evidence.get("nonce"), "evidence nonce", 32) != expected_nonce:
+        raise ValueError("GPU evidence nonce is not bound to the fresh challenge, TLS and meter")
+    collected = gpu_evidence.get("evidence")
+    verify_collected_gpu_evidence(
+        collected, expected_nonce, policy, nvattest_bin=nvattest_bin
+    )
+
+
+__all__ = ["gpu_report_data", "verify_collected_gpu_evidence", "verify_gpu_evidence"]

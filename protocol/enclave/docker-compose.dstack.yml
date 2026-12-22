@@ -16,6 +16,8 @@
 # For a self-contained H100 Confidential Computing CVM running local vLLM on
 # loopback (`127.0.0.1:8000`) with `nvattest` GPU attestation, use
 # `docker-compose.gpu-tdx.yml` instead.
+# Render with `enclave/render_compose.py` before deploying so every non-secret value is
+# measured into RTMR3 (see DSTACK_SPIKE.md section 6).
 
 services:
   timp-provider:

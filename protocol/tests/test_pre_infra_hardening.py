@@ -1442,6 +1442,7 @@ class PreInfraHardeningTests(unittest.TestCase):
                 "TIMP_RATES": "300000,60000,1200000,1200000",
                 "TIMP_STRICT_USAGE": "0",
                 "TIMP_PREFIX_CACHING_ENABLED": "1",
+                "TIMP_SEND_CACHE_SALT": "1",
             }
             with mock.patch.dict(os.environ, env, clear=True):
                 service = _build_service_from_env()
@@ -1451,6 +1452,19 @@ class PreInfraHardeningTests(unittest.TestCase):
                     self.assertFalse(service.backend.require_reasoning_tokens)
                 finally:
                     service.journal.close()
+
+            # Explicit TIMP_REQUIRE_CACHED_TOKENS=0 opt-out for vLLM (which omits
+            # prompt_tokens_details on 0-cached-token misses via exclude_none=True).
+            with mock.patch.dict(
+                os.environ, {**env, "TIMP_REQUIRE_CACHED_TOKENS": "0"}, clear=True
+            ):
+                service_vllm = _build_service_from_env()
+                try:
+                    assert isinstance(service_vllm.backend, OpenAICompatBackend)
+                    self.assertFalse(service_vllm.require_cached_tokens)
+                    self.assertFalse(service_vllm.backend.require_cached_tokens)
+                finally:
+                    service_vllm.journal.close()
 
         with self.assertRaisesRegex(ValueError, "cached_tokens is required"):
             OpenAICompatBackend.parse_usage(
@@ -1471,6 +1485,22 @@ class PreInfraHardeningTests(unittest.TestCase):
             require_cached_tokens=True,
         )
         self.assertEqual(ok_counts, MeterCounts(uncached=20, cached=5, visible=10, reasoning=0))
+
+        # vLLM emits `"prompt_tokens_details": null` (and `"completion_tokens_details": null`)
+        # when cached/reasoning tokens are 0 on cold misses.
+        vllm_cold_counts = OpenAICompatBackend.parse_usage(
+            {
+                "prompt_tokens": 25,
+                "completion_tokens": 10,
+                "prompt_tokens_details": None,
+                "completion_tokens_details": None,
+            },
+            max_tokens=64,
+            strict=False,
+            require_cached_tokens=True,
+            require_reasoning_tokens=True,
+        )
+        self.assertEqual(vllm_cold_counts, MeterCounts(uncached=25, cached=0, visible=10, reasoning=0))
 
         # MEDIUM 5: TIMP_ENABLE_GPU_ATTESTATION=1 without nvattest fails startup fast.
         with tempfile.TemporaryDirectory() as td:

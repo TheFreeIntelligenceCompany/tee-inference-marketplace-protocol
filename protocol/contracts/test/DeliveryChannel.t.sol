@@ -940,6 +940,31 @@ contract DeliveryChannelTest {
         );
     }
 
+    /// @dev Mirrors `_estimate_entry_gas` + the batch minimum in timp/keeper.py. Below this
+    ///      limit `settleMany` skips the first valid row for lack of gas.
+    function testKeeperBatchGasSettlesEveryRow() public {
+        uint256[4] memory sizes = [uint256(1_000), 8_000, 16_000, 32_768];
+        for (uint256 s; s < sizes.length; ++s) {
+            uint256 per = 280_000 + sizes[s] * 32 + 130 * 16;
+            uint256 n = 8;
+            while (50_000 + n * per > 6_000_000) --n;
+            DeliveryChannel.Entry[] memory e = new DeliveryChannel.Entry[](n);
+            bytes memory pkg = new bytes(sizes[s]);
+            for (uint256 j; j < pkg.length; ++j) pkg[j] = 0xab;
+            for (uint256 i; i < n; ++i) {
+                e[i] = _makeEntry(
+                    first, keccak256(abi.encode("gas", s, i)), [uint32(0), 0, 100, 0], 200, deadline,
+                    BUYER_KEY, METER_KEY, pkg, RELEASE
+                );
+            }
+            bytes memory cd = abi.encodeCall(channel.settleMany, (e));
+            uint256 intrinsic = 21_000;
+            for (uint256 j; j < cd.length; ++j) intrinsic += cd[j] == 0 ? 4 : 16;
+            (bool ok, bytes memory r) = address(channel).call{gas: 100_000 + n * per - intrinsic}(cd);
+            require(ok && abi.decode(r, (uint256)) == n, "keeper batch gas skipped a valid row");
+        }
+    }
+
     function testL1SettleManyBoundsAndLargePackageReserve() public {
         // Pre-checks reject malformed dynamic fields before inner call copying.
         DeliveryChannel.Entry[] memory bounded = new DeliveryChannel.Entry[](5);

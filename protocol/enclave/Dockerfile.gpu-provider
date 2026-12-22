@@ -1,0 +1,78 @@
+# syntax=docker/dockerfile:1.7
+# TIMP v1 Confidential GPU Inference Provider Gateway (Intel TDX / Phala dstack + NVIDIA CC)
+#
+# Reproducible build from `protocol/`:
+#   DOCKER_BUILDKIT=1 SOURCE_DATE_EPOCH=0 docker buildx build \
+#     --no-cache --platform linux/amd64 \
+#     -f enclave/Dockerfile.gpu-provider -t ghcr.io/<org>/timp-provider-gpu:v1 .
+#
+# Bundles the SHA-256-verified NVIDIA Attestation SDK (`nvattest` 2.1.0) so the
+# provider container collects raw NVIDIA GPU CC evidence bound to the Intel TDX
+# v4 `report_data` nonce without relying on host bind-mounts.
+
+ARG BASE_IMAGE=python:3.12-slim-bookworm
+FROM ${BASE_IMAGE} AS runtime
+
+ARG SOURCE_DATE_EPOCH=0
+ARG NVAT_URL=https://developer.download.nvidia.com/compute/nvat/redist/libnvat/linux-x86_64/libnvat-linux-x86_64-2.1.0.1795211591-archive.tar.xz
+ARG NVAT_SHA256=d0ba170ab0c1df8ca6fb79090a8f0ba4875744d8dbc82bca05ef1b2d52f99030
+
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONHASHSEED=0 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TIMP_HOST=0.0.0.0 \
+    TIMP_PORT=8788 \
+    TIMP_TLS_ENABLED=1 \
+    TIMP_MIN_MARGIN_SECONDS=90 \
+    TIMP_JOURNAL_PATH=/data/provider.db \
+    DSTACK_SOCKET=/var/run/dstack.sock \
+    LD_LIBRARY_PATH=/usr/local/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libcurl4 \
+        libssl3 \
+        libsodium23 \
+        libxml2 \
+        libxmlsec1 \
+        libxmlsec1-openssl \
+        xz-utils \
+    && curl -fsSL "${NVAT_URL}" -o /tmp/libnvat.tar.xz \
+    && echo "${NVAT_SHA256}  /tmp/libnvat.tar.xz" | sha256sum -c - \
+    && mkdir -p /tmp/nvat \
+    && tar -xJf /tmp/libnvat.tar.xz --strip-components=1 -C /tmp/nvat \
+    && install -m 0755 /tmp/nvat/bin/nvattest /usr/local/bin/nvattest \
+    && cp -a /tmp/nvat/lib/libnvat.so* /usr/local/lib/ \
+    && ldconfig \
+    && /usr/local/bin/nvattest version \
+    && rm -rf /tmp/libnvat.tar.xz /tmp/nvat /var/lib/apt/lists/* \
+    && groupadd --gid 10001 --system timp \
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin timp
+
+WORKDIR /app
+
+COPY enclave/requirements-enclave.txt /app/requirements-enclave.txt
+RUN pip install --no-cache-dir --no-compile -r /app/requirements-enclave.txt
+
+COPY pyproject.toml README.md /app/
+COPY timp /app/timp
+
+RUN find /app/timp -name '__pycache__' -type d -exec rm -rf {} + \
+    && find /app/timp -name '*.pyc' -delete \
+    && pip install --no-cache-dir --no-deps --no-compile . \
+    && mkdir -p /data /data/tls \
+    && chown -R 10001:10001 /app /data \
+    && find /app /data /usr/local/lib/python3.12/site-packages /usr/local/bin/nvattest /usr/local/lib/libnvat.so* -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+
+EXPOSE 8788
+
+USER 10001:10001
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, ssl, urllib.request; port = os.environ.get('TIMP_PORT', '8788'); tls = os.environ.get('TIMP_TLS_ENABLED', '1') == '1'; url = ('https' if tls else 'http') + f'://127.0.0.1:{port}/healthz'; ctx = ssl._create_unverified_context() if tls else None; urllib.request.urlopen(url, timeout=3, context=ctx)"
+
+ENTRYPOINT ["python", "-m", "timp.provider"]

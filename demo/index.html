@@ -1,0 +1,1176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Freepi Private · Powered by TIMP — Verifiable Confidential AI on Intel TDX + NVIDIA H200</title>
+  <meta name="description" content="Freepi Private, powered by TIMP: cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware. Set up in 5 minutes." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23ffffff'/%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M216 245L204 379' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M332 245V335Q332 383 372 383' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M146 181H398' stroke='%23F5A03C' stroke-width='148'/%3E%3Cpath d='M184 217L172 351' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M300 217V307Q300 355 340 355' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M114 153H366' stroke='%233B82F6' stroke-width='148'/%3E%3Cpath d='M182 121L220 153L182 185' stroke='%23ffffff' stroke-width='26'/%3E%3C/g%3E%3Crect x='260' y='115' width='40' height='76' rx='20' fill='%2307152B'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      /* Freepi quiet light-mode tokens (free-pi/apps/web/app/globals.css). */
+      --fp-canvas: #fff;
+      --fp-ink: #050505;
+      --fp-hairline: #e6e6e3;
+      --fp-wash: #f5f5f3;
+      --fp-wash-hover: #fafaf9;
+      --fp-pill: #eeeeee;
+      --fp-text-2: #666666;
+      --fp-focus: #2563eb;
+      --fp-focus-soft: rgba(37, 99, 235, .18);
+      --fp-live: rgba(62, 197, 168, .14);
+      --fp-live-ink: #1c7a68;
+      --fp-radius-quiet: 14px;
+      --fp-radius-card: 24px;
+
+      --bg: var(--fp-wash);
+      --surface: #ffffff;
+      --ink: var(--fp-ink);
+      --muted: var(--fp-text-2);
+      --line: var(--fp-hairline);
+      --code-bg: var(--fp-wash);
+      --code-ink: var(--fp-ink);
+      --code-muted: var(--fp-text-2);
+      --accent: var(--fp-focus);
+      --accent-soft: #eef3fe;
+      --accent-line: #c7d7fb;
+      --warn-bg: #fef7e6;
+      --warn-ink: #7a4f01;
+      --warn-line: #f3d69b;
+      --err-bg: #fef1f1;
+      --err-ink: #8c1d1d;
+      --err-line: #f3c1c1;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: Arial, Helvetica, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--fp-canvas);
+      color: var(--ink);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      border-bottom: 1px solid var(--accent-line);
+    }
+    a:hover { border-bottom-color: var(--accent); }
+    :focus-visible { outline: 3px solid var(--fp-focus); outline-offset: 2px; }
+    ::selection { background: #050505; color: #fff; }
+
+    .wrap {
+      max-width: 700px;
+      margin: 0 auto;
+      padding: 36px 20px 88px;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 40px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--ink);
+      border-bottom: none;
+    }
+    .brand:hover { color: var(--ink); }
+    .brand-sub { font-weight: 400; color: var(--muted); font-size: 14px; }
+    .logo-mark { width: 28px; height: 28px; flex-shrink: 0; border-radius: 7px; box-shadow: 0 0 0 1px var(--line); }
+    .hero-brand { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+    .hero-brand .logo-mark { width: 56px; height: 56px; border-radius: var(--fp-radius-quiet); }
+    .hero-brand-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+    .hero-brand-name span { display: block; font-size: 14px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; }
+    .nav-links a { color: var(--muted); border-bottom: none; }
+    .nav-links a:hover { color: var(--ink); }
+
+    /* Hero */
+    .eyebrow {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fp-live-ink);
+      background: var(--fp-live);
+      padding: 5px 12px 5px 26px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+      position: relative;
+      max-width: 100%;
+    }
+    .eyebrow::before {
+      content: "";
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      width: 7px;
+      height: 7px;
+      margin-top: -3.5px;
+      border-radius: 50%;
+      background: var(--fp-live-ink);
+    }
+    h1 {
+      font-size: clamp(30px, 5vw, 44px);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 16px;
+      font-weight: 700;
+      text-wrap: balance;
+    }
+    .lead { font-size: 18px; color: var(--muted); margin: 0 0 24px; }
+
+    .pill-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+    .pill {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 18px;
+    }
+    .pill strong { display: block; font-size: 14px; margin-bottom: 4px; }
+    .pill span { font-size: 13px; color: var(--muted); text-wrap: pretty; }
+
+    .callout {
+      background: var(--fp-wash);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 20px;
+      font-size: 14px;
+    }
+    .callout ul { margin: 6px 0 0; padding-left: 18px; }
+
+    /* Sections */
+    h2 {
+      font-size: 24px;
+      letter-spacing: -0.02em;
+      margin: 52px 0 14px;
+      padding-top: 24px;
+      border-top: 1px solid var(--line);
+      text-wrap: balance;
+    }
+    h3 {
+      font-size: 17px;
+      margin: 30px 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .step-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--ink);
+      color: #fff;
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    p { margin: 0 0 14px; }
+    .muted { color: var(--muted); font-size: 14px; }
+    .ok {
+      font-size: 14px;
+      color: var(--muted);
+      border-left: 3px solid #9fd9cb;
+      padding: 2px 0 2px 12px;
+      margin: -8px 0 18px;
+    }
+    .ok strong { color: var(--fp-live-ink); }
+
+    /* Fingerprint table */
+    .spec-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      overflow: hidden;
+      margin: 16px 0 28px;
+    }
+    .spec-row {
+      display: grid;
+      grid-template-columns: 170px minmax(0, 1fr);
+      gap: 12px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--line);
+      font-size: 13px;
+      align-items: baseline;
+    }
+    .spec-row:last-child { border-bottom: none; }
+    .spec-label { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+    .spec-val { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; color: var(--ink); }
+
+    /* Code blocks */
+    .code-wrap {
+      position: relative;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border-radius: var(--fp-radius-quiet);
+      margin: 12px 0 22px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      min-width: 0;
+      max-width: 100%;
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--fp-wash-hover);
+      border-bottom: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--code-muted);
+    }
+    .code-head a { color: var(--accent); }
+    .copy-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 5px 12px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .copy-btn:hover { background: var(--fp-wash); border-color: #cfcfcb; }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+      background: var(--fp-pill);
+      padding: 2px 5px;
+      border-radius: 4px;
+      overflow-wrap: anywhere;
+    }
+    pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+    .c { color: var(--code-muted); }
+
+    /* Faucet cards */
+    .faucet-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin: 14px 0 18px;
+    }
+    .faucet-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      padding: 18px;
+      min-width: 0;
+    }
+    .faucet-card h4 { margin: 0 0 4px; font-size: 15px; }
+    .faucet-card p { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
+    .faucet-card .alt { font-size: 13px; margin: 8px 0 0; }
+
+    /* Disclosure */
+    details {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      padding: 0 16px;
+      margin: 10px 0;
+      font-size: 14px;
+    }
+    summary { cursor: pointer; padding: 12px 0; font-weight: 600; }
+    details[open] summary { border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+    details dl { margin: 0 0 14px; }
+    details dt { font-weight: 600; margin-top: 10px; }
+    details dd { margin: 2px 0 0; color: var(--muted); }
+
+    /* Tabs */
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .tab-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 7px 14px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .tab-btn[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+    .tab-pane[hidden] { display: none; }
+
+    /* Verify checks */
+    .verify-list {
+      list-style: none;
+      padding: 0;
+      margin: 16px 0 28px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    .verify-list li {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      padding: 16px 18px;
+      font-size: 14px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .verify-list strong { display: block; margin-bottom: 4px; }
+    .verify-list .code-wrap { margin: 10px 0 0; }
+
+    footer {
+      margin-top: 64px;
+      padding-top: 24px;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Web3 Private Encrypted Chat */
+    .w3-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-card);
+      padding: 22px;
+      margin: 14px 0 18px;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .w3-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px 14px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .w3-card-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .w3-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      display: inline-block;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+    .w3-badge-ok { background: var(--fp-live); color: var(--fp-live-ink); border-color: transparent; }
+    .w3-badge-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
+    .w3-badge-err { background: var(--err-bg); color: var(--err-ink); border-color: var(--err-line); }
+    .w3-badge-muted { background: var(--fp-pill); color: #555555; border-color: transparent; }
+
+    .w3-mode-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .w3-seg {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--muted);
+      line-height: 1.35;
+      cursor: pointer;
+    }
+    .w3-seg[aria-pressed="true"] {
+      background: var(--ink);
+      color: #ffffff;
+      border-color: var(--ink);
+    }
+    .w3-endpoint-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .w3-input, .w3-select, .w3-textarea {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0 11px;
+      height: 34px;
+      min-width: 0;
+    }
+    .w3-input { flex: 1 1 240px; }
+    .w3-input-sm { flex: 0 1 110px; width: 110px; }
+    .w3-select { font-family: var(--sans); font-size: 13px; }
+    .w3-textarea {
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      width: 100%;
+      resize: vertical;
+      min-height: 76px;
+      height: auto;
+      padding: 8px 11px;
+      background: var(--surface);
+    }
+
+    .w3-btn {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0 14px;
+      min-height: 34px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    .w3-btn:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+    .w3-btn:disabled, .w3-btn-ghost:disabled { background: var(--fp-wash); border-color: var(--line); color: #6b6b6b; cursor: not-allowed; }
+    .w3-btn-ghost {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--line);
+    }
+    .w3-btn-ghost:hover:not(:disabled) { background: var(--fp-wash); border-color: #cfcfcb; }
+    .w3-btn-sm { font-size: 12px; padding: 0 11px; min-height: 30px; }
+
+    .w3-status {
+      margin-top: 12px;
+      padding: 11px 14px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      border: 1px solid var(--line);
+    }
+    .w3-status-info { background: var(--fp-wash); color: #1f1f1f; border-color: var(--line); }
+    .w3-status-ok { background: var(--fp-live); color: #145a4c; border-color: #bfe8dd; }
+    .w3-status-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
+    .w3-status-err { background: var(--err-bg); color: var(--err-ink); border-color: var(--err-line); }
+    .w3-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .w3-micro { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+    .w3-bal-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin: 0 0 12px;
+    }
+    .w3-bal-tile {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px 14px;
+      min-width: 0;
+    }
+    .w3-bal-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .w3-bal-val {
+      font-family: var(--mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 3px;
+      overflow-wrap: anywhere;
+    }
+    .w3-bal-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .w3-action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .w3-chat-log {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--fp-radius-quiet);
+      padding: 14px;
+      min-height: 220px;
+      max-height: 440px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .w3-empty {
+      margin: auto;
+      text-align: center;
+      max-width: 480px;
+      color: var(--muted);
+      font-size: 13px;
+      padding: 18px 8px;
+    }
+    .w3-empty strong { color: var(--ink); display: block; margin-bottom: 6px; font-size: 14px; }
+    .w3-empty p { margin: 0; }
+    .w3-msg {
+      border-radius: var(--fp-radius-quiet);
+      padding: 11px 14px;
+      max-width: 92%;
+      border: 1px solid var(--line);
+    }
+    .w3-msg-user {
+      align-self: flex-end;
+      background: var(--accent-soft);
+      border-color: var(--accent-line);
+    }
+    .w3-msg-assistant {
+      align-self: flex-start;
+      background: var(--surface);
+      border-color: var(--line);
+    }
+    .w3-msg-head {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .w3-msg-body {
+      font-size: 14px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: var(--ink);
+    }
+    .w3-msg-meta {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--fp-live-ink);
+      margin-top: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--line);
+    }
+    .w3-card details[open] summary { margin-bottom: 0; }
+    .w3-card details .spec-card { border: 0; border-radius: 0; margin: 0 -16px; background: transparent; }
+    .w3-input:focus-visible, .w3-select:focus-visible, .w3-textarea:focus-visible { outline: 3px solid var(--fp-focus-soft); outline-offset: 0; border-color: var(--fp-focus); }
+    .w3-deposit-row { margin-bottom: 8px; }
+    .w3-card-head-chat { flex-wrap: nowrap; align-items: flex-start; }
+    .w3-card-head-chat > .w3-action-row { flex: 1 1 auto; min-width: 0; padding-top: 2px; }
+    .w3-card-head-chat > .w3-btn { flex-shrink: 0; }
+    .w3-reasoning {
+      background: var(--bg);
+      margin: 6px 0 8px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+    .w3-reasoning summary { padding: 7px 0; font-size: 12px; color: var(--muted); }
+    .w3-composer-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+    .w3-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @media (max-width: 620px) {
+      .nav-links { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; gap: 6px 20px; }
+      .eyebrow { border-radius: 8px; }
+      .w3-deposit-row .w3-btn { flex: 1 1 100%; }
+      .w3-secondary-row .w3-btn { flex: 1 1 100%; }
+      .w3-card-head-chat { flex-wrap: wrap; align-items: center; }
+      .w3-card-head-chat > .w3-action-row { display: contents; }
+      .w3-card-head-chat > .w3-btn { order: 1; margin-left: auto; }
+      #w3-chat-model { order: 2; }
+      .spec-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+      .w3-card { padding: 16px; border-radius: 20px; }
+      .w3-msg { max-width: 100%; }
+      .w3-input { flex: 1 1 100%; width: 100%; }
+      .w3-input-sm { flex: 1 1 90px; width: auto; }
+      .w3-select { flex: 1 1 90px; }
+      .w3-composer-foot .w3-select { flex: 0 0 auto; }
+      .w3-endpoint-row .w3-btn { width: 100%; }
+      .w3-seg { flex: 1 1 140px; text-align: center; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap" id="top">
+    <header class="topbar">
+      <a class="brand" href="#top" aria-label="Freepi Private, powered by TIMP"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><span>Freepi Private</span><span class="brand-sub">· Powered by TIMP</span></a>
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#web3-chat">Web3 Chat</a>
+        <a href="#quickstart">Setup</a>
+        <a href="#help">Help</a>
+        <a href="#verify">Verify</a>
+        <a href="#sdk">Use from code</a>
+        <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+    </header>
+
+    <section>
+      <div class="hero-brand"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><div class="hero-brand-name">Freepi Private<span>Powered by TIMP</span></div></div>
+      <div class="eyebrow" id="live-status">LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED ON TESTNET</div>
+      <h1>Run verifiable private AI in 30 seconds with Typo.</h1>
+      <p class="lead">
+        Chat with <strong>Qwen/Qwen4-35B-A3B-FP8</strong> running inside a hardware-sealed Intel TDX + NVIDIA H200 enclave.
+        Before your first prompt leaves your machine, a local proxy checks the hardware's proof of what it is running, and every reply comes back with a signed receipt.
+      </p>
+
+      <div class="pill-row">
+        <div class="pill">
+          <strong>Private from the host</strong>
+          <span>TLS ends inside the enclave; no SSH, no public logs, no shared prefix cache.</span>
+        </div>
+        <div class="pill">
+          <strong>Verified model</strong>
+          <span>All 51 model files are SHA&#8209;256 checked before vLLM starts.</span>
+        </div>
+        <div class="pill">
+          <strong>Signed receipts</strong>
+          <span>The enclave signs each reply, binding model hash, runtime, settings and usage.</span>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>Free, auto-funded practice money.</strong> The demo runs on Base Sepolia testnet and automatically drips starter ETH + USDC to your new wallet during Step 1 — no external faucets, logins, or CAPTCHAs required.
+        <ul>
+          <li><strong>You need:</strong> macOS or Linux (Windows: use WSL), <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js 20+</a>, and curl.</li>
+          <li><strong>You do not need:</strong> a crypto wallet app, real money, faucets, or an API key.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="web3-chat" aria-labelledby="web3-chat-heading">
+      <h2 id="web3-chat-heading">Private Encrypted Chat (Web3 · In-Browser)</h2>
+      <p class="muted">
+        Connect any Base Sepolia wallet, deposit testnet USDC into the TIMP <code>DeliveryChannel</code>, verify the live Intel TDX + NVIDIA H200 attestation quote, and chat end-to-end encrypted with <code>TIMP-E2EE-v1</code> (NaCl Box X25519 + XSalsa20-Poly1305) directly from your browser.
+      </p>
+
+      <!-- 1. Enclave Connection & Hardware Attestation -->
+      <div class="w3-card">
+        <div class="w3-card-head">
+          <h3 class="w3-card-title" style="margin:0">Hardware TEE Attestation</h3>
+          <span class="w3-badge w3-badge-muted" id="w3-attest-badge">Not checked</span>
+        </div>
+
+        <div class="w3-mode-row" role="group" aria-label="Enclave transport mode">
+          <button type="button" class="w3-seg" id="w3-mode-direct" aria-pressed="true">Blind HTTPS Relay (Zero-Install)</button>
+          <button type="button" class="w3-seg" id="w3-mode-proxy" aria-pressed="false">Local Proxy (127.0.0.1:8787)</button>
+        </div>
+
+        <div class="w3-endpoint-row">
+          <label for="w3-endpoint-url" class="w3-sr-only">Enclave or local proxy URL</label>
+          <input
+            type="url"
+            id="w3-endpoint-url"
+            class="w3-input"
+            value="https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
+            spellcheck="false"
+          />
+          <button type="button" class="w3-btn w3-btn-ghost" id="w3-verify-btn">Verify &amp; Connect</button>
+        </div>
+
+        <div id="w3-attest-note" class="w3-status w3-status-info" hidden></div>
+
+        <details style="margin-top:12px">
+          <summary>Live measurements &amp; E2EE keys</summary>
+          <div class="spec-card">
+            <div class="spec-row">
+              <div class="spec-label">Intel TDX MRTD</div>
+              <div class="spec-val" id="w3-attest-mrtd">Pinned: 83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Intel TDX RTMR3</div>
+              <div class="spec-val" id="w3-attest-rtmr3">Pinned: 16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Enclave E2EE key</div>
+              <div class="spec-val" id="w3-attest-e2ee">Awaiting /v1/quote…</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">NVIDIA H200 CC</div>
+              <div class="spec-val" id="w3-attest-gpu">Awaiting /v1/attestation…</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Browser X25519 key</div>
+              <div class="spec-val" id="w3-attest-client-pk">Generating local keypair…</div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- 2. Web3 Wallet & Base Sepolia USDC Channel -->
+      <div class="w3-card">
+        <div class="w3-card-head">
+          <h3 class="w3-card-title" style="margin:0">Base Sepolia Wallet &amp; Payment Channel</h3>
+          <div class="w3-action-row">
+            <span class="w3-badge w3-badge-muted" id="w3-net-badge">Not connected</span>
+            <button type="button" class="w3-btn w3-btn-sm" id="w3-connect-btn">Connect Wallet</button>
+            <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-refresh-btn">Refresh</button>
+          </div>
+        </div>
+
+        <div class="w3-bal-grid">
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Wallet ETH (Gas)</div>
+            <div class="w3-bal-val" id="w3-bal-eth">—</div>
+            <div class="w3-bal-sub">Base Sepolia</div>
+          </div>
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Wallet USDC</div>
+            <div class="w3-bal-val" id="w3-bal-usdc">—</div>
+            <div class="w3-bal-sub">ERC-20 · 6 dec</div>
+          </div>
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Active Channel</div>
+            <div class="w3-bal-val" id="w3-bal-chan">—</div>
+            <div class="w3-bal-sub" id="w3-bal-chan-meta">Connect wallet</div>
+          </div>
+          <div class="w3-bal-tile">
+            <div class="w3-bal-label">Withdrawable</div>
+            <div class="w3-bal-val" id="w3-bal-credit">—</div>
+            <div class="w3-bal-sub">Expired + credit</div>
+          </div>
+        </div>
+
+        <div class="w3-action-row w3-deposit-row">
+          <label for="w3-deposit-amount" class="w3-sr-only">Deposit amount in USDC</label>
+          <input
+            type="number"
+            id="w3-deposit-amount"
+            class="w3-input w3-input-sm"
+            value="0.25"
+            min="0.01"
+            step="0.05"
+            aria-label="Deposit USDC amount"
+          />
+          <label for="w3-deposit-duration" class="w3-sr-only">Channel duration</label>
+          <select id="w3-deposit-duration" class="w3-select" aria-label="Channel duration">
+            <option value="3600" selected>1 hour</option>
+            <option value="21600">6 hours</option>
+            <option value="86400">24 hours</option>
+          </select>
+          <button type="button" class="w3-btn" id="w3-deposit-btn" disabled>Deposit &amp; Open Channel</button>
+        </div>
+        <div class="w3-action-row w3-secondary-row">
+          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-withdraw-btn" disabled>Withdraw Credit to Wallet</button>
+          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-drip-btn" disabled>Drip Testnet ETH + USDC</button>
+        </div>
+
+        <div id="w3-tx-status" class="w3-status w3-status-info" hidden aria-live="polite"></div>
+      </div>
+
+      <!-- 3. Encrypted Chat Interface -->
+      <div class="w3-card">
+        <div class="w3-card-head w3-card-head-chat">
+          <div class="w3-action-row">
+            <span class="w3-badge w3-badge-ok">E2EE · TIMP-E2EE-v1</span>
+            <span class="w3-badge w3-badge-muted" id="w3-chat-model">Jaython/Qwen4-35B-A3B-FP8-Uncensored</span>
+          </div>
+          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-clear-btn">Clear chat</button>
+        </div>
+
+        <div class="w3-chat-log" id="w3-chat-log" role="log" aria-live="polite" aria-label="Encrypted chat transcript"></div>
+
+        <form id="w3-chat-form">
+          <label for="w3-chat-input" class="w3-sr-only">Encrypted prompt message</label>
+          <textarea
+            id="w3-chat-input"
+            class="w3-textarea"
+            placeholder="Ask Qwen4-35B privately… (Enter to encrypt &amp; send, Shift+Enter for newline)"
+            rows="3"
+          ></textarea>
+          <div class="w3-composer-foot">
+            <div class="w3-action-row">
+              <label for="w3-max-tokens" class="muted" style="font-size:12px">Max tokens:</label>
+              <select id="w3-max-tokens" class="w3-select">
+                <option value="256">256</option>
+                <option value="512" selected>512</option>
+                <option value="1024">1024</option>
+              </select>
+            </div>
+            <button type="submit" class="w3-btn" id="w3-send-btn">Encrypt &amp; Send</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>Setup: two commands (auto-funded)</h2>
+
+      <h3><span class="step-num">1</span> Install &amp; auto-fund</h3>
+      <p>
+        Paste this into a terminal. It installs Typo, the verifying TIMP proxy, and the <code>timp-demo</code> command, creates a local Base Sepolia wallet, and <strong>automatically drips starter testnet ETH + USDC</strong> so you don't need any external faucets. Uses only your home folder (no <code>sudo</code>) and is safe to re-run.
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal · <a href="setup.sh">read setup.sh first</a></span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplace-protocol/setup.sh | bash</code></pre>
+      </div>
+      <p class="ok"><strong>Done when</strong> you see <code>Setup complete — ready to chat right now!</code> Takes ~20 seconds.</p>
+      <p class="muted">Want to cryptographically verify the live H200 before sending a prompt? Run <code>~/.local/bin/timp-demo verify</code> (checks Intel TDX DCAP + pinned <code>MRTD</code>/<code>RTMR3</code> + live TLS SPKI with 0 tokens spent).</p>
+
+      <h3 id="chat"><span class="step-num">2</span> Chat with the live confidential H200</h3>
+      <p>
+        One command, one terminal. It verifies the enclave's Intel TDX quote against the pinned measurements, starts the verifying proxy in the background, and opens Typo on <code>Qwen/Qwen4-35B-A3B-FP8</code>. The proxy stops when you quit Typo.
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>~/.local/bin/timp-demo</code></pre>
+      </div>
+      <p class="ok"><strong>Expect</strong> the first reply to take ~10–35 seconds while your payment channel opens on Base Sepolia; replies after that take ~2–3 seconds. Inside Typo, try <code>/proof</code> and <code>/wallet</code>.</p>
+      <p class="muted">Prefer a single answer with no chat window? Run <code>~/.local/bin/timp-demo -p "Explain in one sentence why hardware attestation matters."</code></p>
+
+      <details id="faucets">
+        <summary>Need more test tokens? (Manual Base Sepolia faucets)</summary>
+        <div>
+          <p>
+            The installer auto-drips <code>0.0005 ETH</code> + <code>0.50 USDC</code> (plenty for 100+ turns). If the auto-faucet is rate-limited or you want more, copy your <code>0x…</code> address from <code>~/.local/bin/timp-demo wallet</code> into both free faucets below (USDC contract: <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
+          </p>
+          <div class="faucet-grid">
+            <div class="faucet-card">
+              <h4>USDC: pays for the AI</h4>
+              <p>On Circle's faucet, choose <strong>Base Sepolia</strong>, paste your address, and request 10 test USDC.</p>
+              <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
+            </div>
+            <div class="faucet-card">
+              <h4>ETH: pays the network fee</h4>
+              <p>Needed once, to open your payment channel (~0.005 ETH lasts many sessions).</p>
+              <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">Coinbase faucet &rarr;</a>
+              <p class="alt">No Coinbase account? Use <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">Alchemy's faucet</a>.</p>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <section id="help">
+      <h2>If something goes wrong</h2>
+      <details>
+        <summary>Common problems and fixes</summary>
+        <dl>
+          <dt><code>timp-demo: command not found</code></dt>
+          <dd>Use the full path, <code>~/.local/bin/timp-demo</code>. Setup adds <code>~/.local/bin</code> to your PATH, but only new terminal windows pick that up.</dd>
+          <dt>npm fails with <code>EACCES</code> or "permission denied"</dt>
+          <dd>Run <code>npm config set prefix ~/.local</code>, then run the install command again.</dd>
+          <dt>"Your testnet wallet still needs: ETH" (or USDC)</dt>
+          <dd>The faucet hasn't arrived yet, or it went to a different network. Make sure you chose <strong>Base Sepolia</strong>, wait a minute, then run <code>~/.local/bin/timp-demo status</code>.</dd>
+          <dt>"The proxy stopped while starting"</dt>
+          <dd>The last lines of the log are printed with the error. The full log is in <code>~/.timp-demo/proxy.log</code>. If the enclave's quote does not match the pinned measurements, the proxy refuses to connect on purpose.</dd>
+          <dt>"Port 8787 is used by another program"</dt>
+          <dd>Close that program, or run <code>TIMP_PORT=8790 ~/.local/bin/timp-demo</code>.</dd>
+          <dt>Starting over</dt>
+          <dd>Re-running the install command is safe and keeps your wallet. Run <code>~/.local/bin/timp-demo help</code> to list every command.</dd>
+        </dl>
+      </details>
+      <details>
+        <summary>What the crypto words mean</summary>
+        <dl>
+          <dt>Base Sepolia, testnet</dt>
+          <dd>A practice copy of the Base blockchain. Its tokens are free and worthless, so nothing here costs real money.</dd>
+          <dt>Wallet</dt>
+          <dd>A private key file at <code>~/.typo/timp/wallet.key</code> (readable only by you) and its public address (<code>0x…</code>). Never share the key file.</dd>
+          <dt>Payment channel</dt>
+          <dd>Your first request locks a small USDC deposit in the settlement contract. After that, each reply is paid with a signed message instead of a blockchain transaction, which is why later replies are fast and free of fees.</dd>
+          <dt>Gas</dt>
+          <dd>The network fee for a blockchain transaction, paid in ETH. You pay it once, when the channel opens.</dd>
+          <dt>Faucet</dt>
+          <dd>A website that gives out free test tokens.</dd>
+        </dl>
+      </details>
+    </section>
+
+    <section id="verify">
+      <h2>Verify it yourself</h2>
+      <p>
+        You don't have to trust us. Before it sends your first prompt, the <code>timp-demo</code> proxy fetches the enclave's Intel TDX v4 DCAP quote, checks it against Intel PCS, and pins the enclave's TLS public key to these exact measurements:
+      </p>
+
+      <div class="spec-card" id="fingerprint">
+        <div class="spec-row">
+          <div class="spec-label">Enclave endpoint</div>
+          <div class="spec-val">https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Model</div>
+          <div class="spec-val">Jaython/Qwen4-35B-A3B-FP8-Uncensored</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Model manifest ID</div>
+          <div class="spec-val">sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Enclave meter</div>
+          <div class="spec-val">0x9355166e067b85b745e66006Ec11B1FBE63e1b7D</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Pinned TLS SPKI</div>
+          <div class="spec-val">0x636781c7e0f758048db932a0cd74b93761c85d134909338bfbcdba4303b77629</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Intel TDX MRTD</div>
+          <div class="spec-val">83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Intel TDX RTMR3</div>
+          <div class="spec-val">16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">NVIDIA H200 CC</div>
+          <div class="spec-val">GH100 A01 GSP BROM · driver 595.91.07 · secboot=True · dbgstat=disabled · 8/8 OCSP+RIM checks</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Settlement contract</div>
+          <div class="spec-val">
+            <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">0xA54538446Add7a6cCbb62087eA9a433eA712806e</a> (Base Sepolia · chainId 84532)
+          </div>
+        </div>
+      </div>
+
+      <p>Three checks you can run while testing:</p>
+      <ul class="verify-list">
+        <li>
+          <strong>1. Read the latest signed receipt</strong>
+          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Sepolia channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>) — note that <code>verified_dcap_v3</code> is the proxy's status code for a verified Intel DCAP TDX v4 quote:
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>terminal</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+            <pre><code>curl -H "Authorization: Bearer timp-local" http://127.0.0.1:8787/timp/proof</code></pre>
+          </div>
+        </li>
+        <li>
+          <strong>2. Inspect a fresh hardware quote from the H200 enclave</strong>
+          The local <code>timp-demo</code> proxy already verifies the full Intel TDX DCAP signature chain and TLS SPKI pin before sending any prompt. To inspect a fresh live quote directly with your own random 32-byte nonce and see <code>report_data</code> change and bind to the H200 evidence (<code>tdx_gpu_match: true</code>, needs <code>jq</code>):
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>terminal · live TDX + H200 attestation</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+            <pre><code>NONCE=$(openssl rand -hex 32)
+curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network/v1/attestation?nonce=$NONCE" \
+  | jq '{meter_address, tls_pubkey_sha256, tdx_quote_collected, gpu_collected: .gpu_evidence.collected, tdx_gpu_match: (.report_data == .gpu_evidence.nonce)}'</code></pre>
+          </div>
+        </li>
+        <li>
+          <strong>3. Audit settlement on-chain, and take back leftover USDC</strong>
+          Every channel open and settlement is public on
+          <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">BaseScan (Base Sepolia)</a>.
+          Payment channels expire ~1 hour after opening (unused channel funds can then be reclaimed). Preview sending your free wallet USDC to another address (active channel deposits are reclaimed separately once settled/expired), then run without <code>--dry-run</code>:
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>terminal · replace 0xYourAddress</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+            <pre><code>~/.local/bin/timp-demo withdraw 0xYourAddress --dry-run</code></pre>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section id="sdk">
+      <h2>Use it from your own code</h2>
+      <p>
+        Start the proxy on its own and leave that terminal open. It serves an OpenAI-compatible API at <code>http://127.0.0.1:8787/v1</code> (<code>/v1/chat/completions</code> and <code>/v1/responses</code>, streaming and non-streaming) with API key <code>timp-local</code>.
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal 1 · keep running</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>~/.local/bin/timp-demo up</code></pre>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="Client examples">
+        <button class="tab-btn" type="button" role="tab" id="t-curl" aria-controls="tab-curl" aria-selected="true">curl</button>
+        <button class="tab-btn" type="button" role="tab" id="t-openai" aria-controls="tab-openai" aria-selected="false" tabindex="-1">OpenAI Python SDK</button>
+        <button class="tab-btn" type="button" role="tab" id="t-timp-sdk" aria-controls="tab-timp-sdk" aria-selected="false" tabindex="-1">TIMP SDK (no proxy)</button>
+      </div>
+
+      <div class="tab-pane" id="tab-curl" role="tabpanel" aria-labelledby="t-curl">
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>terminal 2</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+          <pre><code>curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer timp-local" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
+    "messages": [{"role": "user", "content": "Explain in one sentence why hardware attestation matters."}],
+    "max_tokens": 512,
+    "temperature": 0.0
+  }'</code></pre>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="tab-openai" role="tabpanel" aria-labelledby="t-openai" hidden>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>python · needs <code style="background:none;color:inherit;padding:0">pip install openai</code></span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+          <pre><code>from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="timp-local")
+resp = client.chat.completions.create(
+    model="Qwen/Qwen4-35B-A3B-FP8",
+    messages=[{"role": "user", "content": "Write a haiku about confidential GPUs."}],
+    max_tokens=512,
+)
+print(resp.choices[0].message.content)</code></pre>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="tab-timp-sdk" role="tabpanel" aria-labelledby="t-timp-sdk" hidden>
+        <p class="muted">Skips the proxy: the SDK verifies the enclave itself and uses your <code>~/.typo/timp/wallet.key</code>. Save as <code>hello.py</code> and run it with the Python environment setup installed: <code>uv run --project ~/.timp-demo/protocol python hello.py</code></p>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>python · hello.py</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+          <pre><code>from timp.sdk import OpenAI
+
+with OpenAI.connect() as client:
+    resp = client.chat.completions.create(
+        model="Qwen/Qwen4-35B-A3B-FP8",
+        messages=[{"role": "user", "content": "Verify this completion!"}],
+        max_tokens=512,
+    )
+    print(resp.choices[0].message.content)
+    print("Receipt:", resp.timp)</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="skills">
+      <h2>Add TIMP to any coding agent (<code>skills.sh</code>)</h2>
+      <p>
+        Already use Claude Code, Codex, Cursor, Typo, or another coding harness? Install the open-source <strong>TIMP agent skill</strong> (includes <code>SKILL.md</code> and <code>scripts/setup.sh</code>) so your agent can install, verify, fund, and query the confidential H200 enclave directly:
+      </p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>terminal · install TIMP skill via skills.sh</span>
+          <button class="copy-btn" type="button" data-copy>Copy</button>
+        </div>
+        <pre><code>npx skills add TheFreeIntelligenceCompany/tee-inference-marketplace-protocol --skill timp</code></pre>
+      </div>
+      <p class="muted">
+        Source: <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/tree/master/skills/timp" target="_blank" rel="noreferrer"><code>skills/timp</code> on GitHub</a>.
+      </p>
+    </section>
+
+    <footer>
+      <strong>Honest trust boundary:</strong> Confidential computing removes trust in the server operator, not in silicon.
+      Verification relies on Intel TDX + NVIDIA H200 CC hardware roots, reproducibly measured open-source enclave images (<code>dstack-0.6.7</code> + GHCR digests), and Base Sepolia settlement.
+      Metadata (request timing, token counts, ciphertext lengths) and exotic physical side channels remain outside TEE guarantees.
+    </footer>
+  </div>
+
+  <script>
+    fetch("https://timp-sepolia-faucet.vercel.app/healthz")
+      .then((r) => r.ok ? r.json() : null)
+      .then((d) => {
+        if (!d || d.status !== "ok") return;
+        const el = document.getElementById("live-status");
+        if (el) el.textContent = `LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED (${d.drips_remaining} DRIPS READY)`;
+      })
+      .catch(() => {});
+
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.closest(".code-wrap").querySelector("pre code").textContent;
+        let label = "Copied";
+        try { await navigator.clipboard.writeText(code); }
+        catch { label = "Select & copy"; }
+        btn.textContent = label;
+        setTimeout(() => (btn.textContent = "Copy"), 1400);
+      });
+    });
+
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    const select = (tab) => {
+      tabs.forEach((t) => {
+        const on = t === tab;
+        t.setAttribute("aria-selected", on);
+        t.tabIndex = on ? 0 : -1;
+        document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+      });
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => select(tab));
+      tab.addEventListener("keydown", (e) => {
+        const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+        if (!d) return;
+        const next = tabs[(i + d + tabs.length) % tabs.length];
+        select(next);
+        next.focus();
+      });
+    });
+  </script>
+  <script type="module" src="timp-web3-chat.js"></script>
+</body>
+</html>

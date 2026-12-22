@@ -407,6 +407,7 @@ def test_health_ttl_failover_recovery_and_all_unhealthy_fallback() -> None:
 
 def test_verify_measurement_allowlist_passes_and_rejects_mismatches() -> None:
     entry = _make_entry(
+        chain_id=84532,
         expected_mrtd=MRTD_A,
         expected_rtmr3=RTMR3_A,
         expected_tls_pubkey_sha256=TLS_PIN_A,
@@ -454,7 +455,7 @@ def test_verify_measurement_allowlist_passes_and_rejects_mismatches() -> None:
 
 
 def test_verify_measurement_allowlist_nested_and_tdx_quote() -> None:
-    entry = _make_entry(expected_mrtd=MRTD_A, expected_rtmr3=RTMR3_A)
+    entry = _make_entry(chain_id=84532, expected_mrtd=MRTD_A, expected_rtmr3=RTMR3_A)
 
     # Nested measurements object
     verify_measurement_allowlist(
@@ -472,27 +473,50 @@ def test_verify_measurement_allowlist_nested_and_tdx_quote() -> None:
         verify_measurement_allowlist(entry, {"mrtd": MRTD_A, "tdx_quote": bad_quote_hex})
 
     # Entry with no allowlist expectations permits arbitrary mapping report
-    unpinned = _make_entry()
+    unpinned = _make_entry(chain_id=84532)
     verify_measurement_allowlist(unpinned, {})
 
 
-def test_verify_measurement_allowlist_enforces_gpu_attestation() -> None:
+def test_standalone_allowlist_fails_closed_for_gpu_required_entry() -> None:
     entry = _make_entry(require_gpu_attestation=True)
-    with pytest.raises(ValueError, match="gpu_evidence"):
+    with pytest.raises(ValueError, match="buyer-side GPU verification"):
         verify_measurement_allowlist(entry, {})
-    with pytest.raises(ValueError, match="gpu_evidence"):
+    with pytest.raises(ValueError, match="buyer-side GPU verification"):
         verify_measurement_allowlist(entry, {"gpu_evidence": {"available": False, "collected": False}})
-    with pytest.raises(ValueError, match="gpu_evidence"):
+    with pytest.raises(ValueError, match="buyer-side GPU verification"):
         verify_measurement_allowlist(entry, {"gpu_evidence": {"available": True, "collected": True}})
-    with pytest.raises(ValueError, match="gpu_evidence"):
+    with pytest.raises(ValueError, match="buyer-side GPU verification"):
         verify_measurement_allowlist(
             entry,
             {"gpu_evidence": {"available": True, "collected": True, "verified": False}},
         )
-    verify_measurement_allowlist(
-        entry,
-        {"gpu_evidence": {"available": True, "collected": True, "verified": True}},
-    )
+    # The standalone TDX helper has no authenticated challenge or local GPU
+    # appraisal result, so status booleans cannot clear a GPU-required policy.
+    with pytest.raises(ValueError, match="buyer-side GPU verification"):
+        verify_measurement_allowlist(
+            entry,
+            {"gpu_evidence": {"available": True, "collected": True, "verified": True}},
+        )
+    with pytest.raises(ValueError, match="buyer-side GPU verification"):
+        ProviderRegistry.verify_measurement_allowlist(
+            entry,
+            {"gpu_evidence": {"available": True, "collected": True, "verified": True}},
+        )
+
+
+def test_gpu_policy_roundtrips_and_old_registry_entries_omit_it() -> None:
+    profile = {
+        "ueid": "GPU-0123",
+        "hwmodel": "NVIDIA H100 80GB HBM3",
+        "driver_version": "550.90.07",
+        "vbios_version": "96.00.9F.00.01",
+    }
+    entry = _make_entry(require_gpu_attestation=True, gpu_model=profile["hwmodel"], gpu_policy=profile)
+    assert ProviderEntry.from_dict(entry.to_dict()) == entry
+
+    old_entry = _make_entry(require_gpu_attestation=True)
+    assert "gpu_policy" not in old_entry.to_dict()
+    assert ProviderEntry.from_dict(old_entry.to_dict()) == old_entry
 
 
 def test_min_updated_at_rejects_rolled_back_or_missing_manifests(tmp_path: Path) -> None:
