@@ -12,7 +12,7 @@ The run prints the pinned digests. Put them in `enclave/base-mainnet.env`: `timp
 
 ## 2. Render the compose file
 
-Set `TIMP_PROVIDER_ADDRESS` in `enclave/base-mainnet.env` to the address that receives the USDC, then:
+`TIMP_PROVIDER_ADDRESS` in `enclave/base-mainnet.env` is the address that receives the USDC.
 
 ```bash
 (set -a; . enclave/base-mainnet.env; python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml) > compose.rendered.yml
