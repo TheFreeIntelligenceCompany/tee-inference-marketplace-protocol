@@ -109,7 +109,7 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     body[136:184] = b"\x01" * 48
     body[328:520] = b"\x02" * 48 + b"\x03" * 48 + b"\x04" * 48 + rtmr3
     header = (4).to_bytes(2, "little") + (2).to_bytes(2, "little") + (0x81).to_bytes(4, "little")
-    quote = header + bytes(40) + bytes(body) + bytes(64)
+    quote = header + bytes(40) + bytes(body) + (64).to_bytes(4, "little") + bytes(64)
 
     dep = json.loads((ROOT / "protocol/deployments/base-mainnet.json").read_text("utf-8"))
     meter, provider = "0x" + "34" * 20, "0x" + "12" * 20
