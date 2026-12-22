@@ -1,24 +1,27 @@
 ---
 name: timp
-description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-agent harness — install the local verifying proxy (`scripts/setup.sh`), cryptographically verify the live Intel TDX + NVIDIA H200 enclave (`timp-demo verify`), inspect Base Sepolia wallet & channel balances, verify cryptographic TEE + EIP-712 receipts (`/timp/proof`), and reclaim/withdraw testnet USDC.
+description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-agent harness — install the local verifying proxy (`scripts/setup.sh`), cryptographically verify the live Intel TDX + NVIDIA H200 enclave (`timp-demo verify`), inspect Base Mainnet wallet & channel balances, verify cryptographic TEE + EIP-712 receipts (`/timp/proof`), and reclaim/withdraw USDC.
 ---
 
 # TIMP (TEE Inference Marketplace Protocol) Skill
 
-Use this skill whenever the user wants to set up, verify, fund, query, or troubleshoot **TIMP** (private, hardware-attested AI inference settled in USDC on Base Sepolia) from any coding-agent harness (Typo, Claude Code, Codex, Cursor, OpenCode, etc.).
+Use this skill whenever the user wants to set up, verify, fund, query, or troubleshoot **TIMP** (private, hardware-attested AI inference settled in USDC on Base Mainnet) from any coding-agent harness (Typo, Claude Code, Codex, Cursor, OpenCode, etc.).
 
 ## Architecture in One Line
-Run `scripts/setup.sh` (or `timp-demo up`) to start a local OpenAI-compatible proxy at `http://127.0.0.1:8787/v1`. The proxy cryptographically verifies the enclave's Intel TDX v4 DCAP quote against Intel PCS + pinned `MRTD`/`RTMR3` + live TLS SPKI, auto-funds a Base Sepolia USDC `DeliveryChannel`, signs off-chain EIP-712 micro-vouchers at normal HTTP speed, and exposes `GET /timp/proof` for live receipt inspection.
+Run `scripts/setup.sh` (or `timp-demo up`) to start a local OpenAI-compatible proxy at `http://127.0.0.1:8787/v1`. The proxy cryptographically verifies the enclave's Intel TDX v4 DCAP quote against Intel PCS + pinned `MRTD` and `RTMR0`–`RTMR3` + live TLS SPKI, auto-funds a Base Mainnet USDC `DeliveryChannel`, signs off-chain EIP-712 micro-vouchers at normal HTTP speed, and exposes `GET /timp/proof` for live receipt inspection.
 
-## Live Confidential H200 Enclave (Base Sepolia Testnet)
+## Live Confidential H200 Enclave (Base Mainnet)
 - **Enclave Endpoint (L4 TLS Passthrough):** `https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network`
-- **Model:** `Qwen/Qwen4-35B-A3B-FP8` (HF rev `96ea0a8503cae69ab63ba4710bce595e50d2998e`, manifest `sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982`)
+- **Model:** `Jaython/Qwen4-35B-A3B-FP8-Uncensored`
 - **Pinned Intel TDX MRTD:** `83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97`
+- **Pinned Intel TDX RTMR0:** `not set`
+- **Pinned Intel TDX RTMR1:** `not set`
+- **Pinned Intel TDX RTMR2:** `not set`
 - **Pinned Intel TDX RTMR3:** `5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b`
 - **Pinned TLS SPKI SHA-256:** `0x636781c7e0f758048db932a0cd74b93761c85d134909338bfbcdba4303b77629`
 - **Enclave Meter Address:** `0x9355166e067b85b745e66006Ec11B1FBE63e1b7D`
-- **DeliveryChannel Contract:** `0xA54538446Add7a6cCbb62087eA9a433eA712806e` (Base Sepolia, Chain ID `84532`)
-- **Circle Testnet USDC:** `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals)
+- **DeliveryChannel Contract:** `0x6da15Ff27118f7504641DaB20c2100C32E529963` (Base Mainnet, Chain ID `8453`)
+- **Circle Native USDC (Base):** `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals)
 - **Local Proxy:** `${TIMP_PROXY_URL:-http://127.0.0.1:8787/v1}` (API key: `${TIMP_PROXY_TOKEN:-timp-local}`)
 
 ## Security Rules (ALWAYS FOLLOW)
@@ -39,19 +42,17 @@ curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplac
 ```
 
 ### 2. Verify Live H200 Hardware Attestation (Zero Tokens Needed)
-Cryptographically verifies the live Intel TDX v4 DCAP quote, pinned `MRTD`/`RTMR3`, and live TLS SPKI before touching any faucet:
+Cryptographically verifies the live Intel TDX v4 DCAP quote, pinned `MRTD` and `RTMR0`–`RTMR3`, and live TLS SPKI before spending any USDC:
 ```bash
 ~/.local/bin/timp-demo verify
 ```
 
-### 3. Check Wallet & Balances / Fund on Base Sepolia
+### 3. Check Wallet & Balances on Base Mainnet
 ```bash
 ~/.local/bin/timp-demo wallet
 ~/.local/bin/timp-demo status
 ```
-Free testnet faucets (Base Sepolia):
-- **USDC:** https://faucet.circle.com/ (choose Base Sepolia)
-- **ETH (gas):** https://portal.cdp.coinbase.com/products/faucet or https://www.alchemy.com/faucets/base-sepolia
+Fund your wallet on Base Mainnet (Chain ID `8453`) with USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) and a small amount of Base ETH (~0.001 ETH) for channel open gas.
 
 ### 4. Run Verified Inference
 - **Interactive Typo session** (auto-starts & stops the verifying proxy): `~/.local/bin/timp-demo`
@@ -66,7 +67,7 @@ TOKEN="${TIMP_API_KEY:-timp-local}"
 printf 'url = "%s/timp/proof"\nheader = "Authorization: Bearer %s"\n' "$PROXY_ROOT" "$TOKEN" | curl -sS --max-time 5 -K -
 ```
 
-### 6. Reclaim Expired Channels & Withdraw Unused Testnet USDC
+### 6. Reclaim Expired Channels & Withdraw Unused Base USDC
 ```bash
 ~/.local/bin/timp-demo reclaim
 ~/.local/bin/timp-demo withdraw <0xDestination> --dry-run

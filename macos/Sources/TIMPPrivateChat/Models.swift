@@ -36,6 +36,9 @@ struct AttestationSnapshot: Equatable {
     var mrtdMatchesPin: Bool = false
     var rtmr3: String?
     var rtmr3MatchesPin: Bool = false
+    var bootRTMRs: String?
+    var bootRTMRsMatchPins: Bool = false
+    var measurementsMatchPins: Bool { mrtdMatchesPin && bootRTMRsMatchPins && rtmr3MatchesPin }
     var reportData: String?
     var reportDataMatchesQuote: Bool = false
 

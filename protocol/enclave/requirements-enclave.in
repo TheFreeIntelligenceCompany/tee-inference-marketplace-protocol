@@ -1,0 +1,9 @@
+# Direct runtime dependencies of the enclave and keeper images, matching pyproject.toml.
+# After a change, regenerate the fully pinned list from protocol/:
+#   uv pip compile enclave/requirements-enclave.in --python-version 3.12 \
+#     --python-platform x86_64-manylinux_2_28 --only-binary :all: --generate-hashes \
+#     -o enclave/requirements-enclave.txt
+coincurve==21.0.0
+cryptography==46.0.5
+pynacl==1.6.2
+web3==7.14.1

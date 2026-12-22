@@ -500,14 +500,14 @@ class OpenAI:
         rpc_url: str | None = None,
         contract: str | None = None,
         budget_usd: float = 0.25,
-        expected_chain_id: int | None = 84532,
+        expected_chain_id: int | None = 8453,
         confirmations: int = 16,
         db_path: str | Path | None = None,
         attestation_verifier: AttestationVerifier | None = None,
     ) -> OpenAI:
         """One-line frictionless constructor targeting the live verified TIMP H200 endpoint.
 
-        Defaults to Base Sepolia (`0xA54538446Add7a6cCbb62087eA9a433eA712806e`) and the
+        Defaults to Base Mainnet (chain ID 8453) and the
         live Phala TDX + NVIDIA H200 CVM, loading the buyer key from `private_key`,
         `private_key_file`, `TIMP_BUYER_PRIVATE_KEY`, or `~/.typo/timp/wallet.key`.
         """
@@ -525,11 +525,11 @@ class OpenAI:
             or os.environ.get("TIMP_PROVIDERS", "").split(",")[0].strip()
             or "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
         )
-        resolved_rpc = rpc_url or os.environ.get("TIMP_RPC_URL", "").strip() or "https://sepolia.base.org"
+        resolved_rpc = rpc_url or os.environ.get("TIMP_RPC_URL", "").strip() or "https://mainnet.base.org"
         resolved_contract = (
             contract
             or os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
-            or "0xA54538446Add7a6cCbb62087eA9a433eA712806e"
+            or "0x6da15Ff27118f7504641DaB20c2100C32E529963"
         )
         resolved_verifier = attestation_verifier
         if resolved_verifier is None:

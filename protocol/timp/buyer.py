@@ -500,6 +500,15 @@ def make_dcap_tdx_attestation_verifier(
         if isinstance(expected_measurements, Mapping)
         else frozenset({"mrtd", "rtmr3"})
     )
+    # Reported by `TimpClient.proof_snapshot` so local UIs can show the enforced policy.
+    _verifier.expected_measurements = (  # type: ignore[attr-defined]
+        {
+            str(k).strip().lower(): [v] if isinstance(v, str) else list(v)
+            for k, v in expected_measurements.items()
+        }
+        if isinstance(expected_measurements, Mapping)
+        else None
+    )
     return _verifier
 
 

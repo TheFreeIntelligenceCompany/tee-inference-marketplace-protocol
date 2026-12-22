@@ -82,8 +82,8 @@ final class TimpBackendManager: @unchecked Sendable {
         env["TIMP_EXPECTED_CHAIN_ID"] = String(TIMPConfig.chainId)
         env["TIMP_CONFIRMATIONS"] = "16"
         env["TIMP_PROXY_TOKEN"] = TIMPConfig.localProxyToken
-        // Pin MRTD (allow RTMR3 updates across container releases while strictly pinning TDX MRTD)
-        env["TIMP_EXPECTED_MEASUREMENTS"] = "{\"mrtd\":[\"\(TIMPConfig.pinnedMRTD)\"]}"
+        // Pin all five Intel TDX measurements
+        env["TIMP_EXPECTED_MEASUREMENTS"] = "{\"mrtd\":[\"\(TIMPConfig.pinnedMRTD)\"],\"rtmr0\":[\"\(TIMPConfig.pinnedRTMR0)\"],\"rtmr1\":[\"\(TIMPConfig.pinnedRTMR1)\"],\"rtmr2\":[\"\(TIMPConfig.pinnedRTMR2)\"],\"rtmr3\":[\"\(TIMPConfig.pinnedRTMR3)\"]}"
         if let depositMicro {
             env["TIMP_AUTO_DEPOSIT_MICRO_USDC"] = String(depositMicro)
         }
@@ -334,7 +334,7 @@ final class TimpBackendManager: @unchecked Sendable {
         }
 
         let script = """
-        import json, os, sys
+        import dataclasses, json, os, sys
         from timp.cli import build_config_from_args, build_parser
         from timp.client import TimpClient
         from timp import buyer as _buyer
@@ -358,12 +358,20 @@ final class TimpBackendManager: @unchecked Sendable {
         parser = build_parser()
         args = parser.parse_args(["status", "--private-key-file", key_file])
         cfg = build_config_from_args(args)
+        # The budget counts past spending, so allow what is already committed plus this deposit.
+        with TimpClient(cfg) as client:
+            client._settle_earlier_opens()  # first, so a failed earlier open is not counted
+            committed = client._committed_budget()
+            before = {ch.channel_id for ch in client._wallet.list_channels(active_only=False)}
+        cfg = dataclasses.replace(cfg, budget_micro_usdc=committed + deposit_micro)
         with TimpClient(cfg) as client:
             rec = client.ensure_channel(model=model, min_capacity=deposit_micro)
+            raw_cid = getattr(rec, "channel_id", b"")
+            cid_hex = ("0x" + raw_cid.hex()) if isinstance(raw_cid, (bytes, bytearray)) else str(raw_cid)
             print(json.dumps({
-                "channel_id": rec.channel_id,
-                "deposit_micro_usdc": rec.deposit_micro_usdc,
-                "remaining_micro_usdc": rec.remaining_micro_usdc,
+                "channel_id": cid_hex,
+                "deposit_micro_usdc": int(rec.deposit),
+                "reused": rec.channel_id in before,
             }))
         """
 
@@ -379,9 +387,16 @@ final class TimpBackendManager: @unchecked Sendable {
                let data = String(stdout[startIdx...]).data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let cid = json["channel_id"] as? String {
+                if json["reused"] as? Bool == true {
+                    return CommandActionResult(
+                        ok: true,
+                        message: "Channel \(HexCodec.short(cid, head: 10, tail: 6)) already has enough balance. No USDC was moved."
+                    )
+                }
+                let funded = (json["deposit_micro_usdc"] as? NSNumber).map { $0.doubleValue / 1_000_000 } ?? usdcAmount
                 return CommandActionResult(
                     ok: true,
-                    message: "Funded channel \(HexCodec.short(cid, head: 10, tail: 6)) with \(String(format: "%.2f", usdcAmount)) USDC."
+                    message: "Funded channel \(HexCodec.short(cid, head: 10, tail: 6)) with \(String(format: "%.2f", funded)) USDC."
                 )
             }
             return CommandActionResult(ok: true, message: "Channel funded with \(String(format: "%.2f", usdcAmount)) USDC.")
@@ -450,6 +465,15 @@ final class TimpBackendManager: @unchecked Sendable {
                     NSLocalizedDescriptionKey: started.message
                 ])
             }
+        }
+
+        // Another program or an older proxy can hold this port. Never send a prompt to one that
+        // does not enforce this app's pins.
+        guard let proof = await AttestationClient().fetchLocalProxyProof(),
+              proof.measurementsMatchPins, proof.status != .mismatch else {
+            throw NSError(domain: "TIMPChat", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "The local proxy is not enforcing this app's pinned measurements. Quit any other TIMP proxy and try again."
+            ])
         }
 
         guard let url = URL(string: "\(TIMPConfig.localProxyOpenAIBaseURL)/chat/completions") else {

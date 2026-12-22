@@ -138,7 +138,7 @@ final class AppViewModel: ObservableObject {
 
     func depositUSDC(amount: Double) async {
         isWalletBusy = true
-        walletBanner = ("Opening Base Sepolia channel for \(String(format: "%.2f", amount)) USDC…", false)
+        walletBanner = ("Opening Base Mainnet channel for \(String(format: "%.2f", amount)) USDC…", false)
         defer { isWalletBusy = false }
 
         let res = await backend.depositToChannel(usdcAmount: amount, model: attestation.modelId)

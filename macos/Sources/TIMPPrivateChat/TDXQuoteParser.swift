@@ -3,6 +3,9 @@ import Foundation
 struct ParsedTDXQuote: Equatable {
     let version: Int
     let mrtd: String
+    let rtmr0: String
+    let rtmr1: String
+    let rtmr2: String
     let rtmr3: String
     let reportData32: String
 }
@@ -72,12 +75,18 @@ enum TDXQuoteParser {
 
         let body = quote.subdata(in: bodyOffset..<(bodyOffset + bodySize))
         let mrtd = HexCodec.encode(body.subdata(in: 136..<184), prefix: false)
+        let rtmr0 = HexCodec.encode(body.subdata(in: 328..<376), prefix: false)
+        let rtmr1 = HexCodec.encode(body.subdata(in: 376..<424), prefix: false)
+        let rtmr2 = HexCodec.encode(body.subdata(in: 424..<472), prefix: false)
         let rtmr3 = HexCodec.encode(body.subdata(in: 472..<520), prefix: false)
         let reportData32 = HexCodec.encode(body.subdata(in: 520..<552), prefix: false)
 
         return ParsedTDXQuote(
             version: Int(version),
             mrtd: mrtd,
+            rtmr0: rtmr0,
+            rtmr1: rtmr1,
+            rtmr2: rtmr2,
             rtmr3: rtmr3,
             reportData32: reportData32
         )

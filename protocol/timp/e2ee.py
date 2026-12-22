@@ -12,7 +12,9 @@ Wire format (100% valid OpenAI JSON / SSE):
 Cryptography:
 - Authenticated public-key encryption via NaCl Box (X25519 ECDH + XSalsa20-Poly1305)
   using a fresh 24-byte random nonce per envelope/chunk.
-- Enclave X25519 public key is attested in `/v1/attestation` (`e2ee_x25519_pubkey`).
+- The enclave X25519 public key changes on every restart and is not in the TDX quote. Trust it only
+  over TLS pinned to the attested SPKI, or after checking that the `/v1/quote` `quote_sig`, which
+  covers it, recovers to the attested meter address.
 - Each end-user's X25519 public key also namespaces `cache_salt` inside the enclave,
   preserving per-user KV prefix-cache isolation even behind a shared aggregator channel.
 """

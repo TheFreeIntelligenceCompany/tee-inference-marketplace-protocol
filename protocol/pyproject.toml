@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "timp-protocol"
-version = "0.1.0"
+version = "0.2.0"
 description = "TEE Inference Marketplace Protocol v1 wire types, EIP-712 signing, pricing, and buyer-bound delivery encryption"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"

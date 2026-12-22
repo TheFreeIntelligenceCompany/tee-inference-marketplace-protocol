@@ -9,8 +9,7 @@
 #     --build-arg SOURCE_DATE_EPOCH=0 \
 #     -f enclave/Dockerfile -t timp-provider:v1 .
 #
-# For strict byte-for-byte reproducibility across machines, pass a digest-pinned
-# base image: --build-arg BASE_IMAGE=python:3.12-slim-bookworm@sha256:<digest>
+# The base image and every runtime Python package are pinned by digest.
 #
 # NVIDIA Confidential Computing GPU attestation prerequisite (`nvattest`):
 #   This minimal CPU base image does NOT bundle the NVIDIA `nvattest` CLI.
@@ -22,7 +21,7 @@
 #   When `nvattest` is absent, `/v1/attestation` explicitly reports
 #   `gpu_evidence.available = false` and `gpu_evidence.collected = false`.
 
-ARG BASE_IMAGE=python:3.12-slim-bookworm
+ARG BASE_IMAGE=python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 FROM ${BASE_IMAGE} AS runtime
 
 ARG SOURCE_DATE_EPOCH=0
