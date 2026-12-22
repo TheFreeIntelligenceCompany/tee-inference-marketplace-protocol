@@ -88,8 +88,8 @@ def test_rejects_lfs_pointer_outside_indexed_weight_shards(tmp_path: Path) -> No
         "version https://git-lfs.github.com/spec/v1\n"
         f"oid sha256:{hashlib.sha256(weight).hexdigest()}\nsize {len(weight)}\n"
     )
-    (repo / "tokenizer.model").write_text(pointer, encoding="ascii")
-    _run(["git", "add", "tokenizer.model"], repo)
+    (repo / "chat_template.jinja").write_text(pointer, encoding="ascii")
+    _run(["git", "add", "chat_template.jinja"], repo)
     env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
            "GIT_COMMITTER_NAME": "Synthetic fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
     _run(["git", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "pointer"], repo, env)

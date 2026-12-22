@@ -35,12 +35,22 @@ from eth_utils import to_checksum_address
 
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB
 _TDX_TEE_TYPE = 0x00000081
+# Real-money chains where an entry must pin the full boot chain, not only firmware + RTMR3.
+FULL_MEASUREMENT_CHAIN_IDS = frozenset({8453})
+TDX_REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
+
+
+def lacks_required_registers(entry: "ProviderEntry") -> bool:
+    """Return True when `entry` is on a real-money chain but does not pin every TDX register."""
+    return entry.chain_id in FULL_MEASUREMENT_CHAIN_IDS and any(
+        getattr(entry, f"expected_{r}") is None for r in TDX_REGISTERS
+    )
 
 
 def _validate_registry_url(url: str, *, allow_localhost_http: bool = True) -> tuple[str, bool]:
@@ -160,7 +170,7 @@ def _decode_quote_bytes(raw_quote: Any) -> Optional[bytes]:
 
 
 def _extract_tdx_quote_measurements(quote_bytes: bytes) -> dict[str, str]:
-    """Parse MRTD and RTMR3 from an Intel TDX DCAP Quote (v4 or v5)."""
+    """Parse MRTD and RTMR0..3 from an Intel TDX DCAP Quote (v4 or v5)."""
     if len(quote_bytes) < 48:
         raise ValueError(f"TDX quote too short for header ({len(quote_bytes)} bytes)")
     version, _att_key_type, tee_type = struct.unpack_from("<HHI", quote_bytes, 0)
@@ -188,6 +198,9 @@ def _extract_tdx_quote_measurements(quote_bytes: bytes) -> dict[str, str]:
     body = quote_bytes[body_offset : body_offset + body_size]
     return {
         "mrtd": body[136:184].hex(),
+        "rtmr0": body[328:376].hex(),
+        "rtmr1": body[376:424].hex(),
+        "rtmr2": body[424:472].hex(),
         "rtmr3": body[472:520].hex(),
     }
 
@@ -247,6 +260,11 @@ class ProviderEntry:
     require_gpu_attestation: bool = False
     region: Optional[str] = None
     gpu_policy: Optional[dict[str, str]] = None
+    # RTMR0 = VM config, RTMR1 = kernel, RTMR2 = cmdline/initrd/rootfs. Without these a modified
+    # guest kernel can extend RTMR3 to any value it likes.
+    expected_rtmr0: Optional[str] = None
+    expected_rtmr1: Optional[str] = None
+    expected_rtmr2: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider_id, str) or not self.provider_id.strip():
@@ -266,12 +284,12 @@ class ProviderEntry:
         self.chain_id = _validate_int(self.chain_id, field_name="chain_id", min_value=1)
         self.contract_address = to_checksum_address(str(self.contract_address))
 
-        if self.expected_mrtd is not None:
-            _normalize_hex(self.expected_mrtd, field_name="expected_mrtd")
-            self.expected_mrtd = self.expected_mrtd.strip()
-        if self.expected_rtmr3 is not None:
-            _normalize_hex(self.expected_rtmr3, field_name="expected_rtmr3")
-            self.expected_rtmr3 = self.expected_rtmr3.strip()
+        for register in TDX_REGISTERS:
+            name = f"expected_{register}"
+            value = getattr(self, name)
+            if value is not None:
+                _normalize_hex(value, field_name=name)
+                setattr(self, name, value.strip())
         if self.expected_tls_pubkey_sha256 is not None:
             _normalize_hex(
                 self.expected_tls_pubkey_sha256,
@@ -361,6 +379,10 @@ class ProviderEntry:
         }
         if self.gpu_policy is not None:
             out["gpu_policy"] = dict(self.gpu_policy)
+        # Emitted only when set so manifests signed before these fields existed still verify.
+        for name in ("expected_rtmr0", "expected_rtmr1", "expected_rtmr2"):
+            if getattr(self, name) is not None:
+                out[name] = getattr(self, name)
         return out
 
     @classmethod
@@ -389,6 +411,9 @@ class ProviderEntry:
             require_gpu_attestation=data.get("require_gpu_attestation", False),
             gpu_policy=data.get("gpu_policy"),
             region=data.get("region"),
+            expected_rtmr0=data.get("expected_rtmr0"),
+            expected_rtmr1=data.get("expected_rtmr1"),
+            expected_rtmr2=data.get("expected_rtmr2"),
         )
 
 
@@ -512,7 +537,7 @@ def verify_manifest_signature(
 def _verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]) -> None:
     """Enforce `entry`'s expected TEE measurements and pins against an attestation `report`.
 
-    Raises `ValueError` if any of `expected_mrtd`, `expected_rtmr3`,
+    Raises `ValueError` if any of `expected_mrtd`, `expected_rtmr0..3`,
     `expected_tls_pubkey_sha256`, or `expected_meter_address` is configured on
     `entry` and is missing from or does not match `report`.
     """
@@ -520,7 +545,14 @@ def _verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any
         raise ValueError("attestation report must be a mapping")
 
     quote_measurements: Optional[dict[str, str]] = None
-    if entry.expected_mrtd is not None or entry.expected_rtmr3 is not None:
+    pinned = {r: getattr(entry, f"expected_{r}") for r in TDX_REGISTERS}
+    missing = [r for r, value in pinned.items() if value is None]
+    if lacks_required_registers(entry):
+        raise ValueError(
+            f"provider {entry.provider_id!r} on chain {entry.chain_id} must pin every TDX "
+            f"register; missing {', '.join(missing)}"
+        )
+    if len(missing) < len(TDX_REGISTERS):
         raw_quote = report.get("tdx_quote") or report.get("quote")
         if raw_quote is not None:
             quote_bytes = _decode_quote_bytes(raw_quote)
@@ -528,30 +560,19 @@ def _verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any
                 raise ValueError("attestation report contains invalid TDX quote bytes")
             quote_measurements = _extract_tdx_quote_measurements(quote_bytes)
 
-    if entry.expected_mrtd is not None:
-        expected_mrtd = _normalize_hex(entry.expected_mrtd, field_name="expected_mrtd")
-        actual_mrtd = _extract_report_measurement(report, "mrtd", quote_measurements)
-        if actual_mrtd is None:
+    for register, raw_expected in pinned.items():
+        if raw_expected is None:
+            continue
+        expected = _normalize_hex(raw_expected, field_name=f"expected_{register}")
+        actual = _extract_report_measurement(report, register, quote_measurements)
+        if actual is None:
             raise ValueError(
-                f"attestation report missing mrtd for provider {entry.provider_id!r}"
+                f"attestation report missing {register} for provider {entry.provider_id!r}"
             )
-        if not secrets.compare_digest(actual_mrtd, expected_mrtd):
+        if not secrets.compare_digest(actual, expected):
             raise ValueError(
-                f"mrtd mismatch for provider {entry.provider_id!r}: "
-                f"expected 0x{expected_mrtd}, got 0x{actual_mrtd}"
-            )
-
-    if entry.expected_rtmr3 is not None:
-        expected_rtmr3 = _normalize_hex(entry.expected_rtmr3, field_name="expected_rtmr3")
-        actual_rtmr3 = _extract_report_measurement(report, "rtmr3", quote_measurements)
-        if actual_rtmr3 is None:
-            raise ValueError(
-                f"attestation report missing rtmr3 for provider {entry.provider_id!r}"
-            )
-        if not secrets.compare_digest(actual_rtmr3, expected_rtmr3):
-            raise ValueError(
-                f"rtmr3 mismatch for provider {entry.provider_id!r}: "
-                f"expected 0x{expected_rtmr3}, got 0x{actual_rtmr3}"
+                f"{register} mismatch for provider {entry.provider_id!r}: "
+                f"expected 0x{expected}, got 0x{actual}"
             )
 
     if entry.expected_tls_pubkey_sha256 is not None:

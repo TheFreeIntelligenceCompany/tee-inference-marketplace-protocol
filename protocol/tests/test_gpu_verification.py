@@ -509,7 +509,7 @@ def test_wallet_stream_pin_helper_reenrolls_for_gpu_verifier_marker() -> None:
     old_pin = bytes.fromhex("55" * 32)
     fresh_pin = bytes.fromhex("66" * 32)
     enrollments = []
-    wallet.get_pinned_spki_record = lambda url, meter: (old_pin, "verified_dcap_v3")
+    wallet.get_pinned_spki_record = lambda url, meter: (old_pin, "verified_dcap_v4")
     wallet.enroll_provider_tls_pin = lambda url, **kwargs: (
         enrollments.append((url, kwargs["expected_meter_addr"])) or (fresh_pin, {})
     )

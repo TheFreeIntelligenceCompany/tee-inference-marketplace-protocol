@@ -105,6 +105,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Live Phala GPU TEE verification + synthetic Base Sepolia E2E.")
     parser.add_argument("provider_url", help="Base URL, e.g. https://<app-id>-8788s.<gateway>")
     parser.add_argument("--expected-mrtd", action="append", default=[])
+    for register in ("rtmr0", "rtmr1", "rtmr2"):
+        parser.add_argument(f"--expected-{register}", action="append", default=[])
     parser.add_argument("--expected-rtmr3", action="append", default=[])
     parser.add_argument("--gpu-ueid", required=True)
     parser.add_argument("--gpu-hwmodel", required=True)
@@ -143,6 +145,9 @@ def main() -> int:
     expected_measurements: dict[str, list[str]] = {}
     if args.expected_mrtd:
         expected_measurements["mrtd"] = args.expected_mrtd
+    for register in ("rtmr0", "rtmr1", "rtmr2"):
+        if getattr(args, f"expected_{register}"):
+            expected_measurements[register] = getattr(args, f"expected_{register}")
     if args.expected_rtmr3:
         expected_measurements["rtmr3"] = args.expected_rtmr3
 

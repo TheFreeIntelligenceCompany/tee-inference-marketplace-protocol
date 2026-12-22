@@ -407,10 +407,10 @@ def verify_dcap_tdx_attestation(
                 )
     else:
         assert normalized_flat is not None
-        candidates = {parsed_quote["mrtd"].lower(), parsed_quote["rtmr3"].lower()}
-        if not (candidates & normalized_flat):
+        # MRTD alone is shared by every app on the same firmware, so both must be approved.
+        if not {parsed_quote["mrtd"].lower(), parsed_quote["rtmr3"].lower()} <= normalized_flat:
             raise ValueError(
-                "TDX quote measurements (mrtd/rtmr3) are not in expected_measurements"
+                "TDX quote measurements (mrtd/rtmr3) are not both in expected_measurements"
             )
 
     try:
@@ -462,7 +462,7 @@ def verify_dcap_tdx_attestation(
         if allow_sw_hardening
         else _ACCEPTABLE_DCAP_STATUSES
     )
-    if status is not None and str(status) not in allowed_statuses:
+    if status is None or str(status) not in allowed_statuses:
         raise ValueError(f"Intel TDX DCAP quote verification status rejected: {status!r}")
 
 
@@ -494,6 +494,12 @@ def make_dcap_tdx_attestation_verifier(
             allow_sw_hardening=allow_sw_hardening,
         )
 
+    # Lets TimpClient refuse a partial policy on real-money chains.
+    _verifier.pinned_registers = (  # type: ignore[attr-defined]
+        frozenset(str(k).strip().lower() for k in expected_measurements)
+        if isinstance(expected_measurements, Mapping)
+        else frozenset({"mrtd", "rtmr3"})
+    )
     return _verifier
 
 
@@ -922,7 +928,7 @@ class BuyerWallet:
                     meter_addr      TEXT NOT NULL,
                     tls_spki_sha256 BLOB NOT NULL,
                     appraisal_mode  TEXT NOT NULL CHECK(
-                        appraisal_mode IN ('verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                        appraisal_mode IN ('verified_dcap_v4', 'verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
                     ),
                     updated_at      INTEGER NOT NULL,
                     PRIMARY KEY (provider_url, meter_addr)
@@ -1051,12 +1057,12 @@ class BuyerWallet:
                 )
 
             # H-2 / H4: Rebuild pre-existing provider_tls_pins table if its CHECK constraint lacks
-            # 'verified_dcap_v3'. Legacy 'verified_dcap' and 'verified_dcap_v2' rows are preserved
-            # in place and automatically demoted because strict verification requires 'verified_dcap_v3'.
+            # 'verified_dcap_v4'. Older 'verified_dcap*' rows are preserved
+            # in place and automatically demoted because strict verification requires 'verified_dcap_v4'.
             pins_ddl_row = self._db.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_tls_pins'"
             ).fetchone()
-            if pins_ddl_row is not None and "verified_dcap_v3" not in str(pins_ddl_row["sql"]):
+            if pins_ddl_row is not None and "verified_dcap_v4" not in str(pins_ddl_row["sql"]):
                 self._db.execute("ALTER TABLE provider_tls_pins RENAME TO provider_tls_pins_old")
                 self._db.execute(
                     """
@@ -1065,7 +1071,7 @@ class BuyerWallet:
                         meter_addr      TEXT NOT NULL,
                         tls_spki_sha256 BLOB NOT NULL,
                         appraisal_mode  TEXT NOT NULL CHECK(
-                            appraisal_mode IN ('verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
+                            appraisal_mode IN ('verified_dcap_v4', 'verified_dcap_v3', 'verified_dcap_v2', 'verified_dcap', 'dev_unverified', 'legacy_unverified')
                         ),
                         updated_at      INTEGER NOT NULL,
                         PRIMARY KEY (provider_url, meter_addr)
@@ -1488,8 +1494,8 @@ class BuyerWallet:
             and str(report.get("mode", "")).strip() != "dev-software"
             and _decode_quote_bytes(report.get("tdx_quote") or report.get("quote")) is not None
         )
-        new_appraisal_mode = "verified_dcap_v3" if is_verified_dcap else "dev_unverified"
-        if not allow_dev and new_appraisal_mode != "verified_dcap_v3":
+        new_appraisal_mode = "verified_dcap_v4" if is_verified_dcap else "dev_unverified"
+        if not allow_dev and new_appraisal_mode != "verified_dcap_v4":
             raise ValueError(
                 "cryptographic attestation_verifier verification with hardware quote is required "
                 "when allow_unverified_dev_attestation=False"
@@ -1527,7 +1533,7 @@ class BuyerWallet:
                     existing_mode = "legacy_unverified"
 
             pin_changed = existing_pin is not None and not secrets.compare_digest(existing_pin, spki)
-            if pin_changed and new_appraisal_mode != "verified_dcap_v3":
+            if pin_changed and new_appraisal_mode != "verified_dcap_v4":
                 # M-22 / H-2: Authenticated pin rotation requires cryptographic quote verification
                 # by a configured attestation_verifier for the exact same meter_address.
                 raise ValueError(
@@ -1536,8 +1542,8 @@ class BuyerWallet:
                 )
 
             effective_mode = new_appraisal_mode
-            if not pin_changed and existing_mode == "verified_dcap_v3" and new_appraisal_mode != "verified_dcap_v3":
-                effective_mode = "verified_dcap_v3"
+            if not pin_changed and existing_mode == "verified_dcap_v4" and new_appraisal_mode != "verified_dcap_v4":
+                effective_mode = "verified_dcap_v4"
 
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -1632,7 +1638,7 @@ class BuyerWallet:
         if rec is None:
             return None
         spki, mode = rec
-        if require_verified and mode != "verified_dcap_v3":
+        if require_verified and mode != "verified_dcap_v4":
             return None
         return spki
 
@@ -2397,6 +2403,7 @@ class BuyerWallet:
         tx_timeout: int = 120,
         intent_id: str | None = None,
         expected_chain_id: int | None = None,
+        max_nonce: int | None = None,
     ) -> bytes:
         """Durably journal intent, pin provider TLS attestation, approve ERC-20 `deposit`,
         call `DeliveryChannel.open(...)`, verify confirmation depth + on-chain `state(channel)`,
@@ -2543,6 +2550,14 @@ class BuyerWallet:
 
             if not resume_in_flight and open_block_num is None:
                 nonce = int(w3.eth.get_transaction_count(self.buyer_address, "pending"))
+                if max_nonce is not None and nonce > max_nonce:
+                    # `max_nonce` belongs to an earlier open that looked unsent. It has been used
+                    # since, possibly by that open, so opening now could deposit twice.
+                    self._update_open_intent(resolved_intent_id, status="abandoned")
+                    raise RuntimeError(
+                        f"an earlier channel open at nonce {max_nonce} may have been mined; "
+                        "retry to check it before depositing again"
+                    )
 
                 # 1. Check ERC-20 allowance; skip approve if already >= deposit.
                 open_nonce, approve_ok, approve_tx_hex = self._ensure_erc20_allowance(
@@ -2693,6 +2708,7 @@ class BuyerWallet:
         tx_timeout: int = 120,
         wait_for_confirmations: bool = False,
         rebroadcast_unseen: bool = False,
+        track_only: bool = False,
     ) -> dict[str, int]:
         """Resume unfinished `channel_open_intents` for the RPC's chain ID.
 
@@ -2719,6 +2735,8 @@ class BuyerWallet:
           (tx absent from node/mempool and `latest_nonce == recorded_nonce`), marks `'needs_rebroadcast'`
           (or cleanly re-broadcasts with the exact same salt/terms/deposit when `rebroadcast_unseen=True`).
         - Never mints a duplicate random salt when an intent is already journaled.
+        - With `track_only=True`, never sends a transaction: only opens that were already
+          broadcast are followed to completion, so an abandoned attempt cannot lock new funds.
         """
         if confirmations is not None and (
             isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0
@@ -2798,6 +2816,18 @@ class BuyerWallet:
                     self._activate_open_intent(intent)
                     confirmed_count += 1
                     continue
+                if anchor_state == "other":
+                    # Mined, then closed after its deadline before this wallet adopted it. No voucher
+                    # was ever signed for it, and the full deposit is refundable through `credit`.
+                    self._update_open_intent(intent.intent_id, status="abandoned")
+                    abandoned_count += 1
+                    continue
+
+                if track_only and not self._candidate_tx_hashes(
+                    intent.open_tx_hashes, intent.open_tx_hash
+                ):
+                    pending_count += 1
+                    continue
 
                 channel_contract = w3.eth.contract(address=intent.contract, abi=DELIVERY_CHANNEL_ABI)
                 token_contract = w3.eth.contract(address=intent.token_address, abi=ERC20_ABI)
@@ -2838,6 +2868,8 @@ class BuyerWallet:
                                 needs_rebroadcast_count += 1
                                 continue
                         else:
+                            if intent.status == "needs_rebroadcast":
+                                self._update_open_intent(intent.intent_id, status="open_sent")
                             pending_count += 1
                             continue
                     if not rebroadcast_now:
@@ -2847,8 +2879,10 @@ class BuyerWallet:
                             failed_count += 1
                             continue
                         receipt_block = int(receipt["blockNumber"])
-                        if intent.opened_block is None:
-                            self._update_open_intent(intent.intent_id, opened_block=receipt_block)
+                        # Also clears `needs_rebroadcast`: this open is mined and its nonce is used.
+                        self._update_open_intent(
+                            intent.intent_id, status="open_sent", opened_block=receipt_block
+                        )
                         wait_open_receipt_block = receipt_block
                         wait_effective_confs = effective_confs
 
@@ -4208,7 +4242,7 @@ class BuyerWallet:
             if (
                 pin is None
                 or force_fresh_gpu_attestation
-                or (not allow_dev and appraisal_mode != "verified_dcap_v3")
+                or (not allow_dev and appraisal_mode != "verified_dcap_v4")
             ):
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
@@ -5441,7 +5475,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         """Enforce HTTPS + SPKI attestation pinning before forwarding prompts.
 
         When `allow_unverified_dev_attestation=False` (default), refuses to trust or reuse
-        any pin whose persisted `appraisal_mode != "verified_dcap_v3"` and forces fresh full
+        any pin whose persisted `appraisal_mode != "verified_dcap_v4"` and forces fresh full
         cryptographic appraisal via `attestation_verifier` before sending any prompt.
         """
         scheme = urlsplit(channel.provider_url).scheme.lower()
@@ -5466,7 +5500,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 pin = channel.tls_spki_sha256
                 appraisal_mode = "legacy_unverified"
 
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v3"):
+            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
                 pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -6161,6 +6195,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
                     expected_chain_id=expected_chain_id,
                     confirmations=self.reconcile_confirmations,
                     wait_for_confirmations=False,
+                    track_only=True,
                 )
             except Exception as exc:
                 self._reconcile_error_count += 1
@@ -6591,6 +6626,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     confirmations=args.confirmations,
                     wait_for_confirmations=bool(args.wait),
                     rebroadcast_unseen=bool(args.rebroadcast_unseen),
+                    # Without the flag, only follow opens that were already sent.
+                    track_only=not args.rebroadcast_unseen,
                 )
                 intents = [
                     {

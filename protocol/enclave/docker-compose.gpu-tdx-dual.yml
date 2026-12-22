@@ -8,6 +8,8 @@
 # Ports (Phala L4 SNI TLS passthrough):
 #   - 8788 -> Qwen/Qwen4-35B-A3B-FP8 (0.44 GPU mem, loopback vLLM :8000)
 #   - 8789 -> huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated (0.44 GPU mem, online FP8, loopback vLLM :8001)
+# Render with `enclave/render_compose.py` before deploying so every non-secret value is
+# measured into RTMR3 (see DSTACK_SPIKE.md section 6).
 
 services:
   model-fetch-qwen:
