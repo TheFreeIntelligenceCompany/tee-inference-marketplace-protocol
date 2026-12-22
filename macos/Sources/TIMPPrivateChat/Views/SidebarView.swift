@@ -106,7 +106,7 @@ struct SidebarView: View {
                     )
                 }
 
-                Text("Inspect hardware quote, RTMR3 & E2EE key")
+                Text("Inspect hardware quote, measurements & E2EE key")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -158,12 +158,12 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: - Base Sepolia Wallet & Channel Card
+    // MARK: - Base Mainnet Wallet & Channel Card
 
     private var walletCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Base Sepolia Wallet", systemImage: "wallet.pass.fill")
+                Label("Base Wallet", systemImage: "wallet.pass.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
@@ -175,7 +175,7 @@ struct SidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help("Refresh Base Sepolia balances")
+                .help("Refresh Base balances")
             }
 
             if let addr = viewModel.wallet.address {
@@ -202,7 +202,7 @@ struct SidebarView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
-                        .help("View on Base Sepolia Basescan")
+                        .help("View on Basescan")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -246,7 +246,7 @@ struct SidebarView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            // Action Buttons: Deposit is the one primary action; faucet is a quiet utility link.
+            // Action Buttons
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Button {
@@ -272,17 +272,6 @@ struct SidebarView: View {
                     .controlSize(.large)
                     .disabled(viewModel.isWalletBusy)
                 }
-
-                Button {
-                    Task { await viewModel.dripFaucet() }
-                } label: {
-                    Label("Drip free testnet funds", systemImage: "drop.fill")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Freepi.blue)
-                .disabled(viewModel.isWalletBusy)
-                .help("Request free Base Sepolia ETH + USDC from the TIMP faucet")
             }
         }
         .padding(14)

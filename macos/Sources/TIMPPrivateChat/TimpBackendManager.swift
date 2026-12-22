@@ -82,8 +82,8 @@ final class TimpBackendManager: @unchecked Sendable {
         env["TIMP_EXPECTED_CHAIN_ID"] = String(TIMPConfig.chainId)
         env["TIMP_CONFIRMATIONS"] = "16"
         env["TIMP_PROXY_TOKEN"] = TIMPConfig.localProxyToken
-        // Pin MRTD (allow RTMR3 updates across container releases while strictly pinning TDX MRTD)
-        env["TIMP_EXPECTED_MEASUREMENTS"] = "{\"mrtd\":[\"\(TIMPConfig.pinnedMRTD)\"]}"
+        // Pin all five Intel TDX measurements
+        env["TIMP_EXPECTED_MEASUREMENTS"] = "{\"mrtd\":[\"\(TIMPConfig.pinnedMRTD)\"],\"rtmr0\":[\"\(TIMPConfig.pinnedRTMR0)\"],\"rtmr1\":[\"\(TIMPConfig.pinnedRTMR1)\"],\"rtmr2\":[\"\(TIMPConfig.pinnedRTMR2)\"],\"rtmr3\":[\"\(TIMPConfig.pinnedRTMR3)\"]}"
         if let depositMicro {
             env["TIMP_AUTO_DEPOSIT_MICRO_USDC"] = String(depositMicro)
         }
@@ -334,7 +334,7 @@ final class TimpBackendManager: @unchecked Sendable {
         }
 
         let script = """
-        import json, os, sys
+        import dataclasses, json, os, sys
         from timp.cli import build_config_from_args, build_parser
         from timp.client import TimpClient
         from timp import buyer as _buyer
@@ -358,12 +358,21 @@ final class TimpBackendManager: @unchecked Sendable {
         parser = build_parser()
         args = parser.parse_args(["status", "--private-key-file", key_file])
         cfg = build_config_from_args(args)
+        # The budget counts past spending, so allow what is already committed plus this deposit.
+        with TimpClient(cfg) as client:
+            committed = client._committed_budget()
+        cfg = dataclasses.replace(cfg, budget_micro_usdc=committed + deposit_micro)
         with TimpClient(cfg) as client:
             rec = client.ensure_channel(model=model, min_capacity=deposit_micro)
+            raw_cid = getattr(rec, "channel_id", b"")
+            cid_hex = ("0x" + raw_cid.hex()) if isinstance(raw_cid, (bytes, bytearray)) else str(raw_cid)
+            deposited = int(getattr(rec, "deposited", getattr(rec, "deposit_micro_usdc", deposit_micro)))
+            spent = int(getattr(rec, "spent", 0))
+            remaining = int(getattr(rec, "remaining_micro_usdc", max(0, deposited - spent)))
             print(json.dumps({
-                "channel_id": rec.channel_id,
-                "deposit_micro_usdc": rec.deposit_micro_usdc,
-                "remaining_micro_usdc": rec.remaining_micro_usdc,
+                "channel_id": cid_hex,
+                "deposit_micro_usdc": deposited,
+                "remaining_micro_usdc": remaining,
             }))
         """
 

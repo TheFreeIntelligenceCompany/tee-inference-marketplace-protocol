@@ -65,7 +65,16 @@ def _redact_error(text: str, *, max_len: int = 200) -> str:
 
 
 class _KeeperTelemetry:
-    def __init__(self, *, chain_id: int, contract_address: str, keeper_address: str, provider_urls: list[str], registry_url: str | None) -> None:
+    def __init__(
+        self,
+        *,
+        chain_id: int,
+        contract_address: str,
+        keeper_address: str,
+        provider_urls: list[str],
+        registry_url: str | None,
+        low_gas_threshold_wei: int = 1_000_000_000_000_000,  # 0.001 ETH
+    ) -> None:
         self._lock = threading.Lock()
         self.started_at = int(time.time())
         self.chain_id = chain_id
@@ -73,15 +82,23 @@ class _KeeperTelemetry:
         self.keeper_address = keeper_address
         self.provider_urls = provider_urls
         self.registry_url = registry_url
+        self.low_gas_threshold_wei = low_gas_threshold_wei
+        self.keeper_eth_balance_wei: int | None = None
         self.cycles_total = 0
         self.batches_settled = 0
         self.jobs_settled = 0
         self.total_charge_micro_usdc = 0
         self.total_deferred = 0
+        self.total_skipped = 0
+        self.last_skip_reason: str | None = None
         self.last_cycle_at: int | None = None
         self.last_error: str | None = None
         self.consecutive_errors = 0
         self.recent_settlements: deque[dict[str, Any]] = deque(maxlen=25)
+
+    def record_balance(self, balance_wei: int | None) -> None:
+        with self._lock:
+            self.keeper_eth_balance_wei = balance_wei
 
     def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
         now = int(time.time())
@@ -91,6 +108,8 @@ class _KeeperTelemetry:
         ]
         delivered_jobs = list(getattr(report, "delivered", []) or [])
         delivered = len(delivered_jobs)
+        skipped_jobs = list(getattr(report, "skipped", []) or [])
+        skipped_count = len(skipped_jobs)
         deferred = int(getattr(report, "deferred_count", 0) or 0)
         charge = sum(int(getattr(j, "amount", 0) or 0) for j in delivered_jobs)
         errors = list(getattr(report, "errors", []) or [])
@@ -125,6 +144,9 @@ class _KeeperTelemetry:
             self.jobs_settled += delivered
             self.total_charge_micro_usdc += charge
             self.total_deferred += deferred
+            self.total_skipped += skipped_count
+            if skipped_jobs:
+                self.last_skip_reason = _redact_error(str(skipped_jobs[-1]))
             if all_errors:
                 self.last_error = _redact_error(str(all_errors[-1]))
                 self.consecutive_errors += 1
@@ -151,6 +173,8 @@ class _KeeperTelemetry:
                 if isinstance(r.get("gas_used"), int)
             ]
             avg_gas_per_job = int(sum(gas_samples) / len(gas_samples)) if gas_samples else None
+            bal_wei = self.keeper_eth_balance_wei
+            low_gas = bal_wei is not None and bal_wei < self.low_gas_threshold_wei
             return {
                 "status": "ok" if self.last_error is None else "degraded",
                 "uptime_seconds": max(0, now - self.started_at),
@@ -158,6 +182,9 @@ class _KeeperTelemetry:
                 "chain_id": self.chain_id,
                 "contract_address": self.contract_address,
                 "keeper_address": self.keeper_address,
+                "keeper_eth_balance_wei": str(bal_wei) if bal_wei is not None else None,
+                "keeper_eth_balance": f"{bal_wei / 1e18:.6f}" if bal_wei is not None else None,
+                "low_gas": low_gas,
                 "provider_urls": list(self.provider_urls),
                 "registry_url": self.registry_url,
                 "metrics": {
@@ -166,6 +193,8 @@ class _KeeperTelemetry:
                     "jobs_settled": self.jobs_settled,
                     "total_charge_micro_usdc": self.total_charge_micro_usdc,
                     "total_deferred": self.total_deferred,
+                    "total_skipped": self.total_skipped,
+                    "last_skip_reason": self.last_skip_reason,
                     "avg_gas_per_job": avg_gas_per_job,
                     "last_cycle_at": self.last_cycle_at,
                     "last_error": self.last_error,
@@ -204,8 +233,8 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
                 snap = telemetry.snapshot()
                 metrics = snap["metrics"]
                 unhealthy = (
-                    metrics["last_error"] is not None
-                    and metrics["consecutive_errors"] >= 3
+                    (metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3)
+                    or bool(snap["low_gas"])
                 )
                 status_code = 503 if unhealthy else 200
                 self._send_json(
@@ -214,6 +243,8 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
                         "status": "unhealthy" if unhealthy else snap["status"],
                         "uptime_seconds": snap["uptime_seconds"],
                         "consecutive_errors": metrics["consecutive_errors"],
+                        "low_gas": snap["low_gas"],
+                        "total_skipped": metrics["total_skipped"],
                     },
                 )
                 return
@@ -225,31 +256,112 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
     return _StatusHandler
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def main() -> int:
-    rpc_url = os.environ["TIMP_RPC_URL"]
-    contract_address = os.environ["TIMP_CONTRACT_ADDRESS"]
-    keeper_private_key = os.environ["TIMP_KEEPER_PRIVATE_KEY"]
-    provider_url = os.environ["TIMP_PROVIDER_URL"]
-    outbox_token = os.environ["TIMP_OUTBOX_TOKEN"]
-    provider_tls_spki = os.environ.get("TIMP_PROVIDER_TLS_SPKI") or None
-    registry_url = os.environ.get("TIMP_REGISTRY_URL") or None
+    allow_unsafe = _env_flag("TIMP_ALLOW_UNSAFE_DEFAULTS")
+
+    rpc_url = os.environ.get("TIMP_RPC_URL", "").strip()
+    contract_address = os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
+    keeper_private_key = os.environ.get("TIMP_KEEPER_PRIVATE_KEY", "").strip()
+    provider_url = (
+        os.environ.get("TIMP_PROVIDER_URL", "").strip()
+        or os.environ.get("TIMP_PROVIDERS", "").split(",")[0].strip()
+    )
+    outbox_token = os.environ.get("TIMP_OUTBOX_TOKEN", "").strip()
+    provider_tls_spki = os.environ.get("TIMP_PROVIDER_TLS_SPKI", "").strip() or None
+    registry_url = os.environ.get("TIMP_REGISTRY_URL", "").strip() or None
     state_dir = os.environ.get("TIMP_KEEPER_STATE_DIR", "/data/keeper")
     poll_interval_s = _env_float("TIMP_POLL_INTERVAL_SECONDS", 15.0)
     port = _env_int("PORT", 8080)
+    expected_chain_id = _env_opt_int("TIMP_EXPECTED_CHAIN_ID") or _env_opt_int("TIMP_CHAIN_ID")
+    allowed_provider = os.environ.get("TIMP_ALLOWED_PROVIDER_ADDRESS", "").strip() or None
+    allowed_meter = os.environ.get("TIMP_ALLOWED_METER_ADDRESS", "").strip() or None
+    low_gas_threshold_wei = _env_int("TIMP_LOW_GAS_THRESHOLD_WEI", 1_000_000_000_000_000)
+
+    missing: list[str] = []
+    if not rpc_url:
+        missing.append("TIMP_RPC_URL")
+    if not contract_address:
+        missing.append("TIMP_CONTRACT_ADDRESS")
+    if not keeper_private_key:
+        missing.append("TIMP_KEEPER_PRIVATE_KEY")
+    if not provider_url:
+        missing.append("TIMP_PROVIDER_URL (or TIMP_PROVIDERS)")
+    if not outbox_token:
+        missing.append("TIMP_OUTBOX_TOKEN")
+    if not allow_unsafe:
+        if expected_chain_id is None:
+            missing.append("TIMP_EXPECTED_CHAIN_ID (or TIMP_CHAIN_ID)")
+        if not provider_tls_spki:
+            missing.append("TIMP_PROVIDER_TLS_SPKI")
+        if not allowed_provider:
+            missing.append("TIMP_ALLOWED_PROVIDER_ADDRESS")
+        if not allowed_meter:
+            missing.append("TIMP_ALLOWED_METER_ADDRESS")
+    if missing:
+        print(
+            "[timp-keeper] fatal: missing required environment variable(s): "
+            + ", ".join(missing)
+            + (" (set TIMP_ALLOW_UNSAFE_DEFAULTS=1 for local devnet only)" if not allow_unsafe else ""),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
 
     os.makedirs(state_dir, exist_ok=True)
+    probe = Path(state_dir) / ".write_probe"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"[timp-keeper] fatal: state_dir {state_dir!r} is not writable ({exc}); "
+            "on Railway volumes set RAILWAY_RUN_UID=0",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
     web3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
     chain_id = int(web3.eth.chain_id)
-    expected_chain_id = _env_opt_int("TIMP_EXPECTED_CHAIN_ID")
+    if expected_chain_id is not None and chain_id != expected_chain_id:
+        print(
+            f"[timp-keeper] fatal: RPC chain_id={chain_id} does not match expected_chain_id={expected_chain_id}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    checksum_contract = Web3.to_checksum_address(contract_address)
+    if not web3.eth.get_code(checksum_contract):
+        print(
+            f"[timp-keeper] fatal: no contract bytecode found at {checksum_contract} on chain {chain_id}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
     keeper_addr = Account.from_key(keeper_private_key).address
+    try:
+        initial_balance_wei = int(web3.eth.get_balance(keeper_addr))
+    except Exception as exc:
+        print(f"[timp-keeper] warning: could not read initial keeper ETH balance: {_redact_error(str(exc))}", file=sys.stderr, flush=True)
+        initial_balance_wei = None
+    if initial_balance_wei == 0 and not allow_unsafe:
+        print(
+            f"[timp-keeper] fatal: keeper {keeper_addr} has 0 ETH on chain {chain_id}; fund gas wallet before starting",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
     contract = web3.eth.contract(
         address=Web3.to_checksum_address(contract_address),
         abi=DELIVERY_CHANNEL_ABI,
     )
 
     origin = provider_url.rstrip("/")
-    allowed_provider = os.environ.get("TIMP_ALLOWED_PROVIDER_ADDRESS")
-    allowed_meter = os.environ.get("TIMP_ALLOWED_METER_ADDRESS")
     allowed_identities = (
         {origin: [(Web3.to_checksum_address(allowed_provider), Web3.to_checksum_address(allowed_meter))]}
         if allowed_provider and allowed_meter
@@ -285,9 +397,11 @@ def main() -> int:
         chain_id=chain_id,
         contract_address=contract_address,
         keeper_address=keeper_addr,
-        provider_urls=[provider_url.rstrip("/")],
+        provider_urls=[origin],
         registry_url=registry_url,
+        low_gas_threshold_wei=low_gas_threshold_wei,
     )
+    telemetry.record_balance(initial_balance_wei)
 
     stop_event = threading.Event()
 
@@ -300,13 +414,21 @@ def main() -> int:
     server = ThreadingHTTPServer(("0.0.0.0", port), _make_handler(telemetry))
     http_thread = threading.Thread(target=server.serve_forever, daemon=True)
     http_thread.start()
-    print(f"[timp-keeper] status API listening on :{port} (chain={chain_id}, keeper={keeper_addr})", flush=True)
+    bal_str = f"{initial_balance_wei / 1e18:.6f} ETH" if initial_balance_wei is not None else "unknown"
+    print(
+        f"[timp-keeper] status API listening on :{port} (chain={chain_id}, keeper={keeper_addr}, balance={bal_str})",
+        flush=True,
+    )
 
     try:
         while not stop_event.is_set():
             try:
                 report = keeper.settle_once()
                 telemetry.record_cycle(report, web3=web3)
+                try:
+                    telemetry.record_balance(int(web3.eth.get_balance(keeper_addr)))
+                except Exception:
+                    pass
             except Exception as exc:
                 telemetry.record_error(exc)
                 print(

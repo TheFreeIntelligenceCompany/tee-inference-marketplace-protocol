@@ -143,6 +143,9 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
             snapshot.rtmr3 = parsed.rtmr3
             snapshot.mrtdMatchesPin = (parsed.mrtd.lowercased() == TIMPConfig.pinnedMRTD.lowercased())
             snapshot.rtmr3MatchesPin = (parsed.rtmr3.lowercased() == TIMPConfig.pinnedRTMR3.lowercased())
+            let bootRTMRs = [parsed.rtmr0, parsed.rtmr1, parsed.rtmr2]
+            snapshot.bootRTMRs = bootRTMRs.joined(separator: "\n")
+            snapshot.bootRTMRsMatchPins = bootRTMRs == Self.pinnedBootRTMRs
 
             let reportDataRaw = (attJSON["report_data"] as? String ?? "")
                 .replacingOccurrences(of: "0x", with: "", options: [.anchored, .caseInsensitive])
@@ -171,16 +174,16 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
                 snapshot.gpuSummary = "GPU evidence not reported"
             }
 
-            // 5. Final cryptographic verdict
-            if snapshot.mrtdMatchesPin && snapshot.spkiMatchesPin && snapshot.reportDataMatchesQuote {
+            // 5. Final cryptographic verdict (require all five measurements, SPKI, report_data, and H200 nonce binding)
+            if snapshot.measurementsMatchPins && snapshot.spkiMatchesPin && snapshot.reportDataMatchesQuote && snapshot.gpuNonceMatchesReportData {
                 snapshot.status = .verified
-                snapshot.summary = "Intel TDX v\(parsed.version) MRTD, live TLS SPKI pin & H200 quote verified."
-            } else if snapshot.mrtdMatchesPin && snapshot.reportDataMatchesQuote {
+                snapshot.summary = "Intel TDX v\(parsed.version) measurements (all five), live TLS SPKI pin & H200 quote verified."
+            } else if snapshot.measurementsMatchPins && snapshot.reportDataMatchesQuote && !snapshot.spkiMatchesPin {
                 snapshot.status = .warning
-                snapshot.summary = "TDX v\(parsed.version) MRTD verified; TLS SPKI differs from static pin."
+                snapshot.summary = "TDX v\(parsed.version) measurements verified; TLS SPKI differs from static pin."
             } else {
                 snapshot.status = .mismatch
-                snapshot.summary = "Hardware quote MRTD or report_data did not match pinned enclave."
+                snapshot.summary = "Hardware quote measurements, report_data, or H200 binding did not match pinned enclave."
             }
             return snapshot
         } catch {
@@ -191,6 +194,10 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
             return snapshot
         }
     }
+
+    private static let pinnedBootRTMRs = [
+        TIMPConfig.pinnedRTMR0, TIMPConfig.pinnedRTMR1, TIMPConfig.pinnedRTMR2,
+    ].map { $0.lowercased() }
 
     /// Reads `/timp/proof` from the local verifying proxy (`127.0.0.1:8787`) when available.
     func fetchLocalProxyProof() async -> AttestationSnapshot? {
@@ -205,32 +212,46 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
                   let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return nil }
 
-            let att = (json["attestation"] as? [String: Any]) ?? json
+            // The proxy does the full Intel check itself. Confirm it enforces this app's pins and
+            // whether it has already verified this enclave (it does so before the first message).
+            let policy = json["expected_measurements"] as? [String: [String]] ?? [:]
+            func enforced(_ register: String) -> String {
+                (policy[register] ?? [])
+                    .map { $0.lowercased().replacingOccurrences(of: "0x", with: "", options: .anchored) }
+                    .joined(separator: ", ")
+            }
             var snap = AttestationSnapshot(
-                status: .verified,
-                summary: "Verified via local TIMP DCAP proxy (127.0.0.1:8787).",
+                status: .mismatch,
+                summary: "Local proxy is not enforcing this app's pinned measurements. Restart it from this app.",
                 checkedAt: Date(),
                 source: "Local Verifying Proxy"
             )
-            let mrtd = ((att["mrtd"] as? String) ?? (att["expected_mrtd"] as? String) ?? TIMPConfig.pinnedMRTD)
-                .replacingOccurrences(of: "0x", with: "", options: [.anchored, .caseInsensitive])
-            let rtmr3 = ((att["rtmr3"] as? String) ?? (att["expected_rtmr3"] as? String) ?? TIMPConfig.pinnedRTMR3)
-                .replacingOccurrences(of: "0x", with: "", options: [.anchored, .caseInsensitive])
+            let mrtd = enforced("mrtd")
+            let bootRTMRs = [enforced("rtmr0"), enforced("rtmr1"), enforced("rtmr2")]
+            let rtmr3 = enforced("rtmr3")
             snap.mrtd = mrtd
+            snap.mrtdMatchesPin = !mrtd.isEmpty && mrtd == TIMPConfig.pinnedMRTD.lowercased()
+            snap.bootRTMRs = bootRTMRs.joined(separator: "\n")
+            snap.bootRTMRsMatchPins = bootRTMRs == Self.pinnedBootRTMRs && !bootRTMRs.contains("")
             snap.rtmr3 = rtmr3
-            snap.mrtdMatchesPin = mrtd.lowercased() == TIMPConfig.pinnedMRTD.lowercased()
-            snap.rtmr3MatchesPin = rtmr3.lowercased() == TIMPConfig.pinnedRTMR3.lowercased()
-            snap.observedSPKISHA256 = (att["tls_spki_sha256"] as? String) ?? TIMPConfig.pinnedTLSSPKISHA256
+            snap.rtmr3MatchesPin = !rtmr3.isEmpty && rtmr3 == TIMPConfig.pinnedRTMR3.lowercased()
+
+            let enclaveURL = TIMPConfig.enclaveBaseURL.absoluteString
+            let providers = json["pinned_providers"] as? [[String: Any]] ?? []
+            let checked = providers.first {
+                ($0["url"] as? String) == enclaveURL && ($0["trust_level"] as? String) == "verified_dcap_v4"
+            }
+            snap.observedSPKISHA256 = checked?["tls_pubkey_sha256"] as? String
             snap.spkiMatchesPin = snap.observedSPKISHA256?.lowercased() == TIMPConfig.pinnedTLSSPKISHA256.lowercased()
-            snap.e2eeX25519Pubkey = (att["e2ee_x25519_pubkey"] as? String) ?? (json["e2ee_x25519_pubkey"] as? String)
-            snap.meterAddress = (att["meter_address"] as? String) ?? TIMPConfig.meterAddress
-            snap.gpuCollected = true
-            snap.gpuNonceMatchesReportData = true
-            snap.gpuSummary = (json["gpu_status"] as? String) ?? "Intel TDX DCAP + H200 CC Verified"
-            snap.reportDataMatchesQuote = true
-            if !snap.mrtdMatchesPin {
-                snap.status = .mismatch
-                snap.summary = "Local proxy reported MRTD mismatch."
+            snap.gpuSummary = "Checked by the local TIMP proxy"
+            if snap.measurementsMatchPins {
+                if snap.spkiMatchesPin {
+                    snap.status = .verified
+                    snap.summary = "Local proxy verified the Intel TDX quote, all five measurements and the TLS key."
+                } else {
+                    snap.status = .idle
+                    snap.summary = "Local proxy verifies the enclave before sending your first message."
+                }
             }
             return snap
         } catch {

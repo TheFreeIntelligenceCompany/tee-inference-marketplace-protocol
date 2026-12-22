@@ -1,0 +1,47 @@
+# Base Mainnet Release
+
+Run the commands from `protocol/` on the `release/base-mainnet` branch.
+
+## 1. Build the images
+
+```bash
+gh workflow run enclave-image.yml --ref release/base-mainnet
+```
+
+The run prints the pinned digests. Put them in `enclave/base-mainnet.env`: `timp-provider-gpu` is `TIMP_PROVIDER_IMAGE`, and the Qwen4 build of `timp-vllm-verified` is `VLLM_VERIFIED_IMAGE`. Set the two matching `TIMP_EXECUTION_*` labels as well.
+
+## 2. Render the compose file
+
+Set `TIMP_PROVIDER_ADDRESS` in `enclave/base-mainnet.env` to the address that receives the USDC, then:
+
+```bash
+(set -a; . enclave/base-mainnet.env; python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml) > compose.rendered.yml
+```
+
+## 3. Deploy the H200 on Phala
+
+Deploy `compose.rendered.yml` with `phala deploy`. Put `TIMP_RPC_URL` (a dedicated Base mainnet RPC), `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` in Phala's encrypted environment. A new app gets a new URL, meter key and TLS key.
+
+## 4. Record and apply the measurements
+
+```bash
+uv run --extra dcap python scripts/dump_enclave_pins.py --enclave-url https://<app-id>-8788s.<gateway> --provider-address <address> --relay-url https://<relay-domain>/relay
+python3 scripts/apply_mainnet_pins.py --config deployments/base-mainnet-release.json
+```
+
+The first command checks the quote with Intel before it writes anything. The second updates the SDK, installers, web chat, relay, Mac app and skill. Until it runs, those clients refuse to connect to mainnet because `RTMR0` to `RTMR2` are not set. Commit the result.
+
+## 5. Publish the client package
+
+The installers download `timp-protocol-v0.2.0.tar.gz`. Build it from the commit that has the measurements, from the repository root:
+
+```bash
+git archive --format=tar.gz -o timp-protocol-v0.2.0.tar.gz HEAD protocol
+gh release create v0.2.0-timp timp-protocol-v0.2.0.tar.gz -R TheFreeIntelligenceCompany/nanocode-timp --latest=false --title "TIMP client v0.2.0"
+```
+
+`v0.1.0` has none of the mainnet checks, so publish this before the new `setup.sh` goes live.
+
+## 6. Start the keeper, then the relay and site
+
+`dump_enclave_pins.py` prints the keeper's environment variables. Fund the keeper address with Base ETH first; it refuses to start with none. Run one paid request and confirm its settlement before publishing `demo/` to GitHub Pages.

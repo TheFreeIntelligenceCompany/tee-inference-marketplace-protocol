@@ -1,0 +1,18 @@
+{
+  "network": "base-mainnet",
+  "chain_id": 8453,
+  "rpc_url": "https://mainnet.base.org",
+  "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+  "delivery_channel": "0x6da15Ff27118f7504641DaB20c2100C32E529963",
+  "provider_address": "0xREPLACE_WITH_MAINNET_PROVIDER_PAYOUT_ADDRESS",
+  "enclave_url": "https://REPLACE_APP_ID-8788s.dstack-pha1-use1.phala.network",
+  "relay_url": "https://REPLACE_WITH_MAINNET_RELAY_DOMAIN/relay",
+  "meter_address": "0xREPLACE_WITH_ENCLAVE_METER_ADDRESS",
+  "pinned_mrtd": "REPLACE_WITH_TDX_MRTD_HEX",
+  "pinned_rtmr0": "REPLACE_WITH_TDX_RTMR0_HEX",
+  "pinned_rtmr1": "REPLACE_WITH_TDX_RTMR1_HEX",
+  "pinned_rtmr2": "REPLACE_WITH_TDX_RTMR2_HEX",
+  "pinned_rtmr3": "REPLACE_WITH_TDX_RTMR3_HEX",
+  "pinned_tls_spki_sha256": "0xREPLACE_WITH_TLS_SPKI_SHA256",
+  "model_id": "Jaython/Qwen4-35B-A3B-FP8-Uncensored"
+}

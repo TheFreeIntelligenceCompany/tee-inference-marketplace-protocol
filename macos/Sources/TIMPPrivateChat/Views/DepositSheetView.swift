@@ -17,7 +17,7 @@ struct DepositSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Deposit USDC to DeliveryChannel")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Base Sepolia · Non-custodial metered channel")
+                    Text("Base Mainnet · Non-custodial metered channel")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }

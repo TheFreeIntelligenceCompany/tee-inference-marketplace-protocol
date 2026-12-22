@@ -10,7 +10,7 @@
 #   ~/.typo/timp/           your testnet wallet (created by Typo, mode 0600)
 set -euo pipefail
 
-PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.1.0-timp/timp-protocol-v0.1.0.tar.gz}"
+PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.2.0-timp/timp-protocol-v0.2.0.tar.gz}"
 INSTALL_DIR="${TIMP_DEMO_DIR:-$HOME/.timp-demo}"
 BIN_DIR="$HOME/.local/bin"
 LAUNCHER="$BIN_DIR/timp-demo"
@@ -100,12 +100,12 @@ KEY="$HOME/.typo/timp/wallet.key"
 PORT="${TIMP_PORT:-8787}"
 LOG="$INSTALL_DIR/proxy.log"
 
-# Live H200 enclave on Base Sepolia. The proxy refuses to talk to anything
+# Live H200 enclave on Base Mainnet. The proxy refuses to talk to anything
 # whose Intel TDX quote does not match these exact measurements.
-export TIMP_RPC_URL="${TIMP_RPC_URL:-https://sepolia.base.org}"
-export TIMP_CONTRACT_ADDRESS="${TIMP_CONTRACT_ADDRESS:-0xA54538446Add7a6cCbb62087eA9a433eA712806e}"
+export TIMP_RPC_URL="${TIMP_RPC_URL:-https://mainnet.base.org}"
+export TIMP_CONTRACT_ADDRESS="${TIMP_CONTRACT_ADDRESS:-0x6da15Ff27118f7504641DaB20c2100C32E529963}"
 export TIMP_PROVIDERS="${TIMP_PROVIDERS:-https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network}"
-export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-84532}"
+export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-8453}"
 export TIMP_CONFIRMATIONS="${TIMP_CONFIRMATIONS:-16}"
 export TIMP_PROXY_TOKEN="${TIMP_PROXY_TOKEN:-timp-local}"
 PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
@@ -137,14 +137,13 @@ print(" ".join(need) + " " + s["buyer_address"] if need and s["total_remaining_m
   local addr="${verdict##* }" need="${verdict% *}"
   cat >&2 <<EOF
 
-Your testnet wallet still needs: ${need// / and }
+Your Base Mainnet wallet still needs: ${need// / and }
   Address: $addr
 
-  Free testnet USDC (choose "Base Sepolia"): https://faucet.circle.com/
-  Free testnet ETH:                          https://portal.cdp.coinbase.com/products/faucet
-                                   or        https://www.alchemy.com/faucets/base-sepolia
+  Network: Base Mainnet (chain ID 8453)
+  USDC:    0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (Circle native USDC on Base)
+  ETH:     ~0.001 ETH on Base for one-time channel open gas
 
-These are practice tokens with no real value. Faucets usually arrive in under a minute.
 Check with:  ~/.local/bin/timp-demo status    then run ~/.local/bin/timp-demo again.
 EOF
   exit 1
@@ -185,7 +184,7 @@ run_typo() {
     exit 1
   fi
   start_proxy || true   # returns 1 when a proxy is already running; reuse it
-  echo "Proxy ready (127.0.0.1:$PORT). First message opens a 1h Base Sepolia channel (~10–30s); later turns are ~2–3s." >&2
+  echo "Proxy ready (127.0.0.1:$PORT). First message opens a 1h Base Mainnet channel (~10–30s); later turns are ~2–3s." >&2
   "$TYPO" --provider timp "$@"
 }
 
@@ -209,7 +208,7 @@ spki = "0x" + pin.hex()
 if short:
     print(f"Intel TDX + H200 CC quote & TLS SPKI verified ({spki[:10]}...{spki[-6:]})")
     raise SystemExit(0)
-print("VERIFIED: Intel TDX DCAP quote + pinned MRTD/RTMR3 + live TLS SPKI match (0 tokens spent)")
+print("VERIFIED: Intel TDX DCAP quote + all five pinned measurements + live TLS SPKI match (0 tokens spent)")
 print(json.dumps({
     "provider_url": url,
     "meter_address": report.get("meter_address"),
@@ -224,17 +223,18 @@ PY
 
 usage() {
   cat <<'EOF'
-timp-demo: Typo + live confidential H200 (Qwen/Qwen4-35B-A3B-FP8) on Base Sepolia testnet
+timp-demo: Typo + live confidential H200 (Jaython/Qwen4-35B-A3B-FP8-Uncensored) on Base Mainnet
 
   timp-demo verify             Cryptographically verify H200 TDX quote & TLS pin (0 tokens needed!)
   timp-demo                    Chat in Typo (starts and stops the verifying proxy for you)
   timp-demo -p "question"      One-shot answer, then exit (any Typo flags work)
   timp-demo wallet             Show your wallet address, QR code and balances
-  timp-demo drip               Request free Base Sepolia ETH + USDC from the TIMP demo faucet
   timp-demo status             Show balances and whether the proxy is running
   timp-demo up                 Run only the proxy at http://127.0.0.1:8787/v1 (for curl / SDKs)
-  timp-demo withdraw 0xADDR [--dry-run]   Send leftover testnet USDC to 0xADDR
+  timp-demo withdraw 0xADDR [--dry-run]   Send leftover Base Mainnet USDC to 0xADDR
   timp-demo models | reclaim   Advanced proxy commands
+
+  TIMP_BUDGET_USD=5 timp-demo  Raise the total spending cap (default: $1 across all sessions)
 EOF
 }
 
@@ -244,15 +244,6 @@ case "${1:-}" in
   ""|-*)              run_typo "$@" ;;
   chat)               shift; run_typo "$@" ;;
   wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;
-  drip)
-    ensure_wallet
-    addr="$(awk '{print $1}' "$HOME/.typo/timp/wallet.addr" 2>/dev/null || true)"
-    [[ -n "$addr" ]] || { echo "Wallet address not found; run ~/.local/bin/timp-demo wallet" >&2; exit 1; }
-    curl -sS -X POST "https://timp-sepolia-faucet.vercel.app/drip" \
-      -H "Content-Type: application/json" \
-      -d "{\"address\":\"$addr\"}"
-    echo ""
-    ;;
   status)             "$TYPO" timp status | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g' ;;
   withdraw)           shift; "$TYPO" timp withdraw "$@" ;;
   up)                 shift; ensure_wallet; timp up --port "$PORT" "$@" ;;
@@ -289,59 +280,27 @@ if [[ -d /usr/local/bin && -w /usr/local/bin && ! -e /usr/local/bin/timp-demo ]]
   ln -sf "$LAUNCHER" /usr/local/bin/timp-demo 2>/dev/null || true
 fi
 
-# --- 4. Wallet + auto-drip -------------------------------------------------
-step "4/4 Creating & funding your Base Sepolia testnet wallet"
+# --- 4. Wallet -------------------------------------------------------------
+step "4/4 Creating your Base Mainnet wallet"
 TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3" "$TYPO_BIN" timp setup \
   | sed '/^Next steps:/,$d' \
   || die "Typo could not create your wallet (see the error above)."
 
-FAUCET_URL="${TIMP_FAUCET_URL:-https://timp-sepolia-faucet.vercel.app/drip}"
-WALLET_ADDR="$(awk '{print $1}' "$HOME/.typo/timp/wallet.addr" 2>/dev/null || true)"
-DRIP_OK=0
-if [[ -n "$WALLET_ADDR" ]]; then
-  echo ""
-  echo "Requesting starter Base Sepolia testnet tokens (0.0005 ETH + 0.50 USDC) for $WALLET_ADDR ..."
-  DRIP_RESP="$(curl -sS -m 45 -X POST "$FAUCET_URL" \
-    -H "Content-Type: application/json" \
-    -d "{\"address\":\"$WALLET_ADDR\"}" 2>/dev/null || true)"
-  if echo "$DRIP_RESP" | grep -qE '"status":"(funded|already_funded)"'; then
-    DRIP_OK=1
-    printf '%s✓ Testnet wallet funded automatically!%s (%s)\n' "$G$B" "$N" "$DRIP_RESP"
-  else
-    echo "Auto-drip unavailable (${DRIP_RESP:-network error}); you can use the free Circle & Coinbase faucets below." >&2
-  fi
-fi
-
-if [[ "$DRIP_OK" == "1" ]]; then
-cat <<DONE
-
-${G}${B}Setup complete — ready to chat right now!${N}
-
-  1. Verify the live H200 hardware attestation (optional, 0 tokens):
-       ~/.local/bin/timp-demo verify
-
-  2. Start chatting with the live confidential H200:
-       ~/.local/bin/timp-demo
-
-  Inside Typo, try /proof and /wallet.
-  All commands: ~/.local/bin/timp-demo help
-  ${path_note}
-DONE
-else
 cat <<DONE
 
 ${G}${B}Setup complete.${N} Two steps left:
 
-  1. Fund the wallet address printed above with free testnet tokens
-     (practice money, no real value):
-       USDC (choose "Base Sepolia"):  https://faucet.circle.com/
-       ETH  (one-time network fee):   https://portal.cdp.coinbase.com/products/faucet
+  1. Fund the wallet address printed above on Base Mainnet (chain ID 8453):
+       USDC: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (e.g. 1–5 USDC)
+       ETH:  ~0.001 ETH on Base (one-time channel open gas)
 
-  2. Start chatting with the live confidential H200:
+  2. Verify the live H200 hardware attestation (optional, 0 tokens):
+       ~/.local/bin/timp-demo verify
+
+  3. Start chatting with the live confidential H200:
        ~/.local/bin/timp-demo
 
   Forgot the address?  ~/.local/bin/timp-demo wallet
   All commands:        ~/.local/bin/timp-demo help
   ${path_note}
 DONE
-fi

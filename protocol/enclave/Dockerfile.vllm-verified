@@ -15,7 +15,7 @@
 #     --no-cache --platform linux/amd64 \
 #     -f enclave/Dockerfile.vllm-verified -t ghcr.io/<org>/timp-vllm-verified:v1 .
 
-ARG VLLM_BASE_IMAGE=vllm/vllm-openai:v0.8.5
+ARG VLLM_BASE_IMAGE=vllm/vllm-openai:v0.8.5@sha256:6cf9808ca8810fc6c3fd0451c2e7784fb224590d81f7db338e7eaf3c02a33d33
 FROM ${VLLM_BASE_IMAGE}
 
 ARG SOURCE_DATE_EPOCH=0

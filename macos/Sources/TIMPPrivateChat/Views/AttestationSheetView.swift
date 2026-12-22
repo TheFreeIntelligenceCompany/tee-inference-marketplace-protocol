@@ -42,10 +42,17 @@ struct AttestationSheetView: View {
                     )
 
                     hashRow(
+                        title: "Intel TDX RTMR0–2 (VM, Kernel & Root Filesystem)",
+                        value: viewModel.attestation.bootRTMRs ?? "Not yet fetched",
+                        badge: viewModel.attestation.bootRTMRsMatchPins ? "MATCH" : "UNVERIFIED",
+                        badgeOK: viewModel.attestation.bootRTMRsMatchPins
+                    )
+
+                    hashRow(
                         title: "Intel TDX RTMR3 (Runtime Container Measurement)",
                         value: viewModel.attestation.rtmr3 ?? "Not yet fetched",
-                        badge: viewModel.attestation.rtmr3MatchesPin ? "PINNED" : "LIVE",
-                        badgeOK: viewModel.attestation.rtmr3 != nil
+                        badge: viewModel.attestation.rtmr3MatchesPin ? "MATCH" : "UNVERIFIED",
+                        badgeOK: viewModel.attestation.rtmr3MatchesPin
                     )
 
                     hashRow(
@@ -72,7 +79,7 @@ struct AttestationSheetView: View {
                     hashRow(
                         title: "Meter Address (EIP-712 Voucher Signer)",
                         value: viewModel.attestation.meterAddress,
-                        badge: "BASE SEPOLIA",
+                        badge: "BASE MAINNET",
                         badgeOK: true
                     )
 

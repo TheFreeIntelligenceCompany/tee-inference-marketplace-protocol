@@ -2888,6 +2888,9 @@ class TimpClient:
             "remaining_micro_usdc": total_remaining,
             "channels": channels_out,
             "pinned_providers": pinned_out,
+            "expected_measurements": getattr(
+                self.config.attestation_verifier, "expected_measurements", None
+            ),
             "last_receipt": last_receipt,
         }
 

@@ -145,7 +145,7 @@ jobs:
           no-cache: true
           build-args: |
             SOURCE_DATE_EPOCH=0
-            VLLM_BASE_IMAGE=vllm/vllm-openai:qwen4
+            VLLM_BASE_IMAGE=vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
             TIMP_MODEL_PROFILE=qwen4-35b-a3b-fp8
           outputs: |
             type=registry,rewrite-timestamp=true

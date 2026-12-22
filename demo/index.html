@@ -665,7 +665,7 @@
 
     <section>
       <div class="hero-brand"><svg class="logo-mark" aria-hidden="true" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#ffffff"/><path d="M216 245L204 379" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 245V335Q332 383 372 383" fill="none" stroke="#F5A03C" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M146 181H398" fill="none" stroke="#F5A03C" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 217L172 351" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M300 217V307Q300 355 340 355" fill="none" stroke="#3B82F6" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M114 153H366" fill="none" stroke="#3B82F6" stroke-width="148" stroke-linecap="round" stroke-linejoin="round"/><path d="M182 121L220 153L182 185" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="260" y="115" width="40" height="76" rx="20" fill="#07152B"/></svg><div class="hero-brand-name">Freepi Private<span>Powered by TIMP</span></div></div>
-      <div class="eyebrow" id="live-status">LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED ON TESTNET</div>
+      <div class="eyebrow" id="live-status">LIVE · INTEL TDX + NVIDIA H200 · BASE MAINNET</div>
       <h1>Run verifiable private AI in 30 seconds with Typo.</h1>
       <p class="lead">
         Chat with <strong>Qwen/Qwen4-35B-A3B-FP8</strong> running inside a hardware-sealed Intel TDX + NVIDIA H200 enclave.
@@ -688,10 +688,10 @@
       </div>
 
       <div class="callout">
-        <strong>Free, auto-funded practice money.</strong> The demo runs on Base Sepolia testnet and automatically drips starter ETH + USDC to your new wallet during Step 1 — no external faucets, logins, or CAPTCHAs required.
+        <strong>Pay-per-token on Base Mainnet.</strong> Open a non-custodial USDC payment channel on Base (chain ID 8453) and pay only for the tokens you use — every reply is hardware-attested and end-to-end encrypted inside Intel TDX + NVIDIA H200.
         <ul>
-          <li><strong>You need:</strong> macOS or Linux (Windows: use WSL), <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js 20+</a>, and curl.</li>
-          <li><strong>You do not need:</strong> a crypto wallet app, real money, faucets, or an API key.</li>
+          <li><strong>You need:</strong> a Base wallet with USDC (for inference) and a small amount of Base ETH (~$0.05 for one-time channel open gas).</li>
+          <li><strong>You do not need:</strong> an account, API key, or trust in any cloud operator.</li>
         </ul>
       </div>
     </section>
@@ -699,7 +699,7 @@
     <section id="web3-chat" aria-labelledby="web3-chat-heading">
       <h2 id="web3-chat-heading">Private Encrypted Chat (Web3 · In-Browser)</h2>
       <p class="muted">
-        Connect any Base Sepolia wallet, deposit testnet USDC into the TIMP <code>DeliveryChannel</code>, verify the live Intel TDX + NVIDIA H200 attestation quote, and chat end-to-end encrypted with <code>TIMP-E2EE-v1</code> (NaCl Box X25519 + XSalsa20-Poly1305) directly from your browser.
+        Connect any Base Mainnet wallet, deposit USDC into the TIMP <code>DeliveryChannel</code>, verify the live Intel TDX + NVIDIA H200 attestation quote, and chat end-to-end encrypted with <code>TIMP-E2EE-v1</code> (NaCl Box X25519 + XSalsa20-Poly1305) directly from your browser.
       </p>
 
       <!-- 1. Enclave Connection & Hardware Attestation -->
@@ -736,6 +736,18 @@
               <div class="spec-val" id="w3-attest-mrtd">Pinned: 83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
             </div>
             <div class="spec-row">
+              <div class="spec-label">Intel TDX RTMR0</div>
+              <div class="spec-val" id="w3-attest-rtmr0">Pinned: not set</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Intel TDX RTMR1</div>
+              <div class="spec-val" id="w3-attest-rtmr1">Pinned: not set</div>
+            </div>
+            <div class="spec-row">
+              <div class="spec-label">Intel TDX RTMR2</div>
+              <div class="spec-val" id="w3-attest-rtmr2">Pinned: not set</div>
+            </div>
+            <div class="spec-row">
               <div class="spec-label">Intel TDX RTMR3</div>
               <div class="spec-val" id="w3-attest-rtmr3">Pinned: 16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
             </div>
@@ -755,10 +767,10 @@
         </details>
       </div>
 
-      <!-- 2. Web3 Wallet & Base Sepolia USDC Channel -->
+      <!-- 2. Web3 Wallet & Base Mainnet USDC Channel -->
       <div class="w3-card">
         <div class="w3-card-head">
-          <h3 class="w3-card-title" style="margin:0">Base Sepolia Wallet &amp; Payment Channel</h3>
+          <h3 class="w3-card-title" style="margin:0">Base Wallet &amp; Payment Channel</h3>
           <div class="w3-action-row">
             <span class="w3-badge w3-badge-muted" id="w3-net-badge">Not connected</span>
             <button type="button" class="w3-btn w3-btn-sm" id="w3-connect-btn">Connect Wallet</button>
@@ -770,7 +782,7 @@
           <div class="w3-bal-tile">
             <div class="w3-bal-label">Wallet ETH (Gas)</div>
             <div class="w3-bal-val" id="w3-bal-eth">—</div>
-            <div class="w3-bal-sub">Base Sepolia</div>
+            <div class="w3-bal-sub">Base Mainnet</div>
           </div>
           <div class="w3-bal-tile">
             <div class="w3-bal-label">Wallet USDC</div>
@@ -810,7 +822,6 @@
         </div>
         <div class="w3-action-row w3-secondary-row">
           <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-withdraw-btn" disabled>Withdraw Credit to Wallet</button>
-          <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-drip-btn" disabled>Drip Testnet ETH + USDC</button>
         </div>
 
         <div id="w3-tx-status" class="w3-status w3-status-info" hidden aria-live="polite"></div>
@@ -852,11 +863,11 @@
     </section>
 
     <section id="quickstart">
-      <h2>Setup: two commands (auto-funded)</h2>
+      <h2>CLI Setup: two commands</h2>
 
-      <h3><span class="step-num">1</span> Install &amp; auto-fund</h3>
+      <h3><span class="step-num">1</span> Install CLI &amp; create local Base wallet</h3>
       <p>
-        Paste this into a terminal. It installs Typo, the verifying TIMP proxy, and the <code>timp-demo</code> command, creates a local Base Sepolia wallet, and <strong>automatically drips starter testnet ETH + USDC</strong> so you don't need any external faucets. Uses only your home folder (no <code>sudo</code>) and is safe to re-run.
+        Paste this into a terminal. It installs Typo, the verifying TIMP proxy, and the <code>timp-demo</code> command, and creates a local Base Mainnet wallet at <code>~/.typo/timp/wallet.key</code>. Uses only your home folder (no <code>sudo</code>) and is safe to re-run.
       </p>
       <div class="code-wrap">
         <div class="code-head">
@@ -879,30 +890,8 @@
         </div>
         <pre><code>~/.local/bin/timp-demo</code></pre>
       </div>
-      <p class="ok"><strong>Expect</strong> the first reply to take ~10–35 seconds while your payment channel opens on Base Sepolia; replies after that take ~2–3 seconds. Inside Typo, try <code>/proof</code> and <code>/wallet</code>.</p>
+      <p class="ok"><strong>Expect</strong> the first reply to take ~10–35 seconds while your payment channel opens on Base Mainnet; replies after that take ~2–3 seconds. Inside Typo, try <code>/proof</code> and <code>/wallet</code>.</p>
       <p class="muted">Prefer a single answer with no chat window? Run <code>~/.local/bin/timp-demo -p "Explain in one sentence why hardware attestation matters."</code></p>
-
-      <details id="faucets">
-        <summary>Need more test tokens? (Manual Base Sepolia faucets)</summary>
-        <div>
-          <p>
-            The installer auto-drips <code>0.0005 ETH</code> + <code>0.50 USDC</code> (plenty for 100+ turns). If the auto-faucet is rate-limited or you want more, copy your <code>0x…</code> address from <code>~/.local/bin/timp-demo wallet</code> into both free faucets below (USDC contract: <code>0x036CbD53842c5426634e7929541eC2318f3dCF7e</code>):
-          </p>
-          <div class="faucet-grid">
-            <div class="faucet-card">
-              <h4>USDC: pays for the AI</h4>
-              <p>On Circle's faucet, choose <strong>Base Sepolia</strong>, paste your address, and request 10 test USDC.</p>
-              <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">faucet.circle.com &rarr;</a>
-            </div>
-            <div class="faucet-card">
-              <h4>ETH: pays the network fee</h4>
-              <p>Needed once, to open your payment channel (~0.005 ETH lasts many sessions).</p>
-              <a href="https://portal.cdp.coinbase.com/products/faucet" target="_blank" rel="noreferrer">Coinbase faucet &rarr;</a>
-              <p class="alt">No Coinbase account? Use <a href="https://www.alchemy.com/faucets/base-sepolia" target="_blank" rel="noreferrer">Alchemy's faucet</a>.</p>
-            </div>
-          </div>
-        </div>
-      </details>
     </section>
 
     <section id="help">
@@ -914,8 +903,8 @@
           <dd>Use the full path, <code>~/.local/bin/timp-demo</code>. Setup adds <code>~/.local/bin</code> to your PATH, but only new terminal windows pick that up.</dd>
           <dt>npm fails with <code>EACCES</code> or "permission denied"</dt>
           <dd>Run <code>npm config set prefix ~/.local</code>, then run the install command again.</dd>
-          <dt>"Your testnet wallet still needs: ETH" (or USDC)</dt>
-          <dd>The faucet hasn't arrived yet, or it went to a different network. Make sure you chose <strong>Base Sepolia</strong>, wait a minute, then run <code>~/.local/bin/timp-demo status</code>.</dd>
+          <dt>"Your wallet still needs: ETH" (or USDC)</dt>
+          <dd>Send a small amount of Base ETH (~0.001 ETH for gas) and Base USDC (<code>0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913</code>) to your address from <code>~/.local/bin/timp-demo wallet</code>, then run <code>~/.local/bin/timp-demo status</code>.</dd>
           <dt>"The proxy stopped while starting"</dt>
           <dd>The last lines of the log are printed with the error. The full log is in <code>~/.timp-demo/proxy.log</code>. If the enclave's quote does not match the pinned measurements, the proxy refuses to connect on purpose.</dd>
           <dt>"Port 8787 is used by another program"</dt>
@@ -927,16 +916,14 @@
       <details>
         <summary>What the crypto words mean</summary>
         <dl>
-          <dt>Base Sepolia, testnet</dt>
-          <dd>A practice copy of the Base blockchain. Its tokens are free and worthless, so nothing here costs real money.</dd>
+          <dt>Base Mainnet</dt>
+          <dd>Ethereum Layer 2 (chain ID 8453) with sub-cent gas fees and native Circle USDC settlement.</dd>
           <dt>Wallet</dt>
           <dd>A private key file at <code>~/.typo/timp/wallet.key</code> (readable only by you) and its public address (<code>0x…</code>). Never share the key file.</dd>
           <dt>Payment channel</dt>
           <dd>Your first request locks a small USDC deposit in the settlement contract. After that, each reply is paid with a signed message instead of a blockchain transaction, which is why later replies are fast and free of fees.</dd>
           <dt>Gas</dt>
           <dd>The network fee for a blockchain transaction, paid in ETH. You pay it once, when the channel opens.</dd>
-          <dt>Faucet</dt>
-          <dd>A website that gives out free test tokens.</dd>
         </dl>
       </details>
     </section>
@@ -958,7 +945,7 @@
         </div>
         <div class="spec-row">
           <div class="spec-label">Model manifest ID</div>
-          <div class="spec-val">sha256:f9ea3109d2daa9c4e9d50a9fbf685f18b5b503dbb449958a3ad59d5c91ed1982</div>
+          <div class="spec-val">sha256:4cfe1d14ea10e300d0cc1a949adc3f3863d060a35c8625d1fbfc83344d1dd5b0</div>
         </div>
         <div class="spec-row">
           <div class="spec-label">Enclave meter</div>
@@ -973,6 +960,18 @@
           <div class="spec-val">83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97</div>
         </div>
         <div class="spec-row">
+          <div class="spec-label">Intel TDX RTMR0</div>
+          <div class="spec-val">not set</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Intel TDX RTMR1</div>
+          <div class="spec-val">not set</div>
+        </div>
+        <div class="spec-row">
+          <div class="spec-label">Intel TDX RTMR2</div>
+          <div class="spec-val">not set</div>
+        </div>
+        <div class="spec-row">
           <div class="spec-label">Intel TDX RTMR3</div>
           <div class="spec-val">16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
         </div>
@@ -983,7 +982,7 @@
         <div class="spec-row">
           <div class="spec-label">Settlement contract</div>
           <div class="spec-val">
-            <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">0xA54538446Add7a6cCbb62087eA9a433eA712806e</a> (Base Sepolia · chainId 84532)
+            <a href="https://basescan.org/address/0x6da15Ff27118f7504641DaB20c2100C32E529963" target="_blank" rel="noreferrer">0x6da15Ff27118f7504641DaB20c2100C32E529963</a> (Base Mainnet · chainId 8453)
           </div>
         </div>
       </div>
@@ -992,7 +991,7 @@
       <ul class="verify-list">
         <li>
           <strong>1. Read the latest signed receipt</strong>
-          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Sepolia channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>) — note that <code>verified_dcap_v3</code> is the proxy's status code for a verified Intel DCAP TDX v4 quote:
+          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Mainnet channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>) — note that <code>verified_dcap_v3</code> is the proxy's status code for a verified Intel DCAP TDX v4 quote:
           <div class="code-wrap">
             <div class="code-head">
               <span>terminal</span>
@@ -1017,8 +1016,8 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
         <li>
           <strong>3. Audit settlement on-chain, and take back leftover USDC</strong>
           Every channel open and settlement is public on
-          <a href="https://sepolia.basescan.org/address/0xA54538446Add7a6cCbb62087eA9a433eA712806e" target="_blank" rel="noreferrer">BaseScan (Base Sepolia)</a>.
-          Payment channels expire ~1 hour after opening (unused channel funds can then be reclaimed). Preview sending your free wallet USDC to another address (active channel deposits are reclaimed separately once settled/expired), then run without <code>--dry-run</code>:
+          <a href="https://basescan.org/address/0x6da15Ff27118f7504641DaB20c2100C32E529963" target="_blank" rel="noreferrer">BaseScan (Base Mainnet)</a>.
+          Payment channels expire ~1 hour after opening (unused channel funds can then be reclaimed). Preview sending your wallet USDC to another address (active channel deposits are reclaimed separately once settled/expired), then run without <code>--dry-run</code>:
           <div class="code-wrap">
             <div class="code-head">
               <span>terminal · replace 0xYourAddress</span>
@@ -1125,20 +1124,14 @@ with OpenAI.connect() as client:
 
     <footer>
       <strong>Honest trust boundary:</strong> Confidential computing removes trust in the server operator, not in silicon.
-      Verification relies on Intel TDX + NVIDIA H200 CC hardware roots, reproducibly measured open-source enclave images (<code>dstack-0.6.7</code> + GHCR digests), and Base Sepolia settlement.
+      Verification relies on Intel TDX + NVIDIA H200 CC hardware roots, reproducibly measured open-source enclave images (<code>dstack-0.6.7</code> + GHCR digests), and Base Mainnet settlement.
       Metadata (request timing, token counts, ciphertext lengths) and exotic physical side channels remain outside TEE guarantees.
     </footer>
   </div>
 
   <script>
-    fetch("https://timp-sepolia-faucet.vercel.app/healthz")
-      .then((r) => r.ok ? r.json() : null)
-      .then((d) => {
-        if (!d || d.status !== "ok") return;
-        const el = document.getElementById("live-status");
-        if (el) el.textContent = `LIVE · INTEL TDX + NVIDIA H200 · AUTO-FUNDED (${d.drips_remaining} DRIPS READY)`;
-      })
-      .catch(() => {});
+    const liveStatusEl = document.getElementById("live-status");
+    if (liveStatusEl) liveStatusEl.textContent = "LIVE · INTEL TDX + NVIDIA H200 · BASE MAINNET";
 
     document.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", async () => {
