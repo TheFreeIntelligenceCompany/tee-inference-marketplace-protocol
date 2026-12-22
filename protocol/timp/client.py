@@ -12,7 +12,7 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -47,6 +47,7 @@ from timp.buyer import (
     TLSPinMismatchError,
     _build_pinned_ssl_context,
     _normalize_bytes32,
+    _completion_to_sse_chunk_dicts,
     _normalize_completion_payload,
     _parse_x25519_privkey,
     _read_bounded,
@@ -84,6 +85,7 @@ from timp.registry import (
     verify_measurement_allowlist,
 )
 from timp.wire import (
+    MeterCounts,
     JobVoucher,
     canonical_request_job_id,
     envelope_from_dict,
@@ -428,6 +430,52 @@ def _load_or_create_reader_key(
     except FileExistsError:
         # Another process created the key concurrently; read the existing file.
         return _resolve_reader_private_key(str(resolved_path))
+
+
+def _open_execution_package(
+    plaintext: bytes,
+    channel: ChannelRecord,
+    job_id: bytes,
+    *,
+    private_job: bytes,
+    settings_id: Callable[[], bytes],
+    receipt_usage: MeterCounts | None = None,
+) -> bytes:
+    """Return the result inside signed execution evidence, for resumed and recovered jobs.
+
+    The provider may have a new execution profile by now, so the approved one comes from the job ID
+    that the buyer signed: it commits to the model, runtime, settings and policy. Evidence is
+    mandatory for such a job. A chain recovery has no other signature check, so without this a
+    dishonest RPC could invent the reply.
+    """
+    if job_id == private_job:
+        return plaintext  # the voucher was signed without an execution profile
+    statement = decode_execution_package(plaintext)
+    commitment = create_job_commitment(
+        private_job,
+        model_id=statement.model_id,
+        runtime_id=statement.runtime_id,
+        settings_id=settings_id(),
+        policy_id=statement.policy_id,
+    )
+    if commitment.job_id != job_id:
+        raise ValueError("execution evidence does not match the job the buyer approved")
+    result = verify_execution_statement(
+        statement,
+        approved_signer=channel.meter_addr,
+        expected_context={
+            "channel": channel.channel_id,
+            "job_id": job_id,
+            "model_id": statement.model_id,
+            "runtime_id": statement.runtime_id,
+            "settings_id": settings_id(),
+            "policy_id": statement.policy_id,
+            "generation": statement.generation,
+            "attestation_ref": statement.attestation_ref,
+        },
+        receipt_usage=receipt_usage,
+    )
+    return json.dumps(result).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1907,6 +1955,36 @@ class TimpClient:
         voucher_sig: bytes | None = None
         pinned_spki: bytes | None = None
         resumed_existing_voucher = False
+        exec_profile: dict[str, Any] | None = None
+        exec_settings_digest: bytes | None = None
+
+        def settings_id() -> bytes:
+            request: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": float(temperature),
+            }
+            if tools is not None:
+                request["tools"] = tools
+            if tool_choice is not None:
+                request["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                request["parallel_tool_calls"] = parallel_tool_calls
+            return bytes.fromhex(normalize_settings(request, tools=tools).digest)
+
+        def private_job(salt: bytes) -> bytes:
+            return canonical_request_job_id(
+                salt,
+                model=model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=float(temperature),
+                cache_salt=cache_salt,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+            )
 
         # 1. Check logical-request idempotency BEFORE any network call or new voucher.
         existing = self._wallet.get_idempotency_record(idem_key)
@@ -1949,7 +2027,15 @@ class TimpClient:
             if recovered is not None:
                 self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
                 completion = _normalize_completion_payload(
-                    recovered.plaintext, model=model, job_id=existing.job_id
+                    _open_execution_package(
+                        recovered.plaintext,
+                        channel,
+                        existing.job_id,
+                        private_job=private_job(existing.request_salt),
+                        settings_id=settings_id,
+                    ),
+                    model=model,
+                    job_id=existing.job_id,
                 )
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
@@ -2017,34 +2103,10 @@ class TimpClient:
                 valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
 
             request_salt = secrets.token_bytes(32)
-            req_job_id = canonical_request_job_id(
-                request_salt,
-                model=model,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=float(temperature),
-                cache_salt=cache_salt,
-                tools=tools,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
-            )
+            req_job_id = private_job(request_salt)
             exec_profile = self._resolve_execution_profile(channel.provider_url)
-            exec_settings_digest: bytes | None = None
             if exec_profile is not None:
-                norm_req: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "max_tokens": max_tokens,
-                    "temperature": float(temperature),
-                }
-                if tools is not None:
-                    norm_req["tools"] = tools
-                if tool_choice is not None:
-                    norm_req["tool_choice"] = tool_choice
-                if parallel_tool_calls is not None:
-                    norm_req["parallel_tool_calls"] = parallel_tool_calls
-                norm = normalize_settings(norm_req, tools=tools)
-                exec_settings_digest = bytes.fromhex(norm.digest)
+                exec_settings_digest = settings_id()
                 bound_job_id = create_job_commitment(
                     req_job_id,
                     model_id=exec_profile["model_id"],
@@ -2179,7 +2241,15 @@ class TimpClient:
             if recovered is not None:
                 self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 completion = _normalize_completion_payload(
-                    recovered.plaintext, model=model, job_id=voucher.job
+                    _open_execution_package(
+                        recovered.plaintext,
+                        channel,
+                        voucher.job,
+                        private_job=private_job(request_salt),
+                        settings_id=settings_id,
+                    ),
+                    model=model,
+                    job_id=voucher.job,
                 )
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
@@ -2237,6 +2307,15 @@ class TimpClient:
                 receipt_usage=envelope.receipt.counters,
             )
             plaintext = json.dumps(verified_result).encode("utf-8")
+        else:
+            plaintext = _open_execution_package(
+                plaintext,
+                channel,
+                voucher.job,
+                private_job=private_job(request_salt),
+                settings_id=settings_id,
+                receipt_usage=envelope.receipt.counters,
+            )
         completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
         self._wallet.record_idempotent_delivery(idem_key, completion, charge)
 
@@ -2429,6 +2508,26 @@ class TimpClient:
 
         raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
 
+    def _must_buffer_stream(self, existing: Any, model: str, provider_url: str | None) -> bool:
+        """An execution profile signs the whole reply, so its provider refuses to stream.
+
+        With no provider reachable, a pending job can only be answered by `chat()`'s chain recovery.
+        """
+        if not self.config.provider_urls:
+            return False
+        try:
+            quotes = self.discover_providers()
+        except Exception:
+            return False  # the normal path reports the error
+        if not quotes:
+            return existing is not None and existing.status != "delivered"
+        return any(
+            isinstance(q.raw.get("execution_profile"), Mapping)
+            for q in quotes
+            if q.model == model
+            and (provider_url is None or q.provider_url.rstrip("/") == provider_url.rstrip("/"))
+        )
+
     def chat_stream(
         self,
         model: str,
@@ -2479,6 +2578,26 @@ class TimpClient:
             else None
         )
         resumed_existing_voucher = existing_caller_idem is not None
+        if self._must_buffer_stream(existing_caller_idem, model, provider_url):
+            result = self.chat(
+                model,
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                idempotency_key=idempotency_key,
+                cache_salt=cache_salt,
+                provider_url=provider_url,
+                tools=normalized_tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+            yield from _completion_to_sse_chunk_dicts(
+                result.raw_response,
+                channel_id=bytes.fromhex(result.channel_id_hex.removeprefix("0x")),
+                job_id=bytes.fromhex(result.job_id_hex.removeprefix("0x")),
+                actual_charge=result.charge_micro_usdc,
+            )
+            return
         if existing_caller_idem is not None:
             existing_ch = self._wallet.get_channel(existing_caller_idem.channel_id)
             candidates: list[tuple[str | None, ProviderEntry | None]] = [

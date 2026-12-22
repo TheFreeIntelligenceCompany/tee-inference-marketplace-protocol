@@ -28,6 +28,9 @@ Implementation of the **TEE Inference Marketplace Protocol (TIMP) v1** — bilat
 
 # Interactive local devnet
 ./devnet.sh
+
+# The mainnet provider settings on a simulated H200 (add --smoke for a one-off test)
+uv run python scripts/gpu_simulator.py
 ```
 
 ---
