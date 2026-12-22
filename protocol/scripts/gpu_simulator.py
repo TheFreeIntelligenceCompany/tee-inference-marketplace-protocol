@@ -199,6 +199,8 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
     """Make `timp.devnet` start the provider the way the mainnet compose file does."""
     machine = SimulatedMachine(model_down)
     settings = provider_settings(machine.compose)
+    # The developer's own TIMP_* settings must not reach the provider or the buyer.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("TIMP_")}
 
     def build_service(config: Any, *, journal: Any, verifier: Any, **_unused: Any) -> Any:
         # Everything else stays at its mainnet value. The local chain only mines on demand.
@@ -213,9 +215,8 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
             "TIMP_CONFIRMATIONS": "1",
             "TIMP_OUTBOX_TOKEN": config.outbox_bearer_token,
         }
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("TIMP_")}
         with (
-            mock.patch.dict(os.environ, {**clean, **settings, **local}, clear=True),
+            mock.patch.dict(os.environ, {**settings, **local}),
             mock.patch.object(provider, "AdmissionJournal", lambda _path: journal),
         ):
             return provider._build_service_from_env()
@@ -241,7 +242,7 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
         return AutoPilotProxyServer(address, client, api_key=api_key)
 
     try:
-        with mock.patch.multiple(
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.multiple(
             devnet,
             LocalDevSigner=lambda model_id: DstackTdxSigner(
                 socket_path=machine.socket_path,
