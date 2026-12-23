@@ -3031,8 +3031,21 @@ class ProviderService:
             finally:
                 self._shared_nonces = (time.monotonic(), nonces)
                 self._nonce_lock.release()
+            if len(nonces) == 3 and nonces[2] not in self._shared_reports:
+                # The next challenge. Buyers who wait for a slow report hold connections, which a flood
+                # of others would push out. So have it ready before they ask.
+                threading.Thread(target=self._prepare_shared, args=(nonces[2],), daemon=True).start()
         if nonce not in self._shared_nonces[1]:
             return None
+        return self._make_shared(nonce)
+
+    def _prepare_shared(self, nonce: bytes) -> None:
+        try:
+            self._make_shared(nonce)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("could not prepare the next market report: %s", exc)
+
+    def _make_shared(self, nonce: bytes) -> dict[str, Any]:
         with self._shared_lock:
             now = time.monotonic()
             report = self._shared_reports.get(nonce)

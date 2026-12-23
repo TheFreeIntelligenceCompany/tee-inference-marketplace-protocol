@@ -666,9 +666,11 @@ class _History:
             )
 
     def known_listings(self) -> list[int]:
+        """Those that this buyer has used come first, because passing the check costs a flood little."""
         with self._lock:
             rows = self._run(
-                "SELECT listing FROM peers WHERE listing IS NOT NULL ORDER BY failures, last_ok DESC LIMIT 20"
+                "SELECT listing FROM peers WHERE listing IS NOT NULL "
+                "ORDER BY last_ok = 0, failures, last_ok DESC LIMIT 20"
             )
             return [int(row[0]) for row in rows]
 
@@ -735,6 +737,8 @@ class MarketRegistry(ProviderRegistry):
         self._unknown: set[str] = set()
         self._payees: dict[str, str] = {}  # Payee of each meter key that passed.
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
+        self._faults = 0  # Since the last answer.
+        self._proven_first = False
 
     def select_providers(
         self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
@@ -753,7 +757,20 @@ class MarketRegistry(ProviderRegistry):
                         self._store(model, found)
             if self._usable(model):
                 self._refresh_in_background(model)
-        return super().select_providers(model, chain_id, require_gpu)
+        chosen = super().select_providers(model, chain_id, require_gpu)
+        if self._faults > 1:
+            # Machines with a clean record fail one after another. Give every second request to those
+            # that worked before, even if one fault put them behind the others.
+            self._proven_first = not self._proven_first
+            if self._proven_first:
+                with self._lock:
+                    proven = [e for e in self._entries if model in e.models and self._proven(e.url)]
+                proven.sort(key=lambda e: e.priority)
+                chosen = proven + [e for e in chosen if e not in proven]
+        return chosen
+
+    def _proven(self, url: str) -> bool:
+        return self.history.get(url)[0] > 0
 
     def _usable(self, model: str) -> bool:
         with self._lock:
@@ -766,8 +783,16 @@ class MarketRegistry(ProviderRegistry):
 
     def _store(self, model: str, found: list[ProviderEntry]) -> None:
         if found:  # Otherwise keep what we have: its keys are pinned, and it may work again.
+            urls = {e.url for e in found}
+            now = time.time()
             with self._lock:
-                self._entries = [e for e in self._entries if model not in e.models] + found
+                # A search does not contact a machine that rests after a fault. Do not forget a proven one.
+                self._entries = [
+                    e
+                    for e in self._entries
+                    if model not in e.models
+                    or (e.url not in urls and self._proven(e.url) and self.history.get(e.url)[2] > now)
+                ] + found
         self._searched[model] = time.monotonic()
 
     def _refresh_in_background(self, model: str) -> None:
@@ -779,7 +804,8 @@ class MarketRegistry(ProviderRegistry):
         """
         now = time.monotonic()
         full = now - self._full_search.get(model, -math.inf) > FULL_SEARCH_SECONDS
-        if not full and now - self._searched.get(model, -math.inf) < RECHECK_SECONDS:
+        interval = MIN_SEARCH_INTERVAL if self._faults > 1 else RECHECK_SECONDS
+        if not full and now - self._searched.get(model, -math.inf) < interval:
             return
 
         def refresh() -> None:
@@ -857,8 +883,8 @@ class MarketRegistry(ProviderRegistry):
                     self._skip_for_now(url, groups[url])
             if len(found) >= WANT_QUALIFIED or time.monotonic() > give_up:
                 break
-        if not found:
-            # Better than nothing: machines that worked before, or that Intel's service could not judge.
+        if not found or self._faults > 1:
+            # Better than machines that fail: those that worked before, or that Intel's service could not judge.
             resting = [url for url in every if seen[url][2] > now and (seen[url][0] > 0 or url in self._unknown)]
             resting.sort(key=lambda url: seen[url][0] == 0)  # Anyone can send a quote that Intel does not know.
             for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
@@ -911,8 +937,7 @@ class MarketRegistry(ProviderRegistry):
 
     def _refused(self, url: str) -> None:
         # This buyer's own network trouble looks the same, so do not drop a proven provider for long.
-        proven = self.history.get(url)[0] > 0
-        self.history.failed(url, limit=KNOWN_COOLDOWN if proven else MAX_COOLDOWN)
+        self.history.failed(url, limit=KNOWN_COOLDOWN if self._proven(url) else MAX_COOLDOWN)
 
     def _skip_for_now(self, url: str, listings: Sequence[Listing]) -> None:
         """Do not contact the same advertisement again soon.
@@ -968,6 +993,7 @@ class MarketRegistry(ProviderRegistry):
         self._failed(entry.url, current, new_keys)
 
     def _failed(self, url: str, entries: Sequence[ProviderEntry], new_keys: bool = False) -> None:
+        self._faults += 1
         cooldown = self.history.failed(clean_url(url), restarted=new_keys)
         for entry in entries:
             self.history.failed(f"payee:{self._payees.get(entry.expected_meter_address)}")
@@ -979,6 +1005,7 @@ class MarketRegistry(ProviderRegistry):
         self._failed(url, [e for e in self.entries if e.url == url])
 
     def mark_healthy(self, url: str) -> None:
+        self._faults = 0
         self.history.succeeded(clean_url(url))
         for entry in self.entries:
             if entry.url == url:
