@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Any
 
+from web3.exceptions import Web3Exception
+
 from timp.buyer import (
     _completion_to_sse_chunks,
     _normalize_bytes32,
@@ -253,6 +255,12 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
                     expected_measurements=reg_measurements
                 )
 
+    # Settings for a provider's own listing often stay in the environment. They must not get in the
+    # way of a buyer command that names its provider.
+    named = getattr(args, "providers", None) or registry_raw
+    market_address = getattr(args, "market", None) or (None if named else os.environ.get("TIMP_MARKET_ADDRESS"))
+    market_policy = getattr(args, "market_policy", None) or (None if named else os.environ.get("TIMP_MARKET_POLICY"))
+
     return TimpConfig(
         rpc_url=str(rpc_url).strip(),
         contract_address=str(contract).strip(),
@@ -270,8 +278,8 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         registry_path=registry_path,
         registry_url=registry_url,
         registry_signer=registry_signer,
-        market_address=getattr(args, "market", None) or os.environ.get("TIMP_MARKET_ADDRESS") or None,
-        market_policy=getattr(args, "market_policy", None) or os.environ.get("TIMP_MARKET_POLICY") or None,
+        market_address=market_address or None,
+        market_policy=market_policy or None,
         **price_cap,
     )
 
@@ -1319,13 +1327,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"refusing to bind non-loopback host {args.host!r}; pass --allow-remote-bind explicitly"
             )
         if args.command == "market":
-            from timp.market import run_cli
+            from timp.market import explain_error, run_cli
 
-            return run_cli(args)
+            try:
+                return run_cli(args)
+            except (RuntimeError, OSError, Web3Exception) as exc:
+                raise ValueError(explain_error(exc)) from exc
         config = build_config_from_args(args)
         with TimpClient(config) as client:
             return int(args._handler(client, args))
-    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError) as exc:
+    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError, OSError, Web3Exception) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

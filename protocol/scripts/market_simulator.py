@@ -2,8 +2,8 @@
 """Run a complete open market on this computer, with honest and hostile providers.
 
 Everything is the real code: contracts on a local chain, the provider started from the rendered
-mainnet compose file, the keeper, and the buyer client. Only the hardware is simulated, using
-`gpu_simulator.py`. `SimulatedIntel` stands in for Intel's signature check, and lives here so that
+mainnet compose file, the keeper, and the buyer client. The hardware is simulated, using
+`gpu_simulator.py`, and the policy does not check GPUs. `SimulatedIntel` stands in for Intel's signature check, and lives here so that
 no shipped client can be told to accept an unsigned machine.
 
     uv run python scripts/market_simulator.py
@@ -33,7 +33,7 @@ sys.path[:0] = [str(PROTOCOL), str(PROTOCOL / "enclave"), str(PROTOCOL / "script
 
 from eth_account import Account  # noqa: E402
 from gpu_simulator import SimulatedMachine, provider_settings  # noqa: E402
-from render_compose import market_app_compose  # noqa: E402
+from render_compose import market_app_compose, market_policy  # noqa: E402
 from web3 import Web3  # noqa: E402
 
 from timp import cli, devnet, provider  # noqa: E402
@@ -160,19 +160,15 @@ class LocalMarket:
             "TIMP_PROVIDER_ADDRESS": PROVIDER_SLOT,
             "TIMP_RATES": RATES_SLOT,
         }
-        self.app_compose = market_app_compose(
-            (PROTOCOL / "enclave/docker-compose.gpu-tdx.yml").read_text("utf-8"), env
-        )
+        compose_file = (PROTOCOL / "enclave/docker-compose.gpu-tdx.yml").read_text("utf-8")
+        self.app_compose = market_app_compose(compose_file, env)
         self.template = self.app_compose["docker_compose_file"]
         self.model = provider_settings(self.template)["TIMP_MODEL_ID"]
         sample = SimulatedMachine(app_compose=self.app_compose)
-        approved = {k: v for k, v in self.app_compose.items() if k not in ("docker_compose_file", "name")}
         platform = {r: sample.registers[r].hex() for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2")}
         sample.close()
         self.policy_data = {
-            "chain_id": self.w3.eth.chain_id,
-            "contract": self.channel.address,
-            "models": {self.model: {"compose": self.template, "app_compose": approved}},
+            **market_policy(compose_file, env),
             "platforms": [platform],
             "allow_private_hosts": True,
         }

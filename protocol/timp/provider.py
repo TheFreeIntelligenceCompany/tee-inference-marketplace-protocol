@@ -40,6 +40,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -2999,6 +3000,8 @@ class ProviderService:
                 gpu = report.get("gpu_evidence")
                 if gpu is not None and gpu.get("collected") is not True:
                     raise RuntimeError("GPU evidence is temporarily unavailable")
+                if not report.get("tdx_quote") or not report.get("app_compose"):
+                    raise RuntimeError("the machine's report is temporarily incomplete")
                 self._shared_reports = {
                     n: r for n, r in self._shared_reports.items() if n in self._shared_nonces[1]
                 } | {nonce: report}
@@ -4957,6 +4960,12 @@ class ProviderService:
         }
 
 
+def _internal_error(exc: Exception) -> str:
+    """Keep the text of unexpected errors away from clients: it can hold the RPC URL and its API key."""
+    logging.getLogger(__name__).error("internal error: %s", type(exc).__name__)
+    return "internal error"
+
+
 class ProviderServer(ThreadingHTTPServer):
     """Standalone multi-threaded HTTP/HTTPS server exposing the TIMP v1 provider API."""
 
@@ -4986,6 +4995,9 @@ class ProviderServer(ThreadingHTTPServer):
         self.request_total_timeout_sec = max(0.5, float(request_total_timeout_sec))
         self.max_concurrent_requests = max(1, int(max_concurrent_requests))
         self._request_semaphore = threading.BoundedSemaphore(self.max_concurrent_requests)
+        # Connections, oldest first, that may be dropped to make room: client address -> socket.
+        self._droppable: dict[Any, socket.socket] = {}
+        self._droppable_lock = threading.Lock()
         self.tls_enabled = False
         self.tls_pubkey_sha256: bytes | None = None
         self._ssl_context: ssl.SSLContext | None = None
@@ -5105,9 +5117,36 @@ class ProviderServer(ThreadingHTTPServer):
         self._load_pem_pair_ephemeral(ctx, cert_pem, key_pem)
         return ctx, spki_fp
 
+    def keep_connection(self, client_address: Any) -> None:
+        """Never drop this connection: it carries a complete inference or an authorized request."""
+        with self._droppable_lock:
+            handle = self._droppable.pop(client_address, None)
+        if handle is not None:
+            handle.close()
+
+    def _drop_oldest(self) -> bool:
+        with self._droppable_lock:
+            if not self._droppable:
+                return False
+            handle = self._droppable.pop(next(iter(self._droppable)))
+        try:
+            handle.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+        return True
+
     def process_request(self, request: Any, client_address: Any) -> None:
-        """Enforce bounded worker concurrency before spawning a request thread."""
-        if not self._request_semaphore.acquire(blocking=False):
+        """Enforce bounded worker concurrency before spawning a request thread.
+
+        When most slots hold connections without real work, the oldest of them gives way, so that a
+        few idle clients cannot keep everyone else out. Counting by IP address would not work:
+        behind a gateway or a virtual machine's port mapping, all clients can share one.
+        """
+        if not self._request_semaphore.acquire(blocking=False) and not (
+            self._drop_oldest() and self._request_semaphore.acquire(timeout=0.25)
+        ):
             try:
                 if not self.tls_enabled:
                     request.settimeout(2.0)
@@ -5126,8 +5165,16 @@ class ProviderServer(ThreadingHTTPServer):
                 self.shutdown_request(request)
             return
         try:
+            # TLS takes over `request`, so dropping it needs a separate handle.
+            handle = request.dup()
+            with self._droppable_lock:
+                self._droppable[client_address] = handle
+                crowded = len(self._droppable) > self.max_concurrent_requests * 3 // 4
+            if crowded:  # Make room early, because a dropped connection needs a moment to end.
+                self._drop_oldest()
             super().process_request(request, client_address)
         except BaseException:
+            self.keep_connection(client_address)
             self._request_semaphore.release()
             raise
 
@@ -5151,8 +5198,13 @@ class ProviderServer(ThreadingHTTPServer):
         except Exception:
             self.handle_error(conn, client_address)
         finally:
+            self.keep_connection(client_address)
             self.shutdown_request(conn)
             self._request_semaphore.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exc_info()[1], OSError):  # A lost connection is normal and needs no log.
+            super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         try:
@@ -5612,6 +5664,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         provided = header[len(prefix) :]
         if not hmac.compare_digest(provided, expected):
             raise ProviderError(HTTPStatus.FORBIDDEN, "forbidden", "invalid bearer token")
+        self.server.keep_connection(self.client_address)
 
     def _dispatch(self, fn: Callable[[], dict[str, Any]]) -> None:
         try:
@@ -5622,7 +5675,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"error": "internal_error", "message": str(exc)},
+                {"error": "internal_error", "message": _internal_error(exc)},
             )
 
     def do_GET(self) -> None:
@@ -5702,10 +5755,11 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"error": "internal_error", "message": str(exc)},
+                {"error": "internal_error", "message": _internal_error(exc)},
             )
             return
 
+        self.server.keep_connection(self.client_address)
         raw_stream = body.get("stream", False)
         if raw_stream is None:
             raw_stream = False
@@ -5729,7 +5783,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"error": "internal_error", "message": str(exc)},
+                {"error": "internal_error", "message": _internal_error(exc)},
             )
             return
 
@@ -5761,7 +5815,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             try:
                 err_frame = (
-                    f"data: {json.dumps({'error': {'code': 'internal_error', 'message': str(exc)}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'code': 'internal_error', 'message': _internal_error(exc)}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 self.wfile.write(err_frame)
                 self.wfile.flush()

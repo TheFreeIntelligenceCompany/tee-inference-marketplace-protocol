@@ -849,3 +849,246 @@ def test_restart_after_the_authorization_is_not_punished(
             client.chat(market.model, ASK, max_tokens=16)
     _, failures, retry_at = client.registry.history.get(url)  # type: ignore[union-attr]
     assert failures == 1 and retry_at <= time.time()
+
+
+# --- Operator commands -------------------------------------------------------------------------
+
+
+def _state(market: LocalMarket, listing_id: int) -> Any:
+    return market.contract.functions.get(listing_id).call()
+
+
+def test_provider_life_cycle(market: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
+    """Every operator command, in the order in which an operator needs them."""
+    item = market.provider((90_000, 10_000, 390_000, 390_000))
+    usdc = market.usdc.functions
+    start = usdc.balanceOf(item.account.address).call()
+    assert market.cli("check", item.url, "--policy", str(market.policy_file)) == 0
+    assert "buy one answer" in capsys.readouterr().out
+
+    assert item.register(24_999_999) == 1
+    assert "at least 25000000" in capsys.readouterr().err
+    assert item.register() == 0
+    listing = _id_of(market, item.url)
+    assert f"register listing {listing}" in (out := capsys.readouterr().out) and "Paid until" in out
+    assert item.register() == 1
+    assert f"already listing {listing}" in capsys.readouterr().err
+
+    assert item.cli("renew", str(listing)) == 0
+    capsys.readouterr()
+    assert item.cli("renew", str(listing)) == 1
+    assert "already paid" in capsys.readouterr().err
+    assert item.cli("prune", str(listing)) == 1
+    assert "14 days after" in capsys.readouterr().err
+    assert item.cli("withdraw", str(listing)) == 1
+    assert "locked" in capsys.readouterr().err
+
+    item.stop()
+    item.rates = (95_000, 10_000, 395_000, 395_000)
+    compose = market.template.replace(PROVIDER_SLOT, item.account.address).replace(
+        RATES_SLOT, ",".join(map(str, item.rates))
+    )
+    old, item.machine = item.machine, SimulatedMachine(app_compose={**market.app_compose, "docker_compose_file": compose})
+    old.close()
+    unsigned = item.machine.quote
+    item.machine.quote = lambda data: market.intel.sign(unsigned(data))  # type: ignore[method-assign]
+    item.start()
+    assert item.cli("update", str(listing), item.url, "--policy", str(market.policy_file)) == 0
+    assert tuple(_state(market, listing)[5]) == item.rates
+
+    assert item.cli("exit", str(listing)) == 0
+    assert "can be withdrawn from" in capsys.readouterr().out
+    assert market.cli("show", str(listing)) == 0
+    assert "left the market" in capsys.readouterr().out
+    assert item.cli("exit", str(listing)) == 1
+    assert "left the market" in capsys.readouterr().err
+
+    # Only this read-only call runs at the later time, so the shared chain clock does not move.
+    unlock, bond = _state(market, listing)[2], _state(market, listing)[3]
+    call = market.contract.functions.withdraw(listing, item.account.address)
+    data = call.build_transaction({"from": item.account.address, "gas": 200_000, "gasPrice": 0, "nonce": 0})["data"]
+    result = market.w3.provider.make_request(
+        "eth_call",
+        [
+            {"from": item.account.address, "to": market.contract.address, "data": data},
+            "latest",
+            {},
+            {"time": hex(unlock)},
+        ],
+    )
+    assert "error" not in result, result
+    assert bond == 100_000_000 and start - usdc.balanceOf(item.account.address).call() == bond + 2_000_000
+
+
+def test_commands_refuse_an_address_without_a_market(
+    market: LocalMarket, honest: Provider, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A transaction to an empty address succeeds, so `exit` once said that it was done."""
+    empty = market_module.Account.create().address
+    for args in (("exit", "1"), ("prune", "1"), ("withdraw", "1")):
+        command = ["market", *args, "--rpc-url", market.rpc_url, "--market", empty]
+        assert _cli([*command, "--private-key-file", str(honest.key_file)]) == 1
+        assert "no market contract" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="no market contract"):
+        MarketRegistry(market.w3, empty, market.policy)
+
+
+def _cli(args: list[str]) -> int:
+    from timp import cli
+
+    return cli.main(args)
+
+
+def test_bond_is_not_sent_to_a_mistyped_address(
+    market: LocalMarket, honest: Provider, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+    assert honest.cli("withdraw", "1", "--to", good[:-1] + "e") == 1
+    assert "typing errors" in capsys.readouterr().err
+
+
+def test_update_refuses_a_machine_with_another_model(
+    market: LocalMarket, honest: Provider, capsys: pytest.CaptureFixture[str]
+) -> None:
+    contract = market.contract.functions
+    call = contract.register(b"\x07" * 32, list(honest.rates), honest.url.encode(), 25_000_000)
+    market.send(honest.account, market.usdc.functions.approve(market.contract.address, 2**255))
+    other = contract.nextId().call()
+    market.send(honest.account, call)
+    assert honest.cli("update", str(other), honest.url, "--policy", str(market.policy_file)) == 1
+    assert "another model" in capsys.readouterr().err
+    assert honest.cli("exit", str(other)) == 0
+
+
+def test_common_mistakes_get_a_sentence(
+    market: LocalMarket, honest: Provider, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    policy = str(market.policy_file)
+    empty = tmp_path / "empty.json"
+    empty.write_text("{}")
+    changed = market.provider(compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
+    for args, text in (
+        (("check", "https://127.0.0.1:1", "--policy", policy), "refused"),
+        (("check", honest.url, "--policy", str(tmp_path / "none.json")), "No such file"),
+        (("check", honest.url, "--policy", str(empty)), "incomplete"),
+        (("check", changed.url, "--policy", policy), "TIMP_LOG_PROMPTS"),
+        (("show", "999999"), "does not exist"),
+    ):
+        assert market.cli(*args) == 1, args
+        assert text in capsys.readouterr().err, args
+    poor = market.provider()
+    market.send(poor.account, market.usdc.functions.transfer(market.owner, 10_000_000_000))
+    assert poor.register() == 1
+    assert "this costs 101000000" in capsys.readouterr().err
+    assert market.cli("list", "No/Such-Model") == 0
+    assert "No current listings" in capsys.readouterr().err
+
+
+# --- Attacks on a provider's server ------------------------------------------------------------
+
+
+def _small_provider(market: LocalMarket) -> Provider:
+    item = market.provider((97_000, 10_000, 397_000, 397_000))
+    item.server.max_concurrent_requests = 8
+    item.server._request_semaphore = threading.BoundedSemaphore(8)
+    return item
+
+
+def test_idle_connections_do_not_keep_buyers_out(market: LocalMarket) -> None:
+    item = _small_provider(market)
+    host, port = "127.0.0.1", item.port
+    context = ssl._create_unverified_context()
+    idle = []
+    try:
+        for _ in range(20):
+            sock = context.wrap_socket(socket.create_connection((host, port), 5), server_hostname=host)
+            sock.sendall(b"GET /v1/att")
+            idle.append(sock)
+        for _ in range(3):
+            market.policy.check_machine(item.url, nonce_of(market))
+    finally:
+        for sock in idle:
+            sock.close()
+
+
+def test_full_server_never_drops_paid_work(market: LocalMarket) -> None:
+    item = _small_provider(market)
+    assert item.register() == 0
+    client = market.buyer()
+    entered, release, real = threading.Event(), threading.Event(), item.service.handle_infer
+
+    def slow(body: Any) -> Any:
+        entered.set()
+        release.wait(20)
+        return real(body)
+
+    answers: list[str] = []
+    item.service.handle_infer = slow  # type: ignore[method-assign]
+    idle = []
+    try:
+        worker = threading.Thread(
+            target=lambda: answers.append(
+                client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).content
+            )
+        )
+        worker.start()
+        assert entered.wait(20)
+        for _ in range(30):
+            idle.append(socket.create_connection(("127.0.0.1", item.port), 5))
+        time.sleep(0.5)
+        release.set()
+        worker.join(20)
+    finally:
+        release.set()
+        item.service.handle_infer = real  # type: ignore[method-assign]
+        for sock in idle:
+            sock.close()
+    assert len(answers) == 1
+    item.cli("exit", str(_id_of(market, item.url)))
+
+
+def test_errors_do_not_reveal_the_rpc_url(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("Max retries exceeded with url: /v2/MYAPIKEY")
+
+    client = market.buyer()
+    monkeypatch.setattr(honest.service.verifier, "verify_channel", broken)
+    with pytest.raises(Exception) as caught:
+        client.chat(market.model, ASK, max_tokens=16, provider_url=honest.url)
+    chain, texts = caught.value, []
+    while chain is not None:
+        texts.append(str(chain))
+        chain = chain.__cause__  # type: ignore[assignment]
+    assert "internal" in " ".join(texts) and "MYAPIKEY" not in " ".join(texts)
+
+
+def test_incomplete_report_is_not_reused(market: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = market.provider()
+    with monkeypatch.context() as patch:
+        patch.setattr(item.service.signer, "app_compose", lambda: None)
+        with pytest.raises(ProviderError):
+            item.service.get_attestation(nonce_of(market))
+    item.service._shared_retry_at = 0
+    assert item.service.get_attestation(nonce_of(market))["app_compose"]
+
+
+def test_market_settings_in_the_environment_do_not_block_other_buyers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from timp import cli
+
+    monkeypatch.setenv("TIMP_MARKET_ADDRESS", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed")
+    monkeypatch.setenv("TIMP_BUYER_PRIVATE_KEY", "0x" + "11" * 32)
+    monkeypatch.setenv("TIMP_DB_PATH", ":memory:")
+    common = ["--rpc-url", "http://127.0.0.1:1", "--contract", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"]
+    args = cli.build_parser().parse_args([*common, "--providers", "https://provider.example", "models"])
+    assert cli.build_config_from_args(args).market_address is None
+
+
+def test_operator_mistakes_are_found_when_the_file_is_written() -> None:
+    from render_compose import market_app_compose
+
+    good = {"TIMP_PROVIDER_ADDRESS": "0x" + "ab" * 20, "TIMP_RATES": "1,2,3,4"}
+    for change in ({"TIMP_RATES": "1, 2, 3, 4"}, {"TIMP_PROVIDER_ADDRESS": "ab" * 20}):
+        with pytest.raises(ValueError, match="must be"):
+            market_app_compose("", {**good, **change})

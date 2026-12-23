@@ -9,6 +9,7 @@ only the secrets below as placeholders for Phala's encrypted environment.
     python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml > compose.rendered.yml
 
 With `--market` it writes the whole dstack app-compose document for an open-market provider.
+With `--market-policy` it writes the matching buyer policy, with empty `platforms` and `gpus`.
 """
 
 from __future__ import annotations
@@ -48,9 +49,33 @@ MARKET_APP_COMPOSE: dict[str, Any] = {
 
 
 def market_app_compose(template: str, env: Mapping[str, str]) -> dict[str, Any]:
+    # Buyers compare these two with a fixed pattern, so a wrong form would only fail much later.
+    for name, pattern, example in (
+        ("TIMP_PROVIDER_ADDRESS", r"@PROVIDER@|0x[0-9a-fA-F]{40}", "0x and 40 hexadecimal digits"),
+        ("TIMP_RATES", r"@RATES@|\d{1,10}(,\d{1,10}){3}", "four numbers without spaces, as in 300000,60000,1200000,1200000"),
+    ):
+        if not re.fullmatch(pattern, env.get(name, "")):
+            raise ValueError(f"{name} must be {example}")
     market = {"TIMP_EPHEMERAL_KEYS": "1", "TIMP_OPERATOR_CONFIG": "/dstack/.host-shared/.user-config"}
     compose = render(template, {**env, **market}, keep_secrets=False)
     return {**MARKET_APP_COMPOSE, "name": "timp-provider", "docker_compose_file": compose}
+
+
+def market_policy(template: str, env: Mapping[str, str]) -> dict[str, Any]:
+    """Write a buyer policy for this software. Its author adds the platforms and GPUs that they trust."""
+    approved = market_app_compose(template, {**env, "TIMP_PROVIDER_ADDRESS": "@PROVIDER@", "TIMP_RATES": "@RATES@"})
+    compose = approved.pop("docker_compose_file")
+    del approved["name"]
+    model = re.search(r'^\s*TIMP_MODEL_ID: "([^"]+)"', compose, re.MULTILINE)
+    if model is None:
+        raise ValueError("the compose file does not set TIMP_MODEL_ID")
+    return {
+        "chain_id": int(env["TIMP_CHAIN_ID"]),
+        "contract": env["TIMP_CONTRACT_ADDRESS"],
+        "models": {model[1]: {"compose": compose, "app_compose": approved}},
+        "platforms": [],
+        "gpus": [],
+    }
 
 
 def render(template: str, env: Mapping[str, str], *, keep_secrets: bool = True) -> str:
@@ -84,12 +109,14 @@ def render(template: str, env: Mapping[str, str], *, keep_secrets: bool = True) 
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if a != "--market"]
+    args = [a for a in sys.argv[1:] if a not in ("--market", "--market-policy")]
     if len(args) != 1:
         raise SystemExit(__doc__)
     try:
         text = Path(args[0]).read_text(encoding="utf-8")
-        if "--market" in sys.argv:
+        if "--market-policy" in sys.argv:
+            sys.stdout.write(json.dumps(market_policy(text, os.environ), indent=2))
+        elif "--market" in sys.argv:
             sys.stdout.write(json.dumps(market_app_compose(text, os.environ), indent=2))
         else:
             sys.stdout.write(render(text, os.environ))
