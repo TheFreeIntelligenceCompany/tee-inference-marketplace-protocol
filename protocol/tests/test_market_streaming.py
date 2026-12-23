@@ -448,6 +448,18 @@ def test_retry_after_a_lost_connection_gives_the_same_answer_for_one_payment(
     assert len(jobs_of(item, client)) == 1 and sum(client.wallet.voucher_counts_by_status().values()) == 1
 
 
+def test_early_retry_blames_nobody(market: LocalMarket, item: Provider) -> None:
+    """The first try may still run when a buyer asks again."""
+    client = market.buyer()
+    item.machine.seconds_per_word = 0.2
+    ask = {"max_tokens": 64, "idempotency_key": "k"}
+    first = client.chat_stream(market.model, ASK, **ask)
+    seen = [next(first), next(first)]
+    again, error = read(client.chat_stream(market.model, ASK, **ask))
+    assert again == [] and "duplicate_job" in str(error) and faults(client, item) == 0
+    assert text_of([*seen, *first]) == ANSWER and len(jobs_of(item, client)) == 1
+
+
 def test_model_that_dies_in_the_middle_gives_an_error(market: LocalMarket, item: Provider) -> None:
     client = market.buyer()
     client.registry.search(market.model)
