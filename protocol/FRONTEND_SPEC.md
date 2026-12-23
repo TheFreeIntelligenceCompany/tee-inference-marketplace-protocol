@@ -187,6 +187,19 @@ Served with `Access-Control-Allow-Origin: *` by `protocol/keeper/runner.py`:
   "provider_urls": [
     "https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network"
   ],
+  "providers": [
+    {
+      "url": "https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network:443",
+      "state": "ok",
+      "down_since": null,
+      "draining": false,
+      "jobs_near_deadline": 0,
+      "jobs_expired_unpaid": 0,
+      "listing_id": null,
+      "listing_paid_until": null
+    }
+  ],
+  "problems": [],
   "registry_url": "https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json",
   "metrics": {
     "cycles_total": 240,
@@ -210,6 +223,9 @@ Served with `Access-Control-Allow-Origin: *` by `protocol/keeper/runner.py`:
   ]
 }
 ```
+
+`state` is `ok`, `unreachable`, `unverified` or `unknown` (not contacted yet). `problems` holds the texts of the
+present alerts. `/healthz` has the same `providers` and `problems`.
 
 ### 5.3 Local `timp up` Streaming Chat API (`POST http://127.0.0.1:8787/v1/chat/completions`)
 - **Allowed pages:** `timp up --allow-origin https://your-site.example` (repeatable, or comma-separated in `TIMP_PROXY_ALLOW_ORIGIN`). The origin must match exactly: scheme, host and port, no path, no `*`. The proxy echoes it in `Access-Control-Allow-Origin`. Any other `Origin`, and any `Host` that is not loopback, gets `403` on every route, `OPTIONS` included. A blocked page cannot read that answer: `fetch` fails as if the proxy were not running, so show the setup card. Programs that send no `Origin` need no setting.

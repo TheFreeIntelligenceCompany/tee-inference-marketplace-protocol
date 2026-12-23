@@ -207,6 +207,56 @@ never drop a job. A hold ends `--max-batch-wait-seconds` after the job, or after
 hold for at least 15 minutes. A job that ends within 5 minutes is never held, and neither is any job of a provider
 that drains.
 
+#### In Docker
+
+`keeper/docker-compose.yml` runs the same keeper as a service, for as many providers as `keeper.json` names. From
+`protocol/`:
+
+1. Put `keeper.json` and its policy files into `keeper/config/`. The container reads them as user 10001.
+2. Write `keeper/keeper.env`:
+
+       TIMP_RPC_URL=...
+       TIMP_CONTRACT_ADDRESS=0x...
+       TIMP_EXPECTED_CHAIN_ID=8453
+       TIMP_KEEPER_PRIVATE_KEY=...
+
+3. Start it with `docker compose -f keeper/docker-compose.yml up -d --build`.
+
+The image holds `dcap-qvl` and NVIDIA's `nvattest` for the check of a machine, and runs only on amd64. By default the
+container settles up to 8 jobs together and holds a job for up to 5 minutes. `TIMP_MIN_BATCH_SIZE`,
+`TIMP_MAX_BATCH_WAIT_SECONDS`, `TIMP_MAX_FEE_GWEI` and `TIMP_MAX_PRIORITY_FEE_GWEI` change its limits. A keeper that
+has one fixed provider in `TIMP_PROVIDER_URL` and the variables that belong to it goes on without a change. To move
+it to a file, remove those variables and keep its data volume.
+
+`http://127.0.0.1:8080/healthz` and `/api/status` show for each provider whether it is reached and verified, its jobs
+that are close to their end or were lost, and the end of its listing. Everybody who reaches this port can read them.
+`/healthz` answers 503 only when cycles fail or no provider can be reached.
+
+Never run two keepers with one wallet: they would use the same transaction numbers. Give each its own key.
+
+#### Alerts
+
+Set `TIMP_ALERT_WEBHOOK_URL` for the keeper, for its container or for `timp up`. Each problem is one POST of
+`{"text": "..."}`, repeated at most once an hour, and one more that begins with "Over:" when the problem has been gone
+for 5 minutes. If the webhook refuses a message or is down, the program tries again later.
+
+| Setting | Default | Alert |
+| --- | --- | --- |
+| `TIMP_LOW_GAS_THRESHOLD_WEI` | 1000000000000000 (0.001 ETH) | The wallet holds less ETH than this |
+| `TIMP_ALERT_PROVIDER_DOWN_SECONDS` | 300 | For this long, a provider could not be reached or verified, the blockchain node did not answer, or, with `timp up`, no provider was found |
+| `TIMP_ALERT_DEADLINE_SECONDS` | 900 | Keeper: a job that is not settled ends within this time |
+| `TIMP_ALERT_LISTING_DAYS` | 5 | Keeper: the paid time of a listing ends within these days. Needs `TIMP_MARKET_ADDRESS`, and `market_policy` in `keeper.json` |
+| `TIMP_ALERT_LOW_USDC` | 1 | `timp up`: less USDC than this is left, open deposits included |
+
+The keeper also reports jobs that ended without payment, and a fee limit that stops settlement. `timp up` looks for a
+missing provider only after a request has failed.
+
+An alert names wallets, providers and models. It never contains a key, a token, the address of the blockchain node, a
+prompt, an answer or the text of an error. A program that is not running sends no alert, so let something else watch
+that it runs.
+
+#### Collecting earnings
+
 Move settled earnings to your wallet, or to a checksummed address with `--to`:
 
     timp market collect --private-key-file key
@@ -250,7 +300,7 @@ The whole bond comes back. The fee for the current 30 days does not.
 prints the days left on each fee, and exits with code 1 if one ends within 5 days or if you have no listing for
 this model. `timp market show ID --warn-days 5` does the same for one listing. Put one of them in a cron job, and pay with
 `timp market renew ID`. With several listings of one model use `show` for each, because `list` cannot miss one that
-was removed. Anybody can pay a renewal, not only the owner.
+was removed. Anybody can pay a renewal, not only the owner. The keeper can warn you too, see [Alerts](#alerts).
 
 ## Buying answers
 
@@ -269,6 +319,7 @@ You need a key with USDC and a little ETH, the two contract addresses, and a pol
 | `--daily-usd`, `TIMP_DAILY_USD` | Most money spent in any 24 hours. Default: same as the budget. Above it, requests get 402 |
 | `TIMP_MAX_PRICE_PER_1M_USD` | Highest accepted price for a million tokens. Default 100 USD |
 | `--allow-origin URL` | Lets web pages of this exact origin use the proxy. By default none can |
+| `TIMP_ALERT_WEBHOOK_URL` | Send alerts about low money and missing providers, see [Alerts](#alerts) |
 | `--no-auto-reclaim` | Do not take expired deposits back every 10 minutes |
 
 Unused deposits come back at most two hours after they were made. `timp reclaim` does it by hand. If the wallet file
