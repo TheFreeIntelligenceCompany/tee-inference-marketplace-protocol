@@ -293,6 +293,7 @@ class AttestedTerms:
     registers: Mapping[str, str]
     meter: str
     tls_spki: str
+    version: str = ""  # Which of the approved versions, such as "1 of 2".
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -374,7 +375,8 @@ class MarketPolicy:
 
     JSON fields:
       chain_id, contract   the payment contract the approved software must use
-      models               {name: {"compose": text with @PROVIDER@ and @RATES@, "app_compose": {...}}}
+      models               {name: {"compose": text with @PROVIDER@ and @RATES@, "app_compose": {...}}},
+                           or a list of such versions for a name, the newest first
       platforms            [{"mrtd", "rtmr0", "rtmr1", "rtmr2"}], each approved as a set
       gpus                 [{"hwmodel", "driver_version", "vbios_version"}], required on Base mainnet
       ppids                optional list of accepted processor IDs
@@ -403,8 +405,13 @@ class MarketPolicy:
         if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and (not self.gpus or self.allow_private_hosts):
             raise ValueError("a mainnet market policy must check GPUs and refuse private addresses")
 
-        self.models: dict[str, tuple[re.Pattern[str], str, str]] = {}
-        for name, model in data["models"].items():
+        self.models: dict[str, list[tuple[re.Pattern[str], str, str]]] = {}
+        versions = [
+            (name, version)
+            for name, model in data["models"].items()
+            for version in (model if isinstance(model, list) else [model])
+        ]
+        for name, model in versions:
             text = model["compose"].strip("\n")
             _require_empty_start(name, model["app_compose"])
             if text.count(PROVIDER_SLOT) != 1 or text.count(RATES_SLOT) != 1:
@@ -416,9 +423,10 @@ class MarketPolicy:
                 .replace(re.escape(PROVIDER_SLOT), "(?P<provider>0x[0-9a-fA-F]{40})")
                 .replace(re.escape(RATES_SLOT), "(?P<rates>[0-9]{1,10}(?:,[0-9]{1,10}){3})")
             )
-            self.models[name] = (re.compile(pattern), json.dumps(model["app_compose"], sort_keys=True), text)
-        if not self.models:
-            raise ValueError("market policy approves no models")
+            approved = json.dumps(model["app_compose"], sort_keys=True)
+            self.models.setdefault(name, []).append((re.compile(pattern), approved, text))
+        if set(self.models) != set(data["models"]) or not self.models:
+            raise ValueError("market policy approves no models, or no version of one")
 
     @classmethod
     def load(cls, path: str | Path) -> MarketPolicy:
@@ -434,7 +442,7 @@ class MarketPolicy:
         if self.gpus and shutil.which("nvattest") is None:
             raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
 
-    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int]]:
+    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int], str]:
         doc = json.loads(app_compose, object_pairs_hook=_no_duplicates)
         compose = doc.pop("docker_compose_file")
         if not isinstance(doc.pop("name", ""), str):
@@ -442,12 +450,14 @@ class MarketPolicy:
         # Compared as text because Python treats 1 and true as equal.
         rest = json.dumps(doc, sort_keys=True)
         difference = ""
-        for name, (pattern, approved, text) in self.models.items():
-            match = pattern.fullmatch(compose.strip("\n"))
-            if match and rest == approved:
-                r = [int(v) for v in match["rates"].split(",")]
-                return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3])
-            difference = difference or _difference(text, compose, json.loads(approved), doc)
+        for name, versions in self.models.items():
+            for number, (pattern, approved, text) in enumerate(versions, 1):
+                match = pattern.fullmatch(compose.strip("\n"))
+                if match and rest == approved:
+                    r = [int(v) for v in match["rates"].split(",")]
+                    version = f"{number} of {len(versions)}"
+                    return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3]), version
+                difference = difference or _difference(text, compose, json.loads(approved), doc)
         raise ValueError(f"the machine does not run approved software: {difference}")
 
     def appraise(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> AttestedTerms:
@@ -472,7 +482,7 @@ class MarketPolicy:
         measured = measured_compose_hash(report.get("event_log"), registers["rtmr3"])
         if not secrets.compare_digest(measured, hashlib.sha256(app_compose.encode()).hexdigest()):
             raise ValueError("the boot log does not measure this configuration document")
-        model, provider, rates = self._match_software(app_compose)
+        model, provider, rates, version = self._match_software(app_compose)
 
         # Signature last: it needs network access, so junk is rejected before reaching it.
         verified = verify_dcap_tdx_attestation(
@@ -484,7 +494,7 @@ class MarketPolicy:
                 raise ValueError("the machine's processor is not on this buyer's list")
         if self.gpus:
             self._check_gpu(report, nonce, meter, tls_spki)
-        return AttestedTerms(model, provider, rates, registers, to_checksum_address(meter), tls_spki)
+        return AttestedTerms(model, provider, rates, registers, to_checksum_address(meter), tls_spki, version)
 
     def _check_gpu(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> None:
         spki = bytes.fromhex(tls_spki.removeprefix("0x"))
@@ -556,9 +566,12 @@ class Listing:
 
 
 def read_listings(
-    w3: Any, market: str, model: str, ids: Sequence[int] | None = None, *, expired: bool = False
+    w3: Any, market: str, model: str, ids: Sequence[int] | None = None, *, expired: bool = False, sample: bool = True
 ) -> list[Listing]:
-    """Read current listings for `model` at one block. `ids` reads only those. Skips expired ones by default."""
+    """Read current listings for `model` at one block. `ids` reads only those. Skips expired ones by default.
+
+    A very long list is only sampled, unless `sample` is false.
+    """
     contract = w3.eth.contract(address=to_checksum_address(market), abi=MARKET_ABI)
     block = w3.eth.get_block("latest")
     at = {"block_identifier": block["number"]}
@@ -568,7 +581,7 @@ def read_listings(
     else:
         total = int(contract.functions.count(key).call(**at))
         starts = list(range(0, total, PAGE_SIZE))
-        if total > MAX_LISTINGS:
+        if sample and total > MAX_LISTINGS:
             # A random sample, so that filling the front of the list does not hide the rest.
             starts = secrets.SystemRandom().sample(starts, MAX_LISTINGS // PAGE_SIZE)
         with ThreadPoolExecutor(8) as pool:
@@ -1065,6 +1078,17 @@ def _day(timestamp: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(timestamp))
 
 
+def _days_left(item: Listing, now: int) -> str:
+    return f"{(item.paid_until - now) // 86_400} days left"
+
+
+def _runs_out(items: Sequence[Listing], now: int, days: int | None) -> bool:
+    """Whether the owner must act: a listing left the market, or its fee ends within `days`."""
+    return days is not None and (
+        not items or any(item.unlock_at or item.paid_until < now + days * 86_400 for item in items)
+    )
+
+
 def _describe(item: Listing) -> str:
     try:
         url = clean_url(item.url)
@@ -1073,8 +1097,18 @@ def _describe(item: Listing) -> str:
     return f"{item.id}\t{url}\t{','.join(map(str, item.rates))}\tbond {item.bond}\t{item.provider}"
 
 
+def _payout_address(raw: str) -> str:
+    """Money sent to a mistyped address is lost, and only an address with capital letters shows the mistake."""
+    if not Web3.is_checksum_address(raw):
+        raise ValueError(
+            f"{raw} is not a checksummed address; copy it from your wallet with its capital and small letters, "
+            "and check it for typing errors"
+        )
+    return raw
+
+
 def _address(raw: str) -> str:
-    """Refuse a mistyped address instead of correcting its checksum: the money would be lost."""
+    """Refuse a mistyped address instead of correcting its checksum."""
     if not Web3.is_address(raw) or (raw != raw.lower() and not Web3.is_checksum_address(raw)):
         raise ValueError(f"{raw} is not a valid address; check it for typing errors")
     return to_checksum_address(raw)
@@ -1097,7 +1131,14 @@ def add_cli(subparsers: Any) -> None:
 
     p = action("list", "Show listings for a model. Listings are not checked.")
     p.add_argument("model")
-    action("show", "Show one listing: its state, expiry date and bond.").add_argument("id", type=int)
+    p.add_argument("--owner", help="Only this provider's listings, expired ones included.")
+    shown = action("show", "Show one listing: its state, expiry date and bond.")
+    shown.add_argument("id", type=int)
+    for warns in (p, shown):
+        warns.add_argument(
+            "--warn-days", type=int, metavar="N",
+            help="Exit with code 1 if the fee ends within N days, or if there is no such listing any more.",
+        )  # fmt: skip
     p = action("check", "Run every buyer check against a machine.", policy=True)
     p.add_argument("url")
     p = action("register", "Check a machine, then list it.", sends=True, policy=True)
@@ -1146,24 +1187,34 @@ def run_cli(args: argparse.Namespace) -> int:
     fns = contract.functions
 
     if args.action == "list":
-        listings = read_listings(w3, market, args.model)
+        if args.warn_days is not None and not args.owner:
+            raise ValueError("--warn-days needs --owner")
+        now = w3.eth.get_block("latest")["timestamp"]
+        if args.owner:
+            owner = _address(args.owner)
+            every = read_listings(w3, market, args.model, expired=True, sample=False)
+            listings = [item for item in every if item.provider == owner]
+        else:
+            listings = read_listings(w3, market, args.model)
         for item in sorted(listings, key=lambda i: max(i.rates)):
-            print(f"{_describe(item)}\tpaid until {_day(item.paid_until)}")
+            paid = f"paid until {_day(item.paid_until)}, {_days_left(item, now)}"
+            print(f"{_describe(item)}\t{paid if item.paid_until >= now else f'EXPIRED {_day(item.paid_until)}'}")
         if not listings:
             print(f"No current listings for {args.model!r} on chain {chain}.", file=sys.stderr)
-        return 0
+        return int(_runs_out(listings, now, args.warn_days))
     if args.action == "show":
         item = Listing.from_chain(args.id, fns.get(args.id).call())
         if not item.bond:
             raise ValueError(f"listing {args.id} does not exist, or its bond has been withdrawn")
+        now = w3.eth.get_block("latest")["timestamp"]
         if item.unlock_at:
             state = f"left the market, bond can be withdrawn from {_day(item.unlock_at)}"
-        elif item.paid_until < w3.eth.get_block("latest")["timestamp"]:
+        elif item.paid_until < now:
             state = f"EXPIRED {_day(item.paid_until)}, buyers no longer see it, renew it to return"
         else:
-            state = f"listed, paid until {_day(item.paid_until)}"
+            state = f"listed, paid until {_day(item.paid_until)}, {_days_left(item, now)}"
         print(f"{_describe(item)}\t{state}")
-        return 0
+        return int(_runs_out([item], now, args.warn_days))
 
     terms: AttestedTerms | None = None
     policy: MarketPolicy | None = None
@@ -1173,6 +1224,7 @@ def run_cli(args: argparse.Namespace) -> int:
             raise ValueError("the policy is for a different chain")
         terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
         print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
+        print(f"Software: approved version {terms.version} in the policy")
         print(f"Keeper settings: meter {terms.meter}, TLS key {terms.tls_spki}")
         print(
             "These two change at every start. A restart erases unsettled earnings, so first run "
@@ -1203,7 +1255,7 @@ def run_cli(args: argparse.Namespace) -> int:
         if not earned:
             print("There are no settled earnings to collect. Run the keeper to settle finished jobs.")
             return 0
-        to = _address(args.to) if args.to else me
+        to = _payout_address(args.to) if args.to else me
         _send(w3, key, channels.functions.withdrawTo(to))
         print(f"Done on chain {chain}: moved {earned} micro-USDC to {to}")
         return 0
@@ -1236,7 +1288,7 @@ def run_cli(args: argparse.Namespace) -> int:
         assert terms is not None
         call = fns.update(args.id, list(terms.rates), clean_url(args.url).encode())
     elif args.action == "withdraw":
-        call = fns.withdraw(args.id, _address(args.to) if args.to else me)
+        call = fns.withdraw(args.id, _payout_address(args.to) if args.to else me)
     else:
         call = getattr(fns, args.action)(args.id)
     receipt = _send(w3, key, call)
