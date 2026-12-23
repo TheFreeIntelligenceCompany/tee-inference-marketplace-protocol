@@ -12,7 +12,7 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -53,6 +53,7 @@ from timp.buyer import (
     MAX_INFER_RESPONSE_BYTES,
     ProviderHTTPError,
     ProviderRestartedError,
+    ShownText,
     TLSPinMismatchError,
     TimpClientError,
     _build_pinned_ssl_context,
@@ -66,11 +67,14 @@ from timp.buyer import (
     compute_request_fingerprint,
     compute_worst_case_ceiling,
     default_provider_infer,
+    default_provider_infer_stream,
     guard_connection,
     extract_cert_spki_sha256,
+    read_live_answer,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
 )
+from timp.e2ee import is_e2ee_messages
 from timp.execution_evidence import (
     create_job_commitment,
     decode_execution_package,
@@ -107,6 +111,8 @@ from timp.wire import (
 
 _LOG = logging.getLogger(__name__)
 
+# A provider ends a live answer at its own limit and signs it. Wait a little longer than that.
+_LIVE_EXTRA_SEC = 30.0
 _MIN_CHANNEL_DEADLINE_MARGIN_SEC = 240  # A provider asks for 210: the longest answer, then settlement.
 _EXPIRING_SOON_SEC = 600
 # Below this, taking a deposit back costs about as much gas as it returns.
@@ -450,6 +456,7 @@ _REQUEST_ERROR_CODES = frozenset(
     {
         "ceiling_insufficient_for_output",
         "ceiling_insufficient_for_prompt",
+        "duplicate_job",  # A retry while the first try still runs, or after it failed.
         "execution_profile_stream_unsupported",
         "idempotency_conflict",
         "invalid_cache_salt",
@@ -554,6 +561,45 @@ def _load_or_create_reader_key(
     except FileExistsError:
         # Another process created the key concurrently; read the existing file.
         return _resolve_reader_private_key(str(resolved_path))
+
+
+def _drain(run: Generator[Any, None, ChatResult]) -> ChatResult:
+    """Return the result of a request that shows nothing before it is complete."""
+    try:
+        next(run)
+    except StopIteration as done:
+        return done.value
+    raise AssertionError("a request that is not live yielded text")
+
+
+def _live_chunks(
+    stream: Iterator[dict[str, Any]], shown: ShownText, channel: ChannelRecord, job: bytes, model: str
+) -> Generator[dict[str, Any], None, Mapping[str, Any]]:
+    """Yield OpenAI chunks for the text of `stream`, and return the envelope at its end."""
+    head = {
+        "id": f"chatcmpl-{job.hex()}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+    }
+
+    def chunk(delta: dict[str, Any]) -> dict[str, Any]:
+        return {**head, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+    deltas = read_live_answer(stream, shown)
+    started = False
+    try:
+        while True:
+            delta = next(deltas)
+            if not started:  # Not earlier, so that a request that fails before its first word is a plain error.
+                started = True
+                ids = {"channel_id": "0x" + channel.channel_id.hex(), "job_id": "0x" + job.hex()}
+                yield {**chunk({"role": "assistant", "content": ""}), "timp": ids}
+            yield chunk(delta)
+    except StopIteration as done:
+        return done.value
+    finally:
+        stream.close()  # type: ignore[attr-defined]
 
 
 def _open_execution_package(
@@ -2235,7 +2281,10 @@ class TimpClient:
             return active_for_model[0].rates
         return self._find_provider_quote(model).rates
 
-    def _chat_single(
+    def _chat_single(self, *args: Any, **options: Any) -> ChatResult:
+        return _drain(self._attempt(*args, **options))
+
+    def _attempt(
         self,
         model: str,
         messages: list[dict[str, Any]],
@@ -2250,7 +2299,10 @@ class TimpClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
-    ) -> ChatResult:
+        live: bool = False,
+    ) -> Generator[dict[str, Any], None, ChatResult]:
+        """Ask one provider. With `live`, yield the text as chunks while the provider writes it."""
+        shown = ShownText()
         cand_entry = self._snapshot_provider_entry(cand_entry)
         channel: ChannelRecord | None = None
         resolved_entry: ProviderEntry | None = None
@@ -2509,18 +2561,25 @@ class TimpClient:
         if parallel_tool_calls is not None:
             infer_payload["parallel_tool_calls"] = parallel_tool_calls
 
+        def send(pin: bytes | None, verifier: AttestationVerifier | None, allow_dev: bool) -> Any:
+            options: dict[str, Any] = {
+                "timeout": self.config.provider_timeout_sec,
+                "expected_spki_sha256": pin,
+                "expected_meter_addr": channel.meter_addr,
+                "allow_insecure_http": self.config.allow_insecure_http,
+                "attestation_verifier": verifier,
+                "allow_unverified_dev_attestation": allow_dev,
+            }
+            if not live:
+                return default_provider_infer(channel.provider_url, infer_payload, **options)
+            options["timeout"] += _LIVE_EXTRA_SEC
+            return default_provider_infer_stream(
+                channel.provider_url, infer_payload, idempotency_key=idem_key, **options
+            )
+
         try:
             try:
-                provider_resp = default_provider_infer(
-                    channel.provider_url,
-                    infer_payload,
-                    timeout=self.config.provider_timeout_sec,
-                    expected_spki_sha256=pinned_spki,
-                    expected_meter_addr=channel.meter_addr,
-                    allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=eff_verifier,
-                    allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
-                )
+                provider_resp = send(pinned_spki, eff_verifier, self.config.allow_unverified_dev_attestation)
             except TLSPinMismatchError as pin_error:
                 rot_verifier = self._attestation_verifier_for_entry(
                     resolved_entry, model=model, channel=channel
@@ -2540,21 +2599,15 @@ class TimpClient:
                 except Exception as exc:
                     # Keep the cause: a restarted market machine has new keys and is not at fault.
                     raise RuntimeError(str(exc)) from pin_error
-                provider_resp = default_provider_infer(
-                    channel.provider_url,
-                    infer_payload,
-                    timeout=self.config.provider_timeout_sec,
-                    expected_spki_sha256=rotated_pin,
-                    expected_meter_addr=channel.meter_addr,
-                    allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=rot_verifier,
-                    allow_unverified_dev_attestation=False,
-                )
+                provider_resp = send(rotated_pin, rot_verifier, False)
+            if live:
+                provider_resp = yield from _live_chunks(provider_resp, shown, channel, voucher.job, model)
         except TLSPinMismatchError:
             raise
         except Exception as exc:
-            # Ambiguous failure after voucher reservation: poll RecoveryReader.
-            recovered = self._poll_onchain_recovery(channel, voucher.job)
+            # Ambiguous failure after voucher reservation: poll RecoveryReader. A buyer who has seen a part
+            # of the answer learns at once that it is not complete.
+            recovered = None if shown else self._poll_onchain_recovery(channel, voucher.job)
             if recovered is not None:
                 self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 completion = _normalize_completion_payload(
@@ -2589,6 +2642,13 @@ class TimpClient:
             # Voucher has already been persisted and POST /v1/infer attempted;
             # never mark post-voucher failures (including HTTP 500/502/503/504)
             # as failover-eligible, or a secondary provider could double-charge.
+            if shown:
+                raise ProviderInferenceError(
+                    f"the answer of job {job_id_hex} is not complete: {exc}",
+                    job_id_hex=job_id_hex,
+                    channel_id_hex=channel_id_hex,
+                    ambiguous_commitment=True,
+                ) from exc
             raise ProviderInferenceError(
                 f"provider inference failed for job {job_id_hex} (channel {channel_id_hex}) "
                 f"and no on-chain settlement was found within "
@@ -2599,41 +2659,52 @@ class TimpClient:
             ) from exc
 
         # 4. Verify ClaimEnvelope off-chain (ZERO chain writes!) and decrypt.
-        env_data = (
-            provider_resp["envelope"]
-            if isinstance(provider_resp.get("envelope"), dict)
-            else provider_resp
-        )
-        envelope = envelope_from_dict(env_data)
-        plaintext, charge = self._wallet.verify_and_decrypt(channel.channel_id, voucher, envelope)
-        if exec_profile is not None and exec_settings_digest is not None:
-            stmt = decode_execution_package(plaintext)
-            verified_result = verify_execution_statement(
-                stmt,
-                expected_context={
-                    "channel": channel.channel_id,
-                    "job_id": voucher.job,
-                    "generation": exec_profile["generation"],
-                    "model_id": exec_profile["model_id"],
-                    "runtime_id": exec_profile["runtime_id"],
-                    "settings_id": exec_settings_digest,
-                    "policy_id": exec_profile["policy_id"],
-                    "attestation_ref": exec_profile["attestation_ref"],
-                },
-                approved_signer=channel.meter_addr,
-                receipt_usage=envelope.receipt.counters,
+        try:
+            env_data = (
+                provider_resp["envelope"]
+                if isinstance(provider_resp.get("envelope"), dict)
+                else provider_resp
             )
-            plaintext = json.dumps(verified_result).encode("utf-8")
-        else:
-            plaintext = _open_execution_package(
-                plaintext,
-                channel,
-                voucher.job,
-                private_job=private_job(request_salt),
-                settings_id=settings_id,
-                receipt_usage=envelope.receipt.counters,
-            )
-        completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
+            envelope = envelope_from_dict(env_data)
+            plaintext, charge = self._wallet.verify_and_decrypt(channel.channel_id, voucher, envelope)
+            if exec_profile is not None and exec_settings_digest is not None:
+                stmt = decode_execution_package(plaintext)
+                verified_result = verify_execution_statement(
+                    stmt,
+                    expected_context={
+                        "channel": channel.channel_id,
+                        "job_id": voucher.job,
+                        "generation": exec_profile["generation"],
+                        "model_id": exec_profile["model_id"],
+                        "runtime_id": exec_profile["runtime_id"],
+                        "settings_id": exec_settings_digest,
+                        "policy_id": exec_profile["policy_id"],
+                        "attestation_ref": exec_profile["attestation_ref"],
+                    },
+                    approved_signer=channel.meter_addr,
+                    receipt_usage=envelope.receipt.counters,
+                )
+                plaintext = json.dumps(verified_result).encode("utf-8")
+            else:
+                plaintext = _open_execution_package(
+                    plaintext,
+                    channel,
+                    voucher.job,
+                    private_job=private_job(request_salt),
+                    settings_id=settings_id,
+                    receipt_usage=envelope.receipt.counters,
+                )
+            completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
+            shown.require_same(completion)
+        except ValueError as exc:
+            if not live:
+                raise
+            raise ProviderInferenceError(
+                f"do not use the text of job 0x{voucher.job.hex()}: the provider did not sign this answer ({exc})",
+                job_id_hex="0x" + voucher.job.hex(),
+                channel_id_hex="0x" + channel.channel_id.hex(),
+                ambiguous_commitment=True,
+            ) from exc
         self._wallet.record_idempotent_delivery(idem_key, completion, charge)
 
         res = self._build_chat_result(
@@ -2718,6 +2789,37 @@ class TimpClient:
         parallel_tool_calls: bool | None = None,
     ) -> ChatResult:
         """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
+        return _drain(
+            self._answer(
+                model,
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                idempotency_key=idempotency_key,
+                cache_salt=cache_salt,
+                provider_url=provider_url,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+        )
+
+    def _answer(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int,
+        temperature: float,
+        idempotency_key: str | None,
+        cache_salt: str | None,
+        provider_url: str | None,
+        tools: Sequence[Mapping[str, Any]] | None,
+        tool_choice: Any,
+        parallel_tool_calls: bool | None,
+        live: bool = False,
+    ) -> Generator[dict[str, Any], None, ChatResult]:
+        """Find a provider and ask it. With `live`, yield the text as chunks while it is written."""
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty string")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
@@ -2792,7 +2894,7 @@ class TimpClient:
             try:
                 cand_entry = self._snapshot_provider_entry(cand_entry)
                 self._require_gpu_candidate(cand_entry, cand_url, model)
-                result = self._chat_single(
+                request: dict[str, Any] = dict(
                     model=model,
                     messages=messages,
                     max_tokens=max_tokens,
@@ -2806,6 +2908,7 @@ class TimpClient:
                     tool_choice=tool_choice,
                     parallel_tool_calls=parallel_tool_calls,
                 )
+                result = (yield from self._attempt(**request, live=True)) if live else self._chat_single(**request)
             except Exception as exc:
                 voucher_persisted = (
                     self._wallet.get_idempotency_record(attempt_idem) is not None
@@ -2860,13 +2963,41 @@ class TimpClient:
 
         raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
 
+    def _live_answer(self, **request: Any) -> Iterator[dict[str, Any]]:
+        """Stream from the open market. The last chunk comes only after the whole answer was verified.
+
+        The first chunk names the job. Only the last one has a finish reason and the cost.
+        """
+        run = self._answer(**request, live=True)
+        created: int | None = None
+        try:
+            while True:
+                chunk = next(run)
+                created = chunk["created"]
+                yield chunk
+        except StopIteration as done:
+            result: ChatResult = done.value
+        finally:
+            run.close()
+        chunks = _completion_to_sse_chunk_dicts(
+            result.raw_response,
+            channel_id=bytes.fromhex(result.channel_id_hex.removeprefix("0x")),
+            job_id=bytes.fromhex(result.job_id_hex.removeprefix("0x")),
+            actual_charge=result.charge_micro_usdc,
+        )
+        if created is None:  # Nothing was shown yet: this is a stored answer.
+            chunks[0]["timp"] = chunks[-1]["timp"]
+        else:
+            chunks = chunks[-1:]
+            chunks[0]["created"] = created
+            chunks[0]["timp"].pop("replayed")
+        yield from chunks
+
     def _must_buffer_stream(self, existing: Any, model: str, provider_url: str | None) -> bool:
-        """An execution profile signs the whole reply, so its provider refuses to stream.
+        """The provider of a fixed address may be of a version that signs only whole replies.
 
         With no provider reachable, a pending job can only be answered by `chat()`'s chain recovery.
         """
-        if self._registry is not None and self._registry.open_market:
-            return True
         if not self.config.provider_urls:
             return False
         try:
@@ -2932,19 +3063,26 @@ class TimpClient:
             else None
         )
         resumed_existing_voucher = existing_caller_idem is not None
-        if self._must_buffer_stream(existing_caller_idem, model, provider_url):
-            result = self.chat(
-                model,
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                idempotency_key=idempotency_key,
-                cache_salt=cache_salt,
-                provider_url=provider_url,
-                tools=normalized_tools,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
-            )
+        request: dict[str, Any] = dict(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            idempotency_key=idempotency_key,
+            cache_salt=cache_salt,
+            provider_url=provider_url,
+            tools=normalized_tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+        )
+        open_market = self._registry is not None and self._registry.open_market
+        # Whoever pays for a sealed request cannot compare its sealed pieces with the signed answer.
+        sealed = is_e2ee_messages(messages)
+        if open_market and not sealed:
+            yield from self._live_answer(**request)
+            return
+        if open_market or self._must_buffer_stream(existing_caller_idem, model, provider_url):
+            result = self.chat(**request)
             yield from _completion_to_sse_chunk_dicts(
                 result.raw_response,
                 channel_id=bytes.fromhex(result.channel_id_hex.removeprefix("0x")),

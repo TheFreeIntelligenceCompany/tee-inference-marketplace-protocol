@@ -49,6 +49,7 @@ from timp.client import (
     _load_or_create_reader_key,
     error_text,
 )
+from timp.e2ee import is_e2ee_messages
 
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _DEFAULT_READER_KEY_PATH = Path.home() / ".timp" / "reader.key"
@@ -649,12 +650,14 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                     parallel_tool_calls=raw_parallel_tool_calls,
                     **provider_choice,
                 )
-                if self._open_market() or self._is_delivered(idempotency_key):
+                if self._is_delivered(idempotency_key) or (self._open_market() and is_e2ee_messages(messages)):
                     # The whole answer exists before its first byte, so its cost is known too.
                     chunks = list(stream_iter)
                     result_meta = chunks[-1].get("timp") or {}
                     stream_iter = iter(chunks)
                 first_chunk = next(stream_iter, None)
+                if not result_meta and first_chunk is not None:
+                    result_meta = first_chunk.get("timp") or {}
             except BaseException as exc:
                 close_fn = getattr(stream_iter, "close", None)
                 if callable(close_fn):
@@ -669,10 +672,10 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
-            if result_meta:
-                self.send_header("x-timp-channel", str(result_meta["channel_id"]))
-                self.send_header("x-timp-job", str(result_meta["job_id"]))
-                self.send_header("x-timp-charge", str(result_meta["actual_charge"]))
+            # A live answer has no price yet. Its last event names it.
+            for name, key in (("channel", "channel_id"), ("job", "job_id"), ("charge", "actual_charge")):
+                if key in result_meta:
+                    self.send_header(f"x-timp-{name}", str(result_meta[key]))
             self.end_headers()
 
             try:
@@ -690,7 +693,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                 return
             except Exception as exc:
                 err_frame = (
-                    f"data: {json.dumps({'error': {'message': str(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'message': error_text(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 try:
                     self.wfile.write(err_frame)

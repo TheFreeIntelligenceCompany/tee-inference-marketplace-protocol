@@ -31,6 +31,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 from unittest import mock
 
@@ -95,7 +96,7 @@ class _Dstack(_Handler):
 
 
 class _Vllm(_Handler):
-    """Non-streaming only: with an execution profile the provider never streams from the model."""
+    """Answers at once, or word by word with `stream`. `machine.written` counts the streamed words."""
 
     def do_GET(self) -> None:
         self.reply({}, 200 if self.path == "/health" else 404)
@@ -128,7 +129,37 @@ class _Vllm(_Handler):
 
         head = {"id": "chatcmpl-sim", "model": req["model"], "created": 0}
         choice = {"index": 0, "message": message, "finish_reason": finish}
-        self.reply({**head, "object": "chat.completion", "choices": [choice], "usage": usage})
+        if not req.get("stream"):
+            self.reply({**head, "object": "chat.completion", "choices": [choice], "usage": usage})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        calls = [{"index": 0, **call} for call in message.get("tool_calls", ())]
+        pieces = [{"tool_calls": calls}] if calls else [
+            {"content": word if at == 0 else " " + word} for at, word in enumerate(words)
+        ]
+        self.event({**head, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})
+        for at, delta in enumerate(pieces, 1):
+            time.sleep(self.machine.seconds_per_word)
+            if self.machine.model_down:
+                return  # The model server died in the middle of an answer.
+            event: dict[str, Any] = {**head, "choices": [{"index": 0, "delta": delta}]}
+            if at == len(pieces):
+                event["choices"][0]["finish_reason"] = finish
+            if (req.get("stream_options") or {}).get("continuous_usage_stats"):
+                total = used["prompt_tokens"] + at
+                event["usage"] = {"prompt_tokens": used["prompt_tokens"], "completion_tokens": at, "total_tokens": total}
+            try:
+                self.event(event)
+            except OSError:
+                return  # The provider stopped reading. vLLM stops then, too.
+            self.machine.written += 1
+        self.event({**head, "choices": [], "usage": usage})
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def event(self, payload: Any) -> None:
+        self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
 
 
 class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -140,6 +171,8 @@ class SimulatedMachine:
 
     def __init__(self, model_down: bool = False, app_compose: Mapping[str, Any] | None = None) -> None:
         self.model_down = model_down
+        self.seconds_per_word = 0.0
+        self.written = 0
         self.root_key = secrets.token_bytes(32)
         self.prefix_cache: set[tuple[Any, str]] = set()
         document = app_compose or {"docker_compose_file": mainnet_compose()}

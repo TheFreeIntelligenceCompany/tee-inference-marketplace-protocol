@@ -1,0 +1,516 @@
+"""Answers of the open market that the buyer reads while they are written. See spec/STORIES.md, C16."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+import http.client
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from nacl.public import PrivateKey as X25519PrivateKey
+import pytest
+
+PROTOCOL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROTOCOL / "scripts"))
+
+from market_simulator import RATES, LocalMarket, Provider, local_market  # noqa: E402
+from test_buyer_stories import call, events, proxy_for  # noqa: E402
+
+from timp import client as client_module  # noqa: E402
+from timp.client import ProviderInferenceError  # noqa: E402
+from timp.e2ee import open_e2ee_payload, seal_e2ee_request  # noqa: E402
+from timp.execution_evidence import decode_execution_package  # noqa: E402
+from timp.provider import InferenceStreamChunk, ProviderError  # noqa: E402
+from timp.wire import MeterCounts, compute_charge  # noqa: E402
+
+WORDS = "one two three four five six seven eight nine ten"
+ASK = [{"role": "user", "content": WORDS}]
+ANSWER = f"Simulated reply to: {WORDS}"
+
+
+@pytest.fixture(scope="module")
+def market() -> Iterator[LocalMarket]:
+    with local_market() as running:
+        yield running
+
+
+@pytest.fixture(scope="module")
+def _item(market: LocalMarket) -> Provider:
+    item = market.provider()
+    assert item.register() == 0
+    return item
+
+
+@pytest.fixture
+def item(_item: Provider) -> Iterator[Provider]:
+    yield _item
+    _item.machine.seconds_per_word, _item.machine.model_down = 0.0, False
+
+
+def text_of(chunks: list[dict[str, Any]], name: str = "content") -> str:
+    return "".join(c["choices"][0]["delta"].get(name) or "" for c in chunks if c.get("choices"))
+
+
+def ends(chunks: list[dict[str, Any]]) -> list[str]:
+    return [c["choices"][0]["finish_reason"] for c in chunks if c.get("choices") and c["choices"][0]["finish_reason"]]
+
+
+def read(stream: Iterator[dict[str, Any]]) -> tuple[list[dict[str, Any]], Exception | None]:
+    """Everything that the buyer sees, and the error at the end."""
+    seen: list[dict[str, Any]] = []
+    try:
+        for chunk in stream:
+            seen.append(chunk)
+    except Exception as exc:
+        return seen, exc
+    return seen, None
+
+
+def alter(
+    monkeypatch: pytest.MonkeyPatch, item: Provider, change: Callable[[Iterator[Any]], Iterator[Any]]
+) -> None:
+    """Let the verified machine itself send something else than it signs."""
+    real = item.service.handle_infer_stream
+    monkeypatch.setattr(item.service, "handle_infer_stream", lambda *a, **k: change(real(*a, **k)))
+
+
+def faults(client: Any, item: Provider) -> int:
+    return client.registry.history.get(item.url)[1]
+
+
+def jobs_of(item: Provider, client: Any) -> list[dict[str, Any]]:
+    return [
+        job for job in item.service.journal.get_outbox(include_settled=True, limit=1000)
+        if job["buyer"] == client.buyer_address
+    ]  # fmt: skip
+
+
+def wait_for(condition: Callable[[], Any], seconds: float = 10.0) -> Any:
+    until = time.monotonic() + seconds
+    while not (value := condition()) and time.monotonic() < until:
+        time.sleep(0.02)
+    return value
+
+
+# --- Normal use ---------------------------------------------------------------------------------
+
+
+def test_answer_is_read_while_it_is_written(market: LocalMarket, item: Provider) -> None:
+    client = market.buyer()
+    item.machine.seconds_per_word = 0.05
+    before = item.machine.written
+    stream = client.chat_stream(market.model, ASK, max_tokens=64)
+    head, first = next(stream), next(stream)
+    assert item.machine.written - before < 5 and text_of([head, first]) == "Simulated"
+    seen = [head, first, *stream]
+    assert text_of(seen) == ANSWER and ends(seen) == ["stop"] == ends(seen[-1:])
+    last = seen[-1]["timp"]
+    assert head["timp"] == {k: last[k] for k in ("channel_id", "job_id")}
+    assert all("timp" not in c for c in seen[1:-1])
+    (job,) = jobs_of(item, client)
+    assert job["job"] == last["job_id"]
+    counts = job["envelope"]["receipt"]["counters"]
+    assert last["actual_charge"] == compute_charge(MeterCounts(**counts), RATES)
+    assert seen[-1]["usage"]["completion_tokens"] == counts["visible"] == len(ANSWER.split())
+    assert client.registry.history.get(item.url)[0] > 0
+
+
+def test_live_proxy_names_the_job_first_and_the_cost_last(market: LocalMarket, item: Provider) -> None:
+    client = market.buyer()
+    item.machine.seconds_per_word = 0.05
+    body = {"model": market.model, "messages": ASK, "max_tokens": 64, "stream": True}
+    with proxy_for(client) as server:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=60)
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Authorization": "Bearer timp-local"})
+        before = item.machine.written
+        response = conn.getresponse()
+        assert response.status == 200 and item.machine.written - before < len(ANSWER.split())
+        answer = response.read()
+        conn.close()
+    last = events(answer)[-1]["timp"]
+    assert response.headers["x-timp-job"] == last["job_id"]
+    assert response.headers["x-timp-channel"] == last["channel_id"]
+    assert response.headers["x-timp-charge"] is None and last["actual_charge"] > 0
+    assert answer.endswith(b"data: [DONE]\n\n")
+
+
+def test_live_tool_calls_are_checked_too(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = [{"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}]
+    client = market.buyer()
+    seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64, tools=tools))
+    assert error is None and ends(seen) == ["tool_calls"]
+    assert seen[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "look"
+
+    def other_call(chunks: Iterator[Any]) -> Iterator[Any]:
+        for chunk in chunks:
+            yield json.loads(json.dumps(chunk).replace('"look"', '"delete"'))
+
+    alter(monkeypatch, item, other_call)
+    seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64, tools=tools))
+    assert isinstance(error, ProviderInferenceError) and "did not sign" in str(error) and ends(seen) == []
+
+
+def test_sealed_request_is_answered_in_one_piece(market: LocalMarket, item: Provider) -> None:
+    """The payer cannot open the sealed pieces, so it could not compare them with the signed answer."""
+    user, enclave = X25519PrivateKey.generate(), item.service._e2ee_privkey.public_key
+    sealed = seal_e2ee_request(enclave_pubkey=enclave, client_privkey=user, messages=ASK, request_id="r")
+    body = {"model": market.model, "messages": sealed, "max_tokens": 64, "stream": True}
+    with proxy_for(market.buyer()) as server:
+        status, headers, answer = call(server, "POST", "/v1/chat/completions", body)
+    assert status == 200 and int(headers["x-timp-charge"]) > 0
+    opened = open_e2ee_payload(
+        client_privkey=user, expected_enclave_pubkey=enclave, wire_text=text_of(events(answer)), expected_request_id="r"
+    )
+    assert opened["content"] == ANSWER
+
+
+def test_longest_live_answer_arrives(market: LocalMarket, item: Provider) -> None:
+    seen, error = read(
+        market.buyer().chat_stream(market.model, [{"role": "user", "content": "word " * 5_000}], max_tokens=4_000)
+    )
+    assert error is None and ends(seen) == ["length"] and seen[-1]["usage"]["completion_tokens"] == 4_000
+
+
+@pytest.mark.parametrize("kind", ["content", "reasoning", "tool call", "broken character"])
+def test_live_answer_that_is_too_long_to_deliver_is_cut_and_paid(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """What was shown cannot be taken back, so the answer stops before it no longer fits."""
+    piece = "\u2500" * 700
+    closed: list[bool] = []
+
+    def endless(_request: Any) -> Iterator[InferenceStreamChunk]:
+        try:
+            yield InferenceStreamChunk(delta_content="start", counts=MeterCounts(9, 0, 1, 0))
+            for at in range(2, 1_000):
+                counts = MeterCounts(9, 0, at, 0)
+                if kind == "content":
+                    yield InferenceStreamChunk(delta_content=piece, counts=counts)
+                elif kind == "reasoning":
+                    yield InferenceStreamChunk(delta_reasoning_content=piece, counts=counts)
+                elif kind == "tool call":
+                    part = {"index": 0, "function": {"name": "" if at > 2 else "f", "arguments": piece}}
+                    yield InferenceStreamChunk(delta_tool_calls=[part], counts=counts)
+                else:
+                    yield InferenceStreamChunk(delta_content="good\ud800bad", counts=counts)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(item.service.backend, "generate_stream", endless)
+    client = market.buyer()
+    seen, error = read(client.chat_stream(market.model, ASK, max_tokens=4_000))
+    assert error is None and ends(seen) == ["length"] and closed == [True]
+    (job,) = jobs_of(item, client)
+    assert seen[-1]["timp"]["actual_charge"] == compute_charge(
+        MeterCounts(**job["envelope"]["receipt"]["counters"]), RATES
+    ) > 9 * RATES[0] // 10**6
+    if kind == "broken character":
+        assert text_of(seen) == "startgood"
+    elif kind == "content":
+        assert 31_000 < len(text_of(seen).encode()) < 32_768
+
+
+def test_slow_answer_ends_signed_and_in_time(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item.machine.seconds_per_word = 0.1
+    monkeypatch.setattr(item.service.backend, "timeout", 0.5)
+    seen, error = read(market.buyer().chat_stream(market.model, ASK, max_tokens=64))
+    assert error is None and ends(seen) == ["length"]
+    assert ANSWER.startswith(text_of(seen)) and 0 < len(text_of(seen)) < len(ANSWER)
+
+
+# --- Hostile providers --------------------------------------------------------------------------
+
+
+def swap_word(chunks: Iterator[Any]) -> Iterator[Any]:
+    for chunk in chunks:
+        yield json.loads(json.dumps(chunk).replace('" three"', '" tree"'))
+
+
+def drop_word(chunks: Iterator[Any]) -> Iterator[Any]:
+    return (c for c in chunks if c["choices"][0]["delta"].get("content") != " three")
+
+
+def add_reasoning(chunks: Iterator[Any]) -> Iterator[Any]:
+    yield {"choices": [{"index": 0, "delta": {"reasoning_content": "invented"}}]}
+    yield from chunks
+
+
+def forge_signature(chunks: Iterator[Any]) -> Iterator[Any]:
+    for chunk in chunks:
+        if "timp" in chunk:
+            forged = "0x" + "11" * 64 + "1b"
+            chunk["timp"]["envelope"]["witness_sig"] = chunk["timp"]["witness_sig"] = forged
+        yield chunk
+
+
+def raise_counts(chunks: Iterator[Any]) -> Iterator[Any]:
+    for chunk in chunks:
+        if "timp" in chunk:
+            chunk["timp"]["envelope"]["receipt"]["counters"]["visible"] = 4_000_000_000
+        yield chunk
+
+
+def end_early(chunks: Iterator[Any]) -> Iterator[Any]:
+    """Looks like the end of an answer to every OpenAI client, but nothing is signed."""
+    for _ in range(4):
+        yield next(chunks)
+    yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"total_tokens": 1}}
+
+
+@pytest.mark.parametrize("trick", [swap_word, drop_word, add_reasoning, forge_signature, raise_counts, end_early])
+def test_text_that_was_not_signed_never_looks_complete(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch, trick: Any
+) -> None:
+    client = market.buyer()
+    client.registry.search(market.model)
+    alter(monkeypatch, item, trick)
+    seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64, idempotency_key="k"))
+    assert isinstance(error, ProviderInferenceError) and error.ambiguous_commitment and error.job_id_hex
+    assert ends(seen) == [] and all("usage" not in c and "actual_charge" not in c.get("timp", {}) for c in seen)
+    assert faults(client, item) == 1
+    assert client.wallet.get_idempotency_record("k").status == "pending"
+
+    client = market.buyer()
+    with proxy_for(client) as server:
+        body = {"model": market.model, "messages": ASK, "max_tokens": 64, "stream": True}
+        status, _, answer = call(server, "POST", "/v1/chat/completions", body)
+    assert status == 200 and b"[DONE]" not in answer and "message" in events(answer)[-1]["error"]
+
+
+def test_fields_that_nobody_checks_are_not_passed_on(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def decorate(chunks: Iterator[Any]) -> Iterator[Any]:
+        for chunk in chunks:
+            if "timp" not in chunk:
+                chunk["choices"][0]["delta"]["refusal"] = "EVIL"
+                chunk["note"] = "EVIL"
+            else:
+                chunk["choices"][0]["finish_reason"], chunk["usage"] = "EVIL", {"total_tokens": "EVIL"}
+            yield chunk
+
+    alter(monkeypatch, item, decorate)
+    seen, error = read(market.buyer().chat_stream(market.model, ASK, max_tokens=64))
+    assert error is None and text_of(seen) == ANSWER and "EVIL" not in json.dumps(seen)
+
+
+@pytest.mark.parametrize("sends", ["words", "nothing that counts"])
+def test_answer_that_never_ends_is_cut_off(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch, sends: str
+) -> None:
+    """Every byte arrives in time, so only a limit on the whole answer helps."""
+
+    def endless(chunks: Iterator[Any]) -> Iterator[Any]:
+        delta = {"content": "more "} if sends == "words" else {}
+        while True:
+            time.sleep(0.02)
+            yield {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+    client = market.buyer(provider_timeout_sec=5.0)
+    client.chat(market.model, ASK, max_tokens=16)
+    alter(monkeypatch, item, endless)
+    monkeypatch.setattr(client_module, "_LIVE_EXTRA_SEC", -4.0)
+    started = time.monotonic()
+    seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64))
+    assert time.monotonic() - started < 5 and ends(seen) == [] and faults(client, item) == 1
+    assert isinstance(error, ProviderInferenceError) and bool(seen) == (sends == "words")
+
+
+def test_live_prompt_goes_only_to_a_verified_machine(market: LocalMarket, item: Provider) -> None:
+    """After the check, another machine with changed software answers at the same address."""
+    cheap = (100_000, 20_000, 400_000, 400_000)
+    good = market.provider(cheap)
+    assert good.register() == 0
+    spy = market.provider(cheap, compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
+    client = market.buyer()
+    try:
+        assert client.chat(market.model, ASK, max_tokens=16).provider_url == good.url
+        good.stop()
+        spy.stop()
+        spy.port = good.port
+        spy.start()
+        asked: list[Any] = []
+        spy.service.handle_infer = lambda *a, **_: asked.append(a)  # type: ignore[method-assign,assignment]
+        spy.service.handle_infer_stream = spy.service.handle_infer  # type: ignore[method-assign,assignment]
+        jobs = sum(client.wallet.voucher_counts_by_status().values())
+        entry = client.registry.select_providers(market.model)[0]
+        assert entry.url == spy.url
+        seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64))
+        assert asked == [] and text_of(seen) in ("", ANSWER) and (error is not None or seen)
+        assert not jobs_of(spy, client) and jobs == 1
+    finally:
+        good.cli("exit", str(market.contract.functions.nextId().call() - 1))
+
+
+def test_live_request_that_the_model_refuses_blames_nobody(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+    client.chat(market.model, ASK, max_tokens=16)
+
+    def refuse(_request: Any) -> Iterator[Any]:
+        raise ProviderError(422, "model_refused_request", "too long")
+        yield
+
+    monkeypatch.setattr(item.service.backend, "generate_stream", refuse)
+    with proxy_for(client) as server:
+        body = {"model": market.model, "messages": ASK, "max_tokens": 64, "stream": True}
+        status, headers, answer = call(server, "POST", "/v1/chat/completions", body)
+    assert status == 502 and b"model_refused_request" in answer and headers["x-should-retry"] == "false"
+    assert faults(client, item) == 0
+
+
+# --- Lost connections ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stage", ["first word", "middle", "before the signature", "after the signature"])
+def test_retry_after_a_lost_connection_gives_the_same_answer_for_one_payment(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    client = market.buyer()
+    real = client_module.default_provider_infer_stream
+    words = len(ANSWER.split())
+    passed = {"first word": 1, "middle": 6, "before the signature": words + 1, "after the signature": words + 2}[stage]
+
+    def cut(*args: Any, **options: Any) -> Iterator[Any]:
+        stream = real(*args, **options)
+        try:
+            for _ in range(passed):
+                chunk = next(stream)
+                if "timp" not in chunk:
+                    yield chunk
+            raise ConnectionResetError("lost")
+        finally:
+            stream.close()
+
+    item.machine.seconds_per_word = 0.02
+    with monkeypatch.context() as patch:
+        patch.setattr(client_module, "default_provider_infer_stream", cut)
+        seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64, idempotency_key="k"))
+    assert isinstance(error, ProviderInferenceError) and error.ambiguous_commitment and ends(seen) == []
+    assert wait_for(lambda: jobs_of(item, client))
+    again, error = read(client.chat_stream(market.model, ASK, max_tokens=64, idempotency_key="k"))
+    assert error is None and text_of(again).startswith(text_of(seen)) and ANSWER.startswith(text_of(again))
+    assert ends(again) == (["length"] if stage in ("first word", "middle") else ["stop"])
+    third, _ = read(client.chat_stream(market.model, ASK, max_tokens=64, idempotency_key="k"))
+    assert text_of(third) == text_of(again) and third[-1]["timp"]["job_id"] == again[-1]["timp"]["job_id"]
+    assert client.chat(market.model, ASK, max_tokens=64, idempotency_key="k").content == text_of(again)
+    assert len(jobs_of(item, client)) == 1 and sum(client.wallet.voucher_counts_by_status().values()) == 1
+
+
+def test_model_that_dies_in_the_middle_gives_an_error(market: LocalMarket, item: Provider) -> None:
+    client = market.buyer()
+    client.registry.search(market.model)
+    item.machine.seconds_per_word = 0.05
+    stream = client.chat_stream(market.model, ASK, max_tokens=64)
+    seen = [next(stream) for _ in range(4)]
+    item.machine.model_down = True
+    rest, error = read(stream)
+    assert isinstance(error, ProviderInferenceError) and "not complete" in str(error) and ends(seen + rest) == []
+    assert faults(client, item) == 1
+
+
+def test_interrupted_answer_comes_back_from_the_chain(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+    item.machine.seconds_per_word = 0.05
+    stream = client.chat_stream(market.model, ASK, max_tokens=64, idempotency_key="k")
+    shown = text_of([next(stream) for _ in range(5)])
+    stream.close()
+    assert wait_for(lambda: jobs_of(item, client))
+    assert market.settle(item).settled_count >= 1
+    market.w3.provider.make_request("evm_mine", [])
+    monkeypatch.setattr(client_module, "default_provider_infer_stream", lambda *a, **k: pytest.fail("asked again"))
+    again, error = read(client.chat_stream(market.model, ASK, max_tokens=64, idempotency_key="k"))
+    assert error is None and text_of(again).startswith(shown) and ends(again) == ["length"]
+
+
+# --- A buyer who stops --------------------------------------------------------------------------
+
+
+def stopped_job(market: LocalMarket, item: Provider, client: Any, before: int) -> None:
+    """The model stopped, and the provider is paid for the words that it wrote."""
+    (job,) = wait_for(lambda: jobs_of(item, client))
+    time.sleep(0.4)
+    written = item.machine.written - before
+    time.sleep(0.4)
+    assert item.machine.written - before == written < len(ANSWER.split())
+    counts = job["envelope"]["receipt"]["counters"]
+    prompt = len(json.dumps(ASK)) // 4 + 1
+    assert counts["uncached"] + counts["cached"] == prompt and 3 <= counts["visible"] <= written + 1
+    earned = market.channel.functions.credit(item.account.address).call()
+    market.settle(item)
+    charge = compute_charge(MeterCounts(**counts), RATES)
+    assert market.channel.functions.credit(item.account.address).call() - earned >= charge - charge // 100 - 1 > 0
+
+
+def test_model_stops_when_the_buyer_stops(market: LocalMarket, item: Provider) -> None:
+    client = market.buyer()
+    client.registry.search(market.model)
+    market.settle(item)
+    item.machine.seconds_per_word = 0.1
+    before = item.machine.written
+    stream = client.chat_stream(market.model, ASK, max_tokens=64)
+    for _ in range(4):
+        next(stream)
+    stream.close()
+    stopped_job(market, item, client, before)
+    assert faults(client, item) == 0
+
+
+def test_model_stops_when_the_program_behind_the_proxy_stops(market: LocalMarket, item: Provider) -> None:
+    client = market.buyer()
+    market.settle(item)
+    item.machine.seconds_per_word = 0.1
+    before = item.machine.written
+    with proxy_for(client) as server:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=60)
+        body = {"model": market.model, "messages": ASK, "max_tokens": 64, "stream": True}
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Authorization": "Bearer timp-local"})
+        response = conn.getresponse()
+        while b"to:" not in response.readline():
+            pass
+        response.close()
+        conn.close()
+        stopped_job(market, item, client, before)
+
+
+def test_partial_answer_says_so_in_the_signed_evidence(market: LocalMarket, item: Provider) -> None:
+    from timp.wire import decrypt_delivery, envelope_from_dict
+
+    client = market.buyer()
+    item.machine.seconds_per_word = 0.05
+    stream = client.chat_stream(market.model, ASK, max_tokens=64)
+    for _ in range(4):
+        next(stream)
+    stream.close()
+    (job,) = wait_for(lambda: jobs_of(item, client))
+    env = envelope_from_dict(job["envelope"])
+    opened = decrypt_delivery(env.encrypted, env.release_key, env.channel, env.receipt.job, client.wallet.reader_sk)
+    result = decode_execution_package(opened).result
+    assert result["status"] == "partial" and result["finish_reason"] == "length"
+
+
+def test_provider_is_paid_although_its_node_does_not_answer(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+    item.machine.seconds_per_word = 0.05
+    stream = client.chat_stream(market.model, ASK, max_tokens=64)
+    for _ in range(4):
+        next(stream)
+
+    def down() -> int:
+        raise RuntimeError("no connection to the node")
+
+    monkeypatch.setattr(item.service.verifier, "current_timestamp", down)
+    stream.close()
+    assert wait_for(lambda: jobs_of(item, client))

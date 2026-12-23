@@ -539,7 +539,7 @@ class TestStreamingSSE(unittest.TestCase):
             )
             chunks = list(backend.generate_stream(req))
             self.assertTrue(captured["body"]["stream"])
-            self.assertEqual(captured["body"]["stream_options"], {"include_usage": True})
+            self.assertEqual(captured["body"]["stream_options"], {"include_usage": True, "continuous_usage_stats": True})
 
             terminal = chunks[-1].result
             self.assertIsNotNone(terminal)

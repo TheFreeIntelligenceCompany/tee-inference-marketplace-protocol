@@ -21,6 +21,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import copy
 from dataclasses import dataclass, replace
 import datetime
 from email.utils import parsedate_to_datetime
@@ -1461,6 +1462,7 @@ class InferenceStreamChunk:
     delta_tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     result: InferenceResult | None = None
+    counts: MeterCounts | None = None  # Everything up to here, if the model server says so.
 
 
 def _merge_tool_call_deltas(
@@ -1840,6 +1842,13 @@ class OpenAICompatBackend(InferenceBackend):
             reasoning=reasoning_tokens,
         )
 
+    def _counts_so_far(self, usage: Any) -> MeterCounts | None:
+        """Counts in the middle of an answer. vLLM names the cached part of the prompt only at the end."""
+        try:
+            return self.parse_usage(usage, require_reasoning_tokens=self.require_reasoning_tokens)
+        except ValueError:
+            return None
+
     def generate(self, request: InferenceRequest) -> InferenceResult:
         payload: dict[str, Any] = {
             "model": self.upstream_model or request.model,
@@ -2004,7 +2013,8 @@ class OpenAICompatBackend(InferenceBackend):
             "model": self.upstream_model or request.model,
             "messages": list(request.messages),
             "stream": True,
-            "stream_options": {"include_usage": True},
+            # vLLM then counts in every event, so that an answer that ends early has an exact price.
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             "max_tokens": request.max_tokens,
         }
         if request.temperature is not None:
@@ -2042,19 +2052,20 @@ class OpenAICompatBackend(InferenceBackend):
         finish_reason: str | None = None
         usage_obj: dict[str, Any] | None = None
         total_bytes = 0
+        max_bytes = 4 * self.max_response_bytes  # Every token comes in an event of about 300 bytes.
 
         try:
             with urllib_request.urlopen(req, timeout=self.timeout) as resp:
                 while True:
-                    raw_line = resp.readline(min(65_536, self.max_response_bytes + 1))
+                    raw_line = resp.readline(min(65_536, max_bytes + 1))
                     if not raw_line:
                         break
                     total_bytes += len(raw_line)
-                    if total_bytes > self.max_response_bytes:
+                    if total_bytes > max_bytes:
                         raise ProviderError(
                             HTTPStatus.BAD_GATEWAY,
                             "upstream_response_too_large",
-                            f"upstream SSE stream exceeded {self.max_response_bytes} byte limit",
+                            f"upstream SSE stream exceeded {max_bytes} byte limit",
                         )
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
@@ -2134,6 +2145,7 @@ class OpenAICompatBackend(InferenceBackend):
                                         delta_tool_calls=[dict(tc) for tc in d_tool_calls]
                                         if d_tool_calls
                                         else None,
+                                        counts=self._counts_so_far(chunk_usage),
                                     )
                             c_finish = choice.get("finish_reason")
                             if c_finish is not None:
@@ -3951,12 +3963,6 @@ class ProviderService:
                 "synthetic_execution_stream_unsupported",
                 "the synthetic execution profile only supports non-streaming requests",
             )
-        if self.execution_profile is not None:
-            raise ProviderError(
-                HTTPStatus.BAD_REQUEST,
-                "execution_profile_stream_unsupported",
-                "strict confidential execution evidence requires non-streaming requests",
-            )
         channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
 
         model = str(payload.get("model") or self.config.model_id)
@@ -4011,6 +4017,15 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            if self.execution_profile is not None:
+                assert normalized_settings is not None
+                expected_job = create_job_commitment(
+                    expected_job,
+                    model_id=self.execution_profile.model_id,
+                    runtime_id=self.execution_profile.runtime_id,
+                    settings_id=bytes.fromhex(normalized_settings.digest),
+                    policy_id=self.execution_profile.bound_policy_id,
+                ).job_id
             if expected_job != voucher.job:
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
@@ -4337,7 +4352,8 @@ class ProviderService:
         def _live_generator() -> Iterator[dict[str, Any]]:
             committed = False
             partial_commit_attempted = False
-            margin_stopped = False
+            ended_early = False
+            counts_so_far: MeterCounts | None = None
             emitted_any_delta = False
             emitted_content_chunks: int = 0
             emitted_reasoning_chunks: int = 0
@@ -4346,6 +4362,10 @@ class ProviderService:
             emitted_tool_calls_acc: dict[int, dict[str, Any]] = {}
             e2ee_chunk_seq: int = 0
             result: InferenceResult | None = None
+            give_up = math.inf
+            if self.execution_profile is not None:
+                # As in `handle_infer`, where this limits the whole answer. It holds a slot of the server.
+                give_up = time.monotonic() + float(getattr(self.backend, "timeout", math.inf))
 
             def _seal_stream_chunk(chunk_fields: dict[str, Any]) -> str:
                 nonlocal e2ee_chunk_seq
@@ -4411,7 +4431,75 @@ class ProviderService:
                     out["tool_calls"] = d_tool_calls
                 return out
 
+            def _encode_delivery(delivery: Mapping[str, Any], status: str = "complete") -> bytes:
+                if self.execution_profile is not None:
+                    assert normalized_settings is not None
+                    return self.execution_profile.encode_result(
+                        channel=channel,
+                        job_id=voucher.job,
+                        settings_id=bytes.fromhex(normalized_settings.digest),
+                        result={"status": status, **delivery},
+                    )
+                return json.dumps(delivery, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+            room = 0
+
+            def _room_for_text() -> int:
+                """Bytes of text that fit into one signed answer."""
+                most = (1 << 32) - 1
+                empty = _build_stream_delivery_payload(
+                    d_model=max(model, self.config.model_id, *self.config.allowed_model_aliases, key=len),
+                    d_content="",
+                    d_finish_reason="tool_calls",
+                    d_counts=MeterCounts(most, most, most, most),
+                    d_reasoning="",
+                    d_tool_calls=[],
+                )
+                free = MAX_PACKAGE - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES - len(_encode_delivery(empty))
+                # Sealing encodes the text in base64 twice.
+                return free if e2ee_req is None else free * 9 // 16 - 8
+
+            def _size(value: Any) -> int:
+                """Bytes that this adds to the signed answer. Raises if it cannot be encoded."""
+                plain = self.execution_profile is not None and e2ee_req is None
+                return len(json.dumps(value, ensure_ascii=not plain, separators=(",", ":")).encode("utf-8")) - 2
+
+            def _cut_to_room(text: str) -> str:
+                nonlocal room
+                try:
+                    size = _size(text)
+                    if size <= room:
+                        room -= size
+                        return text
+                except UnicodeEncodeError:
+                    pass
+                for end, char in enumerate(text):
+                    try:
+                        size = _size(char)
+                    except UnicodeEncodeError:
+                        size = room + 1
+                    if size > room:
+                        return text[:end]
+                    room -= size
+                return text
+
+            def _tool_calls_fit(deltas: list[dict[str, Any]]) -> bool:
+                nonlocal room
+                merged = copy.deepcopy(emitted_tool_calls_acc)
+                _merge_tool_call_deltas(merged, deltas)
+                try:
+                    size = _size(_finalize_merged_tool_calls(merged) or [])
+                    size -= _size(_finalize_merged_tool_calls(emitted_tool_calls_acc) or [])
+                except UnicodeEncodeError:
+                    return False
+                if size > room:
+                    return False
+                room -= size
+                return True
+
             def _margin_breached() -> bool:
+                if time.monotonic() > give_up:
+                    return True
                 now_ts = self.clock()
                 remaining_window = voucher.valid_until - now_ts
                 channel_remaining = state.terms.deadline - now_ts
@@ -4420,7 +4508,10 @@ class ProviderService:
             def _commit_emitted_partial() -> dict[str, Any] | None:
                 """Commit a collectible ClaimEnvelope for already-emitted deltas on disconnect/timeout."""
                 try:
-                    chain_now = self.verifier.current_timestamp()
+                    try:
+                        chain_now = self.verifier.current_timestamp()
+                    except Exception:  # The work is done. Charge for it even if the node does not answer.
+                        chain_now = 0
                     effective_now = max(self.clock(), chain_now)
                     if effective_now >= voucher.valid_until or effective_now >= state.terms.deadline:
                         return None
@@ -4472,7 +4563,7 @@ class ProviderService:
                             if emitted_reasoning_chunks > 0
                             else 0
                         )
-                        raw_counts = MeterCounts(
+                        raw_counts = counts_so_far or MeterCounts(
                             uncached=uncached_lower,
                             cached=cached_lower,
                             visible=min(effective_max_tokens, visible_lower),
@@ -4493,11 +4584,7 @@ class ProviderService:
                         d_reasoning=partial_reasoning,
                         d_tool_calls=partial_tool_calls,
                     )
-                    p_plaintext = json.dumps(
-                        p_payload,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
+                    p_plaintext = _encode_delivery(p_payload, "complete" if result is not None else "partial")
                     p_encrypted, p_release_key = encrypt_delivery(
                         channel, voucher.job, reader_pk, p_plaintext
                     )
@@ -4519,14 +4606,23 @@ class ProviderService:
                         encrypted=p_encrypted,
                         release_key=p_release_key,
                     )
+                    openai_usage = self._counts_to_openai_usage(p_counts)
                     self.journal.commit_envelope(
                         envelope=p_envelope,
                         buyer=state.buyer,
                         actual_charge=p_charge,
                         now=effective_now,
+                        # A buyer that lost its connection gets the same text again, for the same payment.
+                        idempotent_stream=None
+                        if idem_key is None
+                        else {
+                            "idempotency_key": idem_key,
+                            "model": partial_model,
+                            "finish_reason": partial_finish_reason,
+                            "usage": openai_usage,
+                        },
                     )
                     env_dict = envelope_to_dict(p_envelope)
-                    openai_usage = self._counts_to_openai_usage(p_counts)
                     return {
                         "id": comp_id,
                         "object": "chat.completion.chunk",
@@ -4553,6 +4649,8 @@ class ProviderService:
                     return None
 
             try:
+                # What was sent cannot be taken back, so stop before the answer is too long to deliver.
+                room = _room_for_text()
                 yield {
                     "id": comp_id,
                     "object": "chat.completion.chunk",
@@ -4564,17 +4662,22 @@ class ProviderService:
                 backend_stream = self.backend.generate_stream(inf_req)
                 try:
                     for chunk in backend_stream:
+                        counts_so_far = chunk.counts or counts_so_far
                         if chunk.delta_reasoning_content:
                             if _margin_breached():
-                                margin_stopped = True
+                                ended_early = True
                                 break
-                            emitted_reasoning_parts.append(chunk.delta_reasoning_content)
+                            text = _cut_to_room(chunk.delta_reasoning_content)
+                            if not text:
+                                ended_early = True
+                                break
+                            emitted_reasoning_parts.append(text)
                             emitted_reasoning_chunks += 1
                             emitted_any_delta = True
                             delta_obj = (
-                                {"content": _seal_stream_chunk({"reasoning_content": chunk.delta_reasoning_content})}
+                                {"content": _seal_stream_chunk({"reasoning_content": text})}
                                 if e2ee_req is not None
-                                else {"reasoning_content": chunk.delta_reasoning_content}
+                                else {"reasoning_content": text}
                             )
                             yield {
                                 "id": comp_id,
@@ -4589,17 +4692,24 @@ class ProviderService:
                                     }
                                 ],
                             }
+                            if len(text) < len(chunk.delta_reasoning_content):
+                                ended_early = True
+                                break
                         if chunk.delta_content:
                             if _margin_breached():
-                                margin_stopped = True
+                                ended_early = True
                                 break
-                            emitted_content_parts.append(chunk.delta_content)
+                            text = _cut_to_room(chunk.delta_content)
+                            if not text:
+                                ended_early = True
+                                break
+                            emitted_content_parts.append(text)
                             emitted_content_chunks += 1
                             emitted_any_delta = True
                             delta_obj = (
-                                {"content": _seal_stream_chunk({"content": chunk.delta_content})}
+                                {"content": _seal_stream_chunk({"content": text})}
                                 if e2ee_req is not None
-                                else {"content": chunk.delta_content}
+                                else {"content": text}
                             )
                             yield {
                                 "id": comp_id,
@@ -4614,9 +4724,12 @@ class ProviderService:
                                     }
                                 ],
                             }
+                            if len(text) < len(chunk.delta_content):
+                                ended_early = True
+                                break
                         if chunk.delta_tool_calls:
-                            if _margin_breached():
-                                margin_stopped = True
+                            if _margin_breached() or not _tool_calls_fit(chunk.delta_tool_calls):
+                                ended_early = True
                                 break
                             _merge_tool_call_deltas(emitted_tool_calls_acc, chunk.delta_tool_calls)
                             emitted_content_chunks += 1
@@ -4646,7 +4759,7 @@ class ProviderService:
                     if callable(close_backend):
                         close_backend()
 
-                if margin_stopped:
+                if ended_early:
                     partial_commit_attempted = True
                     if emitted_any_delta and self.clock() < min(voucher.valid_until, state.terms.deadline):
                         terminal_chunk = _commit_emitted_partial()
@@ -4709,13 +4822,8 @@ class ProviderService:
                     d_reasoning=result.reasoning_content,
                     d_tool_calls=result.tool_calls,
                 )
-                plaintext = json.dumps(
-                    delivery_payload,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-
                 try:
+                    plaintext = _encode_delivery(delivery_payload)
                     encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
                 except ValueError as exc:
                     raise ProviderError(
@@ -6016,7 +6124,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except ProviderError as exc:
             try:
                 err_frame = (
-                    f"data: {json.dumps({'error': {'code': exc.code, 'message': exc.message}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'code': exc.code, 'message': exc.message, 'status': int(exc.status)}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 self.wfile.write(err_frame)
                 self.wfile.flush()

@@ -217,6 +217,6 @@ def test_provider_service_with_confidential_execution_profile_on_base_sepolia(tm
     )
     assert verified["model"] == "Qwen/Qwen2.5-7B-Instruct"
 
-    # Streaming is rejected under strict confidential execution profile
-    with pytest.raises(ProviderError, match="non-streaming"):
+    # A stream signs the same evidence, so it accepts this job ID, but the job is done already.
+    with pytest.raises(ProviderError, match="already recorded"):
         service.handle_infer_stream(payload)

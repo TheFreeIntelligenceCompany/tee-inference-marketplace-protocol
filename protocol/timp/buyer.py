@@ -15,8 +15,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -82,7 +82,7 @@ _LOG = logging.getLogger(__name__)
 _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
-MAX_STREAM_RESPONSE_BYTES = 1_048_576  # 1 MiB cap for SSE streaming responses
+MAX_STREAM_RESPONSE_BYTES = 4_194_304  # 4 MiB: each of up to 4,000 tokens comes in an event of about 300 bytes
 MAX_SSE_LINE_BYTES = 262_144  # 256 KiB per-line SSE cap (covers 32 KiB hex ciphertext + JSON framing)
 MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
 _TDX_TEE_TYPE = 0x00000081
@@ -4932,6 +4932,7 @@ def default_provider_infer_stream(
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
 
+    dial: Any = _NoGuard()
     if scheme == "http":
         if not allow_insecure_http:
             raise RuntimeError(
@@ -4954,7 +4955,7 @@ def default_provider_infer_stream(
                     "utf-8", errors="replace"
                 )
                 conn.close()
-                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
+                raise ProviderHTTPError(resp.status, detail)
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             raise RuntimeError(f"provider connection error: {exc}") from exc
@@ -4982,6 +4983,7 @@ def default_provider_infer_stream(
             timeout=timeout,
             context=ctx,
         )
+        dial = guard_connection(conn, attestation_verifier, timeout)
         try:
             conn.connect()
             if conn.sock is None:
@@ -5000,14 +5002,13 @@ def default_provider_infer_stream(
                 detail = _read_bounded(resp, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
                     "utf-8", errors="replace"
                 )
-                conn.close()
-                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
-        except TLSPinMismatchError:
+                raise ProviderHTTPError(resp.status, detail)
+        except BaseException as exc:
             conn.close()
+            dial.close()
+            if isinstance(exc, (OSError, http.client.HTTPException)):
+                raise RuntimeError(f"provider connection error: {exc}") from exc
             raise
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
-            conn.close()
-            raise RuntimeError(f"provider connection error: {exc}") from exc
     else:
         raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
@@ -5039,7 +5040,9 @@ def default_provider_infer_stream(
                     raise RuntimeError("provider SSE chunk must be a JSON object")
                 yield parsed_chunk
         finally:
+            resp.close()  # It owns the socket. Closing it tells the provider to stop the model.
             conn.close()
+            dial.close()
 
     return _iter_sse()
 
@@ -5127,6 +5130,41 @@ def _normalize_tool_calls_for_compare(
     return result
 
 
+def _require_same_text(
+    completion: Mapping[str, Any],
+    streamed_content: str,
+    streamed_reasoning: str,
+    streamed_tool_calls: Sequence[Mapping[str, Any]] | None,
+) -> None:
+    """Raise unless a stream that carried text carried exactly the text of the verified answer."""
+    verified_content = ""
+    verified_reasoning = ""
+    verified_tool_calls: list[dict[str, Any]] | None = None
+    choices = completion.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        msg = choices[0].get("message")
+        if isinstance(msg, Mapping):
+            if isinstance(msg.get("content"), str):
+                verified_content = msg["content"]
+            if isinstance(msg.get("reasoning_content"), str):
+                verified_reasoning = msg["reasoning_content"]
+            raw_tc = msg.get("tool_calls")
+            if isinstance(raw_tc, list):
+                verified_tool_calls = raw_tc
+    had_streamed_deltas = (
+        bool(streamed_content) or bool(streamed_reasoning) or bool(streamed_tool_calls)
+    )
+    if had_streamed_deltas:
+        if verified_content != streamed_content:
+            raise ValueError("streamed content does not match cryptographically verified delivery payload")
+        if verified_reasoning != streamed_reasoning:
+            raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
+        if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
+            streamed_tool_calls
+        ):
+            raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
+
+
 def _verify_timp_stream_chunk(
     wallet: BuyerWallet,
     channel_id: bytes,
@@ -5168,34 +5206,82 @@ def _verify_timp_stream_chunk(
         )
 
     completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
-    verified_content = ""
-    verified_reasoning = ""
-    verified_tool_calls: list[dict[str, Any]] | None = None
-    choices = completion.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        msg = choices[0].get("message")
-        if isinstance(msg, Mapping):
-            if isinstance(msg.get("content"), str):
-                verified_content = msg["content"]
-            if isinstance(msg.get("reasoning_content"), str):
-                verified_reasoning = msg["reasoning_content"]
-            raw_tc = msg.get("tool_calls")
-            if isinstance(raw_tc, list):
-                verified_tool_calls = raw_tc
-    had_streamed_deltas = (
-        bool(streamed_content) or bool(streamed_reasoning) or bool(streamed_tool_calls)
-    )
-    if had_streamed_deltas:
-        if verified_content != streamed_content:
-            raise ValueError("streamed content does not match cryptographically verified delivery payload")
-        if verified_reasoning != streamed_reasoning:
-            raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
-        if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
-            streamed_tool_calls
-        ):
-            raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
-
+    _require_same_text(completion, streamed_content, streamed_reasoning, streamed_tool_calls)
     return completion, actual_charge
+
+
+@dataclass
+class ShownText:
+    """What a live stream has shown to the buyer. The signed answer must hold exactly the same."""
+
+    content: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.content or self.reasoning or self.tool_calls)
+
+    def require_same(self, completion: Mapping[str, Any]) -> None:
+        _require_same_text(
+            completion,
+            "".join(self.content),
+            "".join(self.reasoning),
+            _finalize_merged_tool_calls(self.tool_calls),
+        )
+
+
+def _known_tool_call_fields(deltas: Sequence[Any]) -> list[dict[str, Any]]:
+    """Keep what is compared with the signed answer later."""
+    out: list[dict[str, Any]] = []
+    for pos, raw in enumerate(deltas):
+        if not isinstance(raw, Mapping):
+            continue
+        index = raw.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            index = pos
+        function = raw.get("function") if isinstance(raw.get("function"), Mapping) else {}
+        out.append(
+            {"index": index}
+            | {k: raw[k] for k in ("id", "type") if isinstance(raw.get(k), str)}
+            | {"function": {k: function[k] for k in ("name", "arguments") if isinstance(function.get(k), str)}}
+        )
+    return out
+
+
+def read_live_answer(
+    chunks: Iterator[Mapping[str, Any]], shown: ShownText
+) -> Generator[dict[str, Any], None, Mapping[str, Any]]:
+    """Yield the text of a provider's stream as deltas, and return its final `timp` object, unchecked.
+
+    Only text that `shown` records gets through. A finish reason, for example, does not: nothing may
+    look like the end of an answer before its signature is checked.
+    """
+    for chunk in chunks:
+        error = chunk.get("error")
+        if isinstance(error, Mapping):
+            status = error.get("status")
+            raise ProviderHTTPError(
+                status if isinstance(status, int) else 502,
+                json.dumps({"error": error.get("code"), "message": error.get("message")}),
+            )
+        choices = chunk.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        raw = choice.get("delta") if isinstance(choice, Mapping) else None
+        delta: dict[str, Any] = {}
+        if isinstance(raw, Mapping):
+            for name, parts in (("reasoning_content", shown.reasoning), ("content", shown.content)):
+                text = raw.get(name)
+                if isinstance(text, str) and text:
+                    parts.append(text)
+                    delta[name] = text
+            if isinstance(raw.get("tool_calls"), list) and raw["tool_calls"]:
+                delta["tool_calls"] = _known_tool_call_fields(raw["tool_calls"])
+                _merge_tool_call_deltas(shown.tool_calls, delta["tool_calls"])
+        if delta:
+            yield delta
+        if isinstance(chunk.get("timp"), Mapping):
+            return chunk["timp"]
+    raise RuntimeError("the connection ended before the provider signed the answer")
 
 
 def _synthesized_replay_delta_chunks(completion: Mapping[str, Any]) -> list[dict[str, Any]]:
