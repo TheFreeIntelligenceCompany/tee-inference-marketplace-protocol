@@ -3271,7 +3271,7 @@ class ProviderService:
         except Exception as exc:
             logging.getLogger(__name__).warning("could not read the daily key: %s", type(exc).__name__)
             raise ProviderError(
-                HTTPStatus.SERVICE_UNAVAILABLE, "rpc_unavailable", "could not read the daily key from the market contract"
+                HTTPStatus.SERVICE_UNAVAILABLE, "rpc_unavailable", "could not read the daily key; check TIMP_MARKET_ADDRESS and the blockchain node of this machine"
             ) from None
         finally:
             self._unpaid_slots.release()
@@ -6120,8 +6120,10 @@ def _load_operator_settings(path: Path = Path("/run/timp-operator.json")) -> Non
             raise ValueError(f"operator settings need {name}")
         os.environ[name] = settings[name]
     market = settings.get("TIMP_MARKET_ADDRESS")  # Optional: lets the payee's daily key drain the machine.
-    if market is not None:
-        os.environ["TIMP_MARKET_ADDRESS"] = to_checksum_address(market)
+    if market:
+        from timp.market import _address
+
+        os.environ["TIMP_MARKET_ADDRESS"] = _address(market)
 
 
 def _build_service_from_env() -> ProviderService:

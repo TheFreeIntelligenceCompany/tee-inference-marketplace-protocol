@@ -21,6 +21,7 @@ contract ProviderMarket {
     error InvalidConfig();
     error InvalidListing();
     error BondTooSmall();
+    error FeeTooHigh();
     error NotProvider();
     error NotActive();
     error Expired();
@@ -139,9 +140,11 @@ contract ProviderMarket {
 
     /// @notice Raise the bond of a current listing to `bond`. The paid time does not change.
     ///         The caller pays the difference and `raiseFee`. The whole bond belongs to the owner.
-    function raise(uint256 id, uint128 bond) external {
+    /// @param maxFee Highest accepted fee. Anyone can renew the listing just before, and more paid time costs more.
+    function raise(uint256 id, uint128 bond, uint256 maxFee) external {
         Listing storage l = _managed(id);
         uint256 fee = raiseFee(id, bond);
+        if (fee > maxFee) revert FeeTooHigh();
         uint256 added = bond - l.bond;
         accruedFees += fee;
         l.bond = bond;

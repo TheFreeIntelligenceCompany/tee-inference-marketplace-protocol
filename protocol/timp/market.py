@@ -81,6 +81,7 @@ MIN_SEARCH_INTERVAL = 5.0
 MAX_COOLDOWN = 3_600.0
 KNOWN_COOLDOWN = 60.0
 MISMATCH_SECONDS = 600.0
+PAYEE_FAILURE_SECONDS = 86_400.0
 DRAIN_POLL_SECONDS = 3.0
 DEFAULT_MAX_PRICE = 100_000_000  # Also the default in `TimpConfig`.
 
@@ -113,7 +114,7 @@ MARKET_ABI: list[dict[str, Any]] = [
     _fn("register", [("model", "bytes32"), ("rates", "uint32[4]"), ("url", "bytes"), ("bond", "uint128")], ["uint256"]),
     _fn("update", [("id", "uint256"), ("rates", "uint32[4]"), ("url", "bytes")]),
     _fn("renew", [("id", "uint256")]),
-    _fn("raise", [("id", "uint256"), ("bond", "uint128")]),
+    _fn("raise", [("id", "uint256"), ("bond", "uint128"), ("maxFee", "uint256")]),
     _fn("raiseFee", [("id", "uint256"), ("bond", "uint128")], ["uint256"], view=True),
     _fn("setDailyKey", [("key", "address")]),
     _fn("dailyKeyOf", [("owner", "address")], ["address"], view=True),
@@ -138,6 +139,8 @@ _CONTRACT_ERRORS = {
     "BondTooSmall": "the bond is below the market's minimum",
     "NotProvider": "this key does not own that listing, or its bond has already been withdrawn",
     "NotActive": "that listing does not exist or has left the market",
+    "FeeTooHigh": "somebody has just renewed that listing, so the raise must pay for more time; nothing was paid; "
+    "see the new date with `show`, then try again",
     "Expired": "the fee of that listing ran out; `renew` it first",
     "NotExpired": "that listing can only be removed 14 days after it expires",
     "TooEarly": "that listing is already paid more than 30 days ahead",
@@ -989,6 +992,8 @@ class MarketRegistry(ProviderRegistry):
         if not named:
             self.history.passed(url, listing.id)
         self._payees[terms.meter] = terms.provider
+        _, payee_failures, retry_at = self.history.get(f"payee:{terms.provider}")
+        spoiled_until = retry_at + PAYEE_FAILURE_SECONDS
         return ProviderEntry(
             provider_id=f"market:{listing.id}",
             url=url,
@@ -999,8 +1004,9 @@ class MarketRegistry(ProviderRegistry):
             expected_meter_address=terms.meter,
             price_per_1m_input_micro_usdc=max(terms.rates[:2]),
             price_per_1m_output_micro_usdc=max(terms.rates[2:]),
-            # The payee is measured, so neither a new name nor a restart gives a clean record.
-            priority=max(self.history.get(url)[1], self.history.get(f"payee:{terms.provider}")[1]),
+            # The payee is measured, so neither a new name nor a restart gives a clean record. It is forgotten
+            # after a day, because a thief with the payee's daily key can spoil it with a machine of its own.
+            priority=max(self.history.get(url)[1], payee_failures if spoiled_until > time.time() else 0),
             **{f"expected_{r}": v for r, v in terms.registers.items()},
         )
 
@@ -1219,6 +1225,8 @@ def add_cli(subparsers: Any) -> None:
     )
     p.add_argument("id", type=int)
     p.add_argument("--bond", type=int, required=True, help="The new total bond in micro-USDC.")
+    p.add_argument("--owner", help="Owner of the listing. Required with a daily key, because the bond will be the owner's.")
+    p.add_argument("--pay-30-days", action="store_true", help="Raise now, although less than 29 days are left.")
     p = action(
         "daily-key",
         "Choose the key that may update and raise your listings and drain your machines. It cannot move bonds or "
@@ -1377,12 +1385,21 @@ def run_cli(args: argparse.Namespace) -> int:
             raise ValueError(_CONTRACT_ERRORS["NotActive"])
         if me != item.provider and daily_key(w3, market, item.provider) != me:
             raise ValueError(f"listing {args.id} belongs to {item.provider}, and this key {me} is not its daily key")
+        if me != item.provider and (not args.owner or _address(args.owner) != item.provider):
+            raise ValueError(f"listing {args.id} and its bond belong to {item.provider}; if that is right, add --owner {item.provider}")
         if args.bond <= item.bond:
             raise ValueError(f"the bond is {item.bond} micro-USDC already; --bond is the new total and must be higher")
     if args.action in ("register", "renew", "raise"):
         if args.action == "raise":
             fee = int(fns.raiseFee(args.id, args.bond).call())
             cost = args.bond - item.bond + fee
+            left = item.paid_until - w3.eth.get_block("latest")["timestamp"]
+            if left < 29 * 86_400 and not args.pay_30_days:
+                raise ValueError(
+                    f"the fee of {fee} micro-USDC covers 30 days, but only {left // 86_400} full days are left; run `renew` "
+                    "first to pay only for what you use, or add --pay-30-days"
+                )
+            print(f"This costs {cost} micro-USDC: {args.bond - item.bond} for the bond and at most {fee} for the fee.")
         else:
             bond = args.bond if args.action == "register" else int(fns.get(args.id).call()[3])
             cost = int(fns.feeFor(bond).call()) + (bond if args.action == "register" else 0)
@@ -1399,7 +1416,7 @@ def run_cli(args: argparse.Namespace) -> int:
         assert terms is not None
         call = fns.update(args.id, list(terms.rates), clean_url(args.url).encode())
     elif args.action == "raise":
-        call = fns["raise"](args.id, args.bond)
+        call = fns["raise"](args.id, args.bond, fee)
     elif args.action == "withdraw":
         call = fns.withdraw(args.id, _payout_address(args.to) if args.to else me)
     else:
@@ -1416,7 +1433,7 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.action in ("register", "renew"):
         print(f"Paid until {_day(item.paid_until)}. Renew before then.")
     elif args.action == "raise":
-        print(f"The bond is now {item.bond} micro-USDC. The fee was at most {fee} micro-USDC.")
+        print(f"The bond of {item.provider} is now {item.bond} micro-USDC.")
         print(f"Still paid until {_day(item.paid_until)}. From then on, 30 days cost {fns.feeFor(item.bond).call()} micro-USDC.")
     elif args.action in ("exit", "prune"):
         print(f"The bond can be withdrawn from {_day(item.unlock_at)}.")

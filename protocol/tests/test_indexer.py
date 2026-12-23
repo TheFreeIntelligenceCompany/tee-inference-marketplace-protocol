@@ -35,7 +35,7 @@ def story() -> Iterator[SimpleNamespace]:
         charge = client.chat(market.model, [{"role": "user", "content": "hi"}], max_tokens=16).charge_micro_usdc
         assert market.settle(good).settled_count == 1
         market.send(good.account, market.usdc.functions.approve(market.contract.address, 2 * BOND))
-        market.send(good.account, fns["raise"](1, 2 * BOND))
+        market.send(good.account, fns["raise"](1, 2 * BOND, FEE))
         daily = market.wallet()[0].address
         for key in (market.owner, daily):
             market.send(good.account, fns.setDailyKey(key))

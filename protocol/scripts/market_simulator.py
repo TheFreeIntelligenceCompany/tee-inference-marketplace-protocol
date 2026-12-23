@@ -292,7 +292,7 @@ def main() -> int:
         daily, daily_file = market.wallet()
         assert normal.cli("daily-key", daily.address) == 0
         listing = str(market.contract.functions.nextId().call() - 2)
-        assert normal.cli("raise", listing, "--bond", str(2 * BOND), key_file=daily_file) == 0
+        assert normal.cli("raise", listing, "--bond", str(2 * BOND), "--owner", normal.account.address, key_file=daily_file) == 0
         assert normal.cli("exit", listing, key_file=daily_file) == 1
 
         print("\n== Hostile providers list themselves too")

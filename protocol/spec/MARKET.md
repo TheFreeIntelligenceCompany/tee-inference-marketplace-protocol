@@ -126,6 +126,7 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | C5 | Remove a rival in the same second that its fee runs out, or while a pause of USDC blocks renewals | The 14 days are reserved for a late renewal | `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
 | C7 | Avoid the fee by listing with a small bond and raising it later | A raise pays for the added part for all the time that is paid ahead, and for 30 days at least, as a new listing does. It never changes the paid time | `testFuzz_raise_neverAvoidsTheFee`, `test_raise_justBeforeExpiryCostsAWholePeriod` |
 | C8 | Take the bond or the earnings with a stolen daily key | The daily key can only update, raise and drain. It cannot exit, withdraw, collect, change the owner or name another daily key for it. See [Two keys](#two-keys) | `test_stolenDailyKeyCannotTakeOrRedirectTheBond`, `test_daily_key_works_but_cannot_take_money` |
+| C9 | Renew a listing just before its owner raises the bond, so that the raise costs up to twice as much | The caller of `raise` gives the highest fee that it accepts | `test_raise_strangersRenewalCannotRaiseTheFeeUnnoticed`, `test_renewal_by_a_stranger_during_a_raise_costs_nothing` |
 
 ### Attacks by buyers
 
@@ -242,10 +243,11 @@ Between the restart and `update`, buyers refuse the machine because its price is
 
     timp market raise ID --bond 250000000 --private-key-file key
 
-`--bond` is the new total. The listing stays, and so does the date until which it is paid. You pay the difference and a
-fee for it: the normal fee for the time that is paid ahead, and for 30 days at least. If less than 30 days are left, run
-`renew` first. The raise then costs only what you use. A bond cannot be lowered, except by leaving. An expired
-listing must be renewed before it can be raised.
+`--bond` is the new total. The listing stays, and so does the date until which it is paid. You pay the difference and
+a fee for it: the normal fee for the time that is paid ahead, and for 30 days at least. If less than 29 days are left,
+the command asks you to run `renew` first, because the raise then costs only what you use. `--pay-30-days` raises at
+once. If somebody renews your listing at the same moment, the fee would be higher, and the raise is refused. A bond
+cannot be lowered, except by leaving. An expired listing must be renewed before it can be raised.
 
 ### Two keys
 
@@ -260,12 +262,15 @@ can name a second key for daily work:
 | `update`, `raise`, `drain` | yes | yes | no |
 | `renew`, `prune`, run a keeper | yes | yes | yes |
 
-There is one daily key for all listings of an owner. It pays for `raise` and `renew` with its own USDC, and a bond that it
-raises belongs to the owner.
+There is one daily key for all listings of an owner. Anybody can name any address as a daily key, so `raise` with a
+daily key also needs `--owner 0xYourPayee`: otherwise a mistyped ID could give your money to a stranger. The daily key
+pays for `raise` and `renew` with its own USDC, and a bond that it raises belongs to the owner.
 
-A thief with the daily key can point the listing at a wrong address or price, so that buyers no longer find the machine, and
-can drain the machine. Machines name their payee themselves, so buyers never pay the thief. The thief can also take the
-USDC and ETH on the daily key itself, so keep little there. To end it, name another daily key, or `none`, with the owner's
+A thief with the daily key can point the listing at a wrong address or price, so that buyers no longer find the
+machine, and can drain the machine. The thief can also point it at another genuine machine that names you as payee and
+then fails. Buyers who used that machine rank all your machines lower, until one of them serves that buyer or about a
+day has passed. Machines name their payee themselves, so buyers never pay the thief. The thief can also take the USDC
+and ETH on the daily key itself, so keep little there. To end it, name another daily key, or `none`, with the owner's
 key. The old key is worthless from that transaction on, also for machines that already run. Then run `update` for each
 listing, and restart a machine that was drained.
 

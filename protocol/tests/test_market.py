@@ -719,6 +719,13 @@ def test_operator_settings_are_limited(tmp_path: Path, monkeypatch: pytest.Monke
     path.write_text(json.dumps({**wanted, "TIMP_MARKET_ADDRESS": "0x12"}), "utf-8")
     with pytest.raises(ValueError):
         _load_operator_settings(path)
+    path.write_text(json.dumps({**wanted, "TIMP_MARKET_ADDRESS": market[:-1] + "e"}), "utf-8")
+    with pytest.raises(ValueError, match="typing errors"):
+        _load_operator_settings(path)
+    os.environ.clear()
+    path.write_text(json.dumps({**wanted, "TIMP_MARKET_ADDRESS": ""}), "utf-8")
+    _load_operator_settings(path)
+    assert os.environ == wanted
 
 
 def _entry(market: LocalMarket, url: str, meter: str) -> ProviderEntry:
@@ -940,7 +947,7 @@ def test_bond_is_raised_without_leaving(alone: LocalMarket, capsys: pytest.Captu
 
     assert item.cli("raise", listing, "--bond", "250000000") == 0
     out = capsys.readouterr().out
-    assert f"raise listing {listing}" in out and "bond is now 250000000" in out and "at most 1500000 " in out
+    assert f"raise listing {listing}" in out and f"{item.account.address} is now 250000000" in out and "at most 1500000 " in out
     assert "30 days cost 2500000 " in out
     assert _state(alone, int(listing))[3] == 250_000_000 and _state(alone, int(listing))[1] == paid_until
     assert before - balance() == 151_500_000
@@ -963,14 +970,67 @@ def test_bond_is_raised_without_leaving(alone: LocalMarket, capsys: pytest.Captu
     ):
         assert item.cli(*args, **options) == 1, args
         assert text in capsys.readouterr().err, args
-    _later(alone, 46)
+    _later(alone, 20)
     assert item.cli("raise", listing, "--bond", "360000000") == 1
+    assert "fee of 100000 micro-USDC covers 30 days, but only 24 full days" in capsys.readouterr().err
+    before = balance()
+    assert item.cli("raise", listing, "--bond", "360000000", "--pay-30-days") == 0
+    assert before - balance() == 10_100_000
+    _later(alone, 26)
+    assert item.cli("raise", listing, "--bond", "370000000") == 1
     assert "`renew` it first" in capsys.readouterr().err
     assert item.cli("exit", listing) == 0
     capsys.readouterr()
-    assert item.cli("raise", listing, "--bond", "360000000") == 1
+    assert item.cli("raise", listing, "--bond", "370000000") == 1
     assert "left the market" in capsys.readouterr().err
-    assert _state(alone, int(listing))[3] == 350_000_000
+    assert _state(alone, int(listing))[3] == 360_000_000
+
+
+def test_renewal_by_a_stranger_during_a_raise_costs_nothing(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item, stranger = alone.provider(), alone.provider(CHEAP)
+    assert item.register() == 0
+    listing = str(_id_of(alone, item.url))
+    alone.send(item.account, alone.usdc.functions.approve(alone.contract.address, 2**255))
+    before = alone.usdc.functions.balanceOf(item.account.address).call()
+    real = market_module._send
+
+    def renew_first(*args: Any) -> Any:
+        monkeypatch.setattr(market_module, "_send", real)
+        assert stranger.cli("renew", listing) == 0
+        return real(*args)
+
+    monkeypatch.setattr(market_module, "_send", renew_first)
+    assert item.cli("raise", listing, "--bond", "5000000000") == 1
+    assert "somebody has just renewed" in capsys.readouterr().err
+    assert alone.usdc.functions.balanceOf(item.account.address).call() == before
+
+
+def test_spoiled_record_of_a_payee_is_forgotten_after_a_day(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thief with the daily key points the listing at its own machine, which names the same payee and fails."""
+    owner, rival = alone.provider(CHEAP), alone.provider()
+    owner_address = owner.account.address
+    daily, daily_file = alone.wallet()
+    assert owner.register() == 0 and rival.register() == 0 and owner.cli("daily-key", daily.address) == 0
+    listing, policy = str(_id_of(alone, owner.url)), ("--policy", str(alone.policy_file))
+    evil = alone.provider(CHEAP, payee=owner_address)
+    evil.machine.model_down = True
+    assert owner.cli("update", listing, evil.url, *policy, key_file=daily_file) == 0
+    client = alone.buyer()
+    with pytest.raises(Exception):
+        _ask(client, alone)
+    assert owner.cli("daily-key", "none") == 0 and owner.cli("update", listing, owner.url, *policy) == 0
+
+    def rank() -> int:
+        return client.registry.check_url(alone.model, owner.url).priority
+
+    assert rank() > 0
+    now = time.time
+    monkeypatch.setattr(market_module.time, "time", lambda: now() + 2 * 86_400)
+    assert rank() == 0
 
 
 def test_daily_key_works_but_cannot_take_money(alone: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
@@ -997,7 +1057,10 @@ def test_daily_key_works_but_cannot_take_money(alone: LocalMarket, capsys: pytes
     assert alone.cli("show", listing) == 0 and f"daily key {daily.address}" in capsys.readouterr().out
 
     assert by_daily("update", listing, moved, *policy) == 0
-    assert by_daily("raise", listing, "--bond", "200000000") == 0
+    assert by_daily("raise", listing, "--bond", "200000000") == 1
+    assert f"belong to {owner}; if that is right, add --owner {owner}" in capsys.readouterr().err
+    assert by_daily("raise", listing, "--bond", "200000000", "--owner", daily.address) == 1
+    assert by_daily("raise", listing, "--bond", "200000000", "--owner", owner) == 0
     assert by_daily("renew", listing) == 0
     state = Listing.from_chain(int(listing), _state(alone, int(listing)))
     assert (state.provider, state.bond, state.url) == (owner, 200_000_000, moved)
