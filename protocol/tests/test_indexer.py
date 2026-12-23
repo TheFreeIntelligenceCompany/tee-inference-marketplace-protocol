@@ -17,7 +17,7 @@ sys.path.insert(0, str(PROTOCOL / "scripts"))
 
 from market_simulator import BOND, RATES, local_market  # noqa: E402
 
-from timp import indexer  # noqa: E402
+from timp import devnet, indexer  # noqa: E402
 
 FEE = BOND // 100  # One 30-day listing fee.
 CHEAPER = (200_000, 40_000, 800_000, 800_000)
@@ -82,7 +82,10 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
         "paid_until": paid_until,
         "provider_jobs": 1,
         "provider_gross": story.charge,
+        "provider_fees": 0,  # 1% of this small charge rounds down to nothing.
     }
+    assert (out["market"], out["contract"]) == (story.market.contract.address, story.market.channel.address)
+    assert out["terms"] == {"min_bond": 25_000_000, "listing_fee_bps": 100, "answer_fee_bps": 100}
     assert (evil["state"], evil["url"], gone["state"], gone["url"]) == ("leaving", None, "gone", None)
     assert evil["provider_jobs"] == evil["provider_gross"] == 0
     assert "script" not in (tmp_path / "market.json").read_text("utf-8")
@@ -178,6 +181,8 @@ def test_an_answer_fee_is_counted_once(tmp_path: Path) -> None:
     db = indexer.open_db(tmp_path / "fee.db")
     channel, job = b"\x01" * 32, b"\x02" * 32
     events = [
+        ("Listed", {"id": 1, "provider": "0xP", "model": job, "bond": 100}),
+        ("Updated", {"id": 1, "rates": [1, 1, 1, 1], "url": b"https://p.example"}),
         ("Funded", {"channel": channel, "buyer": "0xB", "provider": "0xP", "deposited": 900}),
         ("Delivered", {"channel": channel, "job": job, "packageHash": job, "amount": 500}),
         ("Fee", {"channel": channel, "job": job, "amount": 5}),
@@ -185,7 +190,33 @@ def test_an_answer_fee_is_counted_once(tmp_path: Path) -> None:
     for _ in range(2):
         for index, (name, args) in enumerate(events):
             indexer.apply(db, name, args, "0xt", index, 1, 86_400)
-    creator = indexer.snapshot(db)["creator"]
+    out = indexer.snapshot(db)
+    creator, listing = out["creator"], out["listings"][0]
+    assert (listing["provider_jobs"], listing["provider_gross"], listing["provider_fees"]) == (1, 500, 5)
     assert creator["answer_fees"] == 5
     assert (creator["daily"][0]["gross"], creator["daily"][0]["jobs"], creator["daily"][0]["answer_fees"]) == (500, 1, 5)
     db.close()
+
+
+def test_terms_of_a_payment_contract_without_a_fee(story: SimpleNamespace, tmp_path: Path) -> None:
+    """A contract without `feeBps` takes no share. An address without a contract is an error, not a share of 0."""
+    market = story.market
+    plain, _ = devnet._deploy_contract(market.w3, market.owner, "DeliveryChannel", market.usdc.address)
+    args = args_for(story, tmp_path)
+    args[args.index("--contract") + 1] = plain.address
+    assert indexer.main(args) == 0
+    out = json.loads((tmp_path / "market.json").read_text("utf-8"))
+    assert out["terms"] == {"min_bond": 25_000_000, "listing_fee_bps": 100, "answer_fee_bps": 0}
+    args = args_for(story, tmp_path, "empty")
+    args[args.index("--contract") + 1] = "0x" + "11" * 20
+    assert indexer.main(args) == 1
+    assert not (tmp_path / "empty.json").exists()
+
+
+def test_a_database_from_before_the_terms_gets_them(story: SimpleNamespace, tmp_path: Path) -> None:
+    before = run(story, tmp_path)
+    db = indexer.open_db(tmp_path / "market.db")
+    with db:
+        db.execute("DELETE FROM meta WHERE k IN ('min_bond', 'listing_fee_bps', 'answer_fee_bps')")
+    db.close()
+    assert run(story, tmp_path) == before

@@ -19,6 +19,7 @@ from typing import Any
 
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
 from timp.market import clean_url, model_key
 from timp.recovery import get_logs_chunked
@@ -51,6 +52,11 @@ CHANNEL_EVENTS = [
     _event("Closed", "*bytes32 channel, uint128 returned"),
     # Only a payment contract with a creator fee emits this.
     _event("Fee", "*bytes32 channel, *bytes32 job, uint128 amount"),
+]
+
+_GETTERS = [
+    {"type": "function", "name": name, "inputs": [], "outputs": [{"type": "uint256", "name": ""}], "stateMutability": "view"}
+    for name in ("minBond", "feeBps")
 ]
 
 _SCHEMA = """
@@ -114,6 +120,19 @@ def apply(db: sqlite3.Connection, name: str, args: Mapping[str, Any], tx: str, l
         )
 
 
+def _read_terms(w3: Any, market: str, contract: str) -> dict[str, int]:
+    """The minimum bond and both fees. They are fixed at deployment."""
+    listing = w3.eth.contract(address=market, abi=_GETTERS).functions
+    terms = {"min_bond": int(listing.minBond().call()), "listing_fee_bps": int(listing.feeBps().call())}
+    try:
+        terms["answer_fee_bps"] = int(w3.eth.contract(address=contract, abi=_GETTERS).functions.feeBps().call())
+    except (BadFunctionCallOutput, ContractLogicError):
+        if not w3.eth.get_code(contract):
+            raise
+        terms["answer_fee_bps"] = 0  # A payment contract without a creator fee has no such function.
+    return terms
+
+
 def index_once(
     w3: Any,
     db: sqlite3.Connection,
@@ -131,6 +150,10 @@ def index_once(
     if any(k in meta and meta[k] != v for k, v in identity.items()):
         # Not an `Exception`, so that the loop stops instead of retrying.
         raise SystemExit("this database belongs to another chain, market or contract; use another --db")
+    if "answer_fee_bps" not in meta:
+        terms = _read_terms(w3, market, contract)
+        with db:
+            db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", (identity | terms).items())
 
     decoders = {}
     for address, abi in ((market, MARKET_EVENTS), (contract, CHANNEL_EVENTS)):
@@ -192,9 +215,10 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
     ).fetchall()
     earned: dict[str, list[int]] = {}
     for j in jobs:
-        total = earned.setdefault(j["provider"], [0, 0])
+        total = earned.setdefault(j["provider"], [0, 0, 0])
         total[0] += 1
         total[1] += j["gross"]
+        total[2] += j["fee"]
 
     listings, offers = [], {}
     for x in db.execute("SELECT * FROM listing ORDER BY id"):
@@ -205,7 +229,7 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
         else:
             state = "expired" if x["paid_until"] < now else "active"
         price = prices[x["id"]]
-        count, gross = earned.get(x["provider"], (0, 0))
+        count, gross, fees = earned.get(x["provider"], (0, 0, 0))
         item = {
             "id": x["id"],
             "provider": x["provider"],
@@ -218,6 +242,7 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
             "paid_until": x["paid_until"],
             "provider_jobs": count,
             "provider_gross": gross,
+            "provider_fees": fees,
         }
         listings.append(item)
         if state == "active" and item["url"]:
@@ -260,6 +285,9 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
         "chain_id": meta.get("chain_id"),
         "block": meta.get("block"),
         "block_time": now,
+        "market": meta.get("market"),
+        "contract": meta.get("contract"),
+        "terms": {k: meta.get(k) for k in ("min_bond", "listing_fee_bps", "answer_fee_bps")},
         "listings": listings,
         "models": [
             {
