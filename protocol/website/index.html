@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <!-- Address of the indexer's file. For another origin, add that origin to connect-src above. -->
+  <meta name="market-data" content="market.json">
+  <title>Freepi · Inference market</title>
+  <meta name="description" content="Models, prices and providers of an open market for private AI answers.">
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="wrap">
+    <header class="bar">
+      <a class="brand" href="#main"><img src="logo.svg" alt="" width="28" height="28"><span>Freepi</span><span class="prod">Inference market</span></a>
+      <nav aria-label="Sections">
+        <a href="#buy">Buy</a>
+        <a href="#sell">Sell</a>
+        <a href="#provider">My listing</a>
+        <a href="#numbers">Numbers</a>
+        <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <div class="hero">
+        <h1>An open market for private AI answers.</h1>
+        <p class="lede">Anybody can list a machine. Your own program checks its hardware and software before it sends money or a prompt.</p>
+        <div id="status" role="status" class="status">Loading the market data…</div>
+        <noscript><p class="status bad">This page needs JavaScript to read the market data.</p></noscript>
+      </div>
+
+      <section id="buy" aria-labelledby="buy-h">
+        <h2 id="buy-h">Models and prices</h2>
+        <p class="quiet">Lowest advertised price of each kind, in USDC for a million tokens. They can come from different providers.</p>
+        <p class="nodata quiet"></p>
+        <div class="data"><div id="models"></div></div>
+
+        <p class="note"><strong>A listing is an advertisement.</strong> Nobody approved it, and this page has not checked it. The buyer's program checks each machine itself, refuses one whose price differs from its listing, and uses the cheapest that passed.</p>
+
+        <h3 id="start-h">Start buying</h3>
+        <p>You need a key that holds USDC and a little ETH for gas, the address of a blockchain node, and a policy file: the list of software and hardware that you accept. No policy has been published yet.</p>
+        <p class="data" id="pick-wrap"><label for="pick">Model in the commands</label> <select id="pick"></select></p>
+        <ol class="steps">
+          <li><h4>Install</h4>
+            <pre><code>git clone https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
+cd tee-inference-marketplace-protocol/protocol
+pip install -e '.[dcap]'</code></pre></li>
+          <li><h4>Name the market</h4>
+            <pre><code>export TIMP_RPC_URL=https://YOUR_NODE
+export TIMP_MARKET_ADDRESS=<span data-fill="market">0x…</span>
+export TIMP_CONTRACT_ADDRESS=<span data-fill="contract">0x…</span>
+export TIMP_MARKET_POLICY=policy.json</code></pre></li>
+          <li><h4>Ask</h4>
+            <pre><code>timp chat --model <span data-fill="model">MODEL</span> --private-key-file key "hello"</code></pre></li>
+          <li><h4>Or use any program with the OpenAI interface</h4>
+            <pre><code>TIMP_PROXY_TOKEN=YOUR_TOKEN timp up --private-key-file key</code></pre>
+            <p class="quiet">Address: <code>http://127.0.0.1:8787/v1</code>. API key: the token that you chose. By default at most 1 USD is locked in deposits at one time. Unused deposits come back at most two hours after they were made.</p></li>
+        </ol>
+      </section>
+
+      <section id="sell" aria-labelledby="sell-h">
+        <h2 id="sell-h">Sell answers</h2>
+
+        <h3>What you need</h3>
+        <ul class="plain">
+          <li><strong>Hardware.</strong> A server with Intel TDX and an NVIDIA GPU in confidential-computing mode. The provider software is set up for one H200.</li>
+          <li><strong>System.</strong> dstack 0.6.3 or later, and port 8788 open to the internet. Each start downloads the model again.</li>
+          <li><strong>Software.</strong> A provider image and settings that buyers' policies accept, unchanged except for your address and your prices.</li>
+          <li><strong>Money.</strong> A bond and a listing fee in USDC, and ETH for gas.</li>
+        </ul>
+        <p class="note"><strong>Before you rent a machine:</strong> no provider image with the market code and no policy has been published yet. <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/master/protocol/spec/MARKET.md" rel="noopener noreferrer">MARKET.md</a> has the current state.</p>
+
+        <h3 id="cost-h">Bond and listing fee</h3>
+        <p class="nodata quiet"></p>
+        <div class="data card" role="group" aria-labelledby="cost-h">
+          <label for="bond">Your bond in USDC</label>
+          <input id="bond" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bond-hint">
+          <p id="bond-hint" class="quiet"></p>
+          <dl class="facts" id="cost" aria-live="polite"></dl>
+          <p class="quiet">The bond comes back 7 days after you leave. A larger bond brings new buyers to you sooner. The fee already paid does not come back.</p>
+        </div>
+
+        <h3 id="offers-h">Prices of others</h3>
+        <p class="quiet">Current listings, largest bond first. Prices in USDC for a million tokens.</p>
+        <p class="nodata quiet"></p>
+        <div class="data"><div id="offers"></div></div>
+
+        <h3>List your machine</h3>
+        <ol class="steps">
+          <li><h4>Write the configuration</h4>
+            <p class="quiet">Copy the env file of the release that the policy accepts. Set only your address and your prices.</p>
+            <pre><code>set -a; . ./my-provider.env; set +a
+python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml &gt; app-compose.json</code></pre></li>
+          <li><h4>Start the machine with it, then check it</h4>
+            <p class="quiet">Set the same four variables as a buyer first.</p>
+            <pre><code>timp market check https://YOUR_HOST:8788</code></pre></li>
+          <li><h4>Post the bond and list</h4>
+            <pre><code>timp market register https://YOUR_HOST:8788 --bond <span data-fill="bond">MICRO_USDC</span> --private-key-file key</code></pre></li>
+          <li><h4>Buy one answer from yourself</h4>
+            <pre><code>timp chat --provider https://YOUR_HOST:8788 --model <span data-fill="model">MODEL</span> --private-key-file buyer-key "hello"</code></pre></li>
+          <li><h4>Run a keeper all the time</h4>
+            <p class="quiet">It turns finished jobs into money. A job that is not settled within two hours is lost.</p>
+            <pre><code>export TIMP_KEEPER_PRIVATE_KEY=YOUR_KEEPER_KEY
+python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json</code></pre></li>
+          <li><h4>Collect, and stay listed</h4>
+            <pre><code>timp market collect --private-key-file key
+timp market renew LISTING_ID --private-key-file key</code></pre></li>
+        </ol>
+      </section>
+
+      <section id="provider" aria-labelledby="provider-h">
+        <h2 id="provider-h" tabindex="-1">One provider</h2>
+        <form id="lookup">
+          <label for="address">Address of the provider</label>
+          <div class="row"><input id="address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…"><button type="submit" class="btn">Show</button></div>
+        </form>
+        <p class="nodata quiet"></p>
+        <div class="data"><div id="one" role="status"></div><div id="one-list"></div></div>
+      </section>
+
+      <section id="numbers" aria-labelledby="numbers-h">
+        <h2 id="numbers-h">Numbers of the market</h2>
+        <p class="nodata quiet"></p>
+        <div class="data">
+          <dl class="tiles" id="tiles"></dl>
+          <p class="quiet">Volume, jobs and wallets cover every provider that is paid through the payment contract, listed or not. A provider can buy from itself, so they do not prove demand or quality. A job counts on the day it was settled.</p>
+          <fieldset class="seg" id="range"><legend>Days shown</legend>
+            <label><input type="radio" name="range" value="30" checked><span>30 days</span></label>
+            <label><input type="radio" name="range" value="90"><span>90 days</span></label>
+          </fieldset>
+          <div class="charts" id="charts"></div>
+          <details><summary>Every day as a table</summary><div id="days"></div></details>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p id="source"></p>
+      <p>Freepi · Runs on the open TIMP protocol. Data comes from public blockchain events.</p>
+    </footer>
+  </div>
+</body>
+</html>

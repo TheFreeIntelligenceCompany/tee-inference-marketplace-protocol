@@ -30,10 +30,12 @@ All amounts are integer micro-USDC. All times are Unix seconds. Dates are UTC.
 | Field | Meaning |
 | --- | --- |
 | `schema`, `chain_id`, `block`, `block_time` | Format version 1, and the last block read. |
+| `market`, `contract` | Addresses of `ProviderMarket` and the payment contract. |
+| `terms` | `min_bond`, `listing_fee_bps` (of the bond, for 30 days) and `answer_fee_bps` (of each answer; 0 for a payment contract without a fee), read from the contracts. |
 | `listings[]` | `id`, `provider`, `model`, `url`, `rates` (uncached, cached, visible, reasoning, per million tokens), `bond`, `listed_at`, `paid_until`. |
 | `listings[].url` | `null` unless the client would accept it (`clean_url`). |
 | `listings[].state` | `active`, `expired` (fee ran out), `leaving` (bond locked or not yet taken) or `gone` (bond withdrawn). |
-| `listings[].provider_jobs`, `provider_gross` | Settled jobs and their charges for the provider's address, on all its listings together. |
+| `listings[].provider_jobs`, `provider_gross`, `provider_fees` | Settled jobs, their charges and the creator's share of these, for the provider's address, on all its listings together. |
 | `models[]` | For active listings with a usable address: `model`, `providers` (distinct addresses), `min_rates` (lowest of each rate, possibly from different providers). |
 | `creator.listing_fees`, `answer_fees` | Totals. Answer fees are the `Fee` events; a payment contract without them gives 0. |
 | `creator.unswept` | Listing fees not yet sent to the recipient by `sweepFees`. |
@@ -41,6 +43,34 @@ All amounts are integer micro-USDC. All times are Unix seconds. Dates are UTC.
 
 Jobs, charges and buyers cover every channel of the payment contract, including providers that are not
 listed. A job counts on the day it was settled, not the day the answer was given.
+
+## Website
+
+`website/` is a static page that shows the file: prices and commands for buyers, costs, prices of others and one
+provider by address for providers, and income, volume, providers and wallets over time for the creator. It has no
+build step and loads nothing from other servers.
+
+Look at it with a simulated market:
+
+```sh
+python scripts/market_simulator.py --out website/market.json
+python -m http.server 8000 --bind 127.0.0.1 --directory website
+```
+
+Then open `http://127.0.0.1:8000`. For a real market, let the indexer write to `--out website/market.json`.
+
+- **Another address for the file.** Change `<meta name="market-data">` in `index.html`. If it is on another
+  server, also add that server to `connect-src` in the Content-Security-Policy above it. That server must allow the page with
+  `Access-Control-Allow-Origin`. The address is not a parameter of the link: a stranger could then
+  send people to this page with their own contract addresses in the commands.
+- **Header.** A web server should also send `Content-Security-Policy: frame-ancestors 'none'`, which a page
+  cannot set for itself.
+- **Hostile text.** Names and addresses only become text, never HTML or a link. A model name with characters
+  that a shell could interpret does not get into the commands.
+- **Old file.** The page warns when `block_time` is more than two hours ago.
+- **Release.** The page says that no image and no policy are published. Change both sentences when they are.
+
+`tests/test_website.py` needs Chrome or Chromium.
 
 ## What the numbers do not prove
 
