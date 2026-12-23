@@ -103,9 +103,9 @@ def test_hold_rules_end_long_before_the_deadline(rule: dict[str, int]) -> None:
     job, clock = harness.make_envelope(charge_micro_usdc=100, expires_in_sec=7_200), [0.0]
     with mock.patch.object(keeper, "_monotonic_now", side_effect=lambda: clock[0]):
         assert keeper.settle_once(envelopes=[job]).deferred_count == 1
-        clock[0] = keeper_module.DEFAULT_HOLD_SECONDS - 1
+        clock[0] = 899.0
         assert keeper.settle_once(envelopes=[job]).deferred_count == 1
-        clock[0] = keeper_module.DEFAULT_HOLD_SECONDS
+        clock[0] = 900.0
         assert keeper.settle_once(envelopes=[job]).settled_count == 1
 
 
@@ -238,8 +238,10 @@ def test_restart_without_drain_loses_the_unsettled_job(alone: LocalMarket) -> No
     item = alone.provider()
     assert item.register() == 0
     _chat(alone.buyer(), alone)
+    assert len(item.service.journal.get_outbox()) == 1
     item.stop()
     item.start()
+    assert item.service.journal.get_outbox() == []
     assert alone.settle(item).settled_count == 0
     assert alone.channel.functions.credit(item.account.address).call() == 0
 
@@ -302,6 +304,11 @@ def test_keeper_command_needs_no_hand_edited_keys(
     with pytest.raises(SystemExit):
         keeper_module.main(command)
     assert "remove them" in capsys.readouterr().err
+    by_hand, keeper = {item.url + "/": {"tls_spki_sha256": "11" * 32}}, _keeper(alone, config)
+    with pytest.raises(ValueError, match="listed twice"):
+        keeper.set_providers(
+            keeper_module._parse_providers_config(json.dumps({**by_hand, **json.loads(_by_policy(alone, item))}), config)
+        )
 
 
 def test_token_is_sent_only_to_a_verified_machine(alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

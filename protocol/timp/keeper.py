@@ -1465,6 +1465,8 @@ class KeeperService:
         market: dict[str, _MarketOrigin] = {}
         for url, (policy, payee) in config.market.items():
             origin, item = _canonical_origin(url), _MarketOrigin(url, policy, payee)
+            if origin in market or origin in pins or origin in identities:
+                raise ValueError(f"{url!r} is listed twice, with different ways to verify it")
             known = self._market_origins.get(origin)
             if known is not None and known.settings == item.settings:
                 item = known  # It keeps the keys that we have verified.
