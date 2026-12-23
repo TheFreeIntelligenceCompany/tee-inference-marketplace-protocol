@@ -30,6 +30,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -2880,6 +2881,7 @@ class ProviderService:
         self._attestation_rate_lock = threading.Lock()
         self._attestation_timestamps: deque[float] = deque()
         self._shared_lock = threading.Lock()
+        self._nonce_lock = threading.Lock()
         self._shared_nonces: tuple[float, list[bytes]] = (-math.inf, [])
         self._shared_reports: dict[bytes, dict[str, Any]] = {}
         self._shared_retry_at = -math.inf
@@ -2965,22 +2967,29 @@ class ProviderService:
         buyers from checking this machine.
         """
         w3 = getattr(self.verifier, "w3", None)
-        if w3 is None or self._tls_pubkey_sha256 is None:
+        # Only market machines have random keys, so other providers never ask their RPC here.
+        if w3 is None or self._tls_pubkey_sha256 is None or not getattr(self.signer, "ephemeral_keys", False):
             return None
         report = self._shared_reports.get(nonce)
         if report is not None:
             return report
+        # One request at a time asks the RPC. The others use the last answer, so a slow RPC cannot
+        # hold up every request.
+        if time.monotonic() - self._shared_nonces[0] > 5.0 and self._nonce_lock.acquire(blocking=False):
+            from timp.market import epoch_nonces
+
+            nonces = self._shared_nonces[1]
+            try:
+                nonces = epoch_nonces(w3)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("could not read the market challenge: %s", exc)
+            finally:
+                self._shared_nonces = (time.monotonic(), nonces)
+                self._nonce_lock.release()
+        if nonce not in self._shared_nonces[1]:
+            return None
         with self._shared_lock:
             now = time.monotonic()
-            if now - self._shared_nonces[0] > 5.0:
-                from timp.market import epoch_nonces
-
-                try:
-                    self._shared_nonces = (now, epoch_nonces(w3))
-                except Exception:
-                    self._shared_nonces = (now, self._shared_nonces[1])
-            if nonce not in self._shared_nonces[1]:
-                return None
             report = self._shared_reports.get(nonce)
             if report is None:
                 if now < self._shared_retry_at:

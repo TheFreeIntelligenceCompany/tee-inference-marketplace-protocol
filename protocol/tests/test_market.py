@@ -27,6 +27,8 @@ from gpu_simulator import SimulatedMachine  # noqa: E402
 from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 
 from timp import market as market_module  # noqa: E402
+from timp import client as client_module  # noqa: E402
+from timp.buyer import ChannelFundingError, ProviderHTTPError, TLSPinMismatchError  # noqa: E402
 from timp.client import TimpClientError, _is_market_provider_fault  # noqa: E402
 from timp.enclave import DstackTdxSigner  # noqa: E402
 from timp.market import (  # noqa: E402
@@ -45,6 +47,7 @@ from timp.market import (  # noqa: E402
     measured_compose_hash,
 )
 from timp.provider import ProviderError, _load_operator_settings  # noqa: E402
+from timp.registry import ProviderEntry  # noqa: E402
 
 CHEAP = (200_000, 40_000, 800_000, 800_000)
 ASK = [{"role": "user", "content": "hello"}]
@@ -70,6 +73,10 @@ def nonce_of(market: LocalMarket) -> bytes:
 def report_from(item: Provider, nonce: bytes) -> tuple[dict[str, Any], str, str]:
     report = item.service.signer.attestation_report(nonce, tls_pubkey_sha256=item.server.tls_pubkey_sha256)
     return report, item.service.signer.address, item.server.tls_pubkey_sha256.hex()
+
+
+def deposits(client: Any) -> list[str]:
+    return [c.provider_url for c in client._wallet.list_channels(active_only=False)]
 
 
 def registry(market: LocalMarket, policy: MarketPolicy | None = None) -> MarketRegistry:
@@ -228,13 +235,32 @@ def test_mainnet_policy_requires_gpu_check(market: LocalMarket) -> None:
 
 
 def test_gpu_failure_refuses_the_machine(
-    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The simulated machine has no NVIDIA signature, so a policy that checks GPUs must refuse it.
-    gpu = {"hwmodel": "a", "driver_version": "b", "vbios_version": "c"}
-    policy = MarketPolicy({**market.policy_data, "gpus": [gpu]})
-    with pytest.raises((ValueError, RuntimeError), match="GPU|nvattest"):
+    from test_gpu_verification import POLICY, _claims
+
+    policy = MarketPolicy({**market.policy_data, "gpus": [{k: v for k, v in POLICY.items() if k != "ueid"}]})
+    # Stands in for NVIDIA's verifier: it reports the claims in a file, for the nonce it was given.
+    claims = tmp_path / "claims.json"
+    verifier = tmp_path / "nvattest"
+    verifier.write_text(
+        f"#!{sys.executable}\nimport json, sys\nout = json.load(open({str(claims)!r}))\n"
+        "out['claims'][0].setdefault('eat_nonce', sys.argv[sys.argv.index('--nonce') + 1])\nprint(json.dumps(out))\n"
+    )
+    verifier.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+
+    def check(**changes: Any) -> None:
+        answer = _claims()
+        del answer["claims"][0]["eat_nonce"]
+        answer["claims"][0].update(changes)
+        claims.write_text(json.dumps(answer))
         policy.check_machine(honest.url, nonce_of(market))
+
+    check()
+    for changes in ({"hwmodel": "other"}, {"eat_nonce": "00" * 32}, {"dbgstat": "enabled"}, {"measres": "fail"}):
+        with pytest.raises(ValueError, match="GPU"):
+            check(**changes)
     monkeypatch.setattr(market_module.shutil, "which", lambda _name: None)
     with pytest.raises(ValueError, match="nvattest"):  # The buyer's own fault, so say so at once.
         registry(market, policy)
@@ -297,6 +323,7 @@ def test_recheck_reads_only_known_providers(market: LocalMarket, honest: Provide
     monkeypatch.setattr(market_module, "read_listings", lambda *a: full_reads.append(a[3] is None) or original(*a))
     reg._searched.clear()
     assert reg.select_providers(market.model)
+    reg._background[market.model].join(30)
     assert full_reads == [False]
 
 
@@ -414,6 +441,9 @@ def test_malformed_reports_are_refused(market: LocalMarket, honest: Provider) ->
             # Any ordinary exception is fine: the search treats all of them as "refused".
             with pytest.raises(Exception):
                 market.policy.appraise({**report, field: value}, nonce, meter, spki)
+    for value in junk:  # The boot log normally refuses these first.
+        with pytest.raises(Exception):
+            market.policy._match_software(value)
 
 
 # --- Whole system --------------------------------------------------------------------------------
@@ -508,12 +538,19 @@ def test_output_limit_matches_the_provider(market: LocalMarket, honest: Provider
     client = market.buyer()
     with pytest.raises(ValueError, match="4000"):
         client.chat(market.model, ASK, max_tokens=4_001)
+    assert deposits(client) == []
     assert client.chat(market.model, ASK, max_tokens=4_000).content
 
 
 class _NotFound(BaseHTTPRequestHandler):
+    # Looks like the machine's own answer to a bad request.
+    body = b'provider HTTP 400: {"error": "invalid_messages"}'
+
     def do_GET(self) -> None:
-        self.send_error(404)
+        self.send_response(404)
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
 
     do_POST = do_GET
 
@@ -588,14 +625,18 @@ def test_only_faults_of_the_provider_count_against_it() -> None:
         RpcDown("x"),
         Web3RPCError("x"),
         TimpClientError("an earlier channel deposit is still pending"),
-        RuntimeError('provider HTTP 400: {"error":"invalid_messages","message":"x"}'),
+        ChannelFundingError("timed out waiting for 15 confirmations"),
+        ProviderHTTPError(400, '{"error":"invalid_messages","message":"x"}'),
     ):
         assert not _is_market_provider_fault(mine)
     for theirs in (
-        RuntimeError('provider HTTP 404: {"error":"channel_not_funded","message":"x"}'),
+        ProviderHTTPError(404, '{"error":"channel_not_funded","message":"x"}'),
+        ProviderHTTPError(500, '{"error":"invalid_messages","message":"x"}'),
+        ProviderHTTPError(418, "teapot"),
+        ProviderHTTPError(400, '{"error":["invalid_messages"]}'),
+        ProviderHTTPError(400, "[" * 100_000),
         RuntimeError("provider attestation HTTP 404: nothing"),
-        RuntimeError('provider attestation HTTP 400: {"error":"invalid_messages","message":"x"}'),
-        RuntimeError("provider HTTP 418: teapot"),
+        RuntimeError('provider attestation HTTP 500: provider HTTP 400: {"error":"invalid_messages"}'),
         ValueError("quote is wrong"),
     ):
         assert _is_market_provider_fault(theirs)
@@ -669,3 +710,142 @@ def test_operator_settings_are_limited_to_two(tmp_path: Path, monkeypatch: pytes
     path.write_text(json.dumps({**wanted, "TIMP_UPSTREAM_URL": "http://evil.example"}), "utf-8")
     _load_operator_settings(path)
     assert os.environ == wanted
+
+
+def _entry(market: LocalMarket, url: str, meter: str) -> ProviderEntry:
+    return ProviderEntry(
+        provider_id=url, url=url, models=[market.model], chain_id=market.policy.chain_id,
+        contract_address=market.policy.contract, expected_meter_address="0x" + meter * 20,
+    )
+
+
+def test_many_names_for_one_machine_do_not_cut_off_slower_ones(
+    offline: Any, market: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reg, listings, _ = offline
+    listings += [listing(f"https://fast{i}.example", 100, i) for i in range(5)] + [listing("https://slow.example", 50, 9)]
+
+    def check(url: str, *_args: Any) -> ProviderEntry:
+        time.sleep(3.0 if "slow" in url else 0.0)
+        return _entry(market, url, "22" if "slow" in url else "33")
+
+    monkeypatch.setattr(reg, "_check", check)
+    assert "https://slow.example" in [e.url for e in reg.search(market.model)]
+
+
+def test_known_provider_is_used_while_the_market_is_searched(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flood can make a whole search slow. It must not delay a buyer who has a working provider."""
+    reg = registry(market)
+    reg.history.passed(honest.url, _id_of(market, honest.url))
+    release, real = threading.Event(), reg.search
+
+    def search(model: str, ids: Any = None) -> Any:
+        if ids is None:
+            release.wait(60)
+        return real(model, ids)
+
+    monkeypatch.setattr(reg, "search", search)
+    try:
+        for _ in range(3):  # A new program at first, then requests during the hourly search.
+            started = time.monotonic()
+            assert [e.url for e in reg.select_providers(market.model)] == [honest.url]
+            assert time.monotonic() - started < 10
+        assert reg._background[market.model].is_alive()
+    finally:
+        release.set()
+    reg._background[market.model].join(60)
+    assert reg.select_providers(market.model)
+
+
+def test_slow_blockchain_node_does_not_hold_up_attestation(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, calls = honest.service, []
+
+    class Hung:
+        @property
+        def eth(self) -> Any:
+            calls.append(1)
+            time.sleep(3)
+            raise OSError("no answer")
+
+    known = service._shared_nonces[1]
+    service._attestation_timestamps.clear()
+    took: list[float] = []
+
+    def ask() -> None:
+        started = time.monotonic()
+        try:
+            service.get_attestation(secrets.token_bytes(32))
+        except ProviderError as exc:  # The normal limit on parallel requests also answers at once.
+            if exc.status != HTTPStatus.TOO_MANY_REQUESTS:
+                return
+        took.append(time.monotonic() - started)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.verifier, "w3", Hung())
+        service._shared_nonces = (float("-inf"), known)
+        threads = [threading.Thread(target=ask) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        assert len(took) == 4 and len(calls) == 1 and sorted(took)[2] < 2
+        # A provider with permanent keys is not in the market and never asks.
+        patch.setattr(service.signer, "ephemeral_keys", False)
+        service._shared_nonces = (float("-inf"), known)
+        service.get_attestation(secrets.token_bytes(32))
+        assert len(calls) == 1
+    service._attestation_timestamps.clear()
+
+
+def test_refusal_before_payment_costs_no_deposit(market: LocalMarket, honest: Provider) -> None:
+    broken = market.provider((45_000, 8_000, 160_000, 160_000))
+    assert broken.register() == 0
+    real, calls = broken.service.get_quote, []
+
+    def quote(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) >= 2:
+            raise ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "unavailable", "x")
+        return real(*args, **kwargs)
+
+    broken.service.get_quote = quote  # type: ignore[method-assign]
+    client = market.buyer()
+    result = client.chat(market.model, ASK, max_tokens=16)
+    assert len(calls) >= 2 and result.provider_url != broken.url
+    assert deposits(client) == [result.provider_url]
+    broken.cli("exit", str(_id_of(market, broken.url)))
+
+
+def test_chosen_provider_is_checked_against_its_listing(market: LocalMarket, honest: Provider) -> None:
+    client, unlisted = market.buyer(), market.provider()
+    with pytest.raises(ValueError, match="no market listing"):
+        client.chat(market.model, ASK, max_tokens=16, provider_url=unlisted.url)
+    with pytest.raises(client_module.ProviderNotFoundError, match="has not been checked"):
+        client.ensure_channel(market.model, 1_000, provider_url=unlisted.url)
+    assert deposits(client) == []
+    assert client.chat(market.model, ASK, max_tokens=16, provider_url=honest.url).provider_url == honest.url
+
+
+def test_restart_after_the_authorization_is_not_punished(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+
+    def restarted(*_args: Any, **_kwargs: Any) -> Any:
+        raise TLSPinMismatchError("new key")
+
+    def other_meter(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("provider attestation meter mismatch")
+
+    url = client.chat(market.model, ASK, max_tokens=16).provider_url
+    with monkeypatch.context() as patch:
+        patch.setattr(client_module, "default_provider_infer", restarted)
+        patch.setattr(client._wallet, "enroll_provider_tls_pin", other_meter)
+        with pytest.raises(client_module.ProviderInferenceError):
+            client.chat(market.model, ASK, max_tokens=16)
+    _, failures, retry_at = client.registry.history.get(url)  # type: ignore[union-attr]
+    assert failures == 1 and retry_at <= time.time()

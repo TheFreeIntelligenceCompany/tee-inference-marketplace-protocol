@@ -639,38 +639,81 @@ class MarketRegistry(ProviderRegistry):
         self._search_lock = threading.Lock()
         self._searched: dict[str, float] = {}
         self._full_search: dict[str, float] = {}
+        self._background: dict[str, threading.Thread] = {}
 
     def select_providers(
         self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
     ) -> list[ProviderEntry]:
         if model in self.policy.models:
-            with self._search_lock:
-                self._refresh(model)
+            if not self._usable(model):
+                with self._search_lock:
+                    age = time.monotonic() - self._searched.get(model, -math.inf)
+                    if not self._usable(model) and age >= MIN_SEARCH_INTERVAL:
+                        # A provider that worked before answers at once. A whole search can take minutes.
+                        known = self.history.known_listings()
+                        found = self.search(model, known) if known else []
+                        self._store(model, found or self._search_all(model))
+            if self._usable(model):
+                self._refresh_in_background(model)
         return super().select_providers(model, chain_id, require_gpu)
 
-    def _refresh(self, model: str) -> None:
-        age = time.monotonic() - self._searched.get(model, -math.inf)
+    def _usable(self, model: str) -> bool:
         with self._lock:
-            healthy = any(model in e.models and self.is_healthy(e.url) for e in self._entries)
-        if age < (RECHECK_SECONDS if healthy else MIN_SEARCH_INTERVAL):
-            return
-        # Usually just check known providers again. Look at the whole market once an hour.
-        full = not healthy or time.monotonic() - self._full_search.get(model, -math.inf) > FULL_SEARCH_SECONDS
-        try:
-            found = [] if full else self.search(model, self.history.known_listings())
-            if not found:
-                found = self.search(model)
-                self._full_search[model] = time.monotonic()
-        except Exception as exc:
-            if not healthy:
-                raise
-            # The keys that we checked are pinned, so a failed refresh does not make them unsafe.
-            _LOG.warning("could not refresh the provider market: %s", exc)
-            self._searched[model] = time.monotonic()
-            return
+            return any(model in e.models and self.is_healthy(e.url) for e in self._entries)
+
+    def _search_all(self, model: str) -> list[ProviderEntry]:
+        found = self.search(model)
+        self._full_search[model] = time.monotonic()
+        return found
+
+    def _store(self, model: str, found: list[ProviderEntry]) -> None:
         with self._lock:
             self._entries = [e for e in self._entries if model not in e.models] + found
         self._searched[model] = time.monotonic()
+
+    def _refresh_in_background(self, model: str) -> None:
+        """Check known providers again, or once an hour the whole market, while requests go on.
+
+        The keys that we checked are pinned, so using them a little longer is safe.
+        ponytail: a program that ends sooner never finishes the hourly search. It keeps using
+        providers it knows. Save the time of the last search if that matters.
+        """
+        now = time.monotonic()
+        full = now - self._full_search.get(model, -math.inf) > FULL_SEARCH_SECONDS
+        if not full and now - self._searched.get(model, -math.inf) < RECHECK_SECONDS:
+            return
+
+        def refresh() -> None:
+            try:
+                found = [] if full else self.search(model, self.history.known_listings())
+                self._store(model, found or self._search_all(model))
+            except Exception as exc:
+                _LOG.warning("could not refresh the provider market: %s", exc)
+                self._searched[model] = time.monotonic()
+                if full:  # Try again after the next recheck interval, not at every request.
+                    self._full_search[model] = time.monotonic() - FULL_SEARCH_SECONDS + RECHECK_SECONDS
+
+        with self._lock:
+            running = self._background.get(model)
+            if running is None or not running.is_alive():
+                self._background[model] = threading.Thread(target=refresh, daemon=True, name="timp-market-refresh")
+                self._background[model].start()
+
+    def check_url(self, model: str, url: str) -> ProviderEntry:
+        url = clean_url(url)
+        listings = []
+        for listing in read_listings(self.w3, self.market, model):
+            try:
+                if clean_url(listing.url) == url:
+                    listings.append(listing)
+            except ValueError:
+                continue
+        if model not in self.policy.models or not listings:
+            raise NotListedError(f"{url} has no market listing for model {model!r}")
+        entry = self._check(url, listings, epoch_nonces(self.w3)[0], model)
+        with self._lock:
+            self._entries = [e for e in self._entries if e.url != url or model not in e.models] + [entry]
+        return entry
 
     def search(self, model: str, ids: Sequence[int] | None = None) -> list[ProviderEntry]:
         """Contact a bounded number of listed machines and return those that pass every check."""
@@ -725,7 +768,7 @@ class MarketRegistry(ProviderRegistry):
             # Daemon threads, so that a stuck check cannot keep the program from exiting.
             threading.Thread(target=work, args=(url,), daemon=True, name="timp-market").start()
         out: list[tuple[str, ProviderEntry | None]] = []
-        waiting, passed, until = set(urls), 0, time.monotonic() + patience
+        waiting, passed, until = set(urls), set(), time.monotonic() + patience
         while waiting:
             try:
                 url, result = results.get(timeout=max(0.0, until - time.monotonic()))
@@ -734,14 +777,14 @@ class MarketRegistry(ProviderRegistry):
             waiting.discard(url)
             if isinstance(result, ProviderEntry):
                 out.append((url, result))
-                passed += 1
-                if passed == WANT_QUALIFIED:
+                passed.add(result.expected_meter_address)  # One machine may have several names.
+                if len(passed) >= WANT_QUALIFIED:
                     until = min(until, time.monotonic() + 2.0)
                 continue
             _LOG.info("market provider %s refused: %s", url, result)
             if not isinstance(result, NotListedError):
                 out.append((url, None))
-        if passed < WANT_QUALIFIED:
+        if len(passed) < WANT_QUALIFIED:
             out += [(url, None) for url in waiting]
         return out
 

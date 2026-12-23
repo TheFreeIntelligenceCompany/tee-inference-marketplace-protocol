@@ -650,6 +650,10 @@ class ProviderRegistry:
         self._lock = threading.RLock()
         self._unhealthy_until: dict[str, float] = {}
 
+    def check_url(self, model: str, url: str) -> ProviderEntry:
+        """Check one address that the buyer chose. Only an open market can do this."""
+        raise NotImplementedError
+
     @property
     def entries(self) -> list[ProviderEntry]:
         with self._lock:

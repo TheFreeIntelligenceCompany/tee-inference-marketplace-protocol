@@ -519,6 +519,24 @@ class _NoGuard:
         pass
 
 
+class ProviderHTTPError(RuntimeError):
+    """An error answer to `/v1/infer`, received after the connection's TLS key was checked."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(f"provider HTTP {status}: {detail}")
+        self.status = status
+        try:
+            body = json.loads(detail)
+        except (ValueError, RecursionError):
+            body = None
+        code = body.get("error") if isinstance(body, dict) else None
+        self.code = code if isinstance(code, str) else None
+
+
+class ChannelFundingError(RuntimeError):
+    """The buyer's own wallet or blockchain connection could not complete a deposit."""
+
+
 def guard_connection(conn: http.client.HTTPSConnection, verifier: Any, seconds: float) -> Any:
     """Apply the open market's address check and total time limit, if `verifier` asks for them.
 
@@ -1999,7 +2017,7 @@ class BuyerWallet:
                     continue
                 raise
 
-        raise RuntimeError(f"failed to confirm transaction at nonce {nonce}")
+        raise ChannelFundingError(f"failed to confirm transaction at nonce {nonce}")
 
     def _ensure_erc20_allowance(
         self,
@@ -2588,7 +2606,7 @@ class BuyerWallet:
                     # `max_nonce` belongs to an earlier open that looked unsent. It has been used
                     # since, possibly by that open, so opening now could deposit twice.
                     self._update_open_intent(resolved_intent_id, status="abandoned")
-                    raise RuntimeError(
+                    raise ChannelFundingError(
                         f"an earlier channel open at nonce {max_nonce} may have been mined; "
                         "retry to check it before depositing again"
                     )
@@ -2605,7 +2623,7 @@ class BuyerWallet:
                     intent_id=resolved_intent_id,
                 )
                 if not approve_ok:
-                    raise RuntimeError(f"on-chain approve transaction reverted: {approve_tx_hex}")
+                    raise ChannelFundingError(f"on-chain approve transaction reverted: {approve_tx_hex}")
 
                 # 2. Sign, journal BEFORE broadcast, send & wait for open tx (EIP-1559 + replacement).
                 def _journal_open(used_nonce: int, tx_hex: str) -> None:
@@ -2662,8 +2680,8 @@ class BuyerWallet:
                     f"on-chain open transaction failed for channel 0x{ch_id.hex()}"
                 )
             if intent.status == "abandoned":
-                raise RuntimeError(f"channel open intent {resolved_intent_id} was abandoned")
-            raise RuntimeError(
+                raise ChannelFundingError(f"channel open intent {resolved_intent_id} was abandoned")
+            raise ChannelFundingError(
                 f"in-flight open intent {resolved_intent_id} for channel 0x{ch_id.hex()} "
                 f"did not confirm (status={intent.status!r}); intent remains journaled for resume_open_intents()"
             )
@@ -2676,7 +2694,7 @@ class BuyerWallet:
             confirmations=confirmations,
             timeout=tx_timeout,
         ):
-            raise RuntimeError(
+            raise ChannelFundingError(
                 f"timed out waiting for {confirmations} confirmations for channel 0x{ch_id.hex()}; "
                 "intent remains journaled for resume_open_intents()"
             )
@@ -2685,7 +2703,7 @@ class BuyerWallet:
         if intent.status in ("confirmed", "active"):
             return ch_id
         if not self._verify_onchain_channel_state(w3, intent, confirmations=confirmations):
-            raise RuntimeError(
+            raise ChannelFundingError(
                 f"on-chain state verification failed for channel 0x{ch_id.hex()} at depth {confirmations}"
             )
         self._activate_open_intent(intent)
@@ -4700,7 +4718,7 @@ def default_provider_infer(
             detail = _read_bounded(exc, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
                 "utf-8", errors="replace"
             )
-            raise RuntimeError(f"provider HTTP {exc.code}: {detail}") from exc
+            raise ProviderHTTPError(int(exc.code), detail) from exc
         except URLError as exc:
             raise RuntimeError(f"provider connection error: {exc.reason}") from exc
     elif scheme == "https":
@@ -4754,7 +4772,7 @@ def default_provider_infer(
                 detail = _read_bounded(resp, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
                     "utf-8", errors="replace"
                 )
-                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
+                raise ProviderHTTPError(resp.status, detail)
             raw = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="infer response")
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
             raise RuntimeError(f"provider connection error: {exc}") from exc

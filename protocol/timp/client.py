@@ -42,11 +42,13 @@ from web3.exceptions import Web3Exception
 from timp.buyer import (
     AttestationVerifier,
     BuyerWallet,
+    ChannelFundingError,
     ChannelRecord,
     IdempotencyConflictError,
     InsufficientChannelCapacityError,
     MAX_ERROR_RESPONSE_BYTES,
     MAX_INFER_RESPONSE_BYTES,
+    ProviderHTTPError,
     TLSPinMismatchError,
     _build_pinned_ssl_context,
     _normalize_bytes32,
@@ -70,7 +72,7 @@ from timp.execution_evidence import (
     verify_execution_statement,
 )
 from timp.gpu_verification import verify_gpu_evidence
-from timp.settings import SettingsValidationError, normalize_settings
+from timp.settings import STRICT_PROFILE_MAX_TOKENS, SettingsValidationError, normalize_settings
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -470,15 +472,16 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
         ),
     ):
         return False
+    # Decide by type, never by text: anyone on the provider's network can write the text.
     cur: BaseException | None = exc
     while cur is not None:
         # Provider connections use `http.client`, so `requests` errors come from the buyer's RPC.
-        if isinstance(cur, (RequestException, Web3Exception, sqlite3.Error)):
+        if isinstance(cur, (RequestException, Web3Exception, sqlite3.Error, ChannelFundingError)):
             return False
+        if isinstance(cur, ProviderHTTPError):
+            return not (400 <= cur.status < 500 and cur.code in _REQUEST_ERROR_CODES)
         cur = cur.__cause__
-    # Only the connection that carries the prompt says "provider HTTP", and its TLS key is pinned.
-    match = re.search(r'provider HTTP 4\d\d: \{"error": ?"(\w+)"', str(exc))
-    return match is None or match[1] not in _REQUEST_ERROR_CODES
+    return True
 
 
 def _has_new_keys(exc: BaseException | None) -> bool:
@@ -1695,6 +1698,8 @@ class TimpClient:
             entry = self._entry_for_url(quote.provider_url, model=model)
             if entry is not None:
                 self._verify_entry_allowlist(entry)
+        if entry is None and self._registry is not None and self._registry.open_market:
+            raise ProviderNotFoundError(f"{quote.provider_url!r} has not been checked against its market listing")
         self._check_quote_price(quote, entry)
 
         with open_lock, self._funding_lock:
@@ -2005,7 +2010,11 @@ class TimpClient:
             cleaned = provider_url.strip().rstrip("/")
             if not cleaned:
                 raise ValueError("provider_url must be a non-empty string when provided")
-            return [(cleaned, self._entry_for_url(cleaned, model=model))]
+            entry = self._entry_for_url(cleaned, model=model)
+            if entry is None and self._registry is not None and self._registry.open_market:
+                entry = self._registry.check_url(model, cleaned)
+                cleaned = entry.url
+            return [(cleaned, entry)]
 
         if self.config.require_gpu_attestation:
             candidates = self._select_strict_gpu_candidates(model)
@@ -2090,7 +2099,7 @@ class TimpClient:
         exec_profile: dict[str, Any] | None = None
         exec_settings_digest: bytes | None = None
 
-        def settings_id() -> bytes:
+        def settings_id(limit: int = STRICT_PROFILE_MAX_TOKENS) -> bytes:
             request: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
@@ -2103,7 +2112,7 @@ class TimpClient:
                 request["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 request["parallel_tool_calls"] = parallel_tool_calls
-            settings = normalize_settings(request, max_token_limit=_MAX_OUTPUT_TOKENS, tools=tools)
+            settings = normalize_settings(request, max_token_limit=limit, tools=tools)
             return bytes.fromhex(settings.digest)
 
         def private_job(salt: bytes) -> bytes:
@@ -2198,6 +2207,11 @@ class TimpClient:
                 model, cand_url=cand_url, cand_entry=cand_entry
             )
             ceiling = compute_worst_case_ceiling(messages, max_tokens, rates, tools=tools)
+            if cand_url is not None:
+                # Before the deposit, so that a refusal here costs nothing.
+                exec_profile = self._resolve_execution_profile(cand_url)
+                if exec_profile is not None:
+                    exec_settings_digest = settings_id(_MAX_OUTPUT_TOKENS)
             channel = self.ensure_channel(
                 model, ceiling, provider_url=cand_url, entry=cand_entry
             )
@@ -2237,9 +2251,10 @@ class TimpClient:
 
             request_salt = secrets.token_bytes(32)
             req_job_id = private_job(request_salt)
-            exec_profile = self._resolve_execution_profile(channel.provider_url)
+            if cand_url is None:
+                exec_profile = self._resolve_execution_profile(channel.provider_url)
             if exec_profile is not None:
-                exec_settings_digest = settings_id()
+                exec_settings_digest = settings_id(_MAX_OUTPUT_TOKENS)
                 bound_job_id = create_job_commitment(
                     req_job_id,
                     model_id=exec_profile["model_id"],
@@ -2343,19 +2358,25 @@ class TimpClient:
                     attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
                 )
-            except TLSPinMismatchError:
+            except TLSPinMismatchError as pin_error:
                 rot_verifier = self._attestation_verifier_for_entry(
                     resolved_entry, model=model, channel=channel
                 )
                 if self.config.attestation_verifier is None or rot_verifier is None:
                     raise
-                rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
-                    channel.provider_url,
-                    expected_meter_addr=channel.meter_addr,
-                    timeout=self.config.provider_timeout_sec,
-                    attestation_verifier=rot_verifier,
-                    allow_unverified_dev_attestation=False,
-                )
+                try:
+                    rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
+                        channel.provider_url,
+                        expected_meter_addr=channel.meter_addr,
+                        timeout=self.config.provider_timeout_sec,
+                        attestation_verifier=rot_verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
+                except TLSPinMismatchError:
+                    raise
+                except Exception as exc:
+                    # Keep the cause: a restarted market machine has new keys and is not at fault.
+                    raise RuntimeError(str(exc)) from pin_error
                 provider_resp = default_provider_infer(
                     channel.provider_url,
                     infer_payload,

@@ -36,7 +36,7 @@ someone else's. A provider that runs published software needs nobody's permissio
 1. **I name a model and get an answer.** The client finds, checks and pays a provider without me choosing one.
 2. **My prompt only reaches approved software on genuine hardware.** This is checked before anything private is sent.
 3. **I pay the listed price or less,** never more than the maximum I signed for that request.
-4. **A bad provider costs me a retry, not my deposit.** The client moves on, and the next request avoids it.
+4. **A bad provider costs me a retry, not my money.** The client moves on, and the next request avoids it. An unused deposit comes back at its deadline.
 5. **I can use my own rules:** price cap, minimum bond, accepted software, hardware and data centres.
 
 ### Everyone else
@@ -55,8 +55,10 @@ someone else's. A provider that runs published software needs nobody's permissio
 5. For each machine check: genuine Intel signature, approved platform, boot log matches the signed
    register, boot log measures this exact configuration, configuration equals approved software with
    only the payee and price changed, genuine approved GPU, and payee and price equal the listing.
-6. Use the cheapest machine that passed. On failure move to the next.
-7. Check known providers again every 5 minutes, and search the whole market again every hour.
+6. Use the cheapest machine that passed. If it fails before the payment authorization, use the next one
+   at once. After the authorization, this request fails and the next request avoids that machine.
+7. Check known providers again every 5 minutes, and search the whole market again every hour. Both run in
+   the background while the buyer has a working provider. A new program tries known providers first.
 
 ## What a flood costs and does
 
@@ -86,8 +88,8 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | P3 | Send a genuine report from another machine | The report covers this connection's TLS key and signing key | `test_replayed_report_is_refused` |
 | P4 | Run own software under the same app, copy the keys, then switch to approved software | Market software makes new random keys at each start, inside the machine | `test_keys_are_not_recoverable_from_the_app` |
 | P5 | List a low price and charge a high one | The price is part of the measured configuration and must equal the listing | `test_listed_price_must_match_machine` |
-| P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, and unused money returns at the deadline | `test_buyer_moves_on_after_failure` |
-| P6b | Pass the check, then have the network answer with errors or one byte at a time | Every later connection has the same address check and total time limit. Only errors about the request itself, from the checked machine, count as the buyer's fault | `test_network_that_turns_hostile_after_the_search`, `test_only_faults_of_the_provider_count_against_it` |
+| P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, asks for everything it needs before it deposits, and unused money returns at the deadline | `test_buyer_moves_on_after_failure`, `test_refusal_before_payment_costs_no_deposit` |
+| P6b | Pass the check, then have the network answer with errors or one byte at a time | Every later connection has the same address check and total time limit. Only errors about the request itself, from the checked machine, count as the buyer's fault. The client decides by where an error came from, never by its text | `test_network_that_turns_hostile_after_the_search`, `test_only_faults_of_the_provider_count_against_it` |
 | P6c | Give approved software a dishonest blockchain connection, so that it refuses paid work | Such refusals count against the provider | `test_buyer_moves_on_after_failure` |
 | P7 | Pass the GPU check with an unprotected GPU | NVIDIA evidence is verified by the buyer. Required on Base mainnet | `test_mainnet_policy_requires_gpu_check` |
 | P8 | Hide something in the configuration document, such as duplicate JSON keys or an extra start-up script | Duplicate keys are refused and every field must equal the approved value | `test_changed_software_is_refused` |
@@ -110,6 +112,8 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | B2 | Answer one byte at a time, or never | A hard limit on the whole exchange, name lookup included. A stuck check never delays the next group | `test_slow_machine_cannot_stall_search`, `test_stuck_machines_do_not_harm_later_ones` |
 | B3 | Send a huge or malformed answer | Size limits, and any error rejects only that machine | `test_malformed_reports_are_refused` |
 | B3b | List a URL with invalid bytes, so that reading the page fails for everyone | URLs are raw bytes and are decoded one by one | `test_one_invalid_listing_does_not_hide_the_others` |
+| B3c | List one machine under several names, so that slower honest machines are cut off | Machines are counted by their key, not their name | `test_many_names_for_one_machine_do_not_cut_off_slower_ones` |
+| B3d | Make every search slow for buyers who have a working provider | Known providers are tried first and searches run in the background | `test_known_provider_is_used_while_the_market_is_searched` |
 | B4 | Put terminal control characters in a URL | Only plain `https://host[:port]` is accepted | `test_unsafe_urls_are_refused` |
 
 ### Attacks on the contract
