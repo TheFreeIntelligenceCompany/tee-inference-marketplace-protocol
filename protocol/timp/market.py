@@ -783,16 +783,8 @@ class MarketRegistry(ProviderRegistry):
 
     def _store(self, model: str, found: list[ProviderEntry]) -> None:
         if found:  # Otherwise keep what we have: its keys are pinned, and it may work again.
-            urls = {e.url for e in found}
-            now = time.time()
             with self._lock:
-                # A search does not contact a machine that rests after a fault. Do not forget a proven one.
-                self._entries = [
-                    e
-                    for e in self._entries
-                    if model not in e.models
-                    or (e.url not in urls and self._proven(e.url) and self.history.get(e.url)[2] > now)
-                ] + found
+                self._entries = [e for e in self._entries if model not in e.models] + found
         self._searched[model] = time.monotonic()
 
     def _refresh_in_background(self, model: str) -> None:
@@ -828,13 +820,15 @@ class MarketRegistry(ProviderRegistry):
         url = clean_url(url)
         listings = []
         for listing in read_listings(self.w3, self.market, model):
+            if listing.bond < self.policy.min_bond:
+                continue
             try:
                 if clean_url(listing.url) == url:
                     listings.append(listing)
             except ValueError:
                 continue
         if model not in self.policy.models or not listings:
-            raise NotListedError(f"{url} has no market listing for model {model!r}")
+            raise NotListedError(f"{url} has no market listing for model {model!r} with the bond that the policy asks for")
         entry = self._check(url, listings, epoch_nonces(self.w3)[0], model, resting=True)
         with self._lock:
             self._entries = [e for e in self._entries if e.url != url or model not in e.models] + [entry]

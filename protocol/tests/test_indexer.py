@@ -111,9 +111,9 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
 
 
 def test_continuing_equals_indexing_from_scratch(story: SimpleNamespace, tmp_path: Path) -> None:
-    before = run(story, tmp_path)
     market = story.market
     market.send(story.good.account, market.usdc.functions.approve(market.contract.address, FEE))
+    before = run(story, tmp_path)  # The next event is in the very next block.
     market.send(story.good.account, market.contract.functions.renew(1))
     market.send(story.good.account, market.contract.functions.update(1, list(RATES), story.good.url.encode()))
     after = run(story, tmp_path)

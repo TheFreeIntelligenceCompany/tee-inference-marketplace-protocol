@@ -1020,15 +1020,15 @@ def test_full_server_never_drops_paid_work(market: LocalMarket) -> None:
     item = _small_provider(market)
     assert item.register() == 0
     client = market.buyer()
-    entered, release, real = threading.Event(), threading.Event(), item.service.handle_infer
+    entered, release, real = threading.Event(), threading.Event(), item.service.backend.generate
 
-    def slow(body: Any) -> Any:
+    def slow(request: Any) -> Any:
         entered.set()
         release.wait(20)
-        return real(body)
+        return real(request)
 
     answers: list[str] = []
-    item.service.handle_infer = slow  # type: ignore[method-assign]
+    item.service.backend.generate = slow  # type: ignore[method-assign]
     idle = []
     try:
         worker = threading.Thread(
@@ -1048,7 +1048,7 @@ def test_full_server_never_drops_paid_work(market: LocalMarket) -> None:
         worker.join(20)
     finally:
         release.set()
-        item.service.handle_infer = real  # type: ignore[method-assign]
+        item.service.backend.generate = real  # type: ignore[method-assign]
         for sock in idle:
             sock.close()
     assert len(answers) == 1

@@ -2471,6 +2471,8 @@ class Web3ChannelVerifier(ChannelVerifier):
         self.rpc_max_retries = max(1, int(rpc_max_retries))
         self.rpc_backoff_base_sec = max(0.01, float(rpc_backoff_base_sec))
         self._anchor_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._refresh_began = -math.inf
         self._cached_anchor: Any | None = None
         self._cached_anchor_mono: float = 0.0
         self._cached_latest_ts: int | None = None
@@ -2505,8 +2507,36 @@ class Web3ChannelVerifier(ChannelVerifier):
             self._cached_latest_ts = None
             self._cached_latest_ts_mono = 0.0
 
+    def _refreshed_anchor(self) -> Any:
+        """Read a new anchor. Calls at the same time share one, so junk channels cannot queue up here."""
+        began = time.monotonic()
+        with self._refresh_lock:
+            if self._refresh_began >= began and self._cached_anchor is not None:
+                return self._cached_anchor
+            started = time.monotonic()
+            anchor = self._read_anchor()  # Without `_anchor_lock`, so others go on with the cached one.
+            if self.anchor_cache_ttl_sec > 0.0:
+                with self._anchor_lock:
+                    self._cached_anchor, self._cached_anchor_mono = anchor, time.monotonic()
+                self._refresh_began = started
+            return anchor
+
+    def _read_anchor(self) -> Any:
+        if self.confirmations is None:
+            return self._rpc_call(lambda: self.w3.eth.get_block("finalized"))
+        head = self._rpc_call(lambda: self.w3.eth.block_number)
+        if head < self.confirmations:
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "insufficient_confirmations",
+                "chain has insufficient block depth for confirmed read",
+            )
+        return self._rpc_call(lambda: self.w3.eth.get_block(head - self.confirmations))
+
     def _anchor_block_with_hit(self, *, force_refresh: bool = False) -> tuple[Any, bool]:
-        if not force_refresh and self.anchor_cache_ttl_sec > 0.0:
+        if force_refresh:
+            return self._refreshed_anchor(), False
+        if self.anchor_cache_ttl_sec > 0.0:
             now_mono = time.monotonic()
             with self._anchor_lock:
                 if (
@@ -2517,24 +2547,12 @@ class Web3ChannelVerifier(ChannelVerifier):
         with self._anchor_lock:
             now_mono = time.monotonic()
             if (
-                not force_refresh
-                and self.anchor_cache_ttl_sec > 0.0
+                self.anchor_cache_ttl_sec > 0.0
                 and self._cached_anchor is not None
                 and (now_mono - self._cached_anchor_mono) < self.anchor_cache_ttl_sec
             ):
                 return self._cached_anchor, True
-            if self.confirmations is None:
-                anchor = self._rpc_call(lambda: self.w3.eth.get_block("finalized"))
-            else:
-                head = self._rpc_call(lambda: self.w3.eth.block_number)
-                if head < self.confirmations:
-                    raise ProviderError(
-                        HTTPStatus.SERVICE_UNAVAILABLE,
-                        "insufficient_confirmations",
-                        "chain has insufficient block depth for confirmed read",
-                    )
-                target_block = head - self.confirmations
-                anchor = self._rpc_call(lambda: self.w3.eth.get_block(target_block))
+            anchor = self._read_anchor()
             if self.anchor_cache_ttl_sec > 0.0:
                 self._cached_anchor = anchor
                 self._cached_anchor_mono = time.monotonic()
@@ -2721,6 +2739,10 @@ class Web3ChannelVerifier(ChannelVerifier):
         )
         raw_terms, buyer, deposited, spent, closed = raw_state
         buyer_cs = to_checksum_address(buyer)
+        if buyer_cs == ZERO_ADDRESS and from_cache:
+            # One cheap question stops junk. Only a channel that exists is worth a new anchor.
+            newest = self._rpc_call(lambda: self.contract.functions.state(channel).call())
+            from_cache = to_checksum_address(newest[1]) != ZERO_ADDRESS
         if buyer_cs == ZERO_ADDRESS and from_cache:
             anchor, _ = self._anchor_block_with_hit(force_refresh=True)
             raw_state = self._rpc_call(
@@ -2924,12 +2946,16 @@ class ProviderService:
         self._attestation_rate_lock = threading.Lock()
         self._attestation_timestamps: deque[float] = deque()
         self._shared_lock = threading.Lock()
+        self._shared_waiters = threading.BoundedSemaphore(16)
         self._nonce_lock = threading.Lock()
         self._shared_nonces: tuple[float, list[bytes]] = (-math.inf, [])
         self._shared_reports: dict[bytes, dict[str, Any]] = {}
         self._shared_retry_at = -math.inf
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
+        self._unpaid_slots = threading.BoundedSemaphore(16)
+        # Set by the server for its thread: `keep` protects the connection of the request from being dropped.
+        self.current_request = threading.local()
         self.draining = False
         self._drain_lock = threading.Lock()
         self._stream_replay_lock = threading.Lock()
@@ -3046,6 +3072,15 @@ class ProviderService:
             logging.getLogger(__name__).warning("could not prepare the next market report: %s", exc)
 
     def _make_shared(self, nonce: bytes) -> dict[str, Any]:
+        if not self._shared_waiters.acquire(blocking=False):
+            # Each one that waits holds a connection, which paid work and the keeper need too.
+            raise RuntimeError("attestation is temporarily unavailable")
+        try:
+            return self._make_shared_locked(nonce)
+        finally:
+            self._shared_waiters.release()
+
+    def _make_shared_locked(self, nonce: bytes) -> dict[str, Any]:
         with self._shared_lock:
             now = time.monotonic()
             report = self._shared_reports.get(nonce)
@@ -3166,6 +3201,23 @@ class ProviderService:
             if self.draining:
                 raise _draining_error()
             self.journal.reserve(**claim)
+
+    def _verify_channel(self, channel: bytes, job: bytes) -> ChannelState:
+        """Read the channel of a request that nobody has paid for yet. Such requests share a few slots."""
+        if not self._unpaid_slots.acquire(timeout=1.0):
+            raise ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "server_busy", "too many unverified requests")
+        try:
+            getattr(self.current_request, "keep", lambda: None)()
+            return self.verifier.verify_channel(channel, job)
+        finally:
+            self._unpaid_slots.release()
+
+    def _admission_margin(self) -> float:
+        """Time that an authorization must have left, so that it is still valid after the longest answer.
+
+        Otherwise a buyer gets the work for nothing: an answer that comes too late cannot be charged.
+        """
+        return self.config.min_margin_seconds + float(getattr(self.backend, "timeout", 0.0))
 
     def check_owner(self, signature: Any) -> None:
         """Require the payee's signature. Holders of the outbox token must not be able to stop the machine."""
@@ -3514,7 +3566,7 @@ class ProviderService:
         state: ChannelState | None = None
         for attempt in range(3):
             pre_gen = self.journal.channel_reservation_gen(channel)
-            state = self.verifier.verify_channel(channel, voucher.job)
+            state = self._verify_channel(channel, voucher.job)
             if state.buyer == ZERO_ADDRESS or state.closed:
                 raise ProviderError(
                     HTTPStatus.PAYMENT_REQUIRED,
@@ -3559,11 +3611,11 @@ class ProviderService:
                 )
 
             now = max(self.clock(), state.chain_timestamp)
-            if not (now + self.config.min_margin_seconds < voucher.valid_until <= state.terms.deadline):
+            if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
                     "voucher_expired_or_short_window",
-                    "voucher valid_until must exceed now + min_margin_seconds and not exceed channel deadline",
+                    "voucher valid_until leaves too little time for the answer and its settlement, or exceeds the channel deadline",
                 )
 
             anchor_hash_hex = (
@@ -3993,7 +4045,7 @@ class ProviderService:
         replay_record: dict[str, Any] | None = None
         for attempt in range(3):
             pre_gen = self.journal.channel_reservation_gen(channel)
-            state = self.verifier.verify_channel(channel, voucher.job)
+            state = self._verify_channel(channel, voucher.job)
             if state.buyer == ZERO_ADDRESS or state.closed:
                 raise ProviderError(
                     HTTPStatus.PAYMENT_REQUIRED,
@@ -4061,11 +4113,11 @@ class ProviderService:
                 )
 
             now = max(self.clock(), state.chain_timestamp)
-            if not (now + self.config.min_margin_seconds < voucher.valid_until <= state.terms.deadline):
+            if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
                     "voucher_expired_or_short_window",
-                    "voucher valid_until must exceed now + min_margin_seconds and not exceed channel deadline",
+                    "voucher valid_until leaves too little time for the answer and its settlement, or exceeds the channel deadline",
                 )
 
             anchor_hash_hex = (
@@ -5218,7 +5270,7 @@ class ProviderServer(ThreadingHTTPServer):
         return ctx, spki_fp
 
     def keep_connection(self, client_address: Any) -> None:
-        """Never drop this connection: it carries a complete inference or an authorized request."""
+        """Never drop this connection: it carries a request that is being verified or done, or an authorized one."""
         with self._droppable_lock:
             handle = self._droppable.pop(id(client_address), None)
         if handle is not None:
@@ -5877,7 +5929,10 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        self.server.keep_connection(self.client_address)
+        # Not yet safe from being dropped: anyone can send a request with an unknown channel. The service
+        # calls this once the request has one of the few slots for unpaid requests.
+        current = self.server.service.current_request
+        current.keep = lambda: self.server.keep_connection(self.client_address)
         raw_stream = body.get("stream", False)
         if raw_stream is None:
             raw_stream = False

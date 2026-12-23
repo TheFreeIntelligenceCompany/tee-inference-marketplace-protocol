@@ -44,6 +44,7 @@ from timp.buyer import (
     BuyerWallet,
     ChannelFundingError,
     ChannelRecord,
+    CollateralError,
     DailyLimitError,
     IdempotencyConflictError,
     InsufficientBudgetError,
@@ -106,7 +107,7 @@ from timp.wire import (
 
 _LOG = logging.getLogger(__name__)
 
-_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
+_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 240  # A provider asks for 210: the longest answer, then settlement.
 _EXPIRING_SOON_SEC = 600
 # Below this, taking a deposit back costs about as much gas as it returns.
 WORTH_RECLAIMING_MICRO_USDC = 10_000
@@ -463,6 +464,7 @@ _REQUEST_ERROR_CODES = frozenset(
         "strict_settings_invalid",
         "strict_settings_mismatch",
         "strict_settings_unavailable",
+        "voucher_expired_or_short_window",
     }
 )
 
@@ -491,6 +493,25 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
             return not (400 <= cur.status < 500 and cur.code in _REQUEST_ERROR_CODES)
         cur = cur.__cause__
     return True
+
+
+def _is_unjudged(exc: BaseException | None) -> bool:
+    """Whether Intel's certificates were missing, so that this says nothing about the provider."""
+    while exc is not None:
+        if isinstance(exc, CollateralError):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def error_text(exc: BaseException) -> str:
+    """Return the text of an error, without the RPC URL: it often holds an API key."""
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, RequestException):
+            return f"the connection to the blockchain node failed ({type(cur).__name__})"
+        cur = cur.__cause__
+    return str(exc)
 
 
 def _is_draining(exc: ProviderHTTPError) -> bool:
@@ -2707,7 +2728,7 @@ class TimpClient:
         if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
             raise ValueError("parallel_tool_calls must be a boolean")
         # Broken text (a lone surrogate) cannot be sealed. Refuse it before any money moves.
-        json.dumps([messages, normalized_tools], ensure_ascii=False).encode("utf-8")
+        json.dumps([messages, normalized_tools, tool_choice, cache_salt], ensure_ascii=False).encode("utf-8")
 
         caller_idem = (
             idempotency_key.strip()
@@ -2744,7 +2765,10 @@ class TimpClient:
         else:
             candidates = self._resolve_candidates(model, provider_url=provider_url)
         rechecked = False
-        for idx, (cand_url, cand_entry) in enumerate(candidates):
+        crowded = 0
+        idx = -1
+        while (idx := idx + 1) < len(candidates):
+            cand_url, cand_entry = candidates[idx]
             is_last = idx == len(candidates) - 1
             # Failover ONLY occurs before any voucher is persisted in BuyerWallet,
             # so pass the caller's exact idempotency_key to every candidate attempt.
@@ -2772,6 +2796,11 @@ class TimpClient:
                 voucher_persisted = (
                     self._wallet.get_idempotency_record(attempt_idem) is not None
                 )
+                if isinstance(exc, InsufficientChannelCapacityError) and not voucher_persisted and crowded < 10:
+                    # Parallel requests took the rest of this channel first. Look for another one, or open it.
+                    crowded += 1
+                    idx -= 1
+                    continue
                 provider_fault = (
                     _is_market_provider_fault(exc)
                     if self._registry is not None and self._registry.open_market
@@ -2780,6 +2809,7 @@ class TimpClient:
                 if (
                     voucher_persisted
                     and provider_fault
+                    and not _is_unjudged(exc)
                     and cand_entry is not None
                     and self._registry is not None
                     and self._registry.open_market
@@ -2793,7 +2823,8 @@ class TimpClient:
                     and self._registry is not None
                     and provider_fault
                 ):
-                    self._registry.provider_failed(cand_entry, _has_new_keys(exc))
+                    if not _is_unjudged(exc):
+                        self._registry.provider_failed(cand_entry, _has_new_keys(exc))
                     self._clear_verified_entry(cand_entry.url)
                     if is_last and self._registry.open_market and _has_new_keys(exc) and not rechecked:
                         # It restarted. Check it again under its new keys instead of failing.
@@ -3349,7 +3380,7 @@ class TimpClient:
                 self._settle_earlier_opens()
         except Exception as exc:
             # A deposit still in flight must not stop refunds from other channels.
-            errors.append(f"earlier opens: {exc}")
+            errors.append(f"earlier opens: {error_text(exc)}")
 
         def close(channel_id: bytes) -> None:
             ch_hex = "0x" + channel_id.hex()
@@ -3371,7 +3402,7 @@ class TimpClient:
                     )
                 closed_channels.append(ch_hex)
             except Exception as exc:
-                errors.append(f"close {ch_hex}: {exc}")
+                errors.append(f"close {ch_hex}: {error_text(exc)}")
 
         local = self._wallet.list_channels(active_only=False)
         for ch in local:
@@ -3384,7 +3415,8 @@ class TimpClient:
             ):
                 close(ch.channel_id)
         if from_block is not None:
-            known = {ch.channel_id for ch in local}
+            # The file can be wrong about a closed one, after a reorganization or a false answer of a node.
+            known = {ch.channel_id for ch in local if not ch.closed}
             try:
                 logs = get_logs_chunked(
                     self._contract.events.Funded,
@@ -3393,7 +3425,7 @@ class TimpClient:
                     argument_filters={"buyer": self.buyer_address},
                 )
             except Exception as exc:
-                errors.append(f"search for deposits from block {from_block}: {exc}")
+                errors.append(f"search for deposits from block {from_block}: {error_text(exc)}")
                 logs = []
             for channel_id in (bytes(log["args"]["channel"]) for log in logs):
                 if channel_id not in known:
@@ -3411,7 +3443,7 @@ class TimpClient:
                         expected_chain_id=self.chain_id,
                     )
         except Exception as exc:
-            errors.append(f"withdraw: {exc}")
+            errors.append(f"withdraw: {error_text(exc)}")
 
         return ReclaimResult(
             closed_channels=closed_channels,

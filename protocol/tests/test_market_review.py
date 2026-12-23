@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
+import json
+import logging
 from pathlib import Path
+import secrets
 import sys
 import threading
 import time
@@ -17,10 +22,25 @@ PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROTOCOL / "scripts"), str(PROTOCOL / "tests")]
 
 from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
+from test_buyer_stories import arguments, call, deposit, expire_deposits, proxy_for, usdc  # noqa: E402
+from test_keeper_stories import _by_policy, _keeper  # noqa: E402
+from test_streaming_sse import _streaming_stack  # noqa: E402
 
 from timp import client as client_module  # noqa: E402
+from timp import keeper as keeper_module  # noqa: E402
 from timp import market as market_module  # noqa: E402
-from timp.market import AttestedTerms, Listing, MarketPolicy, MarketRegistry, epoch_nonces, read_listings  # noqa: E402
+from timp.cli import main as timp  # noqa: E402
+from timp.market import (  # noqa: E402
+    AttestedTerms,
+    Listing,
+    MarketPolicy,
+    MarketRegistry,
+    NotListedError,
+    epoch_nonces,
+    read_listings,
+)
+from timp.provider import ProviderError  # noqa: E402
+from timp.wire import canonical_request_job_id, voucher_to_dict  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
 
@@ -267,6 +287,201 @@ def test_used_provider_returns_soon_after_an_outage(
     assert sum(answers) >= 20 and all(answers[-15:])
 
 
+def test_new_program_tries_a_resting_provider_when_there_is_no_other(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    registry = MarketRegistry(alone.w3, alone.contract.address, alone.policy)
+    registry.history.succeeded(item.url)
+    registry.history.failed(item.url)
+    assert registry.history.get(item.url)[2] > time.time() + 30
+    assert [e.url for e in registry.select_providers(alone.model)] == [item.url]
+
+
+def test_faults_are_counted_once_and_forgiven_soon(market: LocalMarket) -> None:
+    item = market.provider()
+    registry = MarketRegistry(market.w3, market.contract.address, market.policy)
+    listing_id = item.list_directly(item.url, item.rates)
+    (entry,) = registry.search(market.model, [listing_id])
+    registry._entries = [entry]
+    for _ in range(4):  # Parallel requests that all meet the same restart.
+        registry.provider_failed(entry, new_keys=True)
+    assert registry.history.get(item.url)[1:] == (1, pytest.approx(time.time(), abs=5))
+    registry.history.succeeded(item.url)
+    for _ in range(8):  # The buyer's own network is down during its checks.
+        registry._refused(item.url)
+    assert registry.history.get(item.url)[2] <= time.time() + market_module.KNOWN_COOLDOWN
+
+
+# --- The buyer's wallet and proxy ------------------------------------------------------------------
+
+
+def test_deposit_wrongly_marked_as_closed_can_be_found_again(alone: LocalMarket) -> None:
+    """A node can answer wrongly, and a reorganization can undo a close."""
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    start = usdc(alone, client)
+    channel = deposit(client, item, 5_000)
+    client._wallet.mark_closed(channel.channel_id)
+    expire_deposits(alone, client)
+    assert client.reclaim().closed_channels == []
+    assert client.reclaim(0).closed_channels == ["0x" + channel.channel_id.hex()]
+    assert usdc(alone, client) == start
+
+
+def test_named_provider_needs_the_bond_of_the_policy(alone: LocalMarket) -> None:
+    """Otherwise one named request would open the pool of all later ones to it."""
+    item = alone.provider()
+    assert item.register(30_000_000) == 0
+    policy = MarketPolicy({**alone.policy_data, "min_bond": 30_000_001})
+    registry = MarketRegistry(alone.w3, alone.contract.address, policy)
+    with pytest.raises(NotListedError, match="bond"):
+        registry.check_url(alone.model, item.url)
+    assert registry.select_providers(alone.model) == []
+
+
+def test_request_that_may_be_paid_is_not_repeated_automatically(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    real = item.service.handle_infer
+
+    def lose(body: Any) -> Any:
+        real(body)
+        raise ConnectionError("cut off after the work")
+
+    item.service.handle_infer = lose  # type: ignore[method-assign]
+    client = alone.buyer()
+    with proxy_for(client) as server:
+        body = {"model": alone.model, "messages": ASK, "max_tokens": 16}
+        status, headers, _ = call(server, "POST", "/v1/chat/completions", body)
+    (job,) = client._wallet.export_jobs()
+    assert (status, headers["x-should-retry"], headers["x-timp-job"]) == (502, "false", job[1])
+
+
+def test_parallel_requests_share_the_budget_without_false_refusals(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer(budget_micro_usdc=5_000_000)
+    client.chat(alone.model, ASK, max_tokens=16)  # A deposit that is good for about ten requests.
+    with ThreadPoolExecutor(24) as pool:
+        results = list(pool.map(lambda _: client.chat(alone.model, ASK, max_tokens=16).content, range(24)))
+    assert len(results) == 24 and all(results)
+
+
+def test_outage_at_intel_during_a_request_blames_nobody(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client, real = alone.buyer(), alone.intel.get_collateral_and_verify
+    client.chat(alone.model, ASK, max_tokens=16)
+
+    def down(*_args: Any) -> Any:
+        raise ValueError("Failed to get collateral: error sending request for url")
+
+    alone.intel.get_collateral_and_verify = down  # type: ignore[method-assign]
+    with pytest.raises(Exception, match="Intel's certificates are not available"):
+        client.chat(alone.model, ASK, max_tokens=3_000)  # Needs a new deposit, so the machine is checked again.
+    assert client.registry.history.get(item.url)[1] == 0
+    alone.intel.get_collateral_and_verify = real  # type: ignore[method-assign]
+    assert client.chat(alone.model, ASK, max_tokens=3_000).provider_url == item.url
+
+
+def test_dead_authorization_blames_nobody() -> None:
+    exc = client_module.ProviderHTTPError(400, '{"error":"voucher_expired_or_short_window","message":"x"}')
+    assert not client_module._is_market_provider_fault(exc)
+
+
+def test_text_that_cannot_be_encoded_costs_nothing(market: LocalMarket) -> None:
+    client = market.buyer()
+    with pytest.raises(ValueError):
+        client.chat(market.model, ASK, max_tokens=16, cache_salt="\ud800")
+    assert client._wallet.list_channels(active_only=False) == []
+
+
+def test_errors_do_not_show_the_url_of_the_blockchain_node(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from requests.exceptions import ConnectionError as Down
+
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+
+    def down(*_args: Any, **_kwargs: Any) -> Any:
+        raise Down("Max retries exceeded with url: /v2/SECRETKEY")
+
+    with proxy_for(client) as server:
+        monkeypatch.setattr(client._w3.provider, "make_request", down)
+        monkeypatch.setattr(client._w3.provider, "_request_func_cache", (None, None))  # web3 keeps the old one.
+        body = {"model": alone.model, "messages": ASK, "max_tokens": 16}
+        status, _, text = call(server, "POST", "/v1/chat/completions", body)
+        assert status >= 500 and b"SECRETKEY" not in text and b"blockchain node failed" in text
+        assert b"SECRETKEY" not in call(server, "GET", "/healthz")[2]
+        errors = client.reclaim().errors
+        assert errors and "SECRETKEY" not in " ".join(errors)
+    monkeypatch.setattr("timp.buyer.BuyerWallet.reconcile_expired", down)
+    capsys.readouterr()
+    assert timp([*arguments(alone, client), "export"]) == 0
+    assert "SECRETKEY" not in (err := capsys.readouterr().err) and "blockchain node failed" in err
+
+
+def test_wrong_token_with_other_characters_is_refused(alone: LocalMarket) -> None:
+    with proxy_for(alone.buyer()) as server:
+        assert call(server, "GET", "/v1/models", Authorization="Bearer \xe9")[0] == 401
+
+
+# --- The keeper ------------------------------------------------------------------------------------
+
+
+def test_job_from_before_a_crash_is_settled_by_a_new_keeper(
+    alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash of the process keeps the disk but makes new keys, unlike a restart of the machine."""
+    item = alone.provider()
+    assert item.register() == 0
+    alone.buyer().chat(alone.model, ASK, max_tokens=16)
+    old = item.service.signer.address
+    item.stop()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", lambda *_args, **_kwargs: None)
+        item.start()
+    assert item.service.signer.address != old and len(item.service.journal.get_outbox()) == 1
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item))
+    assert _keeper(alone, config).settle_once().settled_count == 1
+
+
+def test_keeper_says_why_it_settles_nothing(
+    alone: LocalMarket, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    config = tmp_path / "keeper.json"
+    entry = json.loads(_by_policy(alone, item))
+    entry[item.url]["outbox_token"] = "mistyped"
+    config.write_text(json.dumps(entry))
+    keeper = _keeper(alone, config)
+    keeper.settle_once()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            keeper._log_problems(keeper.settle_once())
+    assert [item.url in r.getMessage() and "403" in r.getMessage() for r in caplog.records] == [True]
+    caplog.clear()
+    report = keeper_module.SettlementReport()
+    report.skipped += [keeper_module.SkippedJob(b"\x01" * 32, b"\x02" * 32, "expiring_soon", provider_url=item.url)] * 2
+    keeper._log_problems(report)
+    assert ["not settled" in r.getMessage() for r in caplog.records] == [True]
+
+    def down(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("Max retries exceeded with url: /v2/SECRETKEY")
+
+    monkeypatch.setattr(market_module, "epoch_nonces", down)
+    fresh = _keeper(alone, config)
+    fresh.reload_providers()
+    fresh._check_market_origins(30)
+    (origin,) = fresh._market_origins.values()
+    assert "SECRETKEY" not in origin.error and "blockchain node did not answer" in origin.error
+
+
 # --- Junk requests to a provider -------------------------------------------------------------------
 
 
@@ -295,3 +510,100 @@ def test_next_report_is_ready_before_buyers_ask(alone: LocalMarket, monkeypatch:
     assert epoch_nonces(alone.w3)[0] == following
     monkeypatch.setattr(signer, "attestation_report", None)  # From now on only stored reports can answer.
     assert policy.check_machine(item.url, following).provider == item.account.address
+
+
+def test_unknown_channel_does_not_refresh_the_anchor(alone: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = alone.provider()
+    verifier, asked = item.service.verifier, []
+    monkeypatch.setattr(verifier, "anchor_cache_ttl_sec", 60.0)
+    verifier.confirmed_timestamp()
+    real = verifier._read_anchor
+    monkeypatch.setattr(verifier, "_read_anchor", lambda: (asked.append(1), time.sleep(0.3), real())[-1])
+    for _ in range(3):
+        with pytest.raises(ProviderError, match="no confirmed on-chain funding"):
+            verifier.verify_channel(secrets.token_bytes(32), secrets.token_bytes(32))
+    assert asked == []
+    # A deposit that is newer than the stored block is found, with one new block for everybody.
+    assert item.register() == 0
+    client = alone.buyer()
+    channel = deposit(client, item, 5_000).channel_id
+    with ThreadPoolExecutor(8) as pool:
+        states = list(pool.map(lambda _: verifier.verify_channel(channel, bytes(32)), range(8)))
+    assert all(state.deposited == 50_000 for state in states) and 1 <= len(asked) <= 2
+
+
+def test_unverified_requests_use_only_some_slots(alone: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = alone.provider().service
+    release, running = threading.Event(), []
+
+    def wait(*_args: Any) -> Any:
+        running.append(1)
+        release.wait(30)
+
+    monkeypatch.setattr(service.verifier, "verify_channel", wait)
+    threads = [threading.Thread(target=service._verify_channel, args=(b"", b"")) for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    try:
+        with pytest.raises(ProviderError) as refused:
+            service._verify_channel(b"", b"")
+        assert refused.value.status == HTTPStatus.SERVICE_UNAVAILABLE and len(running) == 16
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(30)
+
+
+def test_waiting_for_a_slow_report_uses_only_some_slots(alone: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    service, nonce = alone.provider().service, epoch_nonces(alone.w3)[0]
+    release, real = threading.Event(), service.signer.attestation_report
+
+    def slow(*args: Any, **options: Any) -> Any:
+        release.wait(30)
+        return real(*args, **options)
+
+    monkeypatch.setattr(service.signer, "attestation_report", slow)
+    service._shared_nonces = (time.monotonic(), [nonce])
+    with ThreadPoolExecutor(40) as pool:
+        asked = [pool.submit(service.get_attestation, nonce) for _ in range(40)]
+        until = time.monotonic() + 20
+        while sum(f.done() for f in asked) < 24 and time.monotonic() < until:
+            time.sleep(0.05)
+        early = [f for f in asked if f.done()]
+        release.set()
+    assert len(early) == 24 and all(f.exception() for f in early)
+    assert all(f.result()["tdx_quote"] for f in asked if f not in early)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_authorization_that_ends_during_the_answer_is_refused_before_the_work(stream: bool) -> None:
+    """Otherwise a buyer gets the work for nothing, again and again with the same deposit."""
+    with _streaming_stack() as stack:
+        service, wallet, channel = stack["service"], stack["wallet"], stack["channel_id"]
+        service.backend.timeout = 120.0
+        work: list[Any] = []
+        for name in ("generate", "generate_stream"):
+            setattr(service.backend, name, work.append)
+        ask = {"model": service.config.model_id, "messages": ASK, "max_tokens": 64}
+        salt = secrets.token_bytes(32)
+        now = max(service.clock(), service.verifier.current_timestamp())
+        voucher, signature = wallet.authorize_job(
+            channel, ceiling=200_000, valid_until=now + service.config.min_margin_seconds + 100,
+            job_id=canonical_request_job_id(salt, **ask),
+        )  # fmt: skip
+        body = {
+            **ask, "channel": "0x" + channel.hex(), "voucher": voucher_to_dict(voucher),
+            "voucher_sig": "0x" + signature.hex(), "reader_pk": "0x" + wallet.reader_public_key.hex(),
+            "request_salt": "0x" + salt.hex(),
+        }  # fmt: skip
+        with pytest.raises(ProviderError) as refused:
+            service.handle_infer_stream(body) if stream else service.handle_infer(body)
+        assert refused.value.code == "voucher_expired_or_short_window" and work == []
+
+
+def test_client_never_signs_for_less_time_than_a_provider_asks_for() -> None:
+    from timp.provider import OpenAICompatBackend, ProviderConfig
+    import inspect
+
+    longest = inspect.signature(OpenAICompatBackend.__init__).parameters["timeout"].default
+    assert client_module._MIN_CHANNEL_DEADLINE_MARGIN_SEC > ProviderConfig.min_margin_seconds + longest

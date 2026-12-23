@@ -40,13 +40,14 @@ published yet, because the market software has no released image. A provider tha
 6. Use the cheapest machine that passed. If it fails before the payment authorization, use the next one
    at once. After the authorization, this request fails and the next request avoids that machine. If no
    other machine passes, the client tries one that worked before again. A machine that restarted or answers
-   `draining` is left without a waiting time.
+   `draining` is left without a waiting time. After two faults in a row, every second request goes to a provider
+   that worked before.
 7. Check known providers again every 5 minutes, and search the whole market again every hour. Both run in
    the background while the buyer has a working provider. A new program tries known providers first.
 
 A payment authorization lasts two hours, and never longer than its channel. A channel lives for two hours, and
 the client opens a new one after half of that, so the keeper has at least one hour for every normal job. Only a
-buyer whose budget or balance is too small for a new channel goes on with the old one, until 3 minutes before
+buyer whose budget or balance is too small for a new channel goes on with the old one, until 4 minutes before
 its end.
 
 ## What a flood costs and does
@@ -94,8 +95,9 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | R1 | List a rival's URL under my name to collect its earnings | The machine's own payee must equal the listing owner | `test_copied_listing_neither_wins_nor_blocks_the_owner` |
 | R2 | Copy a rival's URL so buyers mark that machine as bad | Each machine is contacted once and compared with every listing for it. Only the copy fails, also when it names another model | same test, `test_unmatched_listing_is_not_held_against_the_machine` |
 | R3 | Fill the list with fakes so rivals are never contacted | Largest bonds first, a random share for others, a running fee, and providers that worked before go first. The fee recurs only if someone removes expired listings. See the measurements above | `test_many_small_fakes_cannot_hide_a_larger_bond`, `test_newcomers_are_reached_in_proportion_to_their_bond`, `test_known_good_provider_survives_a_flood`, `test_names_for_a_genuine_machine_are_not_contacted_in_every_search` |
-| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit | `test_junk_challenges_do_not_block_buyers`, `test_buyer_and_provider_may_be_some_blocks_apart` |
-| R4b | Open idle connections until a rival has no free slot | A nearly full server drops its oldest connection without paid work | `test_idle_connections_do_not_keep_buyers_out`, `test_full_server_never_drops_paid_work` |
+| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit. The provider makes the next one before it is needed. While one is made, only 16 requests may wait for it | `test_junk_challenges_do_not_block_buyers`, `test_buyer_and_provider_may_be_some_blocks_apart`, `test_next_report_is_ready_before_buyers_ask`, `test_waiting_for_a_slow_report_uses_only_some_slots` |
+| R4b | Open idle connections until a rival has no free slot | A nearly full server drops its oldest connection that carries no paid work | `test_idle_connections_do_not_keep_buyers_out`, `test_full_server_never_drops_paid_work` |
+| R4c | Send requests for work with unknown channels, which cost the attacker nothing | One question to the blockchain node refuses them, and at most 16 are examined at once | `test_unknown_channel_does_not_refresh_the_anchor`, `test_unverified_requests_use_only_some_slots` |
 | R5 | Point listings at a victim's website to flood it | One short contact per name and port, then failed ones are left alone. Someone who lists many names for one victim causes up to 1,000 small requests per new buyer | `test_one_probe_per_address` |
 | R6 | Stop a rival's machine with a false drain command, or with its keeper's token | Only a signature of the payee over the present meter key drains. Keys change at every start, so an old signature is worthless | `test_only_the_payee_can_drain` |
 | R7 | Pose as a rival's machine to its keeper, to get the outbox token | The keeper sends the token only to a pinned TLS key, or to a machine that passed the policy with the expected payee | `test_token_is_sent_only_to_a_verified_machine` |
@@ -127,7 +129,7 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 
 | # | Attack | Defence |
 | --- | --- | --- |
-| U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization. Anyone can settle it |
+| U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization that outlasts the longest answer. Anyone can settle it. Test: `test_authorization_that_ends_during_the_answer_is_refused_before_the_work` |
 | U2 | Many tiny jobs that cost more to settle than they earn | The buyer pays per job too, claims settle up to 16 at a time, and the keeper can hold uneconomic batches |
 | U3 | Hold connections open | Existing handshake, header and total time limits, and a connection cap |
 
@@ -214,7 +216,10 @@ the keeper runs:
 
     timp market drain https://host:8788 --private-key-file key --wait
 
-It returns with code 0 when the last job is settled or can no longer be paid. Without `--wait` it returns at once,
+If only the provider process crashes, the disk stays, and a keeper with `market_policy` still settles its jobs. The
+process then has new keys and takes work again, even if it was draining before.
+
+The command returns with code 0 when the last job is settled or can no longer be paid. Without `--wait` it returns at once,
 with code 1 if jobs are left. Drain cannot be undone, except by a restart. Afterwards run `timp market check`. The
 listing stays as it is.
 
@@ -247,7 +252,9 @@ To run the whole market on one computer, with hostile providers: `python scripts
     scripts/deploy_market.sh --help
 
 It deploys `ProviderMarket` and `MarketChannel` together and writes a new file in `deployments/`. The fees, their
-recipient and all other values must be given. They cannot be changed later.
+recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
+`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. If the script stops early, it
+records what is on the chain.
 
 ## What this does not solve
 
@@ -272,7 +279,7 @@ recipient and all other values must be given. They cannot be changed later.
   very cheap provider is refused.
 - **Unsettled earnings on a failed machine.** The disk is erased at every start, so a crash of the machine
   loses the jobs that no keeper has settled. `timp market drain` helps only before a planned stop.
-- **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires only 90
+- **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires only 210
   seconds. The keeper must then be quick.
 - **Refusals after the authorization.** A provider that fails then can still settle later, so the client counts the
   full amount as spent for up to two hours. A few failures can use up a small budget for that time.

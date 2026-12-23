@@ -47,6 +47,7 @@ from timp.client import (
     TimpConfig,
     WORTH_RECLAIMING_MICRO_USDC,
     _load_or_create_reader_key,
+    error_text,
 )
 
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
@@ -334,7 +335,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
     def _check_auth(self) -> bool:
         expected = f"Bearer {self.server.api_key}"
         provided = self.headers.get("Authorization", "")
-        return secrets.compare_digest(provided, expected)
+        return secrets.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8"))
 
     def parse_request(self) -> bool:
         """Refuse web pages before anything else, whatever the method or path.
@@ -398,26 +399,33 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         status: int,
         message: str,
         err_type: str = "invalid_request_error",
+        extra_headers: Mapping[str, str] | None = None,
     ) -> None:
-        self._send_json(status, {"error": {"message": message, "type": err_type}})
+        self._send_json(status, {"error": {"message": message, "type": err_type}}, extra_headers=extra_headers)
 
     def _send_client_error(self, exc: Exception) -> None:
+        text = error_text(exc)
         if isinstance(exc, IdempotencyConflictError):
-            self._send_error_json(409, str(exc), "idempotency_conflict")
+            self._send_error_json(409, text, "idempotency_conflict")
         elif isinstance(exc, ProviderNotFoundError):
-            self._send_error_json(404, str(exc), "model_not_found")
+            self._send_error_json(404, text, "model_not_found")
         elif isinstance(exc, InsufficientBudgetError):
-            self._send_error_json(402, str(exc), "insufficient_budget")
+            self._send_error_json(402, text, "insufficient_budget")
         elif isinstance(exc, (InsufficientBalanceError, InsufficientChannelCapacityError)):
-            self._send_error_json(402, str(exc), "insufficient_balance")
+            self._send_error_json(402, text, "insufficient_balance")
         elif isinstance(exc, TLSPinMismatchError):
-            self._send_error_json(502, str(exc), "tls_pin_mismatch")
+            self._send_error_json(502, text, "tls_pin_mismatch")
         elif isinstance(exc, ValueError):
-            self._send_error_json(400, str(exc), "invalid_request_error")
+            self._send_error_json(400, text, "invalid_request_error")
         elif isinstance(exc, TimpClientError):
-            self._send_error_json(502, str(exc), "upstream_error")
+            headers = {}
+            if getattr(exc, "ambiguous_commitment", False):
+                # The provider may still be paid for this job. OpenAI's libraries repeat a 502 by themselves,
+                # and each repetition without an Idempotency-Key would be a new job.
+                headers = {"x-should-retry": "false", "x-timp-job": str(getattr(exc, "job_id_hex", None) or "")}
+            self._send_error_json(502, text, "upstream_error", headers)
         else:
-            self._send_error_json(500, f"internal proxy error: {exc}", "internal_error")
+            self._send_error_json(500, f"internal proxy error: {text}", "internal_error")
 
     def _open_market(self) -> bool:
         return getattr(getattr(self.server.client, "registry", None), "open_market", False)
@@ -486,7 +494,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                     payload["wallet"] = asdict(bal)
                 except Exception as exc:
                     payload["status"] = "degraded"
-                    payload["error"] = str(exc)
+                    payload["error"] = error_text(exc)
             self._send_json(200, payload)
             return
 
@@ -498,7 +506,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             try:
                 proof = self.server.client.proof_snapshot()
             except Exception as exc:
-                self._send_error_json(500, f"failed to build proof snapshot: {exc}", "internal_error")
+                self._send_error_json(500, f"failed to build proof snapshot: {error_text(exc)}", "internal_error")
                 return
             self._send_json(200, proof)
             return
@@ -510,7 +518,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         try:
             raw_models = self.server.client.list_models()
         except Exception as exc:
-            self._send_error_json(502, f"failed to list models: {exc}", "upstream_error")
+            self._send_error_json(502, f"failed to list models: {error_text(exc)}", "upstream_error")
             return
 
         now = int(time.time())
@@ -1021,7 +1029,7 @@ def _auto_reclaim(client: TimpClient, stop: threading.Event, interval: float = 6
                 min_withdraw_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
             ).errors
         except Exception as exc:
-            errors = [str(exc) or type(exc).__name__]
+            errors = [error_text(exc) or type(exc).__name__]
         # Hashes, blocks and times differ each time, but the failure is the same.
         failures = {re.sub(r"0x[0-9a-fA-F]+|\d+", "#", error): error for error in errors}
         if not stop.is_set():
@@ -1258,7 +1266,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 confirmations=_confirmations(args),
             )
         except Exception as exc:
-            print(f"warning: could not compare with the chain, so states may be old: {exc}", file=sys.stderr)
+            print(f"warning: could not compare with the chain, so states may be old: {error_text(exc)}", file=sys.stderr)
         writer = csv.writer(sys.stdout, lineterminator="\n")
         writer.writerow(
             "time job channel chain_id contract provider provider_url model ceiling charge status settled "

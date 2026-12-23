@@ -92,6 +92,7 @@ _MAX_SETTLED_COORDS_CACHE = 4096
 _MAX_FIRST_SEEN_CACHE = 4096
 MARKET_CHECK_INTERVAL_SEC = 60.0
 MARKET_FIRST_CHECK_SEC = 60.0
+PROBLEM_LOG_INTERVAL_SEC = 60.0
 DEFAULT_MIN_BATCH_SIZE = 1
 DEFAULT_MAX_BATCH_WAIT_SECONDS = 0.0
 # Longest hold when no wait is set. A job has at least an hour, so 15 minutes leave time for an outage.
@@ -1383,6 +1384,8 @@ class KeeperService:
         self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
         self._claim_first_seen: dict[tuple[bytes, bytes], float] = {}
         self._draining_origins: set[str] = set()
+        self._reported_errors: dict[str, tuple[str, float]] = {}
+        self._reported_jobs: set[tuple[bytes, bytes]] = set()
         self._poll_cursors: dict[str, str | None] = {}
         self._deferred_page_offsets: dict[str, int] = {}
         self._origin_page_limits: dict[str, int] = {}
@@ -1554,9 +1557,13 @@ class KeeperService:
 
         try:
             policy = MarketPolicy.load(item.policy)
-            if (policy.chain_id, policy.contract) != (self._get_chain_id(), self.contract.address):
+            try:
+                chain_id, nonce = self._get_chain_id(), epoch_nonces(self.w3)[0]
+            except Exception as exc:  # Only the type: the text can hold the RPC URL and its API key.
+                raise RuntimeError(f"the blockchain node did not answer: {type(exc).__name__}") from None
+            if (policy.chain_id, policy.contract) != (chain_id, self.contract.address):
                 raise ValueError("the market policy is for another chain or payment contract")
-            terms = policy.check_machine(item.url, epoch_nonces(self.w3)[0])
+            terms = policy.check_machine(item.url, nonce)
             if terms.provider != item.payee:
                 raise ValueError(f"the machine pays {terms.provider}, not {item.payee}")
             item.terms = terms
@@ -2551,6 +2558,8 @@ class KeeperService:
         allowed_pairs = allowed_map.get(origin)
         if not allowed_pairs:
             return False
+        if origin in getattr(self, "_market_origins", {}):
+            return True  # See `_is_origin_explicitly_authorized`.
         meter_lower = meter_addr.lower()
         return any(mtr == meter_lower for _prov, mtr in allowed_pairs)
 
@@ -2568,6 +2577,10 @@ class KeeperService:
         allowed_pairs = allowed_map.get(origin)
         if not allowed_pairs:
             return False
+        if origin in getattr(self, "_market_origins", {}):
+            # Verified software. After a crash of its process, it has a new meter but still holds jobs of the
+            # old one. The contract compares each receipt with the meter of its channel.
+            return any(ch.provider.lower() == payee for payee, _meter in allowed_pairs)
         return (ch.provider.lower(), ch.meter.lower()) in allowed_pairs
 
     def _is_origin_identity_allowed(self, url: str | None, ch: _ChannelSnapshot) -> bool:
@@ -4949,18 +4962,38 @@ class KeeperService:
     # Optional Polling Loop
     # ------------------------------------------------------------------
 
+    def _log_problems(self, report: SettlementReport) -> None:
+        """Say what costs the owner money: errors, unreachable providers, and jobs that will not be paid."""
+        if self._tx_halted_in_report(report) or report.errors:
+            logger.error(
+                "Keeper settle_once halted/errored (reason=%s, errors=%s)",
+                getattr(report, "_tx_halted_reason", None),
+                report.errors,
+            )
+        now = time.monotonic()
+        before, self._reported_errors = self._reported_errors, {}
+        for url, error in report.provider_errors.items():
+            text, at = before.get(url, ("", -math.inf))
+            if error != text or now - at >= PROBLEM_LOG_INTERVAL_SEC:
+                logger.warning("Provider %s: %s", url, error)
+                text, at = error, now
+            self._reported_errors[url] = (text, at)
+        for item in report.skipped:
+            key = (item.channel, item.job)
+            lost = item.reason == "expiring_soon" or item.reason.startswith("local_invalid")
+            if lost and key not in self._reported_jobs:
+                if len(self._reported_jobs) >= _MAX_FIRST_SEEN_CACHE:
+                    self._reported_jobs.clear()
+                self._reported_jobs.add(key)
+                logger.warning("Job 0x%s of %s is not settled: %s", item.job.hex(), item.provider_url, item.reason)
+
     def run_forever(self, poll_interval_sec: float = 2.0) -> None:
         """Continuously poll provider outboxes until `stop()` is called."""
         self._stop_event.clear()
         while not self._stop_event.is_set():
             try:
                 report = self.settle_once()
-                if self._tx_halted_in_report(report) or report.errors:
-                    logger.error(
-                        "Keeper settle_once halted/errored (reason=%s, errors=%s)",
-                        getattr(report, "_tx_halted_reason", None),
-                        report.errors,
-                    )
+                self._log_problems(report)
             except Exception:
                 logger.exception("Unhandled error in keeper settle_once cycle")
             self._stop_event.wait(poll_interval_sec)
@@ -5648,12 +5681,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             while not keeper._stop_event.is_set():
                 try:
                     report = keeper.settle_once()
-                    if keeper._tx_halted_in_report(report) or report.errors:
-                        logger.error(
-                            "Keeper settle_once halted/errored (reason=%s, errors=%s)",
-                            getattr(report, "_tx_halted_reason", None),
-                            report.errors,
-                        )
+                    keeper._log_problems(report)
                 except Exception:
                     logger.exception("Unhandled error in keeper settle_once cycle")
                 if remaining_close and not keeper._stop_event.is_set():
