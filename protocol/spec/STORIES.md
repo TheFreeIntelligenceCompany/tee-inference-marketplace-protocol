@@ -126,16 +126,18 @@ settle → send an invoice.
 | O1 | I earn a listing fee, set at deployment, up to 10% of the bond per 30 days. It goes to an address that I choose, and anyone can trigger the payment. | Works: `test_reentrancy_sweepTwicePaysOnce`, `testFuzz_feeFor_isCeilAndAtMostBond`, `test_constructor_rejectsBadConfig`, `test_renew_costsTheFeeForItsOwnBond` (Solidity) |
 | O2 | I can compute my income from public data. | Works: `timp/indexer.py`, `test_the_document_has_exact_numbers`, `test_an_answer_fee_is_counted_once` |
 | O3 | I earn a share of every answer, at most 5%, fixed at deployment. | Works: `MarketChannel`, `test_feeIsSplitFromTheProvidersPart`, `test_constructorRefusesABadFee`, `invariant_conservationOfFundsWithFee` |
-| O4 | I can release a new contract version without taking anyone's money or trust. | Partly: possible, but see "Upgrades" for who must move when |
-| O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Missing: addresses are settings and constants in several places. Later: a pointer on the chain |
+| O4 | I can release a new contract version without taking anyone's money or trust. | Decided: new contracts and new servers next to the old ones, see "New versions" |
+| O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Decided: a new client version brings the new addresses and policy. Nothing announces it on the chain |
 | O6 | I release provider images, and anyone can rebuild them and compare. | Partly: images exist for the fixed provider. None with the market code is released |
-| O7 | I publish a signed policy. A new image is accepted next to the old one until providers have moved. | Partly: a policy can hold several versions of a model, `test_policy_can_accept_an_old_and_a_new_image`. No signature, and none is published |
-| O8 | If software that I approved is broken, I can withdraw approval quickly. | Missing: same release file as O5 |
+| O7 | I publish a signed policy. A new image is accepted next to the old one until providers have moved. | Partly: a policy can hold several versions of a model, `test_policy_can_accept_an_old_and_a_new_image`. It comes with the client. None is published |
+| O8 | If software that I approved is broken, I can withdraw approval quickly. | Partly: a new client version without that software. Users of an older client keep trusting it until they update |
 | O9 | I deploy the market with one checked command, first on a test network. | Works on a local chain: `scripts/deploy_market.sh`, `test_both_contracts_are_deployed_and_recorded`, `test_deployment_stops_before_it_sends_anything` |
-| O10 | The key that signs releases and policies cannot be misused by one person, and survives loss and theft. | Missing: see "Release key" |
+| O10 | The key that signs releases and policies cannot be misused by one person, and survives loss and theft. | Decided: there is no such key. Whoever can publish the client package decides which software buyers trust |
 | O11 | I can stop the market in an emergency. | Not possible, by design: neither contract has an owner or a pause. I can only withdraw approval of software (O8) |
 
 ### Income from use (O3)
+
+The recipient of both fees is a Safe multi-signature wallet, created at deployment.
 
 `MarketChannel` is `DeliveryChannel` with a share for the creator. `settle` credits the provider with the charge
 minus the share, and the creator with the share, rounded down. Share and recipient are fixed at deployment. The
@@ -143,34 +145,16 @@ buyer still pays exactly the signed amount. A modified client or provider cannot
 contract. The contract cannot stop somebody from deploying a copy without a share. What keeps users is the policy,
 the releases and the list of providers.
 
-### Upgrades (O4, O5)
+### New versions (O4, O5)
 
-New versions stand next to old ones. No contract is upgradeable: buyers and providers trust the contracts because
-nobody can change them, and an upgrade key could take every deposit.
+There is no upgrade system. No contract is upgradeable: buyers and providers trust the contracts because nobody can
+change them, and an upgrade key could take every deposit. A new version is a new set of contracts, new servers and
+a new client version that knows their addresses and policy.
 
-- **A new payment contract is a change for everybody at once.** The policy names one payment contract, the approved
-  software uses that one, and a client requires its own setting to be equal. So a new contract needs a new policy
-  and image, and each buyer, provider and keeper must move to it. Old deposits return after their deadline, at most
+- The old version keeps working for everybody who has not moved. Old deposits return after their deadline, at most
   two hours after the last one, and keepers finish the old jobs.
-- **A new market contract is easy.** A provider can register there at once. Only its old bond waits 7 days after
-  `exit`, so it needs both bonds for that week.
-
-Proposal: one signed release file names contracts, policies and minimum versions, with a serial number and an
-expiry date. Clients accept only a newer serial number.
-
-### Release key (O10)
-
-Whoever holds this key decides which software buyers trust with their prompts. Before launch, decide and write down:
-
-| Question | Proposal |
-| --- | --- |
-| Who holds it | Three people with a hardware key each |
-| Signing | 2 of 3 signatures, checked by the client |
-| Rotation | A release signed by the old keys names the new ones |
-| Loss of one key | The other two sign a release with a replacement |
-| Theft of one key | One signature is not enough. The other two replace it at once |
-| Theft of two keys | Users must install a client with new keys. There is no other way back |
-| Expiry | Every release ends on a date, so that nobody can keep a user on an old one unnoticed |
+- A provider registers in the new market at once. Its old bond waits 7 days after `exit`, so it needs both bonds for
+  that week.
 
 ## Software around the market
 
