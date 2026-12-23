@@ -139,16 +139,19 @@ contract MarketChannelTest {
         this._deploy(100, address(0));
         vm.expectRevert(MarketChannel.InvalidFee.selector);
         this._deploy(100, address(token));
-        // The address of the contract created next.
-        uint8 nonce = uint8(VmNonce(address(vm)).getNonce(address(this)));
-        address self = address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", address(this), nonce)))));
+        // A new contract, so that the address of its first contract is known.
+        Deployer deployer = new Deployer();
+        address self = address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", address(deployer), uint8(1))))));
         vm.expectRevert(MarketChannel.InvalidFee.selector);
-        this._deploy(100, self);
+        deployer.deploy(ChannelToken(address(token)), self);
+        assert(deployer.deploy(ChannelToken(address(token)), CREATOR) == self);
     }
 }
 
-interface VmNonce {
-    function getNonce(address account) external view returns (uint64);
+contract Deployer {
+    function deploy(ChannelToken asset, address recipient) external returns (address) {
+        return address(new MarketChannel(asset, 100, recipient));
+    }
 }
 
 contract MarketChannelHandler is DeliveryChannelHandler {

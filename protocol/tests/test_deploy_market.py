@@ -112,6 +112,8 @@ def test_failed_deployment_leaves_no_record(chain: Any, tmp_path: Path) -> None:
     result = _run(root, {**env, "PRIVATE_KEY": Account.create().key.hex(), "DEPLOYMENT_OUT": str(out)})
     assert result.returncode == 1 and "nothing was deployed" in result.stderr
     assert not out.exists()
+    again = _run(root, {**env, "DEPLOYMENT_OUT": str(out)})  # The failed run must not stand in the way.
+    assert again.returncode == 0 and json.loads(out.read_text())["market_channel_confirmed"], again.stderr
 
 
 def _shim(directory: Path, name: str, script: str) -> None:

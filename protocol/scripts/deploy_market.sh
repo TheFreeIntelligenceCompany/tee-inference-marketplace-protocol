@@ -115,6 +115,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
 
+# Newer versions of Foundry refuse to start while the file of an earlier, failed run is there. Keep it under another name.
+if [[ -e "${BROADCAST_FILE}" ]]; then
+  mv "${BROADCAST_FILE}" "${BROADCAST_FILE%/*}/before-${STARTED}-$$.json"
+fi
+
 # Runs however this script ends, also after Ctrl-C or a failed verification: the contracts may be on the chain.
 write_record() {
   local status=$?
