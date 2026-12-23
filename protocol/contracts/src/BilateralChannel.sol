@@ -367,13 +367,17 @@ abstract contract BilateralChannel {
         // Effects (CEI).
         paidJob[channel][receipt.job] = true;
         c.spent += actual;
-        credit[c.terms.provider] += actual;
+        creditProvider(channel, receipt.job, c.terms.provider, actual);
 
         emit Delivered(channel, receipt.job, receipt.packageHash, actual);
         afterDelivery(channel, receipt.job, encrypted, release);
     }
 
     function afterDelivery(bytes32 channel, bytes32 job, bytes calldata encrypted, bytes32 release) internal virtual {}
+
+    function creditProvider(bytes32, bytes32, address provider, uint128 amount) internal virtual {
+        credit[provider] += amount;
+    }
 
     function billed(uint32[4] calldata counts, uint32[4] storage rates) internal view virtual returns (uint128 amount) {
         for (uint256 i; i < 4; ++i) {

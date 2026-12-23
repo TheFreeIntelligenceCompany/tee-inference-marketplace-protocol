@@ -146,7 +146,7 @@ class LocalMarket:
         self.owner = self.w3.eth.accounts[0]
         self.usdc, _ = devnet._deploy_contract(self.w3, self.owner, "MockUSDC")
         self.channel, self.channel_abi = devnet._deploy_contract(
-            self.w3, self.owner, "DeliveryChannel", self.usdc.address
+            self.w3, self.owner, "MarketChannel", self.usdc.address, 100, self.w3.eth.accounts[9]
         )
         self.contract, _ = devnet._deploy_contract(
             self.w3, self.owner, "ProviderMarket", self.usdc.address, 25_000_000, 100, self.w3.eth.accounts[9]
