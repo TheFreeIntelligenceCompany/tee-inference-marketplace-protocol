@@ -12,6 +12,8 @@ import {ChannelToken} from "./BilateralChannel.sol";
 contract ProviderMarket {
     uint256 public constant PERIOD = 30 days;
     uint256 public constant UNBOND_DELAY = 7 days;
+    /// @notice Time after expiry in which only a renewal is possible, so a rival cannot race a late one.
+    uint256 public constant PRUNE_GRACE = 3 days;
     uint256 public constant MAX_URL_BYTES = 200;
     uint256 public constant MAX_FEE_BPS = 1_000;
 
@@ -33,7 +35,8 @@ contract ProviderMarket {
         uint128 bond;
         bytes32 model;
         uint32[4] rates;
-        string url;
+        /// @dev Unchecked bytes. A `string` would let one invalid listing break decoding of a whole page.
+        bytes url;
     }
 
     struct Entry {
@@ -54,7 +57,7 @@ contract ProviderMarket {
     mapping(uint256 => uint256) private _position;
 
     event Listed(uint256 indexed id, address indexed provider, bytes32 indexed model, uint128 bond);
-    event Updated(uint256 indexed id, uint32[4] rates, string url);
+    event Updated(uint256 indexed id, uint32[4] rates, bytes url);
     event Renewed(uint256 indexed id, uint64 paidUntil, uint256 fee);
     event Removed(uint256 indexed id, uint64 unlockAt);
     event BondWithdrawn(uint256 indexed id, address indexed to, uint256 amount);
@@ -74,7 +77,7 @@ contract ProviderMarket {
     /// @notice List a machine. `msg.sender` must be the payee that the machine attests to.
     /// @param model keccak256 of the model name.
     /// @param rates Micro-USDC per million tokens: uncached, cached, visible, reasoning.
-    function register(bytes32 model, uint32[4] calldata rates, string calldata url, uint128 bond)
+    function register(bytes32 model, uint32[4] calldata rates, bytes calldata url, uint128 bond)
         external
         returns (uint256 id)
     {
@@ -97,7 +100,7 @@ contract ProviderMarket {
     }
 
     /// @notice Change the advertised price or address. Open payment channels are not affected.
-    function update(uint256 id, uint32[4] calldata rates, string calldata url) external {
+    function update(uint256 id, uint32[4] calldata rates, bytes calldata url) external {
         Listing storage l = _owned(id);
         if (l.unlockAt != 0) revert NotActive();
         _checkUrl(url);
@@ -125,11 +128,11 @@ contract ProviderMarket {
         _remove(id);
     }
 
-    /// @notice Remove a listing whose fee has run out. Open to anyone.
+    /// @notice Remove a listing whose fee ran out more than `PRUNE_GRACE` ago. Open to anyone.
     function prune(uint256 id) external {
         Listing storage l = _listings[id];
         if (l.provider == address(0) || l.unlockAt != 0) revert NotActive();
-        if (block.timestamp <= l.paidUntil) revert NotExpired();
+        if (block.timestamp <= l.paidUntil + PRUNE_GRACE) revert NotExpired();
         _remove(id);
     }
 
@@ -184,8 +187,8 @@ contract ProviderMarket {
         if (l.provider == address(0) || l.provider != msg.sender) revert NotProvider();
     }
 
-    function _checkUrl(string calldata url) private pure {
-        if (bytes(url).length == 0 || bytes(url).length > MAX_URL_BYTES) revert InvalidListing();
+    function _checkUrl(bytes calldata url) private pure {
+        if (url.length == 0 || url.length > MAX_URL_BYTES) revert InvalidListing();
     }
 
     function _remove(uint256 id) private {

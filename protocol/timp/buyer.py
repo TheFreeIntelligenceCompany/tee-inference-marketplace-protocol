@@ -27,6 +27,7 @@ import re
 from pathlib import Path
 import secrets
 import signal
+import socket
 import sqlite3
 import ssl
 import struct

@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -19,12 +20,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import threading
 import time
 from typing import Any
-from urllib.parse import urlsplit
 
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
@@ -56,15 +57,18 @@ EPOCH_BLOCKS = 150
 _EPOCH_LAG = 20
 
 PAGE_SIZE = 100
-MAX_LISTINGS = 2_000
-WAVE = 8
-MAX_PROBES = 24
+MAX_LISTINGS = 20_000
+WAVE = 16
+MAX_PROBES = 200
+SEARCH_SECONDS = 60.0
 KNOWN_GOOD_SLOTS = 5
 WANT_QUALIFIED = 3
 PROBE_SECONDS = 10.0
 RECHECK_SECONDS = 300.0
+FULL_SEARCH_SECONDS = 3_600.0
 MIN_SEARCH_INTERVAL = 5.0
 MAX_COOLDOWN = 3_600.0
+KNOWN_COOLDOWN = 60.0
 
 _LISTING = {
     "name": "listing",
@@ -76,7 +80,7 @@ _LISTING = {
         {"name": "bond", "type": "uint128"},
         {"name": "model", "type": "bytes32"},
         {"name": "rates", "type": "uint32[4]"},
-        {"name": "url", "type": "string"},
+        {"name": "url", "type": "bytes"},
     ],
 }
 
@@ -92,8 +96,8 @@ def _fn(name: str, inputs: Sequence[tuple[str, str]], outputs: Sequence[Any] = (
 
 
 MARKET_ABI: list[dict[str, Any]] = [
-    _fn("register", [("model", "bytes32"), ("rates", "uint32[4]"), ("url", "string"), ("bond", "uint128")], ["uint256"]),
-    _fn("update", [("id", "uint256"), ("rates", "uint32[4]"), ("url", "string")]),
+    _fn("register", [("model", "bytes32"), ("rates", "uint32[4]"), ("url", "bytes"), ("bond", "uint128")], ["uint256"]),
+    _fn("update", [("id", "uint256"), ("rates", "uint32[4]"), ("url", "bytes")]),
     _fn("renew", [("id", "uint256")]),
     _fn("exit", [("id", "uint256")]),
     _fn("prune", [("id", "uint256")]),
@@ -434,32 +438,44 @@ class Listing:
             int(raw[3]),
             bytes(raw[4]),
             (int(raw[5][0]), int(raw[5][1]), int(raw[5][2]), int(raw[5][3])),
-            str(raw[6]),
+            bytes(raw[6]).decode("ascii", "replace"),  # clean_url refuses the replacement character
         )
 
 
-def read_listings(w3: Any, market: str, model: str) -> list[Listing]:
-    """Read current listings for `model` at one block, skipping expired ones."""
+def read_listings(w3: Any, market: str, model: str, ids: Sequence[int] | None = None) -> list[Listing]:
+    """Read current listings for `model` at one block, skipping expired ones. `ids` reads only those."""
     contract = w3.eth.contract(address=to_checksum_address(market), abi=MARKET_ABI)
     block = w3.eth.get_block("latest")
     at = {"block_identifier": block["number"]}
     key = model_key(model)
-    total = int(contract.functions.count(key).call(**at))
-    starts = list(range(0, total, PAGE_SIZE))
-    if total > MAX_LISTINGS:
-        # A random sample, so that filling the front of the list does not hide the rest.
-        starts = secrets.SystemRandom().sample(starts, MAX_LISTINGS // PAGE_SIZE)
-    out = []
-    for start in starts:
-        for listing_id, raw in contract.functions.page(key, start, PAGE_SIZE).call(**at):
-            listing = Listing.from_chain(listing_id, raw)
-            if listing.paid_until >= block["timestamp"] and listing.unlock_at == 0:
-                out.append(listing)
-    return out
+    if ids is not None:
+        found = [Listing.from_chain(i, contract.functions.get(i).call(**at)) for i in ids]
+    else:
+        total = int(contract.functions.count(key).call(**at))
+        starts = list(range(0, total, PAGE_SIZE))
+        if total > MAX_LISTINGS:
+            # A random sample, so that filling the front of the list does not hide the rest.
+            starts = secrets.SystemRandom().sample(starts, MAX_LISTINGS // PAGE_SIZE)
+        with ThreadPoolExecutor(8) as pool:
+            pages = pool.map(lambda s: contract.functions.page(key, s, PAGE_SIZE).call(**at), starts)
+            found = [Listing.from_chain(i, raw) for page in pages for i, raw in page]
+    return [x for x in found if x.model == key and x.paid_until >= block["timestamp"] and x.unlock_at == 0]
+
+
+def contact_order(groups: Mapping[str, Sequence[Listing]]) -> list[str]:
+    """Alternate the largest bonds with a bond-weighted shuffle.
+
+    Hiding a provider from the first half takes many listings that each outbond it. The shuffle
+    gives small providers a chance. Either alone is weaker: many small fakes fill a shuffle, and
+    a strict ranking never reaches newcomers.
+    """
+    shuffled = bond_order(groups)
+    largest = sorted(shuffled, key=lambda url: -sum(item.bond for item in groups[url]))
+    return list(dict.fromkeys(url for pair in zip(largest, shuffled) for url in pair))
 
 
 def bond_order(groups: Mapping[str, Sequence[Listing]]) -> list[str]:
-    """Shuffle URLs with weight proportional to total bond, so splitting a bond gains nothing."""
+    """Shuffle URLs with weight proportional to total bond."""
     rng = secrets.SystemRandom()
     keys = {
         url: -math.log(1.0 - rng.random()) / max(1, sum(item.bond for item in listings))
@@ -476,13 +492,28 @@ class _History:
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS peers (url TEXT PRIMARY KEY, last_ok REAL NOT NULL DEFAULT 0, "
-            "failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)"
+            "failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, listing INTEGER)"
         )
 
     def get(self, url: str) -> tuple[float, int, float]:
         with self._lock:
             row = self._db.execute("SELECT last_ok, failures, retry_at FROM peers WHERE url = ?", (url,)).fetchone()
         return row or (0.0, 0, 0.0)
+
+    def passed(self, url: str, listing_id: int) -> None:
+        """Remember which listing led to a machine that passed, so a flood of others cannot hide it."""
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO peers (url, listing) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET listing = excluded.listing",
+                (url, listing_id),
+            )
+
+    def known_listings(self) -> list[int]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT listing FROM peers WHERE listing IS NOT NULL ORDER BY failures, last_ok DESC LIMIT 20"
+            )
+            return [int(row[0]) for row in rows]
 
     def succeeded(self, url: str) -> None:
         with self._lock:
@@ -492,7 +523,7 @@ class _History:
                 (url, time.time()),
             )
 
-    def failed(self, url: str, restarted: bool = False) -> float:
+    def failed(self, url: str, restarted: bool = False, limit: float = MAX_COOLDOWN) -> float:
         """Record a failure and return how long to leave this address alone.
 
         One restart is normal and needs no wait. It still counts, so changing keys on every
@@ -501,7 +532,7 @@ class _History:
         with self._lock:
             row = self._db.execute("SELECT failures FROM peers WHERE url = ?", (url,)).fetchone()
             failures = min(20, (row[0] if row else 0) + 1)
-            cooldown = 0.0 if restarted and failures == 1 else min(MAX_COOLDOWN, 30.0 * 2**failures)
+            cooldown = 0.0 if restarted and failures == 1 else min(limit, 30.0 * 2**failures)
             self._db.execute(
                 "INSERT INTO peers (url, failures, retry_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
                 "failures = excluded.failures, retry_at = excluded.retry_at",
@@ -529,6 +560,11 @@ class MarketRegistry(ProviderRegistry):
         max_price: int = 100_000_000,
     ) -> None:
         super().__init__()
+        # Without these every machine would fail, and each would be remembered as bad.
+        if importlib.util.find_spec("dcap_qvl") is None:
+            raise ValueError("the open market needs dcap-qvl: pip install 'timp-protocol[dcap]'")
+        if policy.gpus and shutil.which("nvattest") is None:
+            raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
         self.w3 = w3
         self.market = to_checksum_address(market)
         self.policy = policy
@@ -536,6 +572,7 @@ class MarketRegistry(ProviderRegistry):
         self.history = _History(history_path)
         self._search_lock = threading.Lock()
         self._searched: dict[str, float] = {}
+        self._full_search: dict[str, float] = {}
 
     def select_providers(
         self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
@@ -551,15 +588,28 @@ class MarketRegistry(ProviderRegistry):
             healthy = any(model in e.models and self.is_healthy(e.url) for e in self._entries)
         if age < (RECHECK_SECONDS if healthy else MIN_SEARCH_INTERVAL):
             return
-        found = self.search(model)
+        # Usually just check known providers again. Look at the whole market once an hour.
+        full = not healthy or time.monotonic() - self._full_search.get(model, -math.inf) > FULL_SEARCH_SECONDS
+        try:
+            found = [] if full else self.search(model, self.history.known_listings())
+            if not found:
+                found = self.search(model)
+                self._full_search[model] = time.monotonic()
+        except Exception as exc:
+            if not healthy:
+                raise
+            # The keys that we checked are pinned, so a failed refresh does not make them unsafe.
+            _LOG.warning("could not refresh the provider market: %s", exc)
+            self._searched[model] = time.monotonic()
+            return
         with self._lock:
             self._entries = [e for e in self._entries if model not in e.models] + found
         self._searched[model] = time.monotonic()
 
-    def search(self, model: str) -> list[ProviderEntry]:
+    def search(self, model: str, ids: Sequence[int] | None = None) -> list[ProviderEntry]:
         """Contact a bounded number of listed machines and return those that pass every check."""
         groups: dict[str, list[Listing]] = {}
-        for listing in read_listings(self.w3, self.market, model):
+        for listing in read_listings(self.w3, self.market, model, ids):
             if listing.bond < self.policy.min_bond or max(listing.rates) > self.max_price:
                 continue
             try:
@@ -569,7 +619,7 @@ class MarketRegistry(ProviderRegistry):
 
         now = time.time()
         seen = {url: self.history.get(url) for url in groups}
-        order = [url for url in bond_order(groups) if seen[url][2] <= now]
+        order = [url for url in contact_order(groups) if seen[url][2] <= now]
         known = sorted((u for u in order if seen[u][0] > 0), key=lambda u: (seen[u][1], -seen[u][0]))
         # Known providers go first but never fill the first wave, so newcomers still get a chance.
         first = known[:KNOWN_GOOD_SLOTS]
@@ -578,24 +628,30 @@ class MarketRegistry(ProviderRegistry):
         nonce = epoch_nonces(self.w3)[0]
         patience = PROBE_SECONDS + (90.0 if self.policy.gpus else 5.0)
         found: list[ProviderEntry] = []
-        pool = ThreadPoolExecutor(WAVE, thread_name_prefix="timp-market")
-        try:
-            for start in range(0, len(order), WAVE):
-                jobs = {pool.submit(self._check, url, groups[url], nonce, model): url for url in order[start : start + WAVE]}
-                done, late = wait(jobs, timeout=patience)
-                for job in done:
-                    try:
-                        found.append(job.result())
-                    except Exception as exc:
-                        _LOG.info("market provider %s refused: %s", jobs[job], exc)
-                        self.history.failed(jobs[job])
-                for job in late:
-                    self.history.failed(jobs[job])
-                if len(found) >= WANT_QUALIFIED:
-                    break
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+        give_up = time.monotonic() + SEARCH_SECONDS
+        for start in range(0, len(order), WAVE):
+            wave = order[start : start + WAVE]
+            # One pool for each wave: a stuck machine must not use up the time of the next wave.
+            pool = ThreadPoolExecutor(len(wave), thread_name_prefix="timp-market")
+            jobs = {pool.submit(self._check, url, groups[url], nonce, model): url for url in wave}
+            done, late = wait(jobs, timeout=patience)
+            pool.shutdown(wait=False)
+            for job in done:
+                try:
+                    found.append(job.result())
+                except Exception as exc:
+                    _LOG.info("market provider %s refused: %s", jobs[job], exc)
+                    self._refused(jobs[job])
+            for job in late:
+                self._refused(jobs[job])
+            if len(found) >= WANT_QUALIFIED or time.monotonic() > give_up:
+                break
         return found
+
+    def _refused(self, url: str) -> None:
+        # This buyer's own network trouble looks the same, so do not drop a proven provider for long.
+        proven = self.history.get(url)[0] > 0
+        self.history.failed(url, limit=KNOWN_COOLDOWN if proven else MAX_COOLDOWN)
 
     def _check(self, url: str, listings: Sequence[Listing], nonce: bytes, model: str) -> ProviderEntry:
         terms = self.policy.check_machine(url, nonce)
@@ -604,6 +660,7 @@ class MarketRegistry(ProviderRegistry):
         listing = next((i for i in listings if i.provider == terms.provider and i.rates == terms.rates), None)
         if listing is None or terms.model != model:
             raise ValueError("no listing for this address matches the machine's own payee, price and model")
+        self.history.passed(url, listing.id)
         return ProviderEntry(
             provider_id=f"market:{listing.id}",
             url=url,
@@ -683,7 +740,11 @@ def add_cli(subparsers: Any) -> None:
     p = action("update", "Check a machine, then change a listing to match it.", sends=True, policy=True)
     p.add_argument("id", type=int)
     p.add_argument("url")
-    for name, text in (("renew", "Pay for 30 more days."), ("exit", "Leave the market now.")):
+    for name, text in (
+        ("renew", "Pay for 30 more days."),
+        ("exit", "Leave the market now."),
+        ("prune", "Remove a listing that expired more than 3 days ago."),
+    ):
         action(name, text, sends=True).add_argument("id", type=int)
     p = action("withdraw", "Take the bond back, 7 days after leaving.", sends=True)
     p.add_argument("id", type=int)
@@ -733,10 +794,10 @@ def run_cli(args: argparse.Namespace) -> int:
             _send(w3, key, token.functions.approve(contract.address, cost))
     if args.action == "register":
         assert terms is not None
-        call = fns.register(model_key(terms.model), list(terms.rates), clean_url(args.url), args.bond)
+        call = fns.register(model_key(terms.model), list(terms.rates), clean_url(args.url).encode(), args.bond)
     elif args.action == "update":
         assert terms is not None
-        call = fns.update(args.id, list(terms.rates), clean_url(args.url))
+        call = fns.update(args.id, list(terms.rates), clean_url(args.url).encode())
     elif args.action == "withdraw":
         call = fns.withdraw(args.id, to_checksum_address(args.to))
     else:

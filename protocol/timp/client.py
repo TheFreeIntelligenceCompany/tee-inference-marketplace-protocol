@@ -424,6 +424,11 @@ def _is_failover_error(exc: BaseException) -> bool:
     return False
 
 
+# A provider can sign at most a 32 KiB reply, which it counts as 8 bytes a token less some overhead
+# (4,034 for our model name). Refuse more here, before any money is reserved.
+_MAX_OUTPUT_TOKENS = 4_000
+
+
 def _is_market_provider_fault(exc: BaseException) -> bool:
     """Return False only when the buyer's own request, budget or wallet caused `exc`."""
     if isinstance(
@@ -2060,7 +2065,8 @@ class TimpClient:
                 request["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 request["parallel_tool_calls"] = parallel_tool_calls
-            return bytes.fromhex(normalize_settings(request, tools=tools).digest)
+            settings = normalize_settings(request, max_token_limit=_MAX_OUTPUT_TOKENS, tools=tools)
+            return bytes.fromhex(settings.digest)
 
         def private_job(salt: bytes) -> bytes:
             return canonical_request_job_id(
@@ -2548,6 +2554,7 @@ class TimpClient:
             ]
         else:
             candidates = self._resolve_candidates(model, provider_url=provider_url)
+        rechecked = False
         for idx, (cand_url, cand_entry) in enumerate(candidates):
             is_last = idx == len(candidates) - 1
             # Failover ONLY occurs before any voucher is persisted in BuyerWallet,
@@ -2599,6 +2606,11 @@ class TimpClient:
                 ):
                     self._registry.provider_failed(cand_entry.url, _has_new_keys(exc))
                     self._clear_verified_entry(cand_entry.url)
+                    if is_last and self._registry.open_market and _has_new_keys(exc) and not rechecked:
+                        # It restarted. Check it again under its new keys instead of failing.
+                        rechecked = True
+                        candidates += self._resolve_candidates(model, provider_url=provider_url)
+                        is_last = idx == len(candidates) - 1
                     if not is_last:
                         _LOG.warning(
                             "Registry provider %s failed before voucher creation (%s); failing over to next candidate",

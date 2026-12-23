@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
 import hmac
+from importlib.machinery import ModuleSpec
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ from web3 import Web3  # noqa: E402
 from timp import cli, devnet, provider  # noqa: E402
 from timp.client import TimpClient, TimpConfig  # noqa: E402
 from timp.keeper import KeeperService  # noqa: E402
-from timp.market import MARKET_ABI, PROVIDER_SLOT, RATES_SLOT, MarketPolicy, model_key  # noqa: E402
+from timp.market import PROVIDER_SLOT, RATES_SLOT, MarketPolicy, model_key  # noqa: E402
 
 RATES = (300_000, 60_000, 1_200_000, 1_200_000)
 BOND = 100_000_000
@@ -50,6 +51,7 @@ class SimulatedIntel(ModuleType):
 
     def __init__(self) -> None:
         super().__init__("dcap_qvl")
+        self.__spec__ = ModuleSpec("dcap_qvl", None)
         self.key = secrets.token_bytes(32)
         self.calls = 0
 
@@ -123,12 +125,12 @@ class Provider:
     def register(self, bond: int = BOND) -> int:
         return self.cli("register", self.url, "--bond", str(bond), "--policy", str(self.market.policy_file))
 
-    def list_directly(self, url: str, rates: tuple[int, int, int, int] = RATES, bond: int = BOND) -> int:
+    def list_directly(self, url: str | bytes, rates: tuple[int, int, int, int] = RATES, bond: int = BOND) -> int:
         """List without the command-line checks, as an attacker would."""
         contract = self.market.contract
         self.market.send(self.account, self.market.usdc.functions.approve(contract.address, 2**255))
         listing_id = contract.functions.nextId().call()
-        call = contract.functions.register(model_key(self.market.model), list(rates), url, bond)
+        call = contract.functions.register(model_key(self.market.model), list(rates), url.encode() if isinstance(url, str) else url, bond)
         self.market.send(self.account, call)
         return listing_id
 
