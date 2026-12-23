@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir --no-compile -r /app/requirements.txt && \
 
 COPY pyproject.toml README.md /app/
 COPY timp /app/timp
-COPY keeper /app/keeper
+COPY keeper/runner.py /app/keeper/runner.py
 RUN pip install --no-cache-dir --no-compile --no-deps . && \
     mkdir -p /data/keeper && chown -R 10001:10001 /app /data
 

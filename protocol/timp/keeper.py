@@ -1159,6 +1159,7 @@ class SettlementReport:
     # For each origin, the end of the authorization of every job in its outbox. Not verified.
     deadlines: dict[str, dict[tuple[bytes, bytes], int]] = field(default_factory=dict)
     chain_time: int | None = None
+    polled: set[str] = field(default_factory=set)  # The URLs that answered.
 
     @property
     def settled_count(self) -> int:
@@ -1438,6 +1439,7 @@ class KeeperService:
         self._providers_config_text: str | None = None
         self._providers_config_error: str | None = None
         self._first_cycle = True
+        self._cycles = 0
 
         self._private_key: bytes | None = None
         if private_key is not None:
@@ -3633,6 +3635,10 @@ class KeeperService:
             urls = list(provider_urls) if provider_urls is not None else self.provider_urls
             if not urls:
                 return report
+            # Start with another provider each time, so that the first ones cannot always use up the gas of a cycle.
+            first = self._cycles % len(urls)
+            self._cycles += 1
+            urls = urls[first:] + urls[:first]
 
             max_pages = getattr(self, "max_pages_per_origin", DEFAULT_MAX_PAGES_PER_ORIGIN)
             max_bytes = getattr(self, "max_bytes_per_origin", DEFAULT_MAX_BYTES_PER_ORIGIN)
@@ -3730,6 +3736,7 @@ class KeeperService:
                     state["bytes"] += page_bytes
                     state["rows"] += len(page_envs)
                     any_polled = True
+                    report.polled.add(url)
                     if not has_more:
                         state["done"] = True
 
@@ -5054,13 +5061,15 @@ class KeeperWatch:
         self.balance_wei: int | None = None
         self.problems: dict[str, str] = {}
         self.providers: list[dict[str, Any]] = []
-        self._fee_limit = False
+        self._started = time.time()
+        self._fee_limit: bool | None = None
         self._failing_since: float | None = None
         self._reached: set[str] = set()
         self._down: dict[str, tuple[float, str]] = {}  # Since when, and whether it is unreachable or unverified.
         self._jobs: dict[str, dict[tuple[bytes, bytes], int]] = {}
         self._expired: dict[str, tuple[int, float]] = {}  # Number of jobs, and when the last one ended.
         self._listings: dict[str, tuple[str, int, int]] = {}  # Model, number, and end of the paid time.
+        self._listings_read: set[str] = set()
         self._listings_at = -math.inf
         self._listings_thread: threading.Thread | None = None
 
@@ -5069,9 +5078,26 @@ class KeeperWatch:
         try:
             self._observe(report)
             if self.alerts is not None:
-                self.alerts.update(self.problems)
+                self.alerts.update(self.problems, [k for k in self.alerts.open() if self._is_unknown(k)])
         except Exception as exc:
             logger.error("Could not check for problems: %s", type(exc).__name__)
+
+    def _is_unknown(self, key: str) -> bool:
+        """Whether nothing is known yet about a problem, such as right after a restart."""
+        kind, _, origin = key.partition(" ")
+        if key == "low_eth":
+            return self.balance_wei is None
+        if key == "fee_limit":
+            return self._fee_limit is None
+        if key == "failing":
+            return self._failing_since is not None
+        if origin not in {item["url"] for item in self.providers}:
+            return False
+        if kind == "expired":  # This process does not remember the jobs that an earlier one lost.
+            return 0 <= time.time() - self._started < REPEAT_SECONDS
+        if kind == "listing":
+            return self.market is not None and origin not in self._listings_read
+        return origin in self._down or origin not in self._reached
 
     def _observe(self, report: SettlementReport | None) -> None:
         keeper, now = self.keeper, time.time()
@@ -5094,7 +5120,7 @@ class KeeperWatch:
                     item = keeper._market_origins.get(origin)
                     state = "unverified" if item is not None and item.stale else "unreachable"
                     self._down[origin] = (self._down.get(origin, (now, ""))[0], state)
-                elif not halted:  # Otherwise the cycle ended before it reached every provider.
+                elif url in report.polled:  # A cycle can end before it reaches every provider.
                     self._down.pop(origin, None)
                     self._reached.add(origin)
         self._down = {origin: value for origin, value in self._down.items() if origin in urls}
@@ -5208,6 +5234,7 @@ class KeeperWatch:
             known = self._listings.get(origin)
             try:
                 listing = self._find_listing(item, known)
+                self._listings_read.add(origin)
                 if listing is not None:
                     found[origin] = listing
             except Exception as exc:  # Only the type: the text can hold the address of the node.
@@ -5227,7 +5254,8 @@ class KeeperWatch:
 
         w3, market = self.keeper.w3, str(self.market)
         ours = []
-        if known is not None:  # Reading one listing is cheap. Search only if it has left the market.
+        if known is not None and known[2] >= time.time() + self.listing_days * 86_400:
+            # Reading one listing is cheap. Search if it left the market, or ends soon and could have a successor.
             ours = [(known[0], x) for x in read_listings(w3, market, known[0], [known[1]], expired=True) if is_ours(x)]
         if not ours:
             for model in MarketPolicy.load(item.policy).models:
@@ -5322,6 +5350,8 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
             if not isinstance(token, str):
                 raise ValueError(f"outbox_token for {clean_url!r} must be a string")
             token_clean = token.strip()
+            if not (token_clean.isascii() and token_clean.isprintable()):
+                raise ValueError(f"outbox_token for {clean_url!r} must be one line of ordinary characters")
             if token_clean:
                 origin_auth_headers[clean_url] = {"Authorization": f"Bearer {token_clean}"}
 

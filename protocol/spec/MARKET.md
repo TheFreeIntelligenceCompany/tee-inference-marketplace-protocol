@@ -212,7 +212,8 @@ that drains.
 `keeper/docker-compose.yml` runs the same keeper as a service, for as many providers as `keeper.json` names. From
 `protocol/`:
 
-1. Put `keeper.json` and its policy files into `keeper/config/`. The container reads them as user 10001.
+1. Put `keeper.json` and its policy files into `keeper/config/`. The container reads them as user 10001, and the
+   file holds tokens: `sudo chown -R 10001 keeper/config && sudo chmod -R go= keeper/config`.
 2. Write `keeper/keeper.env`:
 
        TIMP_RPC_URL=...

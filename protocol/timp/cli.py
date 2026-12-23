@@ -1068,12 +1068,17 @@ def _watch_wallet(
     low: dict[str, str] = {}
     missing: dict[str, float] = {}
     node_down: float | None = None
+    judged = False
+    for key in alerts.open():  # From before a restart. Look again whether the provider is still missing.
+        kind, _, model = key.partition(" ")
+        if kind == "no_provider" and (not model or model in getattr(getattr(client.registry, "policy", None), "models", ())):
+            failed_models.add(model)
     while not stop.is_set():
         now = time.monotonic()
         try:
             status = client.status()
             usdc = (status.usdc_balance_micro + status.total_remaining_micro_usdc) / 1_000_000
-            low, node_down = {}, None
+            low, node_down, judged = {}, None, True
             if usdc < low_usdc:
                 low["low_usdc"] = (
                     f"The wallet {status.buyer_address} has only {usdc:.2f} USDC left for answers, open deposits included."
@@ -1101,7 +1106,10 @@ def _watch_wallet(
                 problems[f"no_provider {model}"] = f"No provider was found{f' for model {model}' if model else ''}."
         if node_down is not None and now - node_down >= down_seconds:
             problems["node"] = "The blockchain node does not answer, so there are no new deposits and no answers."
-        alerts.update(problems)
+        unknown = [f"no_provider {model}" for model in list(failed_models)]
+        unknown += ["node"] if node_down is not None else []
+        unknown += [] if judged else ["low_usdc", "low_eth"]
+        alerts.update(problems, [key for key in unknown if key not in problems])
         stop.wait(interval)
 
 

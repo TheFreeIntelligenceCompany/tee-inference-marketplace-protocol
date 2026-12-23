@@ -7,7 +7,7 @@ addresses of providers. It never passes on an error message, because that can ho
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import json
 import logging
 import math
@@ -23,6 +23,7 @@ REPEAT_SECONDS = 3_600.0
 # A problem that comes and goes is one problem, so wait this long before saying that it is over.
 CLEAR_SECONDS = 300.0
 RETRY_SECONDS = 60.0
+MAX_RETRY_SECONDS = 300.0
 POST_TIMEOUT_SECONDS = 20.0
 
 logger = logging.getLogger(__name__)
@@ -68,8 +69,16 @@ class Alerts:
         url = os.environ.get("TIMP_ALERT_WEBHOOK_URL", "").strip()
         return cls(url, sender, state_path) if url else None
 
-    def update(self, problems: Mapping[str, str]) -> None:
-        """Report all problems that exist now, as {key: text}. Returns at once."""
+    def open(self) -> list[str]:
+        """Keys of the problems that the owner knows of and that are not over, also from before a restart."""
+        with self._lock:
+            return [key for key, (_text, _at, exists) in self._told.items() if exists]
+
+    def update(self, problems: Mapping[str, str], unknown: Collection[str] = ()) -> None:
+        """Report all problems that exist now, as {key: text}. Returns at once.
+
+        `unknown` are keys that the caller cannot judge now. They are neither told nor called over.
+        """
         with self._lock:
             now = time.time()
             for key, text in problems.items():
@@ -78,7 +87,9 @@ class Alerts:
                 if told is None or not 0 <= now - told[1] < REPEAT_SECONDS:
                     self._due[key] = text  # Stays until it is delivered, even if the problem ends before that.
             for key, (_text, _at, exists) in self._told.items():
-                if exists and key not in problems:
+                if key in unknown:
+                    self._gone.pop(key, None)
+                elif exists and key not in problems:
                     self._gone.setdefault(key, time.monotonic())
         self._wake.set()
 
@@ -112,7 +123,7 @@ class Alerts:
         for key, text, exists in messages:
             if not self._post(f"{self._sender}: {'' if exists else 'Over: '}{text}"):
                 self._failures += 1
-                self._retry_at = time.monotonic() + min(REPEAT_SECONDS, RETRY_SECONDS * 2 ** min(self._failures - 1, 10))
+                self._retry_at = time.monotonic() + min(MAX_RETRY_SECONDS, RETRY_SECONDS * 2 ** min(self._failures - 1, 10))
                 return
             self._failures, self._retry_at = 0, 0.0
             with self._lock:

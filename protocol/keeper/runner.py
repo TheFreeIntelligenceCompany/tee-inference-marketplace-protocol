@@ -140,7 +140,8 @@ class _KeeperTelemetry:
         errors = list(getattr(report, "errors", []) or [])
         raw_provider_errors = getattr(report, "provider_errors", None) or {}
         if isinstance(raw_provider_errors, dict):
-            provider_error_msgs = [f"{url}: {err}" for url, err in raw_provider_errors.items()]
+            # This page is public and a provider can choose the text of its error, which is in the log.
+            provider_error_msgs = [f"{url}: this provider failed, the log says why" for url in raw_provider_errors]
         else:
             provider_error_msgs = [str(err) for err in raw_provider_errors]
         all_errors = errors + provider_error_msgs
@@ -296,7 +297,27 @@ def _fatal(message: str) -> int:
     return 2
 
 
+class _CannotStart(Exception):
+    """The key and the text of the alert about it."""
+
+
 def main(argv: Sequence[str] = ()) -> int:
+    opened: list[Alerts] = []
+    problem = ("start", "The keeper cannot start. Its log says why.")
+    code = 2
+    try:
+        code = _run(argv, opened)
+    except _CannotStart as exc:
+        problem = exc.args
+    finally:
+        for alerts in opened:
+            if code:
+                alerts.update(dict([problem]))
+            alerts.close(10.0)
+    return code
+
+
+def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
     parser = argparse.ArgumentParser(prog="keeper/runner.py", description="TIMP keeper with a status page.")
     parser.add_argument(
         "--providers-config",
@@ -355,6 +376,27 @@ def main(argv: Sequence[str] = ()) -> int:
         )
         return 2
 
+    os.makedirs(state_dir, exist_ok=True)
+    probe = Path(state_dir) / ".write_probe"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"[timp-keeper] fatal: state_dir {state_dir!r} is not writable ({exc}); "
+            "on Railway volumes set RAILWAY_RUN_UID=0",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
+    try:
+        alerts = Alerts.from_env("TIMP keeper", Path(state_dir) / "alerts.json")
+    except ValueError as exc:
+        return _fatal(str(exc))
+    if alerts is not None:
+        opened.append(alerts)
+
     if config_file:
         fixed = {
             "TIMP_PROVIDER_URL or TIMP_PROVIDERS": provider_url,
@@ -387,37 +429,12 @@ def main(argv: Sequence[str] = ()) -> int:
             {},
         )
 
-    os.makedirs(state_dir, exist_ok=True)
-    probe = Path(state_dir) / ".write_probe"
-    try:
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-    except OSError as exc:
-        print(
-            f"[timp-keeper] fatal: state_dir {state_dir!r} is not writable ({exc}); "
-            "on Railway volumes set RAILWAY_RUN_UID=0",
-            file=sys.stderr,
-            flush=True,
-        )
-        return 2
-
     web3 = Web3(_NodeConnection(rpc_url, request_kwargs={"timeout": 20}))
-    try:
-        alerts = Alerts.from_env("TIMP keeper", Path(state_dir) / "alerts.json")
-    except ValueError as exc:
-        return _fatal(str(exc))
-
-    def stops(key: str, text: str) -> None:
-        """Tell the owner about a keeper that cannot start."""
-        if alerts is not None:
-            alerts.update({key: text})
-            alerts.close(10.0)
-
     try:
         chain_id = int(web3.eth.chain_id)
     except Exception as exc:
-        stops("failing", "The keeper cannot start, because its blockchain node does not answer.")
-        return _fatal(f"cannot read the chain ID: {_redact_error(str(exc))}")
+        _fatal(f"cannot read the chain ID: {_redact_error(str(exc))}")
+        raise _CannotStart("failing", "The keeper cannot start, because its blockchain node does not answer.") from None
     if expected_chain_id is not None and chain_id != expected_chain_id:
         print(
             f"[timp-keeper] fatal: RPC chain_id={chain_id} does not match expected_chain_id={expected_chain_id}",
@@ -445,8 +462,7 @@ def main(argv: Sequence[str] = ()) -> int:
             file=sys.stderr,
             flush=True,
         )
-        stops("low_eth", f"The keeper cannot start, because its wallet {keeper_addr} holds no ETH for gas.")
-        return 2
+        raise _CannotStart("low_eth", f"The keeper cannot start, because its wallet {keeper_addr} holds no ETH for gas.")
 
     try:
         fee_limits = {
@@ -546,8 +562,6 @@ def main(argv: Sequence[str] = ()) -> int:
             telemetry.record_watch(watch)
             stop_event.wait(timeout=max(1.0, poll_interval_s))
     finally:
-        if alerts is not None:
-            alerts.close()
         server.shutdown()
         server.server_close()
 

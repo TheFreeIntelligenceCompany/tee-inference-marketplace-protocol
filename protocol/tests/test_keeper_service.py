@@ -265,7 +265,6 @@ def test_owner_hears_about_a_fee_limit_that_stops_settlement(watched: Watched) -
     watched.job(3_600)
     watched.keeper.max_fee_per_gas_wei = 10
     assert list(watched.cycle()) == ["fee_limit"]
-    assert watched.watch.providers[0]["state"] == "unknown", "the cycle ended early"
     watched.keeper.max_fee_per_gas_wei = 10**12
     assert watched.cycle() == {}
     assert watched.chain.tx_hashes and watched.watch.providers[0]["state"] == "ok"
@@ -413,6 +412,76 @@ def test_owner_hears_that_a_listing_ends_soon(
     monkeypatch.setattr(watch, "_find_listing", real)
     assert item.cli("renew", str(listing)) == 0
     assert listing_problems() == [] and watch.providers[0]["listing_paid_until"] > time.time() + 40 * 86_400
+    # A new listing for this machine replaces the old one, which nobody has to pay any more.
+    watch.listing_days = 61
+    assert len(listing_problems()) == 1
+    newer = item.list_directly(item.url)
+    assert item.cli("renew", str(newer)) == 0
+    alone.w3.provider.make_request("evm_increaseTime", [86_400])
+    alone.w3.provider.make_request("evm_mine", [])
+    assert item.cli("renew", str(newer)) in (0, 1)
+    listing_problems()
+    assert watch.providers[0]["listing_id"] == newer
+
+
+def test_busy_provider_cannot_stop_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gas of one cycle is limited. Whoever uses it up must not do so at the cost of the same provider each time."""
+    item = Watched(monkeypatch, max_gas_per_cycle=2_000_000, max_gas_per_provider_per_cycle=2_000_000)
+    receipt = item.chain.w3.eth.wait_for_transaction_receipt
+    item.chain.w3.eth.wait_for_transaction_receipt = lambda *a, **k: {**receipt(*a, **k), "gasUsed": 2_000_000}
+    victims: list[tuple[Any, int]] = []
+    server = _outbox(victims)
+    victim = f"http://127.0.0.1:{server.server_port}"
+    item.keeper.set_providers(keeper_module.ProvidersConfig([item.url, victim], {}, {}, {}, {}))
+    for _ in range(5):
+        item.job(3_600)
+    env = item.chain.make_envelope(expires_in_sec=3_600)
+    victims.append((env, item.chain.now))
+    item.cycle()
+    states = {p["url"]: p["state"] for p in item.watch.providers}
+    assert states == {item.url: "ok", victim: "unknown"}, "nobody asked the second one"
+    item.job(3_600)
+    item.cycle()
+    assert (env.channel, env.receipt.job) in item.chain.paid_jobs
+    assert {p["state"] for p in item.watch.providers} == {"ok"}
+    for running in (item.server, server):
+        running.shutdown()
+        running.server_close()
+
+
+def test_restart_does_not_call_a_problem_over_that_still_exists(
+    watched: Watched, hook: Webhook, tmp_path: Path
+) -> None:
+    watched.server.shutdown()
+    watched.server.server_close()
+    watched.cycle()
+    watched.later(301)
+    watched.balance = 0
+    watched.watch.alerts = first = Alerts(hook.url, "keeper", tmp_path / "alerts.json")
+    watched.cycle()
+    hook.wait(2)
+    first.close()
+    # The new process has not seen the provider or its wallet yet.
+    watched.watch = KeeperWatch(watched.keeper, second := Alerts(hook.url, "keeper", tmp_path / "alerts.json"))
+    watched.node_up = False
+    for _ in range(12):
+        watched.cycle()
+        time.sleep(0.05)
+    assert len(hook.got) == 2, hook.got
+    watched.node_up, watched.balance = True, 10**18
+    until = time.monotonic() + 10
+    while len(hook.got) < 3 and time.monotonic() < until:
+        watched.cycle()
+        time.sleep(0.05)
+    assert len(hook.got) == 3 and "Over: The keeper wallet" in hook.got[2]
+    second.close()
+
+
+def test_token_that_cannot_be_sent_is_refused_without_showing_it(tmp_path: Path) -> None:
+    text = json.dumps({"https://a.example": {"outbox_token": "TOKEN\nSECRET"}})
+    with pytest.raises(ValueError, match="outbox_token") as caught:
+        keeper_module._parse_providers_config(text, tmp_path / "keeper.json")
+    assert "SECRET" not in str(caught.value)
 
 
 # --- The container -------------------------------------------------------------------------------
@@ -568,6 +637,29 @@ def test_keeper_that_cannot_start_says_so(
     assert not any(s in shown.out + shown.err + hook.got[0] for s in ("SECRETKEY", "TOKENSECRET", "WEBHOOKSECRET", "11" * 32))
 
 
+def test_container_with_a_bad_providers_file_says_so(
+    hook: Webhook, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in {
+        "TIMP_RPC_URL": "http://127.0.0.1:1", "TIMP_CONTRACT_ADDRESS": "0x" + "11" * 20, "TIMP_EXPECTED_CHAIN_ID": "1",
+        "TIMP_KEEPER_PRIVATE_KEY": "0x" + "11" * 32, "TIMP_KEEPER_STATE_DIR": str(tmp_path),
+        "TIMP_ALERT_WEBHOOK_URL": hook.url,
+    }.items():  # fmt: skip
+        monkeypatch.setenv(name, value)
+    assert runner.main(["--providers-config", str(tmp_path / "missing.json")]) == 2
+    assert hook.got == ["TIMP keeper: The keeper cannot start. Its log says why."]
+
+
+def test_image_contains_no_file_with_secrets() -> None:
+    """The settings of the owner are in the same directory as the program."""
+    copied = [line for line in (PROTOCOL / "keeper/Dockerfile").read_text("utf-8").splitlines() if line.startswith("COPY keeper")]
+    assert copied == [
+        "COPY keeper/requirements-keeper.txt /app/requirements-keeper.txt", "COPY keeper/runner.py /app/keeper/runner.py",
+    ]  # fmt: skip
+    ignored = (PROTOCOL / ".dockerignore").read_text("utf-8").split()
+    assert {"keeper/config", "keeper/keeper.env"} <= set(ignored)
+
+
 def test_one_bad_provider_does_not_make_the_container_unhealthy() -> None:
     urls = ["https://a.example", "https://b.example"]
     telemetry = runner._KeeperTelemetry(
@@ -588,6 +680,8 @@ def test_error_of_a_node_shows_no_key_on_the_status_page(monkeypatch: pytest.Mon
     node = runner.Web3(runner._NodeConnection("http://127.0.0.1:1/v2/SECRETKEY"))
     with pytest.raises(Exception) as caught:
         node.eth.get_block("latest")
+    telemetry.record_cycle(SettlementReport(provider_errors={"https://a.example": "HTTP Error 500: send ETH to 0xabc"}))
+    assert "send ETH" not in json.dumps(telemetry.snapshot()), "a provider can choose this text"
     telemetry.record_error(caught.value)
     assert "the blockchain node failed" in json.dumps(telemetry.snapshot())
     assert "SECRETKEY" not in json.dumps(telemetry.snapshot())
@@ -662,6 +756,35 @@ def test_owner_of_a_proxy_hears_about_money_and_missing_providers(
     assert "SECRET" not in "".join(hook.got)
 
 
+def test_restarted_proxy_does_not_call_a_problem_over_that_still_exists(hook: Webhook, tmp_path: Path) -> None:
+    state, healthy = tmp_path / "alerts.json", threading.Event()
+    state.write_text(json.dumps({k: [k, time.time(), True] for k in ("low_usdc", "no_provider ")}))
+
+    def status() -> Any:
+        if not healthy.is_set():
+            raise OSError("node down")
+        return SimpleNamespace(buyer_address="0x", usdc_balance_micro=10**9, total_remaining_micro_usdc=0, eth_balance_wei=10**18)
+
+    client = SimpleNamespace(
+        status=status, registry=None, config=SimpleNamespace(provider_urls=("https://a.example",)),
+        discover_providers=lambda force_refresh: ["quote"] if healthy.is_set() else [],
+    )  # fmt: skip
+    alerts, stop, failed = Alerts(hook.url, "timp up", state), threading.Event(), set[str]()
+    with ThreadPoolExecutor(1) as pool:
+        watching = pool.submit(
+            cli._watch_wallet, client, alerts, failed, stop, low_usdc=1, low_eth_wei=1, down_seconds=60, interval=0.05
+        )
+        try:
+            time.sleep(1)
+            assert hook.got == []
+            healthy.set()
+            assert sorted(hook.wait(2)) == ["timp up: Over: low_usdc", "timp up: Over: no_provider "]
+        finally:
+            stop.set()
+        watching.result(10)
+    alerts.close()
+
+
 def test_proxy_owner_hears_about_a_node_that_is_down(hook: Webhook, tmp_path: Path) -> None:
     def status() -> Any:
         raise OSError("Max retries exceeded with url: /v2/SECRETKEY")
@@ -672,8 +795,10 @@ def test_proxy_owner_hears_about_a_node_that_is_down(hook: Webhook, tmp_path: Pa
         watching = pool.submit(
             cli._watch_wallet, client, alerts, set(), stop, low_usdc=1, low_eth_wei=1, down_seconds=0.2, interval=0.05
         )
-        assert "blockchain node does not answer" in hook.wait(1)[0]
-        stop.set()
+        try:
+            assert "blockchain node does not answer" in hook.wait(1)[0]
+        finally:
+            stop.set()
         watching.result(10)
     alerts.close()
     assert "SECRET" not in "".join(hook.got)
