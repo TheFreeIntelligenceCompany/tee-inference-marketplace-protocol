@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import dataclasses
 import os
 from pathlib import Path
+import secrets
 import sys
 import time
 from typing import Any
 from unittest import mock
 
+from eth_account import Account
+from eth_account.messages import encode_defunct
 import pytest
+from web3 import Web3
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROTOCOL / "scripts"), str(PROTOCOL / "tests")]
 
-from market_simulator import LocalMarket, local_market  # noqa: E402
+from market_simulator import OUTBOX_TOKEN, LocalMarket, Provider, local_market  # noqa: E402
 from test_keeper_economics import _EconomicsHarness  # noqa: E402
+from test_streaming_sse import _streaming_stack  # noqa: E402
 
 from timp import client as client_module  # noqa: E402
 from timp import keeper as keeper_module  # noqa: E402
+from timp import market as market_module  # noqa: E402
 from timp import provider as provider_module  # noqa: E402
 from timp.keeper import KeeperConfig  # noqa: E402
-from timp.provider import AdmissionJournal  # noqa: E402
-from timp.wire import ChannelTerms  # noqa: E402
+from timp.market import MarketPolicy  # noqa: E402
+from timp.provider import AdmissionJournal, ProviderError  # noqa: E402
+from timp.wire import ChannelTerms, canonical_request_job_id, voucher_to_dict  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
 
@@ -98,3 +106,138 @@ def test_hold_rules_end_long_before_the_deadline(rule: dict[str, int]) -> None:
         assert keeper.settle_once(envelopes=[job]).deferred_count == 1
         clock[0] = keeper_module.DEFAULT_HOLD_SECONDS
         assert keeper.settle_once(envelopes=[job]).settled_count == 1
+
+
+# --- A provider stops safely -----------------------------------------------------------------------
+
+
+def _signature(item: Provider, meter: str | None = None, account: Any = None) -> str:
+    text = f"TIMP drain {meter or item.service.signer.address}"
+    return Web3.to_hex(Account.sign_message(encode_defunct(text=text), (account or item.account).key).signature)
+
+
+def _ask(market: LocalMarket, item: Provider, method: str, path: str, **options: Any) -> dict[str, Any]:
+    return market_module._ask_machine(market.policy, item.url, item.server.tls_pubkey_sha256.hex(), method, path, **options)
+
+
+def test_only_the_payee_can_drain(alone: LocalMarket) -> None:
+    item = alone.provider()
+    stranger = Account.create()
+    for signature in (None, 7, "0x", "0x" + "00" * 65, _signature(item, account=stranger), _signature(item, meter=stranger.address)):
+        for auth in (None, f"Bearer {OUTBOX_TOKEN}"):
+            with pytest.raises(RuntimeError, match="HTTP 403"):
+                _ask(alone, item, "POST", "/v1/drain", body={"signature": signature}, auth=auth)
+    assert not item.service.draining
+    for auth in (None, "Bearer wrong", f"TIMP-Drain {_signature(item, account=stranger)}"):
+        with pytest.raises(RuntimeError, match="HTTP 40[13]"):
+            _ask(alone, item, "GET", "/v1/drain", auth=auth)
+    for auth in (f"Bearer {OUTBOX_TOKEN}", f"TIMP-Drain {_signature(item)}"):
+        assert _ask(alone, item, "GET", "/v1/drain", auth=auth) == {
+            "draining": False, "running_requests": 0, "unsettled_jobs": 0, "unsettled_micro_usdc": 0, "safe_to_stop": False,
+        }  # fmt: skip
+    old = _signature(item)
+    assert _ask(alone, item, "POST", "/v1/drain", body={"signature": old})["safe_to_stop"] is True
+    item.stop()
+    item.start()
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        _ask(alone, item, "POST", "/v1/drain", body={"signature": old})
+    assert not item.service.draining
+
+
+def test_drain_command_talks_only_to_the_checked_machine(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item, other = alone.provider(), alone.provider()
+    policy = ("--policy", str(alone.policy_file))
+    assert other.cli("drain", item.url, *policy) == 1
+    assert "but this key is" in capsys.readouterr().err
+    changed = alone.provider(compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
+    assert changed.cli("drain", changed.url, *policy) == 1
+    assert "TIMP_LOG_PROMPTS" in capsys.readouterr().err
+    real = MarketPolicy.check_machine
+    monkeypatch.setattr(
+        MarketPolicy, "check_machine", lambda *args: dataclasses.replace(real(*args), tls_spki="0x" + "11" * 32)
+    )
+    assert item.cli("drain", item.url, *policy) == 1
+    assert "another TLS key" in capsys.readouterr().err
+    assert not any(machine.service.draining for machine in (item, other, changed))
+
+
+def test_draining_machine_sends_buyers_away_without_a_bad_record(alone: LocalMarket) -> None:
+    cheap, normal = alone.provider((200_000, 40_000, 800_000, 800_000)), alone.provider()
+    assert cheap.register() == 0
+    client = alone.buyer()
+    assert _chat(client, alone).provider_url == cheap.url
+    assert normal.register() == 0  # This buyer has not seen it yet.
+    _ask(alone, cheap, "POST", "/v1/drain", body={"signature": _signature(cheap)})
+    before = cheap.service.journal.get_outbox(include_settled=True)
+    assert _chat(client, alone).provider_url == normal.url
+    assert cheap.service.journal.get_outbox(include_settled=True) == before
+    assert client.registry.policy.check_machine(cheap.url, market_module.epoch_nonces(alone.w3)[0])
+    _, failures, retry_at = client.registry.history.get(cheap.url)
+    assert failures == 1 and retry_at <= time.time(), "as after a restart"
+
+
+def test_draining_answer_after_the_authorization_counts_as_a_restart(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    _chat(client, alone)
+    real = item.service.get_quote
+
+    def drains_after_the_quote(*args: Any, **kwargs: Any) -> Any:
+        quote = real(*args, **kwargs)
+        item.service.draining = True
+        return quote
+
+    item.service.get_quote = drains_after_the_quote  # type: ignore[method-assign]
+    with pytest.raises(client_module.ProviderInferenceError, match="draining"):
+        _chat(client, alone)
+    assert item.service.drain_status()["unsettled_jobs"] == 1, "the second job was not admitted"
+    _, failures, retry_at = client.registry.history.get(item.url)
+    assert failures == 1 and retry_at <= time.time()
+    # A false message is worth no more than that: the buyer comes back at once.
+    item.service.draining, item.service.get_quote = False, real  # type: ignore[method-assign]
+    assert _chat(client, alone).provider_url == item.url
+
+
+def test_draining_machine_still_repeats_a_stored_answer() -> None:
+    with _streaming_stack() as fx:
+        service, wallet, channel = fx["service"], fx["wallet"], fx["channel_id"]
+        ask = {"model": service.config.model_id, "messages": ASK, "max_tokens": 16}
+
+        def request() -> dict[str, Any]:
+            salt = secrets.token_bytes(32)
+            voucher, signature = wallet.authorize_job(
+                channel, ceiling=200_000, valid_until=int(time.time()) + 600, job_id=canonical_request_job_id(salt, **ask)
+            )
+            return {
+                **ask, "channel": "0x" + channel.hex(), "voucher": voucher_to_dict(voucher),
+                "voucher_sig": "0x" + signature.hex(), "reader_pk": "0x" + wallet.reader_public_key.hex(),
+                "request_salt": "0x" + salt.hex(),
+            }  # fmt: skip
+
+        first = request()
+        answer = list(service.handle_infer_stream(first, idempotency_key="one"))[-1]["timp"]
+        running = service.handle_infer_stream(request(), idempotency_key="two")
+        service.draining = True
+        assert service.drain_status()["running_requests"] == 1
+        assert list(service.handle_infer_stream(first, idempotency_key="one"))[-1]["timp"] == answer
+        for refused in (lambda: service.handle_infer_stream(request()), lambda: service.handle_infer(request()), service.get_quote):
+            with pytest.raises(ProviderError) as caught:
+                refused()
+            assert (caught.value.status, caught.value.code) == (503, "draining")
+        assert list(running)[-1]["timp"], "a running request ends normally"
+        status = service.drain_status()
+        assert (status["running_requests"], status["unsettled_jobs"], status["safe_to_stop"]) == (0, 2, False)
+        assert status["unsettled_micro_usdc"] > 0 and service.get_outbox()["draining"] is True
+
+
+def test_restart_without_drain_loses_the_unsettled_job(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    _chat(alone.buyer(), alone)
+    item.stop()
+    item.start()
+    assert alone.settle(item).settled_count == 0
+    assert alone.channel.functions.credit(item.account.address).call() == 0

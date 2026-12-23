@@ -1382,6 +1382,7 @@ class KeeperService:
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
         self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
         self._claim_first_seen: dict[tuple[bytes, bytes], float] = {}
+        self._draining_origins: set[str] = set()
         self._poll_cursors: dict[str, str | None] = {}
         self._deferred_page_offsets: dict[str, int] = {}
         self._origin_page_limits: dict[str, int] = {}
@@ -2071,6 +2072,12 @@ class KeeperService:
                     item_cursors.append(None)
             except Exception:
                 continue
+
+        draining: set[str] = self.__dict__.setdefault("_draining_origins", set())
+        if isinstance(payload, Mapping) and payload.get("draining") is True:
+            draining.add(origin)
+        else:
+            draining.discard(origin)
 
         if page_meta is not None:
             page_meta["start_cursor"] = cursor
@@ -3312,6 +3319,11 @@ class KeeperService:
             cfg.eth_usd_price is not None and cfg.max_gas_to_value_ratio is not None
         )
         if not (has_size_guard or has_value_guard or has_gas_cap or has_ratio_guard):
+            return None
+
+        # The owner waits for these jobs before it stops the machine.
+        draining = getattr(self, "_draining_origins", ())
+        if draining and any(self._origin_key(url) in draining for _env, url in live_batch):
             return None
 
         # SAFETY INVARIANT: if ANY ready claim's deadline is within `deadline_urgency_seconds`

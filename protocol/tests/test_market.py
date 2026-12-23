@@ -1360,39 +1360,52 @@ def test_buyer_uses_the_openai_interface(market: LocalMarket, honest: Provider, 
 def test_provider_is_paid_after_a_restart(
     market: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The keeper steps of spec/MARKET.md, with one job from before a restart and one from after it."""
+    """The keeper steps of spec/MARKET.md. A restart erases the disk, so drain comes before it."""
     from timp import keeper
 
     item = market.provider((330_000, 60_000, 1_330_000, 1_330_000))
     assert item.register() == 0
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", _new_key(market))
+    config = tmp_path / "keeper.json"
+
+    def settle(*options: str) -> dict[str, Any]:
+        config.write_text(
+            json.dumps(
+                {
+                    item.url: {
+                        "outbox_token": "simulated-outbox-token",
+                        "tls_spki_sha256": item.server.tls_pubkey_sha256.hex(),
+                        "allowed_identities": [[item.account.address, item.service.signer.address]],
+                    }
+                }
+            )
+        )
+        capsys.readouterr()
+        code = keeper.main(
+            ["--rpc-url", market.rpc_url, "--contract", market.channel.address, "--providers-config", str(config),
+             "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--once", *options]
+        )  # fmt: skip
+        out = capsys.readouterr().out
+        assert code == 0, out
+        return json.loads(out)
+
+    drain = ("drain", item.url, "--policy", str(market.policy_file))
     client, charged = market.buyer(), 0
-    meters = []
     for _ in range(2):
-        charged += client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).charge_micro_usdc
-        meters.append(item.service.signer.address)
+        charge = client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).charge_micro_usdc
+        charged += charge
+        hold = ("--min-batch-size", "8")
+        assert settle(*hold)["deferred_count"] == 1
+        assert item.cli(*drain) == 1
+        assert f"1 unsettled jobs worth {charge} micro-USDC" in (out := capsys.readouterr().out)
+        assert "Not safe to stop yet" in out
+        assert settle(*hold)["settled_count"] == 1, "draining ends every hold"
+        assert item.cli(*drain, "--wait") == 0
+        assert "safe to stop" in capsys.readouterr().out
         item.stop()
         item.start()
+        assert item.service.journal.get_outbox() == []
         client.registry._entries.clear()
-    config = tmp_path / "keeper.json"
-    config.write_text(
-        json.dumps(
-            {
-                item.url: {
-                    "outbox_token": "simulated-outbox-token",
-                    "tls_spki_sha256": item.server.tls_pubkey_sha256.hex(),
-                    "allowed_identities": [[item.account.address, meter] for meter in meters],
-                }
-            }
-        )
-    )
-    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", _new_key(market))
-    capsys.readouterr()
-    code = keeper.main(
-        ["--rpc-url", market.rpc_url, "--contract", market.channel.address, "--providers-config", str(config),
-         "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--once"]
-    )  # fmt: skip
-    out = capsys.readouterr().out
-    assert code == 0, out
     before = market.usdc.functions.balanceOf(item.account.address).call()
     assert item.cli("collect", "--contract", market.channel.address) == 0
     assert f"moved {charged} micro-USDC" in capsys.readouterr().out

@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import http.client
 import importlib.util
 import ipaddress
 import json
@@ -30,13 +31,19 @@ import time
 from typing import Any
 
 from eth_account import Account
+from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
 from timp.buyer import (
     CollateralError,
+    TLSPinMismatchError,
+    _build_pinned_ssl_context,
     _decode_quote_bytes,
     _parse_tdx_quote_body,
+    _read_bounded,
+    extract_cert_spki_sha256,
+    guard_connection,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
 )
@@ -74,6 +81,7 @@ MIN_SEARCH_INTERVAL = 5.0
 MAX_COOLDOWN = 3_600.0
 KNOWN_COOLDOWN = 60.0
 MISMATCH_SECONDS = 600.0
+DRAIN_POLL_SECONDS = 3.0
 DEFAULT_MAX_PRICE = 100_000_000  # Also the default in `TimpConfig`.
 
 _LISTING = {
@@ -710,6 +718,7 @@ class MarketRegistry(ProviderRegistry):
         self._mismatched: dict[Any, float] = {}
         self._unknown: set[str] = set()
         self._payees: dict[str, str] = {}  # Payee of each meter key that passed.
+        self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
 
     def select_providers(
         self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
@@ -722,7 +731,10 @@ class MarketRegistry(ProviderRegistry):
                         # A provider that worked before answers at once. A whole search can take minutes.
                         known = self.history.known_listings()
                         found = self.search(model, known) if known else []
-                        self._store(model, found or self._search_all(model))
+                        # A machine that is about to stop still passes. Do not settle for it alone.
+                        if all(e.expected_meter_address in self._left for e in found):
+                            found = self._search_all(model)
+                        self._store(model, found)
             if self._usable(model):
                 self._refresh_in_background(model)
         return super().select_providers(model, chain_id, require_gpu)
@@ -935,6 +947,7 @@ class MarketRegistry(ProviderRegistry):
             if new_keys:
                 # Whatever we proved about this address no longer holds. Check again before the next use.
                 self._entries = [e for e in self._entries if e.url != entry.url]
+                self._left.add(str(entry.expected_meter_address))
                 self._searched.clear()
         self._failed(entry.url, current, new_keys)
 
@@ -976,6 +989,64 @@ def _send(w3: Any, key: str, call: Any) -> Any:
     if receipt["status"] != 1:
         raise RuntimeError(f"transaction {Web3.to_hex(sent)} failed")
     return receipt
+
+
+def _ask_machine(
+    policy: MarketPolicy, url: str, tls_spki: str, method: str, path: str, *, body: Any = None, auth: str | None = None
+) -> dict[str, Any]:
+    """Send one request to a machine that passed `check_machine`, over that same TLS key only."""
+    host, _, port = clean_url(url).removeprefix("https://").partition(":")
+    conn = http.client.HTTPSConnection(host, int(port or 443), context=_build_pinned_ssl_context())
+    dial = guard_connection(conn, policy, 3 * PROBE_SECONDS)
+    headers = {"Content-Type": "application/json", **({"Authorization": auth} if auth else {})}
+    try:
+        conn.connect()
+        peer = extract_cert_spki_sha256(conn.sock.getpeercert(binary_form=True) or b"")  # type: ignore[union-attr]
+        if peer.hex() != tls_spki.removeprefix("0x"):
+            raise TLSPinMismatchError("the machine shows another TLS key than the one that was checked")
+        conn.request(method, path, json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        text = _read_bounded(response, 65_536).decode("utf-8", "replace")
+        if response.status != 200:
+            raise RuntimeError(f"the machine answered HTTP {response.status}: {text[:300]}")
+        return dict(json.loads(text))
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"no connection to the machine: {exc}") from exc
+    finally:
+        conn.close()
+        dial.close()
+
+
+def _drain(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, wait: bool) -> int:
+    """Return 0 only when the machine can be stopped without losing a job."""
+    message = encode_defunct(text=f"TIMP drain {terms.meter}")
+    signature = Web3.to_hex(Account.sign_message(message, key).signature)
+    state = _ask_machine(policy, url, terms.tls_spki, "POST", "/v1/drain", body={"signature": signature})
+    failures, shown = 0, None
+    while True:
+        text = (
+            f"Draining: {state['running_requests']} running, {state['unsettled_jobs']} unsettled jobs worth "
+            f"{state['unsettled_micro_usdc']} micro-USDC."
+        )
+        if state["safe_to_stop"] is True:
+            print("The machine takes no new work, and no job is left to settle. It is safe to stop it.")
+            return 0
+        if text != shown:
+            print(text, flush=True)
+            shown = text
+        if not wait:
+            print("Not safe to stop yet. Keep the keeper running, and use --wait.")
+            return 1
+        time.sleep(DRAIN_POLL_SECONDS)
+        try:
+            state = _ask_machine(policy, url, terms.tls_spki, "GET", "/v1/drain", auth=f"TIMP-Drain {signature}")
+            failures = 0
+        except TLSPinMismatchError:
+            raise RuntimeError("the machine restarted before all jobs were settled") from None
+        except RuntimeError:
+            failures += 1
+            if failures >= 10:
+                raise
 
 
 def explain_error(exc: BaseException) -> str:
@@ -1038,6 +1109,9 @@ def add_cli(subparsers: Any) -> None:
         ("prune", "Remove a listing that expired more than 14 days ago."),
     ):
         action(name, text, sends=True).add_argument("id", type=int)
+    p = action("drain", "Stop taking work, so that the machine can be restarted.", sends=True, policy=True)
+    p.add_argument("url")
+    p.add_argument("--wait", action="store_true", help="Return only when all jobs are settled.")
     p = action("collect", "Move settled earnings to your wallet.", sends=True)
     p.add_argument("--contract", default=argparse.SUPPRESS, help="DeliveryChannel address, or TIMP_CONTRACT_ADDRESS.")
     p.add_argument("--to", help="Address that receives the earnings. Default: the address of the key.")
@@ -1050,7 +1124,7 @@ def run_cli(args: argparse.Namespace) -> int:
     from timp.buyer import _read_secret_file
 
     needs = {"rpc_url": "TIMP_RPC_URL", "market": "TIMP_MARKET_ADDRESS"}
-    if args.action in ("check", "register", "update"):
+    if args.action in ("check", "register", "update", "drain"):
         needs["policy"] = "TIMP_MARKET_POLICY"
     if args.action == "collect":
         needs["contract"] = "TIMP_CONTRACT_ADDRESS"
@@ -1098,8 +1172,8 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
         print(f"Keeper settings: meter {terms.meter}, TLS key {terms.tls_spki}")
         print(
-            "These two change at every start. Settle all jobs before you restart the machine, because a "
-            "restart erases unsettled earnings."
+            "These two change at every start. A restart erases unsettled earnings, so first run "
+            "`timp market drain`."
         )
         if max(terms.rates) > DEFAULT_MAX_PRICE:
             print(f"Warning: buyers refuse prices above {DEFAULT_MAX_PRICE} unless they raise their limit.")
@@ -1111,6 +1185,10 @@ def run_cli(args: argparse.Namespace) -> int:
     me = Account.from_key(key).address
     if terms is not None and terms.provider != me:
         raise ValueError(f"the machine pays {terms.provider}, but this key is {me}")
+
+    if args.action == "drain":
+        assert terms is not None and policy is not None
+        return _drain(policy, args.url, terms, key, args.wait)
 
     if args.action == "collect":
         from timp.recovery import DELIVERY_CHANNEL_ABI

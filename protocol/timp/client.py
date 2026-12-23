@@ -487,9 +487,16 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
     return True
 
 
+def _is_draining(exc: ProviderHTTPError) -> bool:
+    """The machine is about to restart. Anyone on its network can say so, as anyone there can show another key."""
+    return exc.status == 503 and exc.code == "draining"
+
+
 def _has_new_keys(exc: BaseException | None) -> bool:
     while exc is not None:
         if isinstance(exc, (TLSPinMismatchError, ProviderRestartedError)):
+            return True
+        if isinstance(exc, ProviderHTTPError) and _is_draining(exc):
             return True
         exc = exc.__cause__
     return False
@@ -1281,7 +1288,8 @@ class TimpClient:
                     detail = _read_bounded(
                         resp, MAX_ERROR_RESPONSE_BYTES, label="quote error"
                     ).decode("utf-8", errors="replace")
-                    raise RuntimeError(f"provider quote HTTP {resp.status}: {detail}")
+                    kind = ProviderRestartedError if _is_draining(ProviderHTTPError(resp.status, detail)) else RuntimeError
+                    raise kind(f"provider quote HTTP {resp.status}: {detail}")
                 raw_bytes = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="quote response")
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 raise RuntimeError(f"provider quote connection error: {exc}") from exc
