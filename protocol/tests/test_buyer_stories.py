@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -132,7 +133,7 @@ def test_setup_scripts_allow_only_the_page_that_they_come_from() -> None:
     for name in ("demo/setup.sh", "skills/timp/scripts/setup.sh"):
         script = (PROTOCOL.parent / name).read_text("utf-8")
         assert "curl -fsSL https://thefreeintelligencecompany.github.io/" in script
-        assert 'TIMP_PROXY_ALLOW_ORIGIN-https://thefreeintelligencecompany.github.io}"' in script
+        assert 'export TIMP_PROXY_ALLOW_ORIGIN="${TIMP_PROXY_ALLOW_ORIGIN-https://thefreeintelligencecompany.github.io}"' in script
 
 
 # --- A market on this computer ------------------------------------------------------------------
@@ -323,6 +324,7 @@ def test_automatic_reclaim_does_not_disturb_requests(alone: tuple[LocalMarket, P
         reclaimer.result(60)
     assert market.channel.functions.state(old.channel_id).call()[4]
     assert not market.channel.functions.state(before.channel_id).call()[4]
+    assert not client.wallet.get_channel(before.channel_id).closed
 
 
 def test_automatic_reclaim_reports_a_repeated_failure_once(capsys: pytest.CaptureFixture[str]) -> None:
@@ -409,6 +411,26 @@ def test_two_processes_cannot_exceed_the_daily_limit(tmp_path: Path) -> None:
         worker.stdin.flush()  # type: ignore[union-attr]
     done = [int(w.communicate(timeout=60)[0]) for w in workers]
     assert sum(done) == 100 and min(done) > 0
+
+
+@pytest.mark.parametrize("key", [None, "k"])
+def test_daily_limit_sees_a_payment_that_another_process_is_recording(tmp_path: Path, key: str | None) -> None:
+    wallet = wallet_at(tmp_path / "wallet.db", 10_000)
+    other = sqlite3.connect(tmp_path / "wallet.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute(
+        "INSERT INTO vouchers (channel_id, job_id, ceiling, valid_until, voucher_sig, status, created_at) "
+        "VALUES (?, ?, '6000', 0, x'', 'pending', ?)",
+        (CHANNEL, secrets.token_bytes(32), int(time.time())),
+    )
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(spend, wallet, 6_000, key)
+        time.sleep(0.5)
+        assert not waiting.done()
+        other.execute("COMMIT")
+        with pytest.raises(DailyLimitError):
+            waiting.result(30)
+    other.close()
 
 
 @pytest.mark.parametrize("key", [None, "k"])
