@@ -54,7 +54,8 @@ def market_app_compose(template: str, env: Mapping[str, str]) -> dict[str, Any]:
         ("TIMP_PROVIDER_ADDRESS", r"@PROVIDER@|0x[0-9a-fA-F]{40}", "0x and 40 hexadecimal digits"),
         ("TIMP_RATES", r"@RATES@|\d{1,10}(,\d{1,10}){3}", "four numbers without spaces, as in 300000,60000,1200000,1200000"),
     ):
-        if not re.fullmatch(pattern, env.get(name, "")):
+        # The compose file has default prices, and `render` reports a missing payee.
+        if env.get(name) and not re.fullmatch(pattern, env[name]):
             raise ValueError(f"{name} must be {example}")
     market = {"TIMP_EPHEMERAL_KEYS": "1", "TIMP_OPERATOR_CONFIG": "/dstack/.host-shared/.user-config"}
     compose = render(template, {**env, **market}, keep_secrets=False)

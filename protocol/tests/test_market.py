@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import ssl
@@ -1414,3 +1415,10 @@ def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> N
     alone.w3.provider.make_request("evm_mine", [])
     client.reclaim()
     assert usdc.balanceOf(client.buyer_address).call() == start - charge
+
+
+def test_every_test_that_the_specification_names_exists() -> None:
+    text = (PROTOCOL / "spec/MARKET.md").read_text("utf-8")
+    code = Path(__file__).read_text("utf-8") + (PROTOCOL / "contracts/test/ProviderMarket.t.sol").read_text("utf-8")
+    named = set(re.findall(r"`(test_\w+)`", text))
+    assert len(named) > 40 and not {name for name in named if f" {name}(" not in code}

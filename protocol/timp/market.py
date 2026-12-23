@@ -1103,7 +1103,7 @@ def run_cli(args: argparse.Namespace) -> int:
         if max(terms.rates) > DEFAULT_MAX_PRICE:
             print(f"Warning: buyers refuse prices above {DEFAULT_MAX_PRICE} unless they raise their limit.")
         if args.action == "check":
-            print("Next, buy one answer from it: the check does not test its blockchain node or its model.")
+            print("After you list it, buy one answer: this check does not test its blockchain node or its model.")
             return 0
 
     key = _read_secret_file(str(Path(args.private_key_file).expanduser()), "private_key")
