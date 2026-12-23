@@ -1292,6 +1292,31 @@ def test_expired_departed_and_small_listings_are_not_used(market: LocalMarket, h
     assert registry(market, strict).search(market.model, [_id_of(market, honest.url)]) == []
 
 
+def test_policy_can_accept_an_old_and_a_new_image(
+    market: LocalMarket, honest: Provider, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = market.policy_data["models"][market.model]
+    new = {**old, "compose": old["compose"].replace("TIMP_STRICT_SETTINGS", "TIMP_NEW_SETTING")}
+    file = tmp_path / "policy.json"
+
+    def check(versions: Any) -> int:
+        file.write_text(json.dumps({**market.policy_data, "models": {market.model: versions}}))
+        return market.cli("check", honest.url, "--policy", str(file))
+
+    for versions, text in ((old, "version 1 of 1"), ([new, old], "version 2 of 2"), ([old, new], "version 1 of 2")):
+        assert check(versions) == 0
+        assert text in capsys.readouterr().out
+    assert check([new]) == 1
+    assert "TIMP_NEW_SETTING" in capsys.readouterr().err
+    assert check([]) == 1
+    assert "no version" in capsys.readouterr().err
+    bad = {**new, "app_compose": {**new["app_compose"], "key_provider": "kms"}}
+    assert check([old, bad]) == 1, "every version must erase the disk"
+    assert "key_provider" in capsys.readouterr().err
+    both = MarketPolicy({**market.policy_data, "models": {market.model: [new, old]}})
+    assert [e.url for e in registry(market, both).search(market.model)]
+
+
 @pytest.mark.parametrize("register", ["mrtd", "rtmr0", "rtmr1", "rtmr2"])
 def test_every_platform_register_is_checked(market: LocalMarket, honest: Provider, register: str) -> None:
     platform = {**market.policy_data["platforms"][0], register: "ab" * 48}
@@ -1346,6 +1371,97 @@ def test_buyer_commands(
     assert _cli([*common, "status"]) == 0
 
 
+def test_chat_uses_the_provider_that_is_named(
+    alone: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cheap, dear = alone.provider(CHEAP), alone.provider()
+    assert cheap.register() == 0 and dear.register() == 0
+    chat = [*_buyer_args(alone, tmp_path, _new_key(alone)), "chat", "--model", alone.model, "--max-tokens", "16", "--json"]
+    for options, expected in (((), cheap), (("--provider", dear.url), dear), (("--provider", cheap.url), cheap)):
+        capsys.readouterr()
+        assert _cli([*chat, *options, "hello"]) == 0
+        assert json.loads(capsys.readouterr().out)["provider_url"] == expected.url
+
+
+def _later(market: LocalMarket, days: float) -> None:
+    market.w3.provider.make_request("evm_increaseTime", [int(days * 86_400)])
+    market.w3.provider.make_request("evm_mine", [])
+
+
+def test_owner_is_warned_before_the_fee_runs_out(alone: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
+    item, other = alone.provider(), alone.provider(CHEAP)
+    owner = item.account.address
+    mine = ("list", alone.model, "--owner", owner, "--warn-days", "5")
+    assert alone.cli(*mine) == 1, "not listed at all"
+    assert item.register() == 0 and other.register() == 0
+    listing = str(_id_of(alone, item.url))
+    capsys.readouterr()
+
+    def shows(code: int, text: str) -> None:
+        for command in (mine, ("show", listing, "--warn-days", "5")):
+            assert alone.cli(*command) == code, command
+            out = capsys.readouterr().out
+            assert text in out and item.url in out and other.url not in out
+
+    shows(0, "paid until")
+    _later(alone, 24)
+    shows(0, "5 days left")
+    _later(alone, 1.5)
+    shows(1, "4 days left")
+    assert alone.cli("list", alone.model, "--owner", owner.lower()) == 0, "no warning without --warn-days"
+    _later(alone, 6)
+    capsys.readouterr()
+    shows(1, "EXPIRED")
+    assert alone.cli("show", listing) == 0
+    assert "EXPIRED" in (out := capsys.readouterr().out) and "renew it to return" in out
+    assert alone.cli("list", alone.model) == 0 and item.url not in capsys.readouterr().out
+    assert item.cli("renew", listing) == 0
+    capsys.readouterr()
+    shows(0, "paid until")
+    assert alone.cli("list", alone.model, "--warn-days", "5") == 1
+    assert "needs --owner" in capsys.readouterr().err
+    assert item.cli("exit", listing) == 0
+    assert alone.cli(*mine) == 1 and alone.cli("show", listing, "--warn-days", "5") == 1
+
+
+def test_owner_sees_all_listings_of_a_very_long_list(market: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = market.provider()
+    for _ in range(3):
+        owner.list_directly(owner.url)
+    monkeypatch.setattr(market_module, "MAX_LISTINGS", 1)
+    monkeypatch.setattr(market_module, "PAGE_SIZE", 1)
+    every = market_module.read_listings(market.w3, market.contract.address, market.model, sample=False)
+    assert sum(item.provider == owner.account.address for item in every) == 3
+    assert len(market_module.read_listings(market.w3, market.contract.address, market.model)) <= 1
+    for item in every:
+        if item.provider == owner.account.address:
+            owner.cli("exit", str(item.id))
+
+
+def test_money_goes_to_the_named_address(alone: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    charge = alone.buyer().chat(alone.model, ASK, max_tokens=16).charge_micro_usdc
+    assert alone.settle(item).settled_count == 1
+    balance = alone.usdc.functions.balanceOf
+    purse = market_module.Account.create().address
+    listing = str(_id_of(alone, item.url))
+    collect = ("collect", "--contract", alone.channel.address, "--to")
+    withdraw = ("withdraw", listing, "--to")
+    assert item.cli("exit", listing) == 0
+    _later(alone, 7)
+    mine = balance(item.account.address).call()
+    for wrong in (purse.lower(), purse.upper().replace("0X", "0x"), purse[2:], purse[:-1]):
+        for command in (collect, withdraw):
+            assert item.cli(*command, wrong) == 1
+            assert "not a checksummed address" in capsys.readouterr().err
+    assert item.cli(*collect, purse) == 0
+    assert balance(purse).call() == charge
+    assert item.cli(*withdraw, purse) == 0
+    assert balance(purse).call() == charge + 100_000_000
+    assert balance(item.account.address).call() == mine
+
+
 def test_buyer_uses_the_openai_interface(market: LocalMarket, honest: Provider, tmp_path: Path) -> None:
     from timp.sdk import OpenAI
 
@@ -1360,39 +1476,52 @@ def test_buyer_uses_the_openai_interface(market: LocalMarket, honest: Provider, 
 def test_provider_is_paid_after_a_restart(
     market: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The keeper steps of spec/MARKET.md, with one job from before a restart and one from after it."""
+    """The keeper steps of spec/MARKET.md. A restart erases the disk, so drain comes before it."""
     from timp import keeper
 
     item = market.provider((330_000, 60_000, 1_330_000, 1_330_000))
     assert item.register() == 0
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", _new_key(market))
+    config = tmp_path / "keeper.json"
+
+    def settle(*options: str) -> dict[str, Any]:
+        config.write_text(
+            json.dumps(
+                {
+                    item.url: {
+                        "outbox_token": "simulated-outbox-token",
+                        "tls_spki_sha256": item.server.tls_pubkey_sha256.hex(),
+                        "allowed_identities": [[item.account.address, item.service.signer.address]],
+                    }
+                }
+            )
+        )
+        capsys.readouterr()
+        code = keeper.main(
+            ["--rpc-url", market.rpc_url, "--contract", market.channel.address, "--providers-config", str(config),
+             "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--once", *options]
+        )  # fmt: skip
+        out = capsys.readouterr().out
+        assert code == 0, out
+        return json.loads(out)
+
+    drain = ("drain", item.url, "--policy", str(market.policy_file))
     client, charged = market.buyer(), 0
-    meters = []
     for _ in range(2):
-        charged += client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).charge_micro_usdc
-        meters.append(item.service.signer.address)
+        charge = client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).charge_micro_usdc
+        charged += charge
+        hold = ("--min-batch-size", "8")
+        assert settle(*hold)["deferred_count"] == 1
+        assert item.cli(*drain) == 1
+        assert f"1 unsettled jobs worth {charge} micro-USDC" in (out := capsys.readouterr().out)
+        assert "Not safe to stop yet" in out
+        assert settle(*hold)["settled_count"] == 1, "draining ends every hold"
+        assert item.cli(*drain, "--wait") == 0
+        assert "safe to stop" in capsys.readouterr().out
         item.stop()
         item.start()
+        assert item.service.journal.get_outbox() == []
         client.registry._entries.clear()
-    config = tmp_path / "keeper.json"
-    config.write_text(
-        json.dumps(
-            {
-                item.url: {
-                    "outbox_token": "simulated-outbox-token",
-                    "tls_spki_sha256": item.server.tls_pubkey_sha256.hex(),
-                    "allowed_identities": [[item.account.address, meter] for meter in meters],
-                }
-            }
-        )
-    )
-    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", _new_key(market))
-    capsys.readouterr()
-    code = keeper.main(
-        ["--rpc-url", market.rpc_url, "--contract", market.channel.address, "--providers-config", str(config),
-         "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--once"]
-    )  # fmt: skip
-    out = capsys.readouterr().out
-    assert code == 0, out
     before = market.usdc.functions.balanceOf(item.account.address).call()
     assert item.cli("collect", "--contract", market.channel.address) == 0
     assert f"moved {charged} micro-USDC" in capsys.readouterr().out
@@ -1411,7 +1540,7 @@ def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> N
     charge = client.chat(alone.model, ASK, max_tokens=16).charge_micro_usdc
     assert alone.settle(item).settled_count == 1
     assert usdc.balanceOf(client.buyer_address).call() < start - charge
-    alone.w3.provider.make_request("evm_increaseTime", [3_700])
+    alone.w3.provider.make_request("evm_increaseTime", [7_300])
     alone.w3.provider.make_request("evm_mine", [])
     client.reclaim()
     assert usdc.balanceOf(client.buyer_address).call() == start - charge
@@ -1419,10 +1548,12 @@ def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> N
 
 def test_every_test_that_the_specification_names_exists() -> None:
     text = "".join((PROTOCOL / "spec" / name).read_text("utf-8") for name in ("MARKET.md", "STORIES.md"))
-    files = [*(PROTOCOL / "tests").glob("test_*.py"), PROTOCOL / "contracts/test/ProviderMarket.t.sol"]
+    files = [*(PROTOCOL / "tests").glob("test_*.py"), *(PROTOCOL / "contracts/test").glob("*.t.sol")]
     code = "".join(path.read_text("utf-8") for path in files)
     named = set(re.findall(r"`(test\w*_\w+)`", text))
     assert len(named) > 40 and not {name for name in named if f" {name}(" not in code}
+    works = [line for line in text.splitlines() if re.search(r"\| Works\b", line)]
+    assert len(works) > 30 and not [line for line in works if "`test" not in line]
 
 
 def test_reused_port_keeps_its_place_in_the_queue(market: LocalMarket) -> None:

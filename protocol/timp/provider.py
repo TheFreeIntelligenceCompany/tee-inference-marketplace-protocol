@@ -53,6 +53,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from eth_account import Account
+from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
 from nacl.public import PublicKey as X25519PublicKey
@@ -664,6 +666,17 @@ class AdmissionJournal:
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
+
+    def release_abandoned(self) -> None:
+        """Free what an earlier process reserved for requests that it never finished.
+
+        Call only before this process accepts requests. Otherwise a crash blocks a buyer's deposit
+        until its authorization ends.
+        """
+        with self._lock:
+            rows = self.db.execute("SELECT channel, job FROM jobs WHERE status = 'reserved'").fetchall()
+        for row in rows:
+            self.release_reservation(bytes(row["channel"]), bytes(row["job"]))
 
     def get_idempotent_stream(self, channel: bytes, idempotency_key: str) -> dict[str, Any] | None:
         """Look up a previously committed streamed completion by `(channel, idempotency_key)`."""
@@ -1346,6 +1359,19 @@ class AdmissionJournal:
             channel_anchors=channel_anchors,
             channels=channels,
         )
+
+    def unfinished(self, now: int | None) -> tuple[int, int, int]:
+        """Return running requests, then the number and the value of jobs that can still be settled."""
+        with self._lock:
+            running = self.db.execute("SELECT COUNT(*) AS n FROM jobs WHERE status = 'reserved'").fetchone()["n"]
+            rows = self.db.execute(
+                """
+                SELECT j.actual_charge FROM claim_envelopes e JOIN jobs j ON j.channel = e.channel AND j.job = e.job
+                WHERE e.settled = 0 AND e.expired = 0 AND e.valid_until > ?
+                """,
+                (now or 0,),
+            ).fetchall()
+        return int(running), len(rows), sum(int(row["actual_charge"] or 0) for row in rows)
 
     def channel_summary(self, channel: bytes) -> dict[str, Any] | None:
         """Return confirmed deposit, anchor coordinates, generation, and reservation totals."""
@@ -2811,6 +2837,10 @@ class ProviderConfig:
             )
 
 
+def _draining_error() -> ProviderError:
+    return ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "draining", "this machine is about to stop")
+
+
 class ProviderService:
     """Core provider admission, metering, encryption, signing, and outbox service."""
 
@@ -2900,6 +2930,8 @@ class ProviderService:
         self._shared_retry_at = -math.inf
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
+        self.draining = False
+        self._drain_lock = threading.Lock()
         self._stream_replay_lock = threading.Lock()
         self._stream_replay_cache: OrderedDict[
             tuple[bytes, str], tuple[str, str | None, list[dict[str, Any]] | None]
@@ -3067,6 +3099,8 @@ class ProviderService:
         nonce: bytes | None = None,
     ) -> dict[str, Any]:
         """Return a meter-signed provider quote (and optional attestation bundle)."""
+        if self.draining:
+            raise _draining_error()
         now = self.clock()
         quote_body: dict[str, Any] = {
             "protocol": "TIMP/1",
@@ -3112,6 +3146,43 @@ class ProviderService:
         report = dict(self._run_bounded_attestation(nonce))
         report["e2ee_x25519_pubkey"] = self.e2ee_pubkey_hex
         return report
+
+    def _reserve(self, **claim: Any) -> None:
+        """Admit a job, unless draining. The lock lets `drain_status` count every job that got in before."""
+        with self._drain_lock:
+            if self.draining:
+                raise _draining_error()
+            self.journal.reserve(**claim)
+
+    def check_owner(self, signature: Any) -> None:
+        """Require the payee's signature. Holders of the outbox token must not be able to stop the machine."""
+        text = f"TIMP drain {self.signer.address}"
+        try:
+            signer = Account.recover_message(encode_defunct(text=text), signature=signature)
+        except Exception:
+            signer = None
+        if signer != self.config.provider_address:
+            raise ProviderError(
+                HTTPStatus.FORBIDDEN, "forbidden", f"needs the payee key's EIP-191 signature of {text!r}"
+            )
+
+    def drain(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Take no new work until the next start, so that the machine can be stopped without losing a job."""
+        self.check_owner(payload.get("signature"))
+        with self._drain_lock:
+            self.draining = True
+        return self.drain_status()
+
+    def drain_status(self) -> dict[str, Any]:
+        draining = self.draining  # Before counting: a job may still get in until it is set.
+        running, jobs, amount = self.journal.unfinished(self._refresh_settlement_state())
+        return {
+            "draining": draining,
+            "running_requests": running,
+            "unsettled_jobs": jobs,
+            "unsettled_micro_usdc": amount,
+            "safe_to_stop": draining and not running and not jobs,
+        }
 
     def _parse_voucher(self, payload: Mapping[str, Any]) -> tuple[bytes, JobVoucher, bytes, bytes]:
         channel = _from_hex(payload.get("channel"), expected_len=32, name="channel")
@@ -3486,7 +3557,7 @@ class ProviderService:
                 "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
             )
             try:
-                self.journal.reserve(
+                self._reserve(
                     channel=channel,
                     job=voucher.job,
                     buyer=state.buyer,
@@ -3988,7 +4059,7 @@ class ProviderService:
                 "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
             )
             try:
-                self.journal.reserve(
+                self._reserve(
                     channel=channel,
                     job=voucher.job,
                     buyer=state.buyer,
@@ -4775,14 +4846,8 @@ class ProviderService:
             channels=list(verified_anchors.keys()),
         )
 
-    def get_outbox(
-        self,
-        *,
-        limit: int = 100,
-        include_settled: bool = False,
-        include_expired: bool = False,
-        cursor: str | None = None,
-    ) -> dict[str, Any]:
+    def _refresh_settlement_state(self) -> int | None:
+        """Record confirmed settlements and expired jobs. Return the confirmed chain time, if known."""
         # Throttled, bounded provisional reconciliation decoupled from hot outbox reads.
         now_mono = time.monotonic()
         should_reconcile = False
@@ -4798,7 +4863,17 @@ class ProviderService:
         if confirmed_anchor is not None:
             anchor_ts, anchor_blk, anchor_hash = confirmed_anchor
             self._retire_expired_channels(anchor_ts, anchor_blk, anchor_hash)
+        return confirmed_ts
 
+    def get_outbox(
+        self,
+        *,
+        limit: int = 100,
+        include_settled: bool = False,
+        include_expired: bool = False,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        confirmed_ts = self._refresh_settlement_state()
         items = self.journal.get_outbox(
             limit=limit,
             include_settled=include_settled,
@@ -4807,7 +4882,7 @@ class ProviderService:
             cursor=cursor,
         )
         next_cursor = items[-1]["cursor"] if len(items) == max(1, min(int(limit), 1000)) else None
-        return {"items": items, "count": len(items), "next_cursor": next_cursor}
+        return {"items": items, "count": len(items), "next_cursor": next_cursor, "draining": self.draining}
 
     def ack_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Process settlement hints by verifying canonical on-chain payment at the anchor block.
@@ -5679,6 +5754,15 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             raise ProviderError(HTTPStatus.FORBIDDEN, "forbidden", "invalid bearer token")
         self.server.keep_connection(self.client_address)
 
+    def _require_drain_auth(self) -> None:
+        """Earnings are nobody else's business: accept the payee's signature or the keeper's token."""
+        kind, _, signature = self.headers.get("Authorization", "").partition(" ")
+        if kind != "TIMP-Drain":
+            self._require_outbox_auth()
+            return
+        self.server.service.check_owner(signature)
+        self.server.keep_connection(self.client_address)
+
     def _dispatch(self, fn: Callable[[], dict[str, Any]]) -> None:
         try:
             result = fn()
@@ -5733,6 +5817,14 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
                 return self.server.service.get_attestation(nonce)
 
             self._dispatch(_attest)
+            return
+
+        if parsed.path == "/v1/drain":
+            def _drain_status() -> dict[str, Any]:
+                self._require_drain_auth()
+                return self.server.service.drain_status()
+
+            self._dispatch(_drain_status)
             return
 
         if parsed.path == "/v1/outbox":
@@ -5852,6 +5944,10 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
                 return self.server.service.ack_outbox(self._read_json())
 
             self._dispatch(_ack)
+            return
+
+        if parsed.path == "/v1/drain":
+            self._dispatch(lambda: self.server.service.drain(self._read_json()))
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "message": f"unknown path {parsed.path}"})
@@ -6092,6 +6188,8 @@ def main() -> None:
         handshake_timeout_sec=handshake_timeout,
         request_total_timeout_sec=request_total_timeout,
     )
+    # Only now: the port proves that no other process is still working on these jobs.
+    service.journal.release_abandoned()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -170,14 +170,14 @@ class TimpConfig:
     budget_micro_usdc: int = 1_000_000
     # Most spent on answers in any 24 hours. None means the same as budget_micro_usdc.
     daily_micro_usdc: int | None = None
-    channel_deadline_sec: int = 3600
+    channel_deadline_sec: int = 7200
     confirmations: int = 2
     attestation_verifier: AttestationVerifier | None = None
     allow_unverified_dev_attestation: bool = False
     allow_insecure_http: bool = False
     auto_recover_timeout_sec: float = 15.0
     auto_recover_poll_sec: float = 1.0
-    voucher_ttl_sec: int = 300
+    voucher_ttl_sec: int = 7200  # Never beyond the channel deadline.
     provider_timeout_sec: float = 120.0
     quote_cache_ttl_sec: float = 30.0
     tx_timeout_sec: int = 120
@@ -493,9 +493,16 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
     return True
 
 
+def _is_draining(exc: ProviderHTTPError) -> bool:
+    """The machine is about to restart. Anyone on its network can say so, as anyone there can show another key."""
+    return exc.status == 503 and exc.code == "draining"
+
+
 def _has_new_keys(exc: BaseException | None) -> bool:
     while exc is not None:
         if isinstance(exc, (TLSPinMismatchError, ProviderRestartedError)):
+            return True
+        if isinstance(exc, ProviderHTTPError) and _is_draining(exc):
             return True
         exc = exc.__cause__
     return False
@@ -1293,7 +1300,8 @@ class TimpClient:
                     detail = _read_bounded(
                         resp, MAX_ERROR_RESPONSE_BYTES, label="quote error"
                     ).decode("utf-8", errors="replace")
-                    raise RuntimeError(f"provider quote HTTP {resp.status}: {detail}")
+                    kind = ProviderRestartedError if _is_draining(ProviderHTTPError(resp.status, detail)) else RuntimeError
+                    raise kind(f"provider quote HTTP {resp.status}: {detail}")
                 raw_bytes = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="quote response")
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 raise RuntimeError(f"provider quote connection error: {exc}") from exc
@@ -1525,16 +1533,20 @@ class TimpClient:
         )
         return int(token_contract.functions.balanceOf(self.buyer_address).call())
 
+    def _reuse_margin_sec(self) -> int:
+        """Stop using a channel in the last half of its life, so that a keeper has time to settle each job."""
+        return max(_MIN_CHANNEL_DEADLINE_MARGIN_SEC, self.config.channel_deadline_sec // 2)
+
     def _find_usable_channel(
         self,
         model: str,
         min_capacity: int,
         *,
-        min_margin_sec: int = _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+        min_margin_sec: int | None = None,
         provider_url: str | None = None,
     ) -> ChannelRecord | None:
         now = int(time.time())
-        cutoff = now + min_margin_sec
+        cutoff = now + (self._reuse_margin_sec() if min_margin_sec is None else min_margin_sec)
         if provider_url is not None:
             normalized = provider_url.rstrip("/")
             candidates = [
@@ -1817,6 +1829,17 @@ class TimpClient:
                 max_nonce = self._settle_earlier_opens()
                 already_committed = self._committed_budget()
                 remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
+            usdc_balance = self._get_usdc_balance()
+            if min_capacity > min(remaining_budget, usdc_balance):
+                # The older deposit still counts against the budget. Using it is better than no answer.
+                older = self._find_usable_channel(
+                    model,
+                    min_capacity,
+                    min_margin_sec=_MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+                    provider_url=quote.provider_url,
+                )
+                if older is not None:
+                    return older
             if min_capacity > remaining_budget:
                 raise InsufficientBudgetError(
                     f"required capacity {min_capacity} micro-USDC exceeds what may still be locked "
@@ -1828,7 +1851,6 @@ class TimpClient:
                 remaining_budget,
                 max(min_capacity * 10, min_capacity),
             )
-            usdc_balance = self._get_usdc_balance()
             if usdc_balance < min_capacity:
                 raise InsufficientBalanceError(
                     f"insufficient USDC balance for {self.buyer_address}: "
@@ -2161,7 +2183,7 @@ class TimpClient:
         active_for_model = self._wallet.list_channels(
             model=model,
             active_only=True,
-            now=now + _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+            now=now + self._reuse_margin_sec(),
         )
         if cand_url is not None:
             normalized = cand_url.rstrip("/")

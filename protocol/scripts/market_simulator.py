@@ -97,6 +97,10 @@ class Provider:
         self.start()
 
     def start(self) -> None:
+        """Start the machine. As on real hardware, every start erases the disk and makes new keys."""
+        journal = self.market.dir / f"{self.account.address}.db"
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{journal}{suffix}").unlink(missing_ok=True)
         settings = provider_settings(self.machine.compose)
         local = {
             "DSTACK_SOCKET": self.machine.socket_path,
@@ -105,7 +109,7 @@ class Provider:
             "TIMP_RPC_URL": self.market.rpc_url,
             "TIMP_CONFIRMATIONS": "1",
             "TIMP_OUTBOX_TOKEN": OUTBOX_TOKEN,
-            "TIMP_JOURNAL_PATH": str(self.market.dir / f"{self.account.address}.db"),
+            "TIMP_JOURNAL_PATH": str(journal),
         }
         with mock.patch.dict(os.environ, {**settings, **local}):
             self.service = provider._build_service_from_env()
@@ -117,6 +121,7 @@ class Provider:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+        self.service.journal.close()
 
     def cli(self, *args: str) -> int:
         """Run `timp market ...` the way an operator does."""
