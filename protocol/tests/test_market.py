@@ -1548,10 +1548,12 @@ def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> N
 
 def test_every_test_that_the_specification_names_exists() -> None:
     text = "".join((PROTOCOL / "spec" / name).read_text("utf-8") for name in ("MARKET.md", "STORIES.md"))
-    files = [*(PROTOCOL / "tests").glob("test_*.py"), PROTOCOL / "contracts/test/ProviderMarket.t.sol"]
+    files = [*(PROTOCOL / "tests").glob("test_*.py"), *(PROTOCOL / "contracts/test").glob("*.t.sol")]
     code = "".join(path.read_text("utf-8") for path in files)
     named = set(re.findall(r"`(test\w*_\w+)`", text))
     assert len(named) > 40 and not {name for name in named if f" {name}(" not in code}
+    works = [line for line in text.splitlines() if re.search(r"\| Works\b", line)]
+    assert len(works) > 30 and not [line for line in works if "`test" not in line]
 
 
 def test_reused_port_keeps_its_place_in_the_queue(market: LocalMarket) -> None:

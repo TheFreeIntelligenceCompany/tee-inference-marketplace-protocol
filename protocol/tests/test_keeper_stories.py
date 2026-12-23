@@ -375,3 +375,15 @@ def test_jobs_refused_under_old_settings_are_read_again(alone: LocalMarket, tmp_
         config.write_text(json.dumps({item.url: {**entry, "allowed_identities": [[item.account.address, meter]]}}))
         keeper = keeper if settled else _keeper(alone, config)
         assert keeper.settle_once().settled_count == settled
+
+
+def test_second_keeper_sends_nothing_for_a_paid_job(alone: LocalMarket, tmp_path: Path) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    _chat(alone.buyer(), alone)
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item))
+    first, second = _keeper(alone, config), _keeper(alone, config)
+    assert first.settle_once().settled_count == 1
+    late = second.settle_once()
+    assert late.tx_hashes == [] and late.settled_count == 0 and not late.errors
