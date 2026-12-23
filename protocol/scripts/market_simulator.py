@@ -339,7 +339,7 @@ def main() -> int:
         assert earned == result.charge_micro_usdc
 
         print("\n== The daily key stops the machine, but cannot collect")
-        assert normal.cli("drain", normal.url, "--policy", str(market.policy_file), key_file=daily_file) == 0
+        assert normal.cli("drain", normal.url, "--policy", str(market.policy_file), "--wait", key_file=daily_file) == 0
         collect = ("collect", "--contract", market.channel.address)
         normal.cli(*collect, key_file=daily_file)
         assert market.channel.functions.credit(normal.account.address).call() == earned

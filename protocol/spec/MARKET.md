@@ -124,7 +124,6 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone 14 days after a listing expires | Foundry unit tests |
 | C6 | Deploy with a fee recipient that can never be paid | The constructor refuses it | `test_constructor_refusesUnsweepableFeeRecipient` |
 | C5 | Remove a rival in the same second that its fee runs out, or while a pause of USDC blocks renewals | The 14 days are reserved for a late renewal | `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
-
 | C7 | Avoid the fee by listing with a small bond and raising it later | A raise pays for the added part for all the time that is paid ahead, and for 30 days at least, as a new listing does. It never changes the paid time | `testFuzz_raise_neverAvoidsTheFee`, `test_raise_justBeforeExpiryCostsAWholePeriod` |
 | C8 | Take the bond or the earnings with a stolen daily key | The daily key can only update, raise and drain. It cannot exit, withdraw, collect, change the owner or name another daily key for it. See [Two keys](#two-keys) | `test_stolenDailyKeyCannotTakeOrRedirectTheBond`, `test_daily_key_works_but_cannot_take_money` |
 
