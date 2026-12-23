@@ -127,7 +127,7 @@ class _Vllm(_Handler):
             usage["prompt_tokens_details"] = {"cached_tokens": used["prompt_tokens"] // 2}
         self.machine.prefix_cache.add(seen)
 
-        head = {"id": "chatcmpl-sim", "model": req["model"], "created": 0}
+        head = {"id": f"chatcmpl-{secrets.token_hex(16)}", "model": req["model"], "created": int(time.time())}
         choice = {"index": 0, "message": message, "finish_reason": finish}
         if not req.get("stream"):
             self.reply({**head, "object": "chat.completion", "choices": [choice], "usage": usage})
@@ -144,7 +144,8 @@ class _Vllm(_Handler):
             time.sleep(self.machine.seconds_per_word)
             if self.machine.model_down:
                 return  # The model server died in the middle of an answer.
-            event: dict[str, Any] = {**head, "choices": [{"index": 0, "delta": delta}]}
+            choices = [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": None}]
+            event: dict[str, Any] = {**head, "object": "chat.completion.chunk", "choices": choices}
             if at == len(pieces):
                 event["choices"][0]["finish_reason"] = finish
             if (req.get("stream_options") or {}).get("continuous_usage_stats"):

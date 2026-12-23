@@ -456,7 +456,6 @@ _REQUEST_ERROR_CODES = frozenset(
     {
         "ceiling_insufficient_for_output",
         "ceiling_insufficient_for_prompt",
-        "duplicate_job",  # A retry while the first try still runs, or after it failed.
         "execution_profile_stream_unsupported",
         "idempotency_conflict",
         "invalid_cache_salt",
@@ -2574,7 +2573,7 @@ class TimpClient:
                 return default_provider_infer(channel.provider_url, infer_payload, **options)
             options["timeout"] += _LIVE_EXTRA_SEC
             return default_provider_infer_stream(
-                channel.provider_url, infer_payload, idempotency_key=idem_key, **options
+                channel.provider_url, infer_payload, idempotency_key=idem_key, read_ahead=True, **options
             )
 
         try:
@@ -2648,7 +2647,8 @@ class TimpClient:
                     job_id_hex=job_id_hex,
                     channel_id_hex=channel_id_hex,
                     ambiguous_commitment=True,
-                ) from exc
+                    # After the first word, no error code of the provider makes this the buyer's fault.
+                ) from RuntimeError(str(exc))
             raise ProviderInferenceError(
                 f"provider inference failed for job {job_id_hex} (channel {channel_id_hex}) "
                 f"and no on-chain settlement was found within "
@@ -2696,8 +2696,8 @@ class TimpClient:
                 )
             completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
             shown.require_same(completion)
-        except ValueError as exc:
-            if not live:
+        except Exception as exc:
+            if not live or isinstance(exc, sqlite3.Error):
                 raise
             raise ProviderInferenceError(
                 f"do not use the text of job 0x{voucher.job.hex()}: the provider did not sign this answer ({exc})",
@@ -2923,6 +2923,8 @@ class TimpClient:
                     if self._registry is not None and self._registry.open_market
                     else _is_failover_error(exc)
                 )
+                if resumed_existing_voucher and getattr(exc.__cause__, "code", None) == "duplicate_job":
+                    provider_fault = False  # The first try still runs, or it failed and was counted then.
                 if (
                     voucher_persisted
                     and provider_fault

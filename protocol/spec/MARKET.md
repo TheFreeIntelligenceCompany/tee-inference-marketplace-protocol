@@ -300,7 +300,8 @@ connection vouches for the text: it is encrypted to the TLS key of the machine t
   pays the full price for the prompt, but never more than the authorized amount. The client learns the lower price
   only from the chain. Until then it counts the full authorized amount.
 - **A retry with the same `Idempotency-Key`** gives the same text for the same payment. If the first connection ended
-  in the middle, that is the part written until then, with the finish reason `length`.
+  in the middle, that is the part written until then, with the finish reason `length`. Retry with `"stream": true` as before:
+  without it, an interrupted answer comes back only after a keeper has settled it.
 - An answer that takes longer than the time limit of the model server (120 seconds) ends there, signed, with `length`.
 
 Two kinds of request still get the whole answer at once: `/v1/responses`, and prompts that a third party's user has
@@ -366,7 +367,7 @@ The recipient collects its share of the answers with `timp market collect`, as a
 - **The issuer of USDC.** It can pause the token or block the market contract. Bonds and fees then stay
   locked until it reverses that. A pause of more than 14 days can also cost a provider its listing.
 - **Very small jobs.** The payment contract cannot charge less than 1 micro-USDC. A very short answer from a
-  very cheap provider is refused.
+  very cheap provider is refused. The text of a live answer appears only once it costs that much.
 - **Unsettled earnings on a failed machine.** The disk is erased at every start, so a crash of the machine
   loses the jobs that no keeper has settled. `timp market drain` helps only before a planned stop.
 - **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires only 210

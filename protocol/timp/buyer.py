@@ -23,10 +23,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+import queue
 import re
 from pathlib import Path
 import secrets
 import signal
+import socket
 import sqlite3
 import ssl
 import struct
@@ -4912,11 +4914,13 @@ def default_provider_infer_stream(
     allow_unverified_dev_attestation: bool = False,
     idempotency_key: str | None = None,
     max_stream_bytes: int = MAX_STREAM_RESPONSE_BYTES,
+    read_ahead: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """POST a streaming voucher-authorized request (`stream: true`) to `<provider_url>/v1/infer`.
 
     Connects, verifies TLS SPKI pin (for `https://`), validates HTTP status synchronously
-    before returning, and returns a generator yielding parsed SSE JSON chunk dicts.
+    before returning, and returns a generator yielding parsed SSE JSON chunk dicts. With `read_ahead`,
+    a thread reads for the caller, so that a slow caller does not use up the provider's time.
     """
     base = provider_url.rstrip("/")
     parsed_url = urlsplit(base)
@@ -4933,6 +4937,7 @@ def default_provider_infer_stream(
         headers["Idempotency-Key"] = idempotency_key
 
     dial: Any = _NoGuard()
+    handle: socket.socket | None = None  # A second one, because TLS cannot be closed from another thread.
     if scheme == "http":
         if not allow_insecure_http:
             raise RuntimeError(
@@ -4996,6 +5001,8 @@ def default_provider_infer_stream(
                 raise TLSPinMismatchError(
                     "provider TLS certificate SPKI SHA-256 pin mismatch; aborting before sending prompt"
                 )
+            if read_ahead:
+                handle = socket.socket(fileno=os.dup(conn.sock.fileno()))
             conn.request("POST", infer_path, body=body, headers=headers)
             resp = conn.getresponse()
             if resp.status >= 400:
@@ -5006,6 +5013,8 @@ def default_provider_infer_stream(
         except BaseException as exc:
             conn.close()
             dial.close()
+            if handle is not None:
+                handle.close()
             if isinstance(exc, (OSError, http.client.HTTPException)):
                 raise RuntimeError(f"provider connection error: {exc}") from exc
             raise
@@ -5044,7 +5053,36 @@ def default_provider_infer_stream(
             conn.close()
             dial.close()
 
-    return _iter_sse()
+    return _iter_sse() if handle is None else _read_ahead(_iter_sse(), handle)
+
+
+def _read_ahead(chunks: Iterator[dict[str, Any]], handle: socket.socket) -> Iterator[dict[str, Any]]:
+    """Read `chunks` in a thread, which `max_stream_bytes` and the time limit bound. Closing cuts `handle`."""
+    waiting: queue.Queue[Any] = queue.Queue()
+
+    def pump() -> None:
+        try:
+            for chunk in chunks:
+                waiting.put(chunk)
+            waiting.put(None)
+        except BaseException as exc:
+            waiting.put(exc)
+
+    def read() -> Iterator[dict[str, Any]]:
+        try:
+            while (item := waiting.get()) is not None:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            try:
+                handle.shutdown(socket.SHUT_RDWR)  # Tells the provider to stop the model.
+            except OSError:
+                pass
+            handle.close()
+
+    threading.Thread(target=pump, daemon=True, name="timp-live-answer").start()
+    return read()
 
 
 def _merge_tool_call_deltas(
@@ -5275,8 +5313,9 @@ def read_live_answer(
                     parts.append(text)
                     delta[name] = text
             if isinstance(raw.get("tool_calls"), list) and raw["tool_calls"]:
-                delta["tool_calls"] = _known_tool_call_fields(raw["tool_calls"])
-                _merge_tool_call_deltas(shown.tool_calls, delta["tool_calls"])
+                if calls := _known_tool_call_fields(raw["tool_calls"]):
+                    delta["tool_calls"] = calls
+                    _merge_tool_call_deltas(shown.tool_calls, calls)
         if delta:
             yield delta
         if isinstance(chunk.get("timp"), Mapping):

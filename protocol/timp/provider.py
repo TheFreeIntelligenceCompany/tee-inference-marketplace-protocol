@@ -1703,6 +1703,7 @@ class OpenAICompatBackend(InferenceBackend):
         require_cached_tokens: bool = False,
         require_reasoning_tokens: bool = False,
         send_cache_salt: bool = False,
+        continuous_usage: bool = False,
         extra_headers: Mapping[str, str] | None = None,
         max_response_bytes: int = DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_UPSTREAM_ERROR_BYTES,
@@ -1723,6 +1724,8 @@ class OpenAICompatBackend(InferenceBackend):
         self.require_cached_tokens = bool(require_cached_tokens)
         self.require_reasoning_tokens = bool(require_reasoning_tokens)
         self.send_cache_salt = send_cache_salt
+        # vLLM then counts in every event, so that an answer that ends early has an exact price.
+        self.continuous_usage = continuous_usage
         self.extra_headers = dict(extra_headers or {})
         self.max_response_bytes = max(1024, int(max_response_bytes))
         self.max_error_bytes = max(256, int(max_error_bytes))
@@ -2013,8 +2016,10 @@ class OpenAICompatBackend(InferenceBackend):
             "model": self.upstream_model or request.model,
             "messages": list(request.messages),
             "stream": True,
-            # vLLM then counts in every event, so that an answer that ends early has an exact price.
-            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+            "stream_options": {
+                "include_usage": True,
+                **({"continuous_usage_stats": True} if self.continuous_usage else {}),
+            },
             "max_tokens": request.max_tokens,
         }
         if request.temperature is not None:
@@ -4354,6 +4359,8 @@ class ProviderService:
             partial_commit_attempted = False
             ended_early = False
             counts_so_far: MeterCounts | None = None
+            pending: list[dict[str, Any]] = []
+            payable = False
             emitted_any_delta = False
             emitted_content_chunks: int = 0
             emitted_reasoning_chunks: int = 0
@@ -4505,14 +4512,68 @@ class ProviderService:
                 channel_remaining = state.terms.deadline - now_ts
                 return min(remaining_window, channel_remaining) <= self.config.min_margin_seconds
 
+            def _now() -> float:
+                try:
+                    return max(self.clock(), self.verifier.current_timestamp())
+                except Exception:  # The work is done. Charge for it even if the node does not answer.
+                    return self.clock()
+
+            def _counts_until_now() -> MeterCounts:
+                """Counts for an answer that ends here: exact ones, or a lower bound from what was sent."""
+                if counts_so_far is not None:
+                    return counts_so_far
+                prompt_lower = max(
+                    1,
+                    sum(
+                        len(str(m.get("content") or "").encode("utf-8"))
+                        for m in inf_req.messages
+                    )
+                    // 4,
+                )
+                if self.config.rates[1] <= self.config.rates[0]:
+                    uncached_lower = 0
+                    cached_lower = prompt_lower
+                else:
+                    uncached_lower = prompt_lower
+                    cached_lower = 0
+                visible_lower = (
+                    min(
+                        emitted_content_chunks,
+                        max(1, len("".join(emitted_content_parts).encode("utf-8")) // 4),
+                    )
+                    if emitted_content_chunks > 0
+                    else 0
+                )
+                reasoning_lower = (
+                    min(
+                        emitted_reasoning_chunks,
+                        max(1, len("".join(emitted_reasoning_parts).encode("utf-8")) // 4),
+                    )
+                    if emitted_reasoning_chunks > 0
+                    else 0
+                )
+                return MeterCounts(
+                    uncached=uncached_lower,
+                    cached=cached_lower,
+                    visible=min(effective_max_tokens, visible_lower),
+                    reasoning=min(effective_max_tokens, reasoning_lower),
+                )
+
+            def _when_payable(chunk: dict[str, Any]) -> list[dict[str, Any]]:
+                """Hold text back while it costs less than 1 micro-USDC. Nobody could charge for it."""
+                nonlocal payable
+                pending.append(chunk)
+                payable = payable or self._cap_counts_to_ceiling(
+                    _counts_until_now(), self.config.rates, voucher.ceiling
+                )[1] > 0
+                ready = pending[:] if payable else []
+                del pending[: len(ready)]
+                return ready
+
             def _commit_emitted_partial() -> dict[str, Any] | None:
                 """Commit a collectible ClaimEnvelope for already-emitted deltas on disconnect/timeout."""
                 try:
-                    try:
-                        chain_now = self.verifier.current_timestamp()
-                    except Exception:  # The work is done. Charge for it even if the node does not answer.
-                        chain_now = 0
-                    effective_now = max(self.clock(), chain_now)
+                    effective_now = _now()
                     if effective_now >= voucher.valid_until or effective_now >= state.terms.deadline:
                         return None
 
@@ -4533,42 +4594,7 @@ class ProviderService:
                         partial_tool_calls = _finalize_merged_tool_calls(emitted_tool_calls_acc)
                         partial_finish_reason = "length"
                         partial_model = model
-                        prompt_lower = max(
-                            1,
-                            sum(
-                                len(str(m.get("content") or "").encode("utf-8"))
-                                for m in inf_req.messages
-                            )
-                            // 4,
-                        )
-                        if self.config.rates[1] <= self.config.rates[0]:
-                            uncached_lower = 0
-                            cached_lower = prompt_lower
-                        else:
-                            uncached_lower = prompt_lower
-                            cached_lower = 0
-                        visible_lower = (
-                            min(
-                                emitted_content_chunks,
-                                max(1, len(partial_content.encode("utf-8")) // 4),
-                            )
-                            if emitted_content_chunks > 0
-                            else 0
-                        )
-                        reasoning_lower = (
-                            min(
-                                emitted_reasoning_chunks,
-                                max(1, len((partial_reasoning or "").encode("utf-8")) // 4),
-                            )
-                            if emitted_reasoning_chunks > 0
-                            else 0
-                        )
-                        raw_counts = counts_so_far or MeterCounts(
-                            uncached=uncached_lower,
-                            cached=cached_lower,
-                            visible=min(effective_max_tokens, visible_lower),
-                            reasoning=min(effective_max_tokens, reasoning_lower),
-                        )
+                        raw_counts = _counts_until_now()
 
                     p_counts, p_charge = self._cap_counts_to_ceiling(
                         raw_counts, self.config.rates, voucher.ceiling
@@ -4679,19 +4705,21 @@ class ProviderService:
                                 if e2ee_req is not None
                                 else {"reasoning_content": text}
                             )
-                            yield {
-                                "id": comp_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": delta_obj,
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
+                            yield from _when_payable(
+                                {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
                             if len(text) < len(chunk.delta_reasoning_content):
                                 ended_early = True
                                 break
@@ -4711,19 +4739,21 @@ class ProviderService:
                                 if e2ee_req is not None
                                 else {"content": text}
                             )
-                            yield {
-                                "id": comp_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": delta_obj,
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
+                            yield from _when_payable(
+                                {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
                             if len(text) < len(chunk.delta_content):
                                 ended_early = True
                                 break
@@ -4739,19 +4769,21 @@ class ProviderService:
                                 if e2ee_req is not None
                                 else {"tool_calls": chunk.delta_tool_calls}
                             )
-                            yield {
-                                "id": comp_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": delta_obj,
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
+                            yield from _when_payable(
+                                {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
                         if chunk.result is not None:
                             result = chunk.result
                 finally:
@@ -4761,10 +4793,13 @@ class ProviderService:
 
                 if ended_early:
                     partial_commit_attempted = True
-                    if emitted_any_delta and self.clock() < min(voucher.valid_until, state.terms.deadline):
+                    in_time = self.clock() < min(voucher.valid_until, state.terms.deadline)
+                    # The model may have worked without a word that could be sent, such as a very long tool call.
+                    if in_time and (emitted_any_delta or self.execution_profile is not None):
                         terminal_chunk = _commit_emitted_partial()
                         if terminal_chunk is not None:
                             committed = True
+                            yield from pending
                             yield terminal_chunk
                     return
 
@@ -4806,8 +4841,7 @@ class ProviderService:
                         f"computed charge {actual_charge} exceeds voucher ceiling {voucher.ceiling}",
                     )
 
-                post_now = max(self.clock(), self.verifier.current_timestamp())
-                if post_now + self.config.min_margin_seconds >= voucher.valid_until:
+                if _now() + self.config.min_margin_seconds >= voucher.valid_until:
                     raise ProviderError(
                         HTTPStatus.GATEWAY_TIMEOUT,
                         "settlement_window_expired",
@@ -4888,6 +4922,7 @@ class ProviderService:
                             self._stream_replay_cache.popitem(last=False)
 
                 env_dict = envelope_to_dict(envelope)
+                yield from pending
                 yield {
                     "id": comp_id,
                     "object": "chat.completion.chunk",
@@ -6311,6 +6346,8 @@ def _build_service_from_env() -> ProviderService:
             require_cached_tokens=require_cached_tokens,
             require_reasoning_tokens=require_reasoning_tokens,
             send_cache_salt=send_cache_salt,
+            # Other model servers may refuse the option. With an execution profile, it is our vLLM.
+            continuous_usage=bool(os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip()),
         )
     elif backend_kind == "dev":
         backend = DeterministicDevBackend(model_id=model_id)
