@@ -512,7 +512,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         "private_key": private_key,
         "expected_chain_id": _env_int(source, "TIMP_EXPECTED_CHAIN_ID", None),
         "budget_micro_usdc": _env_int(source, "TIMP_BUDGET_MICRO_USDC", 1_000_000),
-        "channel_deadline_sec": _env_int(source, "TIMP_CHANNEL_DEADLINE_SEC", 3600),
+        "channel_deadline_sec": _env_int(source, "TIMP_CHANNEL_DEADLINE_SEC", 7200),
         "confirmations": _env_int(source, "TIMP_CONFIRMATIONS", 2),
         "allow_unverified_dev_attestation": _env_bool(
             source, "TIMP_ALLOW_UNVERIFIED_DEV_ATTESTATION", False
@@ -520,7 +520,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         "allow_insecure_http": _env_bool(source, "TIMP_ALLOW_INSECURE_HTTP", False),
         "auto_recover_timeout_sec": _env_float(source, "TIMP_AUTO_RECOVER_TIMEOUT_SEC", 15.0),
         "auto_recover_poll_sec": _env_float(source, "TIMP_AUTO_RECOVER_POLL_SEC", 1.0),
-        "voucher_ttl_sec": _env_int(source, "TIMP_VOUCHER_TTL_SEC", 300),
+        "voucher_ttl_sec": _env_int(source, "TIMP_VOUCHER_TTL_SEC", 7200),
         "provider_timeout_sec": _env_float(source, "TIMP_PROVIDER_TIMEOUT_SEC", 120.0),
         "quote_cache_ttl_sec": _env_float(source, "TIMP_QUOTE_CACHE_TTL_SEC", 30.0),
         "tx_timeout_sec": _env_int(source, "TIMP_TX_TIMEOUT_SEC", 120),

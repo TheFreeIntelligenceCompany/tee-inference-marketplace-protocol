@@ -665,6 +665,17 @@ class AdmissionJournal:
                 self.db.execute("ROLLBACK")
                 raise
 
+    def release_abandoned(self) -> None:
+        """Free what an earlier process reserved for requests that it never finished.
+
+        Call only before this process accepts requests. Otherwise a crash blocks a buyer's deposit
+        until its authorization ends.
+        """
+        with self._lock:
+            rows = self.db.execute("SELECT channel, job FROM jobs WHERE status = 'reserved'").fetchall()
+        for row in rows:
+            self.release_reservation(bytes(row["channel"]), bytes(row["job"]))
+
     def get_idempotent_stream(self, channel: bytes, idempotency_key: str) -> dict[str, Any] | None:
         """Look up a previously committed streamed completion by `(channel, idempotency_key)`."""
         with self._lock:
@@ -5973,6 +5984,7 @@ def _build_service_from_env() -> ProviderService:
 
     journal_path = os.environ.get("TIMP_JOURNAL_PATH", "/data/provider.db")
     journal = AdmissionJournal(journal_path)
+    journal.release_abandoned()
 
     backend_kind = os.environ.get("TIMP_BACKEND", "dev").lower()
     require_cached_tokens: bool | None = None

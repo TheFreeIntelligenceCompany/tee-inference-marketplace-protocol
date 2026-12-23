@@ -1411,7 +1411,7 @@ def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> N
     charge = client.chat(alone.model, ASK, max_tokens=16).charge_micro_usdc
     assert alone.settle(item).settled_count == 1
     assert usdc.balanceOf(client.buyer_address).call() < start - charge
-    alone.w3.provider.make_request("evm_increaseTime", [3_700])
+    alone.w3.provider.make_request("evm_increaseTime", [7_300])
     alone.w3.provider.make_request("evm_mine", [])
     client.reclaim()
     assert usdc.balanceOf(client.buyer_address).call() == start - charge

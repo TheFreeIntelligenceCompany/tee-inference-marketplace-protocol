@@ -92,6 +92,8 @@ _MAX_SETTLED_COORDS_CACHE = 4096
 _MAX_FIRST_SEEN_CACHE = 4096
 DEFAULT_MIN_BATCH_SIZE = 1
 DEFAULT_MAX_BATCH_WAIT_SECONDS = 0.0
+# Longest hold when no wait is set. A job has at least an hour, so 15 minutes leave time for an outage.
+DEFAULT_HOLD_SECONDS = 900.0
 DEFAULT_DEADLINE_URGENCY_SECONDS = 300.0
 DEFAULT_MIN_BATCH_VALUE_MICRO_USDC = 0
 DEFAULT_MAX_BATCH_BYTES = 110_000
@@ -3330,10 +3332,10 @@ class KeeperService:
             for env, _url in live_batch
         ]
         oldest_wait = now_mono - min(first_seen_times) if first_seen_times else 0.0
-        wait_expired = (
-            cfg.max_batch_wait_seconds > 0.0
-            and oldest_wait >= cfg.max_batch_wait_seconds
-        )
+        # Holding until the deadline is near would lose the job if the keeper then has an outage.
+        wait_expired = oldest_wait >= (cfg.max_batch_wait_seconds or DEFAULT_HOLD_SECONDS)
+        if oldest_wait >= max(cfg.max_batch_wait_seconds, DEFAULT_HOLD_SECONDS):
+            return None
 
         if has_size_guard and len(live_batch) < cfg.min_batch_size and not wait_expired:
             return "min_batch_size"
@@ -5094,7 +5096,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--max-batch-wait-seconds",
         type=float,
         default=DEFAULT_MAX_BATCH_WAIT_SECONDS,
-        help=f"Max seconds to hold a partial/small-value batch before flushing (default: {DEFAULT_MAX_BATCH_WAIT_SECONDS}).",
+        help=(
+            "Max seconds to hold a partial/small-value batch before flushing. 0 (default) means "
+            f"{DEFAULT_HOLD_SECONDS:g}. The gas rules hold for at least {DEFAULT_HOLD_SECONDS:g} seconds, then also submit."
+        ),
     )
     parser.add_argument(
         "--deadline-urgency-seconds",

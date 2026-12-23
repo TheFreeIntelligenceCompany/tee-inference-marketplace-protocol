@@ -4332,7 +4332,7 @@ class BuyerWallet:
         channel_id: bytes | str | None = None,
         idempotency_key: str | None = None,
         ceiling: int | None = None,
-        voucher_ttl: int = 300,
+        voucher_ttl: int = 7200,
         timeout: float = 120.0,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] | None = None,
         provider_stream_caller: Callable[..., Iterator[dict[str, Any]]] | None = None,
@@ -6126,7 +6126,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         api_key: str,
         *,
         default_max_tokens: int = 256,
-        voucher_ttl: int = 300,
+        voucher_ttl: int = 7200,
         provider_timeout: float = 120.0,
         provider_caller: Callable[..., dict[str, Any]] = default_provider_infer,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
@@ -6489,8 +6489,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_open.add_argument(
         "--deadline-seconds",
         type=int,
-        default=3600,
-        help="Channel lifetime in seconds from now (default: 3600).",
+        default=7200,
+        help="Channel lifetime in seconds from now (default: 7200).",
     )
     p_open.add_argument(
         "--rates",
