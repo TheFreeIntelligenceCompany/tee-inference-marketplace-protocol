@@ -115,9 +115,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
 
-# Newer versions of Foundry refuse to start while the file of an earlier, failed run is there. Keep it under another name.
-if [[ -e "${BROADCAST_FILE}" ]]; then
-  mv "${BROADCAST_FILE}" "${BROADCAST_FILE%/*}/before-${STARTED}-$$.json"
+# Newer versions of Foundry refuse to start after a failed run without this. The record and the warnings of that run
+# already say what to check.
+if [[ "$(forge script --help 2>/dev/null || true)" == *--start-fresh* ]]; then
+  FORGE_ARGS+=(--start-fresh)
 fi
 
 # Runs however this script ends, also after Ctrl-C or a failed verification: the contracts may be on the chain.

@@ -119,7 +119,7 @@ def test_failed_deployment_leaves_no_record(chain: Any, tmp_path: Path) -> None:
 def _shim(directory: Path, name: str, script: str) -> None:
     real = shutil.which(name)
     file = directory / name
-    file.write_text(f"#!/bin/bash\nREAL={real}\n{script}\n")
+    file.write_text(f'#!/bin/bash\nREAL={real}\n[ "$2" = --help ] && exec "$REAL" "$@"\n{script}\n')
     file.chmod(0o755)
 
 

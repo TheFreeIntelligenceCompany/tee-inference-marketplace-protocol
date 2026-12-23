@@ -774,3 +774,11 @@ def test_client_never_signs_for_less_time_than_a_provider_asks_for() -> None:
 
     longest = inspect.signature(OpenAICompatBackend.__init__).parameters["timeout"].default
     assert client_module._MIN_CHANNEL_DEADLINE_MARGIN_SEC > ProviderConfig.min_margin_seconds + longest
+
+
+def test_server_for_one_connection_answers(alone: LocalMarket) -> None:
+    item = alone.provider()
+    item.server.max_concurrent_requests = 1
+    item.server._request_semaphore = threading.BoundedSemaphore(1)
+    for _ in range(3):
+        assert alone.policy.check_machine(item.url, epoch_nonces(alone.w3)[0]).provider == item.account.address

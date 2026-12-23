@@ -5322,7 +5322,7 @@ class ProviderServer(ThreadingHTTPServer):
             with self._droppable_lock:
                 # By identity: a client can reuse a port while its previous connection is still ending.
                 self._droppable[id(client_address)] = handle
-                crowded = len(self._droppable) > self.max_concurrent_requests * 3 // 4
+                crowded = len(self._droppable) > max(1, self.max_concurrent_requests * 3 // 4)
             if crowded:  # Make room early, because a dropped connection needs a moment to end.
                 self._drop_oldest()
             super().process_request(request, client_address)
