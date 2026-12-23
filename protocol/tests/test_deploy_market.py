@@ -1,0 +1,109 @@
+"""scripts/deploy_market.sh on a local chain."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any
+
+from eth_account import Account
+import pytest
+
+from timp import devnet
+
+PROTOCOL = Path(__file__).resolve().parents[1]
+DEPLOYER = Account.create()
+KEY = "0x" + DEPLOYER.key.hex().removeprefix("0x")
+RECIPIENT = Account.create().address
+
+
+@pytest.fixture(scope="module")
+def chain(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Any, dict[str, str], Path]]:
+    if shutil.which("forge") is None or shutil.which("cast") is None:
+        pytest.skip("Foundry is not installed")
+    devnet.ensure_contract_artifacts(quiet=True)
+    # A copy, so that Foundry's record of the run does not land in the repository.
+    root = tmp_path_factory.mktemp("deploy")
+    shutil.copytree(PROTOCOL / "contracts", root / "contracts", ignore=shutil.ignore_patterns("broadcast"))
+    (root / "scripts").mkdir()
+    shutil.copy2(PROTOCOL / "scripts/deploy_market.sh", root / "scripts")
+    anvil, w3, rpc_url, _port = devnet._start_anvil(0)
+    try:
+        w3.eth.wait_for_transaction_receipt(
+            w3.eth.send_transaction({"from": w3.eth.accounts[0], "to": DEPLOYER.address, "value": 10**18})
+        )
+        usdc, _ = devnet._deploy_contract(w3, w3.eth.accounts[0], "MockUSDC")
+        env = {
+            "RPC_URL": rpc_url, "EXPECTED_CHAIN_ID": str(w3.eth.chain_id), "PRIVATE_KEY": KEY, "TOKEN_ADDRESS": usdc.address,
+            "MIN_BOND_MICRO_USDC": "25000000", "LISTING_FEE_BPS": "100", "ANSWER_FEE_BPS": "0", "FEE_RECIPIENT": RECIPIENT,
+        }  # fmt: skip
+        yield w3, env, root
+    finally:
+        devnet._stop_anvil(anvil)
+
+
+def _run(root: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    clean = {name: value for name, value in os.environ.items() if name not in ("BASESCAN_API_KEY", "DEPLOYMENT_OUT")}
+    script = str(root / "scripts/deploy_market.sh")
+    return subprocess.run([script, *args], env={**clean, **env}, capture_output=True, text=True, timeout=300)
+
+
+def test_both_contracts_are_deployed_and_recorded(chain: Any) -> None:
+    w3, env, root = chain
+    # The committed record, which must stay as it is.
+    (root / "deployments").mkdir()
+    existing = root / "deployments/base-sepolia.json"
+    existing.write_text("keep")
+    dry = _run(root, env, "--dry-run")
+    assert dry.returncode == 0 and "Nothing was sent" in dry.stdout, dry.stderr
+    assert list((root / "deployments").iterdir()) == [existing]
+
+    done = _run(root, env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert KEY[2:] not in done.stdout + done.stderr
+    (file,) = [f for f in (root / "deployments").iterdir() if f != existing]
+    assert existing.read_text() == "keep" and file.name.startswith("market-31337-")
+    record = json.loads(file.read_text())
+    for key, name, fee in (("provider_market", "ProviderMarket", 100), ("market_channel", "MarketChannel", 0)):
+        abi = devnet._load_artifact(name)["abi"]
+        contract = w3.eth.contract(address=w3.to_checksum_address(record[key]), abi=abi).functions
+        assert (contract.feeBps().call(), contract.feeRecipient().call(), contract.token().call()) == (
+            fee, RECIPIENT, env["TOKEN_ADDRESS"],
+        )  # fmt: skip
+    assert record["min_bond_micro_usdc"] == 25_000_000
+
+    again = _run(root, {**env, "DEPLOYMENT_OUT": str(existing)})
+    assert again.returncode == 1 and "never overwritten" in again.stderr and existing.read_text() == "keep"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"LISTING_FEE_BPS": ""}, "LISTING_FEE_BPS is not set"),
+        ({"ANSWER_FEE_BPS": ""}, "ANSWER_FEE_BPS is not set"),
+        ({"FEE_RECIPIENT": ""}, "FEE_RECIPIENT is not set"),
+        ({"FEE_RECIPIENT": RECIPIENT.lower()}, "FEE_RECIPIENT is not a checksummed address"),
+        ({"ANSWER_FEE_BPS": "501"}, "at most 500"),
+        ({"LISTING_FEE_BPS": "1%"}, "whole number"),
+        ({"EXPECTED_CHAIN_ID": "8453"}, "EXPECTED_CHAIN_ID is 8453"),
+        ({"TOKEN_ADDRESS": RECIPIENT}, "no contract at TOKEN_ADDRESS"),
+    ],
+)
+def test_deployment_stops_before_it_sends_anything(chain: Any, change: dict[str, str], message: str) -> None:
+    w3, env, root = chain
+    block = w3.eth.block_number
+    result = _run(root, {**env, **change})
+    assert result.returncode == 1 and message in result.stderr, result.stderr
+    assert w3.eth.block_number == block
+
+
+def test_failed_deployment_leaves_no_record(chain: Any, tmp_path: Path) -> None:
+    _, env, root = chain
+    out = tmp_path / "record.json"
+    result = _run(root, {**env, "PRIVATE_KEY": Account.create().key.hex(), "DEPLOYMENT_OUT": str(out)})
+    assert result.returncode == 1 and "nothing was deployed" in result.stderr
+    assert not out.exists()
