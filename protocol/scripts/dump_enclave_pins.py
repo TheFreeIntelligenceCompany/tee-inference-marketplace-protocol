@@ -233,6 +233,15 @@ def main() -> int:
             f"FAIL: /v1/quote contract ({live_contract}) != base-mainnet.json delivery_channel ({expected_contract})"
         )
     _verify_quote_signature(quote_resp, meter_address)
+    # Web and macOS refuse an enclave without H200 evidence bound to this nonce, so the dump must too.
+    expected_rd = hashlib.sha256(
+        b"timp.attest.v1\x00" + bytes.fromhex(meter_address.removeprefix("0x")) + spki_sha256 + nonce
+    ).hexdigest()
+    gpu = report.get("gpu_evidence") or {}
+    if gpu.get("collected") is not True or str(gpu.get("nonce", "")).lower().removeprefix("0x") != expected_rd:
+        raise SystemExit(
+            f"FAIL: H200 GPU evidence not collected or not bound to this nonce ({gpu.get('reason') or 'nonce mismatch'})"
+        )
     if not str(quote_resp.get("e2ee_x25519_pubkey") or "").startswith("0x"):
         raise SystemExit("FAIL: /v1/quote missing e2ee_x25519_pubkey (web E2EE would not work)")
     if str(quote_resp.get("tls_pubkey_sha256") or "").lower() != spki_hex.lower():

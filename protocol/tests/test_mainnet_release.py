@@ -118,6 +118,14 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     meter_key = b"\x34" * 32
     meter, provider = Account.from_key(meter_key).address, "0x" + "12" * 20
     report = {"meter_address": meter, "tdx_quote": quote.hex(), "event_log": json.dumps(events)}
+    fixed_nonce = b"\x07" * 32
+    monkeypatch.setattr(dump.secrets, "token_bytes", lambda n: fixed_nonce)
+    report["gpu_evidence"] = {
+        "collected": True,
+        "nonce": hashlib.sha256(
+            b"timp.attest.v1\x00" + bytes.fromhex(meter[2:]) + b"\x05" * 32 + fixed_nonce
+        ).hexdigest(),
+    }
     terms = {
         "provider": provider,
         "meter": meter,

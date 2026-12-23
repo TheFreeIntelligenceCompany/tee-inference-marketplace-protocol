@@ -91,7 +91,12 @@ def test_apply_fails_when_an_old_value_survives(tmp_path, monkeypatch):
     # A copy of the old meter outside any pattern the script rewrites must be caught.
     with web.open("a", encoding="utf-8") as fh:
         fh.write(f"\n// legacy meter {old_meter}\n")
-    assert _run_apply(monkeypatch, root, _manifest(tmp_path)) == 1
+    before = {rel: (root / rel).read_text(encoding="utf-8") for rel in TARGETS}
+    config = _manifest(tmp_path)
+    assert _run_apply(monkeypatch, root, config) == 1
+    # A failed run writes nothing, so a second run still sees (and rejects) the stale value.
+    assert {rel: (root / rel).read_text(encoding="utf-8") for rel in TARGETS} == before
+    assert _run_apply(monkeypatch, root, config) == 1
 
 
 def test_dump_quote_signature_binds_e2ee_key():

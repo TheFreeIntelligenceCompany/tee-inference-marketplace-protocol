@@ -1,15 +1,15 @@
 # TIMP Private Chat (macOS)
 
-Native SwiftUI macOS 14+ app for end-to-end encrypted, hardware-attested private chat with the live **Phala Intel TDX + NVIDIA H200** TIMP enclave (`Jaython/Qwen4-35B-A3B-FP8-Uncensored`) on **Base Sepolia**.
+Native SwiftUI macOS 14+ app for end-to-end encrypted, hardware-attested private chat with the live **Phala Intel TDX + NVIDIA H200** TIMP enclave (`Jaython/Qwen4-35B-A3B-FP8-Uncensored`) on **Base Mainnet**.
 
 ## Features
 
 - **Native Swift Hardware TEE Verification (zero external dependencies)**:
   - Connects directly to the Phala enclave, extracts the live X.509 `SubjectPublicKeyInfo` ASN.1 DER from the TLS handshake, and verifies its SHA-256 against the pinned TLS SPKI (`0x636781c7...`).
   - Parses the live Intel TDX v4/v5 binary quote (`/v1/attestation?nonce=...`) to verify `MRTD`, `RTMR0`–`RTMR3`, `report_data`, `e2ee_x25519_pubkey`, and NVIDIA H200 Confidential Computing nonce binding.
-- **Base Sepolia Wallet & Channel Management**:
+- **Base Mainnet Wallet & Channel Management**:
   - Live native JSON-RPC reads for Wallet ETH, USDC (`balanceOf`), and `DeliveryChannel` withdrawable credit (`credit`).
-  - One-click **Drip Faucet** (`https://timp-sepolia-faucet.vercel.app/drip`), **Deposit** (fund a `DeliveryChannel`), and **Withdraw** (close expired channels & reclaim unused USDC).
+  - **Deposit** (fund a `DeliveryChannel`), and **Withdraw** (close expired channels & reclaim unused USDC).
 - **Local Verifying OpenAI Proxy (`127.0.0.1:8787`)**:
   - Toggle switch to start/stop the local TIMP verifying proxy (`http://127.0.0.1:8787/v1`) with one-click URL and `curl` copy for use in any OpenAI-compatible SDK or coding agent.
 - **Private Local-Only Chat**:

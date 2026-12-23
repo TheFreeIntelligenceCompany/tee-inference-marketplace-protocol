@@ -39,6 +39,7 @@ TESTNET_WORDS_RE = re.compile(r"sepolia|testnet|faucet|84532", re.IGNORECASE)
 # Every pin-shaped value a substitution replaced, and the final text of every target.
 REPLACED_TOKENS: set[str] = set()
 FINAL_TEXT: dict[Path, str] = {}
+ORIGINAL_TEXT: dict[Path, str] = {}
 
 
 def _norm_hex(value: str, *, prefix: bool) -> str:
@@ -66,14 +67,14 @@ def _update_file(path: Path, updater, *, check: bool, required: bool = True) -> 
     original = path.read_text(encoding="utf-8")
     updated = updater(original)
     FINAL_TEXT[path] = updated
+    ORIGINAL_TEXT[path] = original
     if updated == original:
         print(f"  [ok]   {path} (already up to date)")
         return False
     if check:
         print(f"  [diff] {path} (would update)")
         return True
-    path.write_text(updated, encoding="utf-8")
-    print(f"  [edit] {path}")
+    print(f"  [edit] {path} (written after the stale-value scan passes)")
     return True
 
 
@@ -266,8 +267,8 @@ def main() -> int:
         target = root / rel
         if _update_file(target, upd_setup, check=args.check):
             changed += 1
-        if not args.check:
-            subprocess.run(["bash", "-n", str(target)], check=True)
+        if target in FINAL_TEXT:
+            subprocess.run(["bash", "-n"], input=FINAL_TEXT[target], text=True, check=True)
 
     # 6. demo/index.html (origin-only replacement + all "Verify it yourself" rows)
     def upd_index(s: str) -> str:
@@ -365,8 +366,12 @@ def main() -> int:
             if TESTNET_WORDS_RE.search(line):
                 leftovers.append(f"{path}:{line_no}: testnet wording: {line.strip()[:120]}")
     if leftovers:
-        print("\nFAIL: stale release values remain:\n  " + "\n  ".join(leftovers))
+        print("\nFAIL: stale release values remain (no file was written):\n  " + "\n  ".join(leftovers))
         return 1
+    if not args.check:
+        for path, text in FINAL_TEXT.items():
+            if text != ORIGINAL_TEXT[path]:
+                path.write_text(text, encoding="utf-8")
 
     if args.check and changed > 0:
         print(f"\n{changed} file(s) need updates.")

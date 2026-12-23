@@ -6,10 +6,6 @@
   },
   "rewrites": [
     {
-      "source": "/healthz",
-      "destination": "/api/healthz"
-    },
-    {
       "source": "/relay/:path*",
       "destination": "/api/relay?path=:path*"
     }

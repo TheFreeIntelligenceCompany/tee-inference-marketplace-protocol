@@ -1,2 +1,3 @@
-# The Base Sepolia faucet is not part of the Base Mainnet relay deployment.
+# The Base Sepolia faucet and its health check are not part of the Base Mainnet relay deployment.
 api/drip.js
+api/healthz.js
