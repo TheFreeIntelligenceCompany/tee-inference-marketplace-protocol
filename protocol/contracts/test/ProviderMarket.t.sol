@@ -72,6 +72,8 @@ contract ProviderMarketTest {
     event Listed(uint256 indexed id, address indexed provider, bytes32 indexed model, uint128 bond);
     event Updated(uint256 indexed id, uint32[4] rates, bytes url);
     event Renewed(uint256 indexed id, uint64 paidUntil, uint256 fee);
+    event BondRaised(uint256 indexed id, uint128 bond, uint256 fee);
+    event DailyKeySet(address indexed owner, address indexed key);
     event Removed(uint256 indexed id, uint64 unlockAt);
     event BondWithdrawn(uint256 indexed id, address indexed to, uint256 amount);
     event FeesSwept(uint256 amount);
@@ -321,6 +323,167 @@ contract ProviderMarketTest {
         assert(usdc.balanceOf(ALICE) == 10_000e6 - FEE && usdc.balanceOf(BOB) == 10_000e6);
     }
 
+    function _raise(address who, uint256 id, uint128 bond) private returns (uint256 paid) {
+        uint256 before = usdc.balanceOf(who);
+        vm.prank(who);
+        market.raise(id, bond);
+        return before - usdc.balanceOf(who);
+    }
+
+    function test_raise_paysForTheAddedBondAndKeepsThePaidTime() public {
+        uint256 id = _reg(ALICE, A);
+        vm.expectEmit(true, true, true, true, address(market));
+        emit BondRaised(id, 3 * MIN, 2 * FEE);
+        assert(_raise(ALICE, id, 3 * MIN) == 2 * MIN + 2 * FEE);
+
+        ProviderMarket.Listing memory l = market.get(id);
+        assert(l.bond == 3 * MIN && l.paidUntil == T0 + 30 days && l.unlockAt == 0 && l.provider == ALICE);
+        assert(market.accruedFees() == 3 * FEE && usdc.balanceOf(address(market)) == 3 * MIN + 3 * FEE);
+        assert(market.count(A) == 1 && market.page(A, 0, 1)[0].listing.bond == 3 * MIN);
+
+        _exit(id);
+        vm.warp(T0 + 7 days);
+        vm.prank(ALICE);
+        market.withdraw(id, ALICE);
+        assert(usdc.balanceOf(ALICE) == 10_000e6 - 3 * FEE);
+    }
+
+    /// Paying ahead for a small bond and raising it afterwards costs as much as paying for the large bond.
+    function test_raise_costsTheWholeTimeThatIsPaidAhead() public {
+        uint256 id = _reg(ALICE, A);
+        vm.prank(ALICE);
+        market.renew(id);
+        assert(market.raiseFee(id, 2 * MIN) == 2 * FEE);
+        vm.warp(T0 + 15 days);
+        assert(_raise(ALICE, id, 2 * MIN) == MIN + FEE + FEE / 2);
+        assert(market.get(id).paidUntil == T0 + 60 days);
+    }
+
+    /// Otherwise an old listing could show a large bond for an hour at a tiny part of the fee.
+    function test_raise_justBeforeExpiryCostsAWholePeriod() public {
+        uint256 id = _reg(ALICE, A);
+        vm.warp(T0 + 30 days - 1);
+        assert(_raise(ALICE, id, 5 * MIN) == 4 * MIN + 4 * FEE);
+        assert(market.get(id).paidUntil == T0 + 30 days);
+        vm.prank(BOB);
+        market.renew(id);
+        assert(usdc.balanceOf(BOB) == 10_000e6 - 5 * FEE);
+    }
+
+    function test_raise_refusesWrongBondStateAndCaller() public {
+        uint256 id = _reg(ALICE, A);
+        vm.prank(BOB);
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.raise(id, 2 * MIN);
+        vm.startPrank(ALICE);
+        vm.expectRevert(ProviderMarket.BondTooSmall.selector);
+        market.raise(id, MIN);
+        vm.expectRevert(ProviderMarket.BondTooSmall.selector);
+        market.raise(id, MIN - 1);
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.raise(id + 1, 2 * MIN);
+        vm.expectRevert(ProviderMarket.TransferFailed.selector);
+        market.raise(id, type(uint128).max);
+
+        vm.warp(T0 + 30 days);
+        vm.expectRevert(ProviderMarket.Expired.selector);
+        market.raise(id, 2 * MIN);
+        market.renew(id);
+        market.raise(id, 2 * MIN);
+        market.exit(id);
+        vm.expectRevert(ProviderMarket.NotActive.selector);
+        market.raise(id, 3 * MIN);
+        vm.warp(T0 + 37 days);
+        market.withdraw(id, ALICE);
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.raise(id, 3 * MIN);
+        vm.stopPrank();
+        assert(usdc.balanceOf(ALICE) == 10_000e6 - 3 * FEE && market.accruedFees() == 3 * FEE);
+    }
+
+    /// Raising in any number of steps never costs less than one step, nor less than registering the full bond.
+    function testFuzz_raise_neverAvoidsTheFee(uint128 low, uint128 middle, uint128 high, uint256 wait, bool ahead) public {
+        low = uint128(MIN + low % 1e24);
+        middle = low + 1 + middle % 1e24;
+        high = middle + 1 + high % 1e24;
+        usdc.mint(ALICE, 1e26);
+        vm.prank(ALICE);
+        uint256 id = market.register(A, _rates(), "u", low);
+        if (ahead) {
+            vm.prank(ALICE);
+            market.renew(id);
+        }
+        vm.warp(T0 + wait % 30 days);
+        uint256 once = market.raiseFee(id, high);
+        uint256 end = market.get(id).paidUntil;
+        uint256 paid = _raise(ALICE, id, middle) + _raise(ALICE, id, high) - (high - low);
+        assert(paid >= once && paid <= once + 1);
+        assert(once + market.feeFor(low) >= market.feeFor(high) && market.get(id).paidUntil == end);
+        uint256 exact = uint256(high - low) * BPS * (end - block.timestamp);
+        assert(once * 10_000 * 30 days >= exact);
+        assert(usdc.balanceOf(address(market)) == high + market.accruedFees());
+    }
+
+    /// Everything that a stolen daily key can try. Money can only go in, and it belongs to the owner.
+    function test_stolenDailyKeyCannotTakeOrRedirectTheBond() public {
+        uint256 id = _reg(ALICE, A);
+        vm.expectEmit(true, true, true, true, address(market));
+        emit DailyKeySet(ALICE, BOB);
+        vm.prank(ALICE);
+        market.setDailyKey(BOB);
+        assert(market.dailyKeyOf(ALICE) == BOB);
+
+        vm.startPrank(BOB);
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.exit(id);
+        market.setDailyKey(address(0xE71)); // Changes only what belongs to BOB.
+        market.update(id, _rates(), "https://b");
+        market.raise(id, 2 * MIN); // Paid by BOB.
+        vm.stopPrank();
+        ProviderMarket.Listing memory l = market.get(id);
+        assert(l.provider == ALICE && l.bond == 2 * MIN && keccak256(l.url) == keccak256("https://b"));
+        assert(market.dailyKeyOf(ALICE) == BOB && usdc.balanceOf(ALICE) == 10_000e6 - MIN - FEE);
+        vm.prank(address(0xE71)); // A daily key has no daily key of its own over ALICE's listing.
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.update(id, _rates(), "u");
+
+        _exit(id);
+        vm.warp(T0 + 7 days);
+        vm.prank(BOB);
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.withdraw(id, BOB);
+        vm.prank(ALICE);
+        market.withdraw(id, ALICE);
+        assert(usdc.balanceOf(ALICE) == 10_000e6 - FEE + MIN);
+    }
+
+    function test_ownerReplacesTheDailyKeyForAllListingsAtOnce() public {
+        uint256 first = _reg(ALICE, A);
+        uint256 second = _reg(ALICE, B);
+        address next = address(0xD2);
+        vm.prank(ALICE);
+        market.setDailyKey(BOB);
+        vm.prank(ALICE);
+        market.setDailyKey(next);
+        for (uint256 id = first; id <= second; ++id) {
+            vm.startPrank(BOB);
+            vm.expectRevert(ProviderMarket.NotProvider.selector);
+            market.update(id, _rates(), "u");
+            vm.expectRevert(ProviderMarket.NotProvider.selector);
+            market.raise(id, 2 * MIN);
+            vm.stopPrank();
+            vm.prank(next);
+            market.update(id, _rates(), "new");
+        }
+        vm.prank(ALICE);
+        market.setDailyKey(address(0));
+        vm.prank(next);
+        vm.expectRevert(ProviderMarket.NotProvider.selector);
+        market.update(first, _rates(), "u");
+        vm.prank(ALICE);
+        market.update(first, _rates(), "u");
+    }
+
     function _assertPage(bytes32 model, uint256[] memory want) private view {
         ProviderMarket.Entry[] memory got = market.page(model, 0, type(uint256).max);
         assert(got.length == want.length && market.count(model) == want.length);
@@ -506,14 +669,28 @@ contract ProviderMarketTest {
         t.act(address(market), abi.encodeCall(market.exit, (1)));
         vm.warp(T0 + 7 days);
         bytes memory reg = abi.encodeCall(market.register, (A, _rates(), "u", MIN));
-        bytes[3] memory inner = [abi.encodeCall(market.withdraw, (1, address(t))), abi.encodeCall(market.sweepFees, ()), reg];
-        for (uint256 i; i < inner.length; ++i) {
-            t.arm(address(market), inner[i]);
-            vm.expectRevert(bytes("act")); // the outer register sees a wrong balance delta
-            t.act(address(market), reg);
+        t.act(address(market), reg); // 3, still listed
+        bytes memory up = abi.encodeCall(market.raise, (3, 2 * MIN));
+        bytes memory higher = abi.encodeCall(market.raise, (3, 3 * MIN));
+        bytes[4] memory inner =
+            [abi.encodeCall(market.withdraw, (1, address(t))), abi.encodeCall(market.sweepFees, ()), reg, higher];
+        for (uint256 i; i < 2 * inner.length; ++i) {
+            t.arm(address(market), inner[i % 4]);
+            vm.expectRevert(bytes("act")); // the outer call sees a wrong balance delta
+            t.act(address(market), i < 4 ? reg : up);
         }
-        assert(market.nextId() == 3 && market.accruedFees() == 2 * FEE);
-        assert(t.balanceOf(address(market)) == 2 * MIN + 2 * FEE && t.balanceOf(TREASURY) == 0);
+        assert(market.nextId() == 4 && market.accruedFees() == 3 * FEE && market.get(3).bond == MIN);
+        assert(t.balanceOf(address(market)) == 3 * MIN + 3 * FEE && t.balanceOf(TREASURY) == 0);
+    }
+
+    function test_reentrancy_exitDuringRaiseLosesNothing() public {
+        HookToken t = _hookSetup();
+        t.arm(address(market), abi.encodeCall(market.exit, (1)));
+        t.act(address(market), abi.encodeCall(market.raise, (1, 2 * MIN)));
+        assert(t.hookOk() && market.get(1).bond == 2 * MIN && market.get(1).unlockAt != 0);
+        vm.warp(T0 + 7 days);
+        t.act(address(market), abi.encodeCall(market.withdraw, (1, address(t))));
+        assert(t.balanceOf(address(t)) == 1_000e6 - 2 * FEE && t.balanceOf(address(market)) == MIN + 3 * FEE);
     }
 
     function testFuzz_feeFor_isCeilAndAtMostBond(uint128 bond, uint256 bps) public {
@@ -602,6 +779,25 @@ contract ProviderMarketHandler {
         usdc.mint(a, market.feeFor(l.bond));
         vm.prank(a);
         market.renew(id);
+    }
+
+    function raise(uint256 seed, uint256 addSeed, bool daily) external {
+        (uint256 id, ProviderMarket.Listing memory l) = _pick(seed);
+        if (!_active(l) || l.paidUntil <= time) return;
+        uint128 bond = l.bond + uint128(1 + addSeed % 1_000e6);
+        address a = daily && market.dailyKeyOf(l.provider) != address(0) ? market.dailyKeyOf(l.provider) : l.provider;
+        uint256 fee = market.raiseFee(id, bond);
+        usdc.mint(a, bond - l.bond + fee);
+        uint256 collected = market.accruedFees();
+        vm.prank(a);
+        market.raise(id, bond);
+        assert(market.accruedFees() == collected + fee && market.get(id).paidUntil == l.paidUntil);
+        bonds += bond - l.bond;
+    }
+
+    function setDailyKey(uint256 who, uint256 key) external {
+        vm.prank(_actor(who));
+        market.setDailyKey(_actor(key));
     }
 
     function exit(uint256 seed) external {
