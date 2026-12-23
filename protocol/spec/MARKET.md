@@ -84,6 +84,8 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, also under another name, asks for everything it needs before it deposits, and can reclaim unused money after the deadline | `test_buyer_moves_on_after_failure`, `test_refusal_before_payment_costs_no_deposit`, `test_second_name_does_not_clear_a_bad_record` |
 | P6b | Pass the check, then have the network answer with errors or one byte at a time | Every later connection has the same address check and total time limit. Only errors about the request itself, from the checked machine, count as the buyer's fault. The client decides by where an error came from, never by its text | `test_network_that_turns_hostile_after_the_search`, `test_only_faults_of_the_provider_count_against_it` |
 | P6d | Write `draining` into an answer on the network, to drive buyers away from a rival | It counts exactly like a restart: no waiting time, and the machine is used again at once | `test_draining_answer_after_the_authorization_counts_as_a_restart` |
+| P6e | Show other text than the signed one, or end a live answer without a signature | Only text that is compared later is shown. The finish reason comes from the signed statement. Otherwise the stream ends with an error that counts against the provider | `test_text_that_was_not_signed_never_looks_complete`, `test_fields_that_nobody_checks_are_not_passed_on` |
+| P6f | Send a live answer that never ends | One time limit for the whole answer | `test_answer_that_never_ends_is_cut_off` |
 | P6c | Give approved software a dishonest blockchain connection, so that it refuses paid work | Such refusals count against the provider | `test_buyer_moves_on_after_failure` |
 | P7 | Pass the GPU check with an unprotected GPU | NVIDIA evidence is verified by the buyer. Required on Base mainnet | `test_mainnet_policy_requires_gpu_check` |
 | P8 | Hide something in the configuration document, such as duplicate JSON keys or an extra start-up script | Duplicate keys are refused and every field must equal the approved value | `test_changed_software_is_refused` |
@@ -131,6 +133,9 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | --- | --- | --- |
 | U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization that outlasts the longest answer. Anyone can settle it. Test: `test_authorization_that_ends_during_the_answer_is_refused_before_the_work` |
 | U1b | Ask for an answer that is too long to deliver, so that the work is done but cannot be charged | The answer is cut to 32 KB and charged. A request ID that would not fit is refused before the work. Tests: `test_answer_that_is_too_long_to_deliver_is_cut_and_paid`, `test_request_id_cannot_make_the_answer_undeliverable` |
+| U1c | Read a live answer and disconnect before the end | The provider signs and charges what the model wrote until then, with exact counts from the model server. Tests: `test_model_stops_when_the_buyer_stops`, `test_retry_after_a_lost_connection_gives_the_same_answer_for_one_payment` |
+| U1d | Ask for a live answer that is too long to deliver | It is cut before it no longer fits, and charged. Test: `test_live_answer_that_is_too_long_to_deliver_is_cut_and_paid` |
+| U1e | Keep a live answer open for hours | The provider ends it after the time limit of the model server. Test: `test_slow_answer_ends_signed_and_in_time` |
 | U2 | Many tiny jobs that cost more to settle than they earn | The buyer pays per job too, claims settle up to 16 at a time, and the keeper can hold uneconomic batches |
 | U3 | Hold connections open | Existing handshake, header and total time limits, and a connection cap |
 
@@ -275,9 +280,35 @@ Unused deposits come back at most two hours after they were made. `timp reclaim`
 is lost, `timp reclaim --from-block N` finds the deposits of the key on the chain, and names those that have not
 expired. N is a block before the first deposit. `timp status` shows balances, and `timp export` prints every job as CSV.
 
-For an API that pays for its users:
+### Reading an answer while it is written
 
-- Answers carry `x-timp-charge`, `x-timp-job` and `x-timp-channel`.
+`timp chat --stream`, `chat_stream()` and `/v1/chat/completions` with `"stream": true` show the text while the model
+writes it. One check needs the whole answer: the machine signs one statement over the full text, its finish reason
+and its token counts, and that statement is also what the provider is paid for. For this reason, earlier versions
+showed nothing until the end. A buyer who reads earlier does not lose the proof, but gets it last. Until then only the
+connection vouches for the text: it is encrypted to the TLS key of the machine that was verified before the deposit.
+
+- **Treat the text as verified only when the finish reason arrives.** It comes in the last event, after the client
+  compared the signed statement with exactly the text that it showed. If they differ, or if the signature does not
+  come, the stream ends with an `error` event, without a finish reason and without `[DONE]`, and the failure counts
+  against the provider.
+- **The headers `x-timp-job` and `x-timp-channel` come first, the cost comes last**, because nobody knows it earlier:
+  `timp.actual_charge` in the last event, in micro-USDC. OpenAI clients ignore the extra field `timp`. A stored answer,
+  such as a retry with the same key, has the header `x-timp-charge` too.
+- **Close the connection to stop.** The model then stops, and the provider is paid for the prompt and for the words
+  written so far. The model server says only at the end how much of the prompt was cached, so an answer that ends early
+  pays the full price for the prompt, but never more than the authorized amount. The client learns the lower price
+  only from the chain. Until then it counts the full authorized amount.
+- **A retry with the same `Idempotency-Key`** gives the same text for the same payment. If the first connection ended
+  in the middle, that is the part written until then, with the finish reason `length`.
+- An answer that takes longer than the time limit of the model server (120 seconds) ends there, signed, with `length`.
+
+Two kinds of request still get the whole answer at once: `/v1/responses`, and prompts that a third party's user has
+sealed, because the payer cannot compare their sealed pieces with the signed answer.
+
+### For an API that pays for its users
+
+- Answers carry `x-timp-charge`, `x-timp-job` and `x-timp-channel`. Live answers name the cost in their last event.
 - Send an `Idempotency-Key` with every request, with a prefix for each user. A retry with the same key is not paid
   twice. Without a key, do not repeat a request that failed with `x-should-retry: false`: it may be paid already.
 - `x-timp-provider` chooses the provider. Do not pass this header on from users, because the wallet pays the price of
@@ -345,5 +376,8 @@ The recipient collects its share of the answers with `timp market collect`, as a
 - **Secrecy for ever.** Each settled answer is on the chain for ever, encrypted for the buyer's reader key. Whoever
   gets that key later can open all of them.
 - **Very long answers.** An answer is cut at about 4,000 tokens or 32 KB, reasoning included, and then has the
-  finish reason `length`. The buyer pays for every token that the model wrote, also for those that were cut off.
+  finish reason `length`. The buyer pays for every token that the model wrote, also for those that were cut off. A live
+  answer stops at that point instead.
+- **Live text before its end.** A program that acts on live text acts on text without a signature. It must wait for the
+  finish reason if that matters.
 - **Answer quality.** The checks prove which model and software ran, not that an answer is good.
