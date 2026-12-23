@@ -535,6 +535,10 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
     if max_price:
         kwargs["max_price_per_1m_micro_usdc"] = round(float(max_price) * 1_000_000)
 
+    daily = source.get("TIMP_DAILY_USD", "").strip()
+    if daily:
+        kwargs["daily_micro_usdc"] = round(float(daily) * 1_000_000)
+
     db_path = source.get("TIMP_DB_PATH", "").strip()
     if db_path:
         kwargs["db_path"] = db_path

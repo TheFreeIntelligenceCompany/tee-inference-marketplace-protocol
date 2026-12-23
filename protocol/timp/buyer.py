@@ -3557,6 +3557,36 @@ class BuyerWallet:
         with self._lock:
             self._check_daily_unlocked(chain_id, ceiling, int(time.time()))
 
+    def export_jobs(self) -> list[tuple[Any, ...]]:
+        """Return one row for each job, oldest first, in the column order of `timp export`."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT v.*, c.chain_id, c.contract, c.provider_addr, c.provider_url, c.model, i.idempotency_key
+                FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                LEFT JOIN idempotency_records i ON i.channel_id = v.channel_id AND i.job_id = v.job_id
+                ORDER BY v.created_at, v.rowid
+                """
+            ).fetchall()
+        return [
+            (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row["created_at"])),
+                "0x" + bytes(row["job_id"]).hex(),
+                "0x" + bytes(row["channel_id"]).hex(),
+                int(row["chain_id"]),
+                row["contract"],
+                row["provider_addr"],
+                row["provider_url"],
+                row["model"],
+                int(row["ceiling"]),
+                "" if row["actual_charge"] is None else int(row["actual_charge"]),
+                row["status"],
+                "yes" if row["status"] in ("settled", "settled_pending_amount") else "no",
+                row["idempotency_key"] or "",
+            )
+            for row in rows
+        ]
+
     def mark_closed(self, channel_id: bytes | str) -> None:
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         with self._lock:

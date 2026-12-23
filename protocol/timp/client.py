@@ -108,6 +108,8 @@ _LOG = logging.getLogger(__name__)
 
 _MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
 _EXPIRING_SOON_SEC = 600
+# Below this, taking a deposit back costs about as much gas as it returns.
+WORTH_RECLAIMING_MICRO_USDC = 10_000
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _HTTP_5XX_RE = re.compile(r"\bHTTP\s+(5\d{2})\b")
 _ENTRY_NOT_PROVIDED = object()
@@ -475,6 +477,7 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
             InsufficientBudgetError,
             InsufficientBalanceError,
             InsufficientChannelCapacityError,
+            KeeperWalError,  # The lock file next to the wallet cannot be used.
         ),
     ):
         return False
@@ -1640,9 +1643,10 @@ class TimpClient:
         ]
 
     def _committed_budget(self) -> int:
-        """Micro-USDC locked now: live deposits and unconfirmed opens.
+        """Micro-USDC locked now: unconfirmed opens, live deposits, and what expired channels still hold.
 
-        Nothing can be claimed after a deadline, so an expired or closed channel locks no money.
+        Expired amounts that are too small to be worth their gas are left out. Otherwise they would
+        add up and use the whole budget.
         """
         now = int(time.time())
         total = sum(
@@ -1656,9 +1660,36 @@ class TimpClient:
                 or to_checksum_address(ch.contract) != self.config.contract_address
             ):
                 continue
-            if not ch.closed and ch.deadline > now:
-                total += int(ch.deposit)
+            if ch.closed:
+                continue
+            held = int(ch.deposit)
+            if ch.deadline <= now:
+                if self._most_unused(ch) < WORTH_RECLAIMING_MICRO_USDC:
+                    continue
+                try:
+                    state = self._contract.functions.state(ch.channel_id).call()
+                except Exception as exc:
+                    _LOG.warning("Could not read expired channel 0x%s: %s", ch.channel_id.hex(), exc)
+                else:
+                    held = self._unused_deposit(state)
+                    if state[4]:
+                        self._wallet.mark_closed(ch.channel_id)
+                if held < WORTH_RECLAIMING_MICRO_USDC:
+                    continue
+            total += held
         return total
+
+    def _most_unused(self, channel: ChannelRecord) -> int:
+        """Return the deposit minus jobs known to be settled. The contract can only hold as much or less."""
+        return self._wallet.channel_capacity(channel.channel_id) + self._wallet.outstanding_ceiling(
+            channel.channel_id
+        )
+
+    @staticmethod
+    def _unused_deposit(state: Any) -> int:
+        """Return what a channel still holds, from the contract's `state(channel)`."""
+        _terms, _buyer, deposited, spent, closed = state
+        return 0 if closed else int(deposited) - int(spent)
 
     def _check_daily_limit(self, ceiling: int) -> None:
         try:
@@ -1758,7 +1789,7 @@ class TimpClient:
                 raise InsufficientBudgetError(
                     f"required capacity {min_capacity} micro-USDC exceeds what may still be locked "
                     f"({remaining_budget} of budget {self.config.budget_micro_usdc} micro-USDC); "
-                    "deposits free up at their deadline, or raise the budget"
+                    "raise the budget, or wait until a deposit expires and take it back with `timp reclaim`"
                 )
 
             target_deposit = min(
@@ -1772,6 +1803,7 @@ class TimpClient:
                     f"have {usdc_balance} micro-USDC, need at least {min_capacity} micro-USDC"
                 )
             deposit = min(target_deposit, usdc_balance)
+            self._check_daily_limit(min_capacity)  # Others may have spent while this waited for the lock.
             deadline = int(time.time()) + self.config.channel_deadline_sec
 
             ch_id = self._wallet.open_channel(
@@ -3264,39 +3296,17 @@ class TimpClient:
         except Exception as exc:
             # A deposit still in flight must not stop refunds from other channels.
             errors.append(f"earlier opens: {exc}")
-        local = self._wallet.list_channels(active_only=False)
-        expired = [
-            ch.channel_id
-            for ch in local
-            if not ch.closed
-            and ch.deadline <= now
-            and ch.chain_id == self.chain_id
-            and to_checksum_address(ch.contract) == self.config.contract_address
-        ]
-        if from_block is not None:
-            try:
-                logs = get_logs_chunked(
-                    self._contract.events.Funded,
-                    int(from_block),
-                    int(self._w3.eth.block_number),
-                    argument_filters={"buyer": self.buyer_address},
-                )
-                known = {ch.channel_id for ch in local}
-                expired += [c for c in (bytes(log["args"]["channel"]) for log in logs) if c not in known]
-            except Exception as exc:
-                errors.append(f"search for deposits from block {from_block}: {exc}")
 
-        for channel_id in expired:
+        def close(channel_id: bytes) -> None:
             ch_hex = "0x" + channel_id.hex()
             try:
                 with self._funding_lock:  # One transaction at a time per wallet, across processes.
-                    terms, _buyer, deposited, spent, closed = self._contract.functions.state(channel_id).call()
-                    if closed:  # Anyone may close an expired channel.
+                    state = self._contract.functions.state(channel_id).call()
+                    if state[4]:  # Anyone may close an expired channel.
                         self._wallet.mark_closed(channel_id)
-                        continue
-                    deadline = terms[3]
-                    if deadline > now or deposited - spent < min_unused_micro_usdc:
-                        continue
+                        return
+                    if state[0][3] > now or self._unused_deposit(state) < min_unused_micro_usdc:
+                        return
                     self._wallet.close_channel(
                         self._w3,
                         self.config.contract_address,
@@ -3307,6 +3317,32 @@ class TimpClient:
                 closed_channels.append(ch_hex)
             except Exception as exc:
                 errors.append(f"close {ch_hex}: {exc}")
+
+        local = self._wallet.list_channels(active_only=False)
+        for ch in local:
+            if (
+                not ch.closed
+                and ch.deadline <= now
+                and ch.chain_id == self.chain_id
+                and to_checksum_address(ch.contract) == self.config.contract_address
+                and self._most_unused(ch) >= min_unused_micro_usdc
+            ):
+                close(ch.channel_id)
+        if from_block is not None:
+            known = {ch.channel_id for ch in local}
+            try:
+                logs = get_logs_chunked(
+                    self._contract.events.Funded,
+                    int(from_block),
+                    int(self._w3.eth.block_number),
+                    argument_filters={"buyer": self.buyer_address},
+                )
+            except Exception as exc:
+                errors.append(f"search for deposits from block {from_block}: {exc}")
+                logs = []
+            for channel_id in (bytes(log["args"]["channel"]) for log in logs):
+                if channel_id not in known:
+                    close(channel_id)
 
         try:
             with self._funding_lock:
