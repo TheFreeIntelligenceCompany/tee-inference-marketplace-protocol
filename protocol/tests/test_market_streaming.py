@@ -591,6 +591,13 @@ def test_text_is_shown_only_when_it_can_be_charged(market: LocalMarket) -> None:
         next(stream)
         stream.close()
         assert wait_for(lambda: len(jobs_of(cheap, client)) == 2)
+
+        # A cached prompt can cost less than the counts in the middle of the answer say.
+        short = [{"role": "user", "content": "word " * 40}]
+        first, error = read(client.chat_stream(market.model, short, max_tokens=1, provider_url=cheap.url))
+        assert error is None and text_of(first) and len(jobs_of(cheap, client)) == 3
+        seen, error = read(client.chat_stream(market.model, short, max_tokens=1, provider_url=cheap.url))
+        assert "zero_charge" in str(error) and seen == [] and len(jobs_of(cheap, client)) == 3
     finally:
         cheap.cli("exit", str(market.contract.functions.nextId().call() - 1))
 

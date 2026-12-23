@@ -4563,9 +4563,10 @@ class ProviderService:
                 """Hold text back while it costs less than 1 micro-USDC. Nobody could charge for it."""
                 nonlocal payable
                 pending.append(chunk)
-                payable = payable or self._cap_counts_to_ceiling(
-                    _counts_until_now(), self.config.rates, voucher.ceiling
-                )[1] > 0
+                counts, rates = _counts_until_now(), self.config.rates
+                # Only the end says how much of the prompt was cached, so assume the cheapest case.
+                rates = (min(rates[:2]), min(rates[:2]), rates[2], rates[3])
+                payable = payable or compute_charge(counts, rates) > 0
                 ready = pending[:] if payable else []
                 del pending[: len(ready)]
                 return ready
