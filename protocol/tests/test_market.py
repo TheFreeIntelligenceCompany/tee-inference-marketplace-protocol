@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -980,6 +981,9 @@ def test_common_mistakes_get_a_sentence(
     market.send(poor.account, market.usdc.functions.transfer(market.owner, 10_000_000_000))
     assert poor.register() == 1
     assert "this costs 101000000" in capsys.readouterr().err
+    before = ["--rpc-url", market.rpc_url, "--market", market.contract.address]
+    assert _cli([*before, "market", "list", market.model]) == 0 and honest.url in capsys.readouterr().out
+    assert _cli(["market", "check", honest.url]) == 1 and "TIMP_RPC_URL is required" in capsys.readouterr().err
     assert market.cli("list", "No/Such-Model") == 0
     assert "No current listings" in capsys.readouterr().err
 
@@ -1034,7 +1038,10 @@ def test_full_server_never_drops_paid_work(market: LocalMarket) -> None:
         worker.start()
         assert entered.wait(20)
         for _ in range(30):
-            idle.append(socket.create_connection(("127.0.0.1", item.port), 5))
+            try:
+                idle.append(socket.create_connection(("127.0.0.1", item.port), 5))
+            except OSError:  # Turned away, which is also fine.
+                pass
         time.sleep(0.5)
         release.set()
         worker.join(20)
@@ -1092,3 +1099,318 @@ def test_operator_mistakes_are_found_when_the_file_is_written() -> None:
     for change in ({"TIMP_RATES": "1, 2, 3, 4"}, {"TIMP_PROVIDER_ADDRESS": "ab" * 20}):
         with pytest.raises(ValueError, match="must be"):
             market_app_compose("", {**good, **change})
+
+
+# --- Buyers recover from ordinary faults -------------------------------------------------------
+
+
+@pytest.fixture
+def alone() -> Iterator[LocalMarket]:
+    """A market of its own, for tests in which one provider must be the only one."""
+    with local_market() as running:
+        yield running
+
+
+def _ask(client: Any, market: LocalMarket) -> str:
+    return client.chat(market.model, ASK, max_tokens=16).provider_url
+
+
+def test_one_brief_fault_does_not_lose_the_only_provider(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    _ask(client, alone)
+    item.machine.model_down = True
+    with pytest.raises(client_module.ProviderInferenceError):
+        _ask(client, alone)
+    item.machine.model_down = False
+    assert _ask(client, alone) == item.url
+
+    # The buyer's own network is down during a background check, while the provider works.
+    reg = client.registry
+    real = reg.policy.check_machine
+
+    def down(*_args: Any) -> Any:
+        raise RuntimeError("network is unreachable")
+
+    reg._searched[alone.model] = time.monotonic() - 301
+    reg.policy.check_machine = down
+    _ask(client, alone)
+    reg._background[alone.model].join(60)
+    reg.policy.check_machine = real
+    assert _ask(client, alone) == item.url
+
+
+def test_restart_during_parallel_requests_counts_once(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    _ask(client, alone)
+    client.registry._searched.clear()
+    item.stop()
+    item.start()
+    with ThreadPoolExecutor(4) as pool:
+        for future in [pool.submit(_ask, client, alone) for _ in range(4)]:
+            future.exception()
+    assert _ask(client, alone) == item.url
+    assert client.registry.history.get(item.url)[1] == 0
+
+
+def test_restart_before_the_first_use(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    assert client.registry.select_providers(alone.model)
+    item.stop()
+    item.start()
+    client.registry._searched.clear()
+    assert _ask(client, alone) == item.url
+
+
+def test_outage_at_intel_is_not_held_against_providers(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client, real = alone.buyer(), alone.intel.get_collateral_and_verify
+
+    def down(*_args: Any) -> Any:
+        raise RuntimeError("Failed to get collateral: timeout")
+
+    alone.intel.get_collateral_and_verify = down  # type: ignore[method-assign]
+    with pytest.raises(client_module.ProviderNotFoundError):
+        _ask(client, alone)
+    alone.intel.get_collateral_and_verify = real  # type: ignore[method-assign]
+    client.registry._searched.clear()
+    assert _ask(client, alone) == item.url
+
+
+def test_a_request_that_the_model_refuses_blames_nobody(market: LocalMarket, honest: Provider) -> None:
+    from urllib.error import HTTPError
+    import io
+
+    client = market.buyer()
+    url = _ask(client, market)
+    item = next(p for p in market.providers if p.url == url)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise HTTPError("http://model", 400, "Bad Request", {}, io.BytesIO(b"maximum context length"))  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("timp.provider.urllib_request.urlopen", refuse)
+        with pytest.raises(client_module.ProviderInferenceError, match="model_refused_request"):
+            _ask(client, market)
+    assert client.registry.history.get(item.url)[1] == 0
+    before = deposits(client)
+    with pytest.raises(ValueError):
+        client.chat(market.model, [{"role": "user", "content": "a\ud800"}], max_tokens=16)
+    assert deposits(client) == before
+
+
+def test_paid_answer_survives_a_broken_history_file(market: LocalMarket, honest: Provider) -> None:
+    client = market.buyer()
+    _ask(client, market)
+    client.registry.history._db.execute("DROP TABLE peers")
+    assert client.chat(market.model, ASK, max_tokens=16).content
+
+
+def test_corrupt_history_file_does_not_stop_the_client(market: LocalMarket, honest: Provider, tmp_path: Path) -> None:
+    broken = tmp_path / "history"
+    broken.write_bytes(b"garbage" * 500)
+    reg = MarketRegistry(market.w3, market.contract.address, market.policy, history_path=str(broken))
+    assert reg.select_providers(market.model)
+    reg.close()
+
+
+def test_second_name_does_not_clear_a_bad_record(market: LocalMarket, honest: Provider) -> None:
+    bad = market.provider((40_000, 8_000, 150_000, 150_000))
+    names = [bad.url, bad.url.replace("127.0.0.1", "localhost")]
+    ids = [bad.list_directly(url, bad.rates) for url in names]
+    bad.machine.model_down = True
+    client, reg_answers = market.buyer(), []
+    for _ in range(4):
+        try:
+            reg_answers.append(_ask(client, market))
+        except client_module.ProviderInferenceError:
+            reg_answers.append("failed")
+        client.registry._searched[market.model] = time.monotonic() - 301
+        client.registry.select_providers(market.model)
+        client.registry._background[market.model].join(60)
+    assert reg_answers.count("failed") == 1
+    assert len([url for url in deposits(client) if url in names]) == 1
+    for listing_id in ids:
+        bad.cli("exit", str(listing_id))
+
+
+def test_names_for_a_genuine_machine_are_not_contacted_in_every_search(
+    offline: Any, market: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listings = [
+        Listing(i, "0x" + "11" * 20, 2**40, 0, 250_000_000, b"", (1, 1, 1, 1), f"https://f{i}.example") for i in range(2000)
+    ]
+    listings.append(Listing(9999, "0x" + "11" * 20, 2**40, 0, 25_000_000, b"", (1, 1, 1, 1), "https://honest.example"))
+    monkeypatch.setattr(market_module, "read_listings", lambda *_a, **_k: list(listings))
+    reg, contacted = registry(market), Counter()
+
+    def check(url: str, *_args: Any) -> Any:
+        contacted[url] += 1
+        raise NotListedError("x")
+
+    monkeypatch.setattr(reg, "_check", check)
+    for _ in range(3):
+        reg.search(market.model)
+    assert contacted["https://honest.example"] == 1 and max(contacted.values()) == 1
+    # A changed listing is contacted again at once.
+    changed = Listing(9999, "0x" + "11" * 20, 2**40, 0, 25_000_000, b"", (2, 2, 2, 2), "https://honest.example")
+    listings[-1] = changed
+    reg.search(market.model)
+    assert contacted["https://honest.example"] == 2
+
+
+# --- Checks that no other test would miss ------------------------------------------------------
+
+
+def test_expired_departed_and_small_listings_are_not_used(market: LocalMarket, honest: Provider) -> None:
+    current = market_module.read_listings(market.w3, market.contract.address, market.model)
+    assert any(item.url == honest.url for item in current)
+    gone = market.provider()
+    listing_id = gone.list_directly(gone.url, gone.rates)
+    gone.cli("exit", str(listing_id))
+    assert market_module.read_listings(market.w3, market.contract.address, market.model, [listing_id]) == []
+
+    class Later:
+        """The same chain, seen when every listing has expired."""
+
+        def __init__(self) -> None:
+            self.contract = market.w3.eth.contract
+
+        def get_block(self, which: Any) -> Any:
+            return {**market.w3.eth.get_block(which), "timestamp": 2**40}
+
+    later = type("W3", (), {"eth": Later()})()
+    assert market_module.read_listings(later, market.contract.address, market.model) == []
+    strict = MarketPolicy({**market.policy_data, "min_bond": 100_000_001})
+    assert registry(market, strict).search(market.model, [_id_of(market, honest.url)]) == []
+
+
+@pytest.mark.parametrize("register", ["mrtd", "rtmr0", "rtmr1", "rtmr2"])
+def test_every_platform_register_is_checked(market: LocalMarket, honest: Provider, register: str) -> None:
+    platform = {**market.policy_data["platforms"][0], register: "ab" * 48}
+    policy = MarketPolicy({**market.policy_data, "platforms": [platform]})
+    with pytest.raises(ValueError, match="platform is not approved"):
+        policy.check_machine(honest.url, nonce_of(market))
+
+
+def test_boot_log_holds_one_configuration() -> None:
+    def replay(*names: str) -> str:
+        register, events = bytes(48), []
+        for name in names:
+            event = hashlib.sha384(b"\x01\x00\x00\x08:" + name.encode() + b":" + b"\x01" * 32).digest()
+            register = hashlib.sha384(register + event).digest()
+            events.append({"imr": 3, "event": name, "event_payload": "01" * 32})
+        return measured_compose_hash(events, register.hex())
+
+    assert replay("compose-hash", "system-ready", "compose-hash") == "01" * 32
+    with pytest.raises(ValueError, match="two compose-hash"):
+        replay("compose-hash", "compose-hash", "system-ready")
+    with pytest.raises(ValueError, match="no compose-hash"):
+        replay("system-ready", "compose-hash")
+
+
+# --- User stories, with the commands that a person types ----------------------------------------
+
+
+def _buyer_args(market: LocalMarket, tmp_path: Path, key: str) -> list[str]:
+    key_file = tmp_path / "buyer.key"
+    key_file.write_text(key)
+    return [
+        "--rpc-url", market.rpc_url, "--contract", market.channel.address, "--private-key-file", str(key_file),
+        "--db", str(tmp_path / "wallet.db"), "--confirmations", "1",
+        "--market", market.contract.address, "--market-policy", str(market.policy_file),
+    ]  # fmt: skip
+
+
+def _new_key(market: LocalMarket) -> str:
+    account = market_module.Account.create()
+    market.fund(account.address)
+    return account.key.hex()
+
+
+def test_buyer_commands(
+    market: LocalMarket, honest: Provider, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    common = _buyer_args(market, tmp_path, _new_key(market))
+    chat = [*common, "chat", "--model", market.model, "--max-tokens", "16"]
+    assert _cli([*chat, "--json", "--provider", honest.url, "hello"]) == 0
+    assert json.loads(capsys.readouterr().out)["provider_url"] == honest.url
+    assert _cli([*chat, "hello"]) == 0 and "Simulated reply" in capsys.readouterr().out
+    assert _cli([*common, "status"]) == 0
+
+
+def test_buyer_uses_the_openai_interface(market: LocalMarket, honest: Provider, tmp_path: Path) -> None:
+    from timp.sdk import OpenAI
+
+    sdk = OpenAI(
+        rpc_url=market.rpc_url, contract=market.channel.address, private_key=_new_key(market), confirmations=1,
+        db_path=tmp_path / "sdk.db", market_address=market.contract.address, market_policy=str(market.policy_file),
+    )  # fmt: skip
+    answer = sdk.chat.completions.create(model=market.model, messages=ASK, max_tokens=16)
+    assert "Simulated reply" in answer.choices[0].message.content
+
+
+def test_provider_is_paid_after_a_restart(
+    market: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The keeper steps of spec/MARKET.md, with one job from before a restart and one from after it."""
+    from timp import keeper
+
+    item = market.provider((330_000, 60_000, 1_330_000, 1_330_000))
+    assert item.register() == 0
+    client, charged = market.buyer(), 0
+    meters = []
+    for _ in range(2):
+        charged += client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).charge_micro_usdc
+        meters.append(item.service.signer.address)
+        item.stop()
+        item.start()
+        client.registry._entries.clear()
+    config = tmp_path / "keeper.json"
+    config.write_text(
+        json.dumps(
+            {
+                item.url: {
+                    "outbox_token": "simulated-outbox-token",
+                    "tls_spki_sha256": item.server.tls_pubkey_sha256.hex(),
+                    "allowed_identities": [[item.account.address, meter] for meter in meters],
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", _new_key(market))
+    capsys.readouterr()
+    code = keeper.main(
+        ["--rpc-url", market.rpc_url, "--contract", market.channel.address, "--providers-config", str(config),
+         "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--once"]
+    )  # fmt: skip
+    out = capsys.readouterr().out
+    assert code == 0, out
+    before = market.usdc.functions.balanceOf(item.account.address).call()
+    assert item.cli("collect", "--contract", market.channel.address) == 0
+    assert f"moved {charged} micro-USDC" in capsys.readouterr().out
+    assert market.usdc.functions.balanceOf(item.account.address).call() == before + charged
+    assert item.cli("collect", "--contract", market.channel.address) == 0
+    assert "no settled earnings" in capsys.readouterr().out
+    item.cli("exit", str(_id_of(market, item.url)))
+
+
+def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    usdc = alone.usdc.functions
+    start = usdc.balanceOf(client.buyer_address).call()
+    charge = client.chat(alone.model, ASK, max_tokens=16).charge_micro_usdc
+    assert alone.settle(item).settled_count == 1
+    assert usdc.balanceOf(client.buyer_address).call() < start - charge
+    alone.w3.provider.make_request("evm_increaseTime", [3_700])
+    alone.w3.provider.make_request("evm_mine", [])
+    client.reclaim()
+    assert usdc.balanceOf(client.buyer_address).call() == start - charge

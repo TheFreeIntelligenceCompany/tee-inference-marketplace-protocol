@@ -1862,6 +1862,12 @@ class OpenAICompatBackend(InferenceBackend):
             finally:
                 exc.close()
             detail = detail_bytes.decode("utf-8", "replace")
+            if exc.code == HTTPStatus.BAD_REQUEST:  # Such as a prompt that is too long for the model.
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "model_refused_request",
+                    f"the model server refused the request: {detail}",
+                ) from exc
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
                 "upstream_http_error",
@@ -2112,6 +2118,12 @@ class OpenAICompatBackend(InferenceBackend):
             finally:
                 exc.close()
             detail = detail_bytes.decode("utf-8", "replace")
+            if exc.code == HTTPStatus.BAD_REQUEST:  # Such as a prompt that is too long for the model.
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "model_refused_request",
+                    f"the model server refused the request: {detail}",
+                ) from exc
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
                 "upstream_http_error",

@@ -49,6 +49,7 @@ from timp.buyer import (
     MAX_ERROR_RESPONSE_BYTES,
     MAX_INFER_RESPONSE_BYTES,
     ProviderHTTPError,
+    ProviderRestartedError,
     TLSPinMismatchError,
     _build_pinned_ssl_context,
     _normalize_bytes32,
@@ -451,6 +452,8 @@ _REQUEST_ERROR_CODES = frozenset(
         "invalid_temperature",
         "invalid_tool_choice",
         "invalid_tools",
+        "model_refused_request",
+        "package_size_out_of_bounds",
         "payload_too_large",
         "strict_settings_invalid",
         "strict_settings_mismatch",
@@ -486,7 +489,7 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
 
 def _has_new_keys(exc: BaseException | None) -> bool:
     while exc is not None:
-        if isinstance(exc, TLSPinMismatchError):
+        if isinstance(exc, (TLSPinMismatchError, ProviderRestartedError)):
             return True
         exc = exc.__cause__
     return False
@@ -722,6 +725,8 @@ class TimpClient:
     def close(self) -> None:
         """Close the underlying SQLite wallet database cleanly."""
         self._wallet.close()
+        if self._registry is not None and self._registry.open_market:
+            self._registry.close()
 
     # ------------------------------------------------------------------
     # Provider Discovery & Model Listing
@@ -2578,6 +2583,8 @@ class TimpClient:
             raise ValueError("tool_choice must be a string or mapping")
         if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
             raise ValueError("parallel_tool_calls must be a boolean")
+        # Broken text (a lone surrogate) cannot be sealed. Refuse it before any money moves.
+        json.dumps([messages, normalized_tools], ensure_ascii=False).encode("utf-8")
 
         caller_idem = (
             idempotency_key.strip()
@@ -2655,7 +2662,7 @@ class TimpClient:
                     and self._registry.open_market
                 ):
                     # This request is committed to one provider, but the next one should avoid it.
-                    self._registry.provider_failed(cand_entry.url, _has_new_keys(exc))
+                    self._registry.provider_failed(cand_entry, _has_new_keys(exc))
                 if (
                     not resumed_existing_voucher
                     and not voucher_persisted
@@ -2663,7 +2670,7 @@ class TimpClient:
                     and self._registry is not None
                     and provider_fault
                 ):
-                    self._registry.provider_failed(cand_entry.url, _has_new_keys(exc))
+                    self._registry.provider_failed(cand_entry, _has_new_keys(exc))
                     self._clear_verified_entry(cand_entry.url)
                     if is_last and self._registry.open_market and _has_new_keys(exc) and not rechecked:
                         # It restarted. Check it again under its new keys instead of failing.

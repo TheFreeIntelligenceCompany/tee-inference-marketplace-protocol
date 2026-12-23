@@ -1004,6 +1004,7 @@ def _cmd_chat(client: TimpClient, args: argparse.Namespace) -> int:
             temperature=float(args.temperature),
             idempotency_key=args.idempotency_key,
             cache_salt=args.cache_salt,
+            provider_url=args.provider,
         )
         try:
             for chunk in stream_iter:
@@ -1035,6 +1036,7 @@ def _cmd_chat(client: TimpClient, args: argparse.Namespace) -> int:
         temperature=float(args.temperature),
         idempotency_key=args.idempotency_key,
         cache_salt=args.cache_salt,
+        provider_url=args.provider,
     )
 
     if args.json:
@@ -1273,6 +1275,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--system", default=None, help="Optional system prompt.")
     p_chat.add_argument("--max-tokens", type=int, default=256, help="Max output tokens (default: 256).")
     p_chat.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0).")
+    p_chat.add_argument("--provider", default=None, help="Use only this provider URL, for example your own.")
     p_chat.add_argument("--idempotency-key", default=None, help="Optional logical idempotency key.")
     p_chat.add_argument("--cache-salt", default=None, help="Optional cache salt.")
     p_chat.add_argument("--stream", action="store_true", help="Stream tokens to stdout as they arrive.")

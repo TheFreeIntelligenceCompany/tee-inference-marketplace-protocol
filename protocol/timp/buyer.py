@@ -102,6 +102,14 @@ class TLSPinMismatchError(RuntimeError):
     """Raised when a provider presents a TLS SPKI SHA-256 different from the pinned key."""
 
 
+class ProviderRestartedError(RuntimeError):
+    """The machine attests another meter key than expected, as an open-market machine does after a restart."""
+
+
+class CollateralError(ValueError):
+    """Intel's certificates could not be downloaded, so nothing is known about the machine."""
+
+
 def _read_bounded(stream: Any, max_bytes: int, label: str = "response") -> bytes:
     data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -453,7 +461,8 @@ def verify_dcap_tdx_attestation(
     except ValueError:
         raise
     except Exception as exc:
-        raise ValueError(f"Intel TDX DCAP quote verification failed: {exc}") from exc
+        kind = CollateralError if "Failed to get collateral" in str(exc) else ValueError
+        raise kind(f"Intel TDX DCAP quote verification failed: {exc}") from exc
 
     status = getattr(verified, "status", None)
     if status is None and isinstance(verified, Mapping):
@@ -655,7 +664,7 @@ def verify_provider_tls_attestation(
     if expected_meter_addr is not None:
         expected_cs = to_checksum_address(expected_meter_addr)
         if meter_checksum != expected_cs:
-            raise RuntimeError(
+            raise ProviderRestartedError(
                 f"provider attestation meter_address mismatch: expected {expected_cs}, got {meter_checksum}"
             )
 
@@ -2644,7 +2653,7 @@ class BuyerWallet:
                 )
                 if int(open_receipt.status) != 1:
                     self._update_open_intent(resolved_intent_id, status="failed")
-                    raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
+                    raise ChannelFundingError(f"on-chain open transaction reverted: {open_tx_hex}")
                 open_block_num = (
                     int(open_receipt["blockNumber"])
                     if isinstance(open_receipt, Mapping)
@@ -2676,7 +2685,7 @@ class BuyerWallet:
                 if intent.status in ("confirmed", "active"):
                     return ch_id
             if intent.status == "failed":
-                raise RuntimeError(
+                raise ChannelFundingError(
                     f"on-chain open transaction failed for channel 0x{ch_id.hex()}"
                 )
             if intent.status == "abandoned":
