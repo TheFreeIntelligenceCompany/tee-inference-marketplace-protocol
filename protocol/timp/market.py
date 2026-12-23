@@ -1,0 +1,750 @@
+"""Open provider market: read listings from the chain and check each machine before using it.
+
+A listing is an unverified advertisement. `MarketPolicy.appraise` is the only thing that makes a
+machine usable, and it depends on nothing the lister says. See spec/MARKET.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
+import hashlib
+import ipaddress
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sqlite3
+import threading
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+from eth_account import Account
+from eth_utils import keccak, to_checksum_address
+from web3 import Web3
+
+from timp.buyer import (
+    _decode_quote_bytes,
+    _parse_tdx_quote_body,
+    verify_dcap_tdx_attestation,
+    verify_provider_tls_attestation,
+)
+from timp.gpu_verification import verify_gpu_evidence
+from timp.registry import (
+    FULL_MEASUREMENT_CHAIN_IDS,
+    TDX_REGISTERS,
+    ProviderEntry,
+    ProviderRegistry,
+)
+
+_LOG = logging.getLogger(__name__)
+
+PROVIDER_SLOT = "@PROVIDER@"
+RATES_SLOT = "@RATES@"
+_PLATFORM_REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2")
+
+# Every buyer uses the hash of the same recent block as its challenge, so a provider can answer all
+# of them with one report. The hash was unknown before that block, which proves the report is recent.
+EPOCH_BLOCKS = 150
+_EPOCH_LAG = 20
+
+PAGE_SIZE = 100
+MAX_LISTINGS = 2_000
+WAVE = 8
+MAX_PROBES = 24
+KNOWN_GOOD_SLOTS = 5
+WANT_QUALIFIED = 3
+PROBE_SECONDS = 10.0
+RECHECK_SECONDS = 300.0
+MIN_SEARCH_INTERVAL = 5.0
+MAX_COOLDOWN = 3_600.0
+
+_LISTING = {
+    "name": "listing",
+    "type": "tuple",
+    "components": [
+        {"name": "provider", "type": "address"},
+        {"name": "paidUntil", "type": "uint64"},
+        {"name": "unlockAt", "type": "uint64"},
+        {"name": "bond", "type": "uint128"},
+        {"name": "model", "type": "bytes32"},
+        {"name": "rates", "type": "uint32[4]"},
+        {"name": "url", "type": "string"},
+    ],
+}
+
+
+def _fn(name: str, inputs: Sequence[tuple[str, str]], outputs: Sequence[Any] = (), view: bool = False) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": name,
+        "stateMutability": "view" if view else "nonpayable",
+        "inputs": [{"name": n, "type": t} for n, t in inputs],
+        "outputs": [o if isinstance(o, dict) else {"name": "", "type": o} for o in outputs],
+    }
+
+
+MARKET_ABI: list[dict[str, Any]] = [
+    _fn("register", [("model", "bytes32"), ("rates", "uint32[4]"), ("url", "string"), ("bond", "uint128")], ["uint256"]),
+    _fn("update", [("id", "uint256"), ("rates", "uint32[4]"), ("url", "string")]),
+    _fn("renew", [("id", "uint256")]),
+    _fn("exit", [("id", "uint256")]),
+    _fn("prune", [("id", "uint256")]),
+    _fn("withdraw", [("id", "uint256"), ("to", "address")]),
+    _fn("get", [("id", "uint256")], [_LISTING], view=True),
+    _fn("count", [("model", "bytes32")], ["uint256"], view=True),
+    _fn("feeFor", [("bond", "uint128")], ["uint256"], view=True),
+    _fn("minBond", [], ["uint128"], view=True),
+    _fn("token", [], ["address"], view=True),
+    _fn(
+        "page",
+        [("model", "bytes32"), ("start", "uint256"), ("limit", "uint256")],
+        [{"name": "out", "type": "tuple[]", "components": [{"name": "id", "type": "uint256"}, _LISTING]}],
+        view=True,
+    ),
+]
+_TOKEN_ABI = [
+    _fn("approve", [("spender", "address"), ("amount", "uint256")], ["bool"]),
+    _fn("allowance", [("owner", "address"), ("spender", "address")], ["uint256"], view=True),
+]
+
+
+def model_key(name: str) -> bytes:
+    return keccak(text=name)
+
+
+# ---------------------------------------------------------------------------
+# Challenge shared by all buyers
+# ---------------------------------------------------------------------------
+
+
+def epoch_nonces(w3: Any) -> list[bytes]:
+    """Return the current shared challenge, then the previous one."""
+    head = int(w3.eth.block_number)
+    current = max(0, (head - _EPOCH_LAG) // EPOCH_BLOCKS * EPOCH_BLOCKS)
+    numbers = [current] if current == 0 else [current, current - EPOCH_BLOCKS]
+    return [bytes(w3.eth.get_block(n)["hash"]) for n in numbers]
+
+
+# ---------------------------------------------------------------------------
+# Connecting to an address chosen by a stranger
+# ---------------------------------------------------------------------------
+
+
+_HOST = re.compile(r"(?=.{1,190}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+_UNROUTABLE_V6 = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")]
+
+
+def clean_url(url: str) -> str:
+    """Accept only `https://host[:port]`, in one canonical spelling."""
+    if not isinstance(url, str) or not url.isascii() or not url.startswith("https://"):
+        raise ValueError("provider URL must be plain https://host[:port]")
+    authority = url[len("https://") :].removesuffix("/").lower()
+    host, colon, port = authority.partition(":")
+    if not _HOST.fullmatch(host) or ".." in host:
+        raise ValueError("provider URL must be plain https://host[:port]")
+    if not colon:
+        return f"https://{host}"
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65_535:
+        raise ValueError("provider URL has an invalid port")
+    return f"https://{host}" if port == "443" else f"https://{host}:{port}"
+
+
+def _is_public(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif any(ip in network for network in _UNROUTABLE_V6):
+            return False
+    return ip.is_global and not ip.is_multicast
+
+
+class _GuardedDial:
+    """Open one connection to a public address and cut it off after a fixed total time.
+
+    The address is checked on the connected socket, before any byte is sent, so a DNS answer that
+    changes between check and use does not matter. Ordinary socket timeouts restart on every byte.
+    """
+
+    def __init__(self, seconds: float, allow_private: bool) -> None:
+        self._deadline = time.monotonic() + seconds
+        self._allow_private = allow_private
+        self._timers: list[threading.Timer] = []
+        self._handles: list[socket.socket] = []
+
+    def __call__(self, address: tuple[str, int], *_args: Any, **_kwargs: Any) -> socket.socket:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("provider check timed out")
+        sock = socket.create_connection(address, remaining)
+        try:
+            if not self._allow_private and not _is_public(sock.getpeername()[0]):
+                raise OSError("provider address is not public")
+            # TLS takes over `sock`, so the timer needs its own handle on the connection.
+            handle = sock.dup()
+        except BaseException:
+            sock.close()
+            raise
+        self._handles.append(handle)
+        timer = threading.Timer(max(0.0, self._deadline - time.monotonic()), self._cut, [handle])
+        timer.daemon = True
+        self._timers.append(timer)
+        timer.start()
+        return sock
+
+    @staticmethod
+    def _cut(handle: socket.socket) -> None:
+        try:
+            handle.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        for timer in self._timers:
+            timer.cancel()
+        for handle in self._handles:
+            handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Policy: what this buyer accepts
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AttestedTerms:
+    """What the machine's own measured configuration says."""
+
+    model: str
+    provider: str
+    rates: tuple[int, int, int, int]
+    registers: Mapping[str, str]
+    meter: str
+    tls_spki: str
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("configuration document has duplicate keys")
+    return out
+
+
+def measured_compose_hash(raw_events: Any, rtmr3: str) -> str:
+    """Replay the boot log into RTMR3 and return the configuration hash it holds.
+
+    Uses dstack's V1 runtime event digest (dstack/cc-eventlog/src/runtime_events.rs). Any other
+    format fails the replay.
+    """
+    events = json.loads(raw_events) if isinstance(raw_events, str) else raw_events or []
+    register = bytes(48)
+    compose_hash: str | None = None
+    booted = False
+    for event in events:
+        if event.get("imr") != 3:
+            continue
+        name, payload = str(event["event"]), bytes.fromhex(event["event_payload"])
+        preimage = (0x08000001).to_bytes(4, "little") + b":" + name.encode() + b":" + payload
+        register = hashlib.sha384(register + hashlib.sha384(preimage).digest()).digest()
+        booted = booted or name == "system-ready"
+        if name == "compose-hash" and not booted:
+            if compose_hash is not None:
+                raise ValueError("event log has two compose-hash events")
+            compose_hash = payload.hex()
+    if register.hex() != rtmr3:
+        raise ValueError("the event log does not reproduce RTMR3")
+    if compose_hash is None:
+        raise ValueError("the event log has no compose-hash event")
+    return compose_hash
+
+
+class MarketPolicy:
+    """The software, hardware and GPUs that one buyer accepts.
+
+    JSON fields:
+      chain_id, contract   the payment contract the approved software must use
+      models               {name: {"compose": text with @PROVIDER@ and @RATES@, "app_compose": {...}}}
+      platforms            [{"mrtd", "rtmr0", "rtmr1", "rtmr2"}], each approved as a set
+      gpus                 [{"hwmodel", "driver_version", "vbios_version"}], required on Base mainnet
+      ppids                optional list of accepted processor IDs
+      min_bond             optional, micro-USDC
+      allow_private_hosts  local testing only, refused on Base mainnet
+    """
+
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        known = {"chain_id", "contract", "models", "platforms", "gpus", "ppids", "min_bond", "allow_private_hosts"}
+        if set(data) - known:
+            raise ValueError(f"unknown market policy fields: {sorted(set(data) - known)}")
+        self.chain_id = int(data["chain_id"])
+        self.contract = to_checksum_address(data["contract"])
+        self.min_bond = int(data.get("min_bond", 0))
+        self.allow_private_hosts = data.get("allow_private_hosts", False) is True
+        self.gpus = [dict(g) for g in data.get("gpus", [])]
+        # An empty list must not read as "no restriction".
+        self.ppids = None if data.get("ppids") is None else {str(p).lower().removeprefix("0x") for p in data["ppids"]}
+        self.platforms = [
+            {r: str(p[r]).lower().removeprefix("0x") for r in _PLATFORM_REGISTERS} for p in data["platforms"]
+        ]
+        if not self.platforms or any(not re.fullmatch(r"[0-9a-f]{96}", v) for p in self.platforms for v in p.values()):
+            raise ValueError("market policy needs at least one platform with four 48-byte registers")
+        if any(set(g) != {"hwmodel", "driver_version", "vbios_version"} for g in self.gpus):
+            raise ValueError("each market policy GPU needs hwmodel, driver_version and vbios_version")
+        if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and (not self.gpus or self.allow_private_hosts):
+            raise ValueError("a mainnet market policy must check GPUs and refuse private addresses")
+
+        self.models: dict[str, tuple[re.Pattern[str], str]] = {}
+        for name, model in data["models"].items():
+            text = model["compose"].strip("\n")
+            if text.count(PROVIDER_SLOT) != 1 or text.count(RATES_SLOT) != 1:
+                raise ValueError(f"approved compose for {name!r} needs one {PROVIDER_SLOT} and one {RATES_SLOT}")
+            if 'TIMP_EPHEMERAL_KEYS: "1"' not in text:
+                raise ValueError(f"approved compose for {name!r} must set TIMP_EPHEMERAL_KEYS to 1")
+            pattern = (
+                re.escape(text)
+                .replace(re.escape(PROVIDER_SLOT), "(?P<provider>0x[0-9a-fA-F]{40})")
+                .replace(re.escape(RATES_SLOT), "(?P<rates>[0-9]{1,10}(?:,[0-9]{1,10}){3})")
+            )
+            self.models[name] = (re.compile(pattern), json.dumps(model["app_compose"], sort_keys=True))
+        if not self.models:
+            raise ValueError("market policy approves no models")
+
+    @classmethod
+    def load(cls, path: str | Path) -> MarketPolicy:
+        return cls(json.loads(Path(path).expanduser().read_text("utf-8")))
+
+    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int]]:
+        doc = json.loads(app_compose, object_pairs_hook=_no_duplicates)
+        compose = doc.pop("docker_compose_file")
+        if not isinstance(doc.pop("name", ""), str):
+            raise ValueError("configuration name must be text")
+        # Compared as text because Python treats 1 and true as equal.
+        rest = json.dumps(doc, sort_keys=True)
+        for name, (pattern, approved) in self.models.items():
+            match = pattern.fullmatch(compose.strip("\n"))
+            if match and rest == approved:
+                r = [int(v) for v in match["rates"].split(",")]
+                return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3])
+        raise ValueError("the machine does not run approved software")
+
+    def appraise(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> AttestedTerms:
+        """Check everything about one machine. Raises unless it may be trusted with a prompt.
+
+        `tls_spki` must come from the live connection that returned `report`.
+        """
+        quote = _decode_quote_bytes(report.get("tdx_quote"))
+        if quote is None:
+            raise ValueError("report has no Intel TDX quote")
+        parsed = _parse_tdx_quote_body(quote)
+        registers = {r: str(parsed[r]).lower() for r in TDX_REGISTERS}
+        if {r: registers[r] for r in _PLATFORM_REGISTERS} not in self.platforms:
+            raise ValueError("the machine's platform is not approved")
+        body = quote[48:] if parsed["version"] == 4 else quote[54:]
+        if body[120] != 0:
+            raise ValueError("the machine runs in a debug mode that lets its owner read memory")
+
+        app_compose = report.get("app_compose")
+        if not isinstance(app_compose, str):
+            raise ValueError("report has no configuration document")
+        measured = measured_compose_hash(report.get("event_log"), registers["rtmr3"])
+        if not secrets.compare_digest(measured, hashlib.sha256(app_compose.encode()).hexdigest()):
+            raise ValueError("the boot log does not measure this configuration document")
+        model, provider, rates = self._match_software(app_compose)
+
+        # Signature last: it needs network access, so junk is rejected before reaching it.
+        verified = verify_dcap_tdx_attestation(
+            dict(report), nonce, meter, tls_spki, expected_measurements={r: [v] for r, v in registers.items()}
+        )
+        if self.ppids is not None:
+            ppid = getattr(verified, "ppid", b"")
+            if (ppid if isinstance(ppid, str) else bytes(ppid).hex()).lower() not in self.ppids:
+                raise ValueError("the machine's processor is not on this buyer's list")
+        if self.gpus:
+            self._check_gpu(report, nonce, meter, tls_spki)
+        return AttestedTerms(model, provider, rates, registers, to_checksum_address(meter), tls_spki)
+
+    def _check_gpu(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> None:
+        spki = bytes.fromhex(tls_spki.removeprefix("0x"))
+        last: Exception | None = None
+        for profile in self.gpus:
+            try:
+                verify_gpu_evidence(report, nonce, meter, spki, {**profile, "ueid": "*"})
+                return
+            except ValueError as exc:
+                last = exc
+        raise ValueError(f"the machine's GPU was refused: {last}")
+
+    def verifier(self, w3: Any) -> Callable[..., None]:
+        """Return this policy as the `attestation_verifier` used by `TimpClient`."""
+
+        def verify(report: dict[str, Any], nonce: bytes, meter: str, tls_spki: str) -> None:
+            self.appraise(report, nonce, meter, tls_spki)
+
+        verify.pinned_registers = frozenset(TDX_REGISTERS)  # type: ignore[attr-defined]
+        verify.shared_nonce = lambda: epoch_nonces(w3)[0]  # type: ignore[attr-defined]
+        return verify
+
+    def check_machine(self, url: str, nonce: bytes) -> AttestedTerms:
+        """Contact `url` and appraise the machine that answers."""
+        found: list[AttestedTerms] = []
+        dial = _GuardedDial(PROBE_SECONDS, self.allow_private_hosts)
+        try:
+            verify_provider_tls_attestation(
+                clean_url(url),
+                timeout=PROBE_SECONDS,
+                nonce=nonce,
+                attestation_verifier=lambda *args: found.append(self.appraise(*args)),
+                connect=dial,
+            )
+        finally:
+            dial.close()
+        return found[0]
+
+
+# ---------------------------------------------------------------------------
+# Listings
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Listing:
+    id: int
+    provider: str
+    paid_until: int
+    unlock_at: int
+    bond: int
+    model: bytes
+    rates: tuple[int, int, int, int]
+    url: str
+
+    @classmethod
+    def from_chain(cls, listing_id: int, raw: Sequence[Any]) -> Listing:
+        return cls(
+            int(listing_id),
+            to_checksum_address(raw[0]),
+            int(raw[1]),
+            int(raw[2]),
+            int(raw[3]),
+            bytes(raw[4]),
+            (int(raw[5][0]), int(raw[5][1]), int(raw[5][2]), int(raw[5][3])),
+            str(raw[6]),
+        )
+
+
+def read_listings(w3: Any, market: str, model: str) -> list[Listing]:
+    """Read current listings for `model` at one block, skipping expired ones."""
+    contract = w3.eth.contract(address=to_checksum_address(market), abi=MARKET_ABI)
+    block = w3.eth.get_block("latest")
+    at = {"block_identifier": block["number"]}
+    key = model_key(model)
+    total = int(contract.functions.count(key).call(**at))
+    starts = list(range(0, total, PAGE_SIZE))
+    if total > MAX_LISTINGS:
+        # A random sample, so that filling the front of the list does not hide the rest.
+        starts = secrets.SystemRandom().sample(starts, MAX_LISTINGS // PAGE_SIZE)
+    out = []
+    for start in starts:
+        for listing_id, raw in contract.functions.page(key, start, PAGE_SIZE).call(**at):
+            listing = Listing.from_chain(listing_id, raw)
+            if listing.paid_until >= block["timestamp"] and listing.unlock_at == 0:
+                out.append(listing)
+    return out
+
+
+def bond_order(groups: Mapping[str, Sequence[Listing]]) -> list[str]:
+    """Shuffle URLs with weight proportional to total bond, so splitting a bond gains nothing."""
+    rng = secrets.SystemRandom()
+    keys = {
+        url: -math.log(1.0 - rng.random()) / max(1, sum(item.bond for item in listings))
+        for url, listings in groups.items()
+    }
+    return sorted(keys, key=keys.__getitem__)
+
+
+class _History:
+    """What this buyer has seen from each address. Local only: shared ratings can be faked."""
+
+    def __init__(self, path: str) -> None:
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS peers (url TEXT PRIMARY KEY, last_ok REAL NOT NULL DEFAULT 0, "
+            "failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)"
+        )
+
+    def get(self, url: str) -> tuple[float, int, float]:
+        with self._lock:
+            row = self._db.execute("SELECT last_ok, failures, retry_at FROM peers WHERE url = ?", (url,)).fetchone()
+        return row or (0.0, 0, 0.0)
+
+    def succeeded(self, url: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO peers (url, last_ok) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET "
+                "last_ok = excluded.last_ok, failures = 0, retry_at = 0",
+                (url, time.time()),
+            )
+
+    def failed(self, url: str, restarted: bool = False) -> float:
+        """Record a failure and return how long to leave this address alone.
+
+        One restart is normal and needs no wait. It still counts, so changing keys on every
+        request ranks a provider last.
+        """
+        with self._lock:
+            row = self._db.execute("SELECT failures FROM peers WHERE url = ?", (url,)).fetchone()
+            failures = min(20, (row[0] if row else 0) + 1)
+            cooldown = 0.0 if restarted and failures == 1 else min(MAX_COOLDOWN, 30.0 * 2**failures)
+            self._db.execute(
+                "INSERT INTO peers (url, failures, retry_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
+                "failures = excluded.failures, retry_at = excluded.retry_at",
+                (url, failures, time.time() + cooldown),
+            )
+        return cooldown
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+
+class MarketRegistry(ProviderRegistry):
+    """A provider registry whose entries are machines that this client has just checked."""
+
+    open_market = True
+
+    def __init__(
+        self,
+        w3: Any,
+        market: str,
+        policy: MarketPolicy,
+        *,
+        history_path: str = ":memory:",
+        max_price: int = 100_000_000,
+    ) -> None:
+        super().__init__()
+        self.w3 = w3
+        self.market = to_checksum_address(market)
+        self.policy = policy
+        self.max_price = max_price
+        self.history = _History(history_path)
+        self._search_lock = threading.Lock()
+        self._searched: dict[str, float] = {}
+
+    def select_providers(
+        self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
+    ) -> list[ProviderEntry]:
+        if model in self.policy.models:
+            with self._search_lock:
+                self._refresh(model)
+        return super().select_providers(model, chain_id, require_gpu)
+
+    def _refresh(self, model: str) -> None:
+        age = time.monotonic() - self._searched.get(model, -math.inf)
+        with self._lock:
+            healthy = any(model in e.models and self.is_healthy(e.url) for e in self._entries)
+        if age < (RECHECK_SECONDS if healthy else MIN_SEARCH_INTERVAL):
+            return
+        found = self.search(model)
+        with self._lock:
+            self._entries = [e for e in self._entries if model not in e.models] + found
+        self._searched[model] = time.monotonic()
+
+    def search(self, model: str) -> list[ProviderEntry]:
+        """Contact a bounded number of listed machines and return those that pass every check."""
+        groups: dict[str, list[Listing]] = {}
+        for listing in read_listings(self.w3, self.market, model):
+            if listing.bond < self.policy.min_bond or max(listing.rates) > self.max_price:
+                continue
+            try:
+                groups.setdefault(clean_url(listing.url), []).append(listing)
+            except ValueError:
+                continue
+
+        now = time.time()
+        seen = {url: self.history.get(url) for url in groups}
+        order = [url for url in bond_order(groups) if seen[url][2] <= now]
+        known = sorted((u for u in order if seen[u][0] > 0), key=lambda u: (seen[u][1], -seen[u][0]))
+        # Known providers go first but never fill the first wave, so newcomers still get a chance.
+        first = known[:KNOWN_GOOD_SLOTS]
+        order = (first + [url for url in order if url not in first])[:MAX_PROBES]
+
+        nonce = epoch_nonces(self.w3)[0]
+        patience = PROBE_SECONDS + (90.0 if self.policy.gpus else 5.0)
+        found: list[ProviderEntry] = []
+        pool = ThreadPoolExecutor(WAVE, thread_name_prefix="timp-market")
+        try:
+            for start in range(0, len(order), WAVE):
+                jobs = {pool.submit(self._check, url, groups[url], nonce, model): url for url in order[start : start + WAVE]}
+                done, late = wait(jobs, timeout=patience)
+                for job in done:
+                    try:
+                        found.append(job.result())
+                    except Exception as exc:
+                        _LOG.info("market provider %s refused: %s", jobs[job], exc)
+                        self.history.failed(jobs[job])
+                for job in late:
+                    self.history.failed(jobs[job])
+                if len(found) >= WANT_QUALIFIED:
+                    break
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return found
+
+    def _check(self, url: str, listings: Sequence[Listing], nonce: bytes, model: str) -> ProviderEntry:
+        terms = self.policy.check_machine(url, nonce)
+        # The machine names its own payee and price. A copied listing never matches, and does not
+        # count against the machine it was copied from.
+        listing = next((i for i in listings if i.provider == terms.provider and i.rates == terms.rates), None)
+        if listing is None or terms.model != model:
+            raise ValueError("no listing for this address matches the machine's own payee, price and model")
+        return ProviderEntry(
+            provider_id=f"market:{listing.id}",
+            url=url,
+            models=[model],
+            chain_id=self.policy.chain_id,
+            contract_address=self.policy.contract,
+            expected_tls_pubkey_sha256=terms.tls_spki,
+            expected_meter_address=terms.meter,
+            price_per_1m_input_micro_usdc=max(terms.rates[:2]),
+            price_per_1m_output_micro_usdc=max(terms.rates[2:]),
+            priority=self.history.get(url)[1],
+            **{f"expected_{r}": v for r, v in terms.registers.items()},
+        )
+
+    def provider_failed(self, url: str, new_keys: bool = False) -> None:
+        cooldown = self.history.failed(clean_url(url), restarted=new_keys)
+        super().mark_unhealthy(url, cooldown)
+        if new_keys:
+            # Whatever we proved about this address no longer holds. Check again before the next use.
+            with self._lock:
+                self._entries = [e for e in self._entries if e.url != url]
+                self._searched.clear()
+
+    def mark_unhealthy(self, url: str, ttl_s: float = 60.0) -> None:
+        self.provider_failed(url)
+
+    def mark_healthy(self, url: str) -> None:
+        self.history.succeeded(clean_url(url))
+        super().mark_healthy(url)
+
+
+# ---------------------------------------------------------------------------
+# `timp market ...`
+# ---------------------------------------------------------------------------
+
+
+def _send(w3: Any, key: str, call: Any) -> Any:
+    account = Account.from_key(key)
+    tx = call.build_transaction(
+        {"from": account.address, "nonce": w3.eth.get_transaction_count(account.address, "pending")}
+    )
+    sent = w3.eth.send_raw_transaction(account.sign_transaction(tx).raw_transaction)
+    receipt = w3.eth.wait_for_transaction_receipt(sent, timeout=180)
+    if receipt["status"] != 1:
+        raise RuntimeError(f"transaction {Web3.to_hex(sent)} failed")
+    return receipt
+
+
+def _rates(raw: str) -> tuple[int, int, int, int]:
+    parts = [int(p) for p in raw.split(",")]
+    if len(parts) != 4 or any(not 0 <= p < 2**32 for p in parts):
+        raise argparse.ArgumentTypeError("needs four prices, for example 300000,60000,1200000,1200000")
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def add_cli(subparsers: Any) -> None:
+    parser = subparsers.add_parser("market", help="List, check and manage open-market providers.")
+    actions = parser.add_subparsers(dest="action", required=True)
+
+    def action(name: str, text: str, *, sends: bool = False, policy: bool = False) -> argparse.ArgumentParser:
+        p = actions.add_parser(name, help=text)
+        p.add_argument("--rpc-url", default=os.environ.get("TIMP_RPC_URL"))
+        p.add_argument("--market", default=os.environ.get("TIMP_MARKET_ADDRESS"), help="ProviderMarket address.")
+        if policy:
+            p.add_argument("--policy", default=os.environ.get("TIMP_MARKET_POLICY"), help="Market policy JSON file.")
+        if sends:
+            p.add_argument("--private-key-file", required=True, help="File with the provider's private key.")
+        return p
+
+    p = action("list", "Show listings for a model. Listings are not checked.")
+    p.add_argument("model")
+    p = action("check", "Run every buyer check against a machine.", policy=True)
+    p.add_argument("url")
+    p = action("register", "Check a machine, then list it.", sends=True, policy=True)
+    p.add_argument("url")
+    p.add_argument("--bond", type=int, required=True, help="Bond in micro-USDC, returned after you leave.")
+    p = action("update", "Check a machine, then change a listing to match it.", sends=True, policy=True)
+    p.add_argument("id", type=int)
+    p.add_argument("url")
+    for name, text in (("renew", "Pay for 30 more days."), ("exit", "Leave the market now.")):
+        action(name, text, sends=True).add_argument("id", type=int)
+    p = action("withdraw", "Take the bond back, 7 days after leaving.", sends=True)
+    p.add_argument("id", type=int)
+    p.add_argument("--to", required=True, help="Address that receives the bond.")
+
+
+def run_cli(args: argparse.Namespace) -> int:
+    from timp.buyer import _read_secret_file
+
+    for name in ("rpc_url", "market", "policy"):
+        if hasattr(args, name) and not getattr(args, name):
+            raise ValueError(f"--{name.replace('_', '-')} is required")
+    w3 = Web3(Web3.HTTPProvider(args.rpc_url))
+    contract = w3.eth.contract(address=to_checksum_address(args.market), abi=MARKET_ABI)
+
+    if args.action == "list":
+        for item in sorted(read_listings(w3, args.market, args.model), key=lambda i: max(i.rates)):
+            try:
+                url = clean_url(item.url)
+            except ValueError:
+                url = "(unsafe address)"
+            print(f"{item.id}\t{url}\t{','.join(map(str, item.rates))}\tbond {item.bond}\t{item.provider}")
+        return 0
+
+    terms: AttestedTerms | None = None
+    if hasattr(args, "policy"):
+        policy = MarketPolicy.load(args.policy)
+        if int(w3.eth.chain_id) != policy.chain_id:
+            raise ValueError("the policy is for a different chain")
+        terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
+        print(f"Passed every check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
+        print(f"Keeper settings: meter {terms.meter}, TLS key {terms.tls_spki}")
+        if args.action == "check":
+            return 0
+
+    key = _read_secret_file(str(Path(args.private_key_file).expanduser()), "private_key")
+    me = Account.from_key(key).address
+    if terms is not None and terms.provider != me:
+        raise ValueError(f"the machine pays {terms.provider}, but this key is {me}")
+
+    fns = contract.functions
+    if args.action in ("register", "renew"):
+        bond = args.bond if args.action == "register" else int(fns.get(args.id).call()[3])
+        cost = int(fns.feeFor(bond).call()) + (bond if args.action == "register" else 0)
+        token = w3.eth.contract(address=fns.token().call(), abi=_TOKEN_ABI)
+        if int(token.functions.allowance(me, contract.address).call()) < cost:
+            _send(w3, key, token.functions.approve(contract.address, cost))
+    if args.action == "register":
+        assert terms is not None
+        call = fns.register(model_key(terms.model), list(terms.rates), clean_url(args.url), args.bond)
+    elif args.action == "update":
+        assert terms is not None
+        call = fns.update(args.id, list(terms.rates), clean_url(args.url))
+    elif args.action == "withdraw":
+        call = fns.withdraw(args.id, to_checksum_address(args.to))
+    else:
+        call = getattr(fns, args.action)(args.id)
+    receipt = _send(w3, key, call)
+    listed = keccak(text="Listed(uint256,address,bytes32,uint128)")
+    for log in receipt["logs"]:
+        if log["address"] == contract.address and bytes(log["topics"][0]) == listed:
+            print(f"Listing {int.from_bytes(bytes(log['topics'][1]), 'big')}")
+    print(f"Done: {Web3.to_hex(receipt['transactionHash'])}")
+    return 0

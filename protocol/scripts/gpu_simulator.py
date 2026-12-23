@@ -88,6 +88,8 @@ class _Dstack(_Handler):
         elif self.path == "/GetQuote":
             quote = self.machine.quote(bytes.fromhex(body["report_data"]))
             self.reply({"quote": quote.hex(), "event_log": json.dumps(self.machine.events)})
+        elif self.path == "/Info":
+            self.reply({"tcb_info": json.dumps({"app_compose": self.machine.app_compose})})
         else:
             self.reply({"error": "not found"}, 404)
 
@@ -136,11 +138,11 @@ class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class SimulatedMachine:
     """The parts of a Phala H200 that the provider talks to. Set `model_down` to break inference."""
 
-    def __init__(self, model_down: bool = False) -> None:
+    def __init__(self, model_down: bool = False, compose: str | None = None) -> None:
         self.model_down = model_down
         self.root_key = secrets.token_bytes(32)
         self.prefix_cache: set[tuple[Any, str]] = set()
-        self.compose = mainnet_compose()
+        self.compose = compose or mainnet_compose()
         self.app_compose = json.dumps({"docker_compose_file": self.compose})
 
         # RTMR3 is extended as dstack does it, so release tools can replay the event log.

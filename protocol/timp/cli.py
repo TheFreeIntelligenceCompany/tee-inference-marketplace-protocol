@@ -270,6 +270,8 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
         registry_path=registry_path,
         registry_url=registry_url,
         registry_signer=registry_signer,
+        market_address=getattr(args, "market", None) or os.environ.get("TIMP_MARKET_ADDRESS") or None,
+        market_policy=getattr(args, "market_policy", None) or os.environ.get("TIMP_MARKET_POLICY") or None,
         **price_cap,
     )
 
@@ -1153,6 +1155,16 @@ def _add_common_args(
         **_kw(None),
     )
     parser.add_argument(
+        "--market",
+        help="Find providers in this ProviderMarket contract (or TIMP_MARKET_ADDRESS). Needs --market-policy.",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--market-policy",
+        help="JSON file with the software and hardware you accept (or TIMP_MARKET_POLICY).",
+        **_kw(None),
+    )
+    parser.add_argument(
         "--private-key-file",
         help="Path to file containing buyer private key (fallback: TIMP_BUYER_PRIVATE_KEY env var).",
         **_kw(None),
@@ -1211,6 +1223,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(parser, suppress_defaults=False)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    from timp.market import add_cli
+
+    add_cli(subparsers)
 
     # timp up
     p_up = subparsers.add_parser(
@@ -1302,6 +1318,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(
                 f"refusing to bind non-loopback host {args.host!r}; pass --allow-remote-bind explicitly"
             )
+        if args.command == "market":
+            from timp.market import run_cli
+
+            return run_cli(args)
         config = build_config_from_args(args)
         with TimpClient(config) as client:
             return int(args._handler(client, args))

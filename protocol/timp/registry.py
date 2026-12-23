@@ -634,6 +634,9 @@ def verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]
 class ProviderRegistry:
     """Thread-safe provider discovery registry with health failover and allowlist checks."""
 
+    # True when entries come from strangers, so any provider fault moves the buyer on.
+    open_market = False
+
     def __init__(
         self,
         entries: Sequence[ProviderEntry] = (),
@@ -862,6 +865,10 @@ class ProviderRegistry:
                 self._unhealthy_until.pop(key, None)
             else:
                 self._unhealthy_until[key] = self._clock() + float(ttl_s)
+
+    def provider_failed(self, url: str, new_keys: bool = False) -> None:
+        """Record a fault during a request. `new_keys` means that the pinned TLS key changed."""
+        self.mark_unhealthy(url)
 
     def mark_healthy(self, url: str) -> None:
         """Clear any unhealthy mark for a provider URL immediately."""

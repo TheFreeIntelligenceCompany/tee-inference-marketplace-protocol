@@ -1,0 +1,137 @@
+# Open provider market
+
+Any operator can list a machine, and any buyer can use it, without anyone's approval. Listing is
+open; **trust is not granted by listing**. Each buyer's client checks the machine itself before it
+sends money or a prompt.
+
+Status: built and tested locally. Not deployed on any public chain.
+
+## Parts
+
+| Part | Where | Job |
+| --- | --- | --- |
+| `ProviderMarket` contract | `contracts/src/ProviderMarket.sol` | Holds listings, bonds and listing fees. No owner, no pause, no upgrade, no slashing. |
+| `DeliveryChannel` contract | already live on Base, unchanged | Holds buyer deposits and pays providers. The market never touches this money. |
+| Market client | `timp/market.py` | Reads listings, picks which to contact, checks the machine, ranks by price. |
+| Buyer client | `timp/client.py` | Existing payment and inference code, fed by the market client. |
+| Provider | `timp/provider.py`, `timp/enclave.py` | Existing provider, plus the two changes in "Changes inside the machine". |
+| Policy file | supplied to each buyer | Which software, hardware platforms and GPUs this buyer accepts. |
+
+The policy file is what replaces a gatekeeper. We publish one, and a buyer can edit it or use
+someone else's. A provider that runs published software needs nobody's permission to satisfy it.
+
+## User stories
+
+### Provider
+
+1. **I check my machine before I pay anything.** `timp market check <url>` runs exactly the checks a buyer runs and names the first one that fails.
+2. **I list without asking anyone.** `timp market register` posts a bond and the first listing fee. Buyers can find me in the next block.
+3. **I get paid directly.** Buyers pay into `DeliveryChannel` with my address as the payee. The market cannot hold or redirect it.
+4. **I change my price or address.** I redeploy, then `timp market update`. Channels opened at the old price keep that price until they end.
+5. **I stay listed or leave.** `renew` extends for 30 days. `exit` removes the listing at once, and `withdraw` returns the whole bond after 7 days.
+6. **Nobody can list my machine as theirs, and nobody can push me off the market.**
+
+### Buyer
+
+1. **I name a model and get an answer.** The client finds, checks and pays a provider without me choosing one.
+2. **My prompt only reaches approved software on genuine hardware.** This is checked before anything private is sent.
+3. **I pay the listed price or less,** never more than the maximum I signed for that request.
+4. **A bad provider costs me a retry, not my deposit.** The client moves on, and the next request avoids it.
+5. **I can use my own rules:** price cap, minimum bond, accepted software, hardware and data centres.
+
+### Everyone else
+
+1. A keeper settles for any provider. Settlement needs no permission.
+2. Anyone can remove a listing whose fee has run out.
+
+## How a buyer picks a provider
+
+1. Read listings for the model from the chain, at one block.
+2. Drop listings that are expired, over the price cap, under the minimum bond, or have an unsafe URL.
+3. Order the rest: providers that worked before first, then **random order weighted by bond**.
+4. Contact at most 24 machines, 8 at a time, each with a hard time limit. Stop once 3 pass.
+5. For each machine check: genuine Intel signature, approved platform, boot log matches the signed
+   register, boot log measures this exact configuration, configuration equals approved software with
+   only the payee and price changed, genuine approved GPU, and payee and price equal the listing.
+6. Use the cheapest machine that passed. On failure move to the next.
+7. Repeat the checks every 5 minutes.
+
+Splitting one bond across many listings gives the same total weight, so fake identities gain nothing.
+
+## Attacks
+
+"Test" names the check in `tests/test_market.py` (Python) or `contracts/test/ProviderMarket.t.sol` (Solidity).
+
+### Dishonest provider
+
+| # | Attack | Defence | Test |
+| --- | --- | --- | --- |
+| P1 | Run changed software that logs prompts or inflates token counts | The signed boot log must measure approved software exactly | `test_changed_software_is_refused` |
+| P2 | Fake the hardware | Intel's signature is required, and there is no option to skip it | `test_quote_without_intel_signature_is_refused` |
+| P3 | Send a genuine report from another machine | The report covers this connection's TLS key and signing key | `test_replayed_report_is_refused` |
+| P4 | Run own software under the same app, copy the keys, then switch to approved software | Market software makes new random keys at each start, inside the machine | `test_keys_are_not_recoverable_from_the_app` |
+| P5 | List a low price and charge a high one | The price is part of the measured configuration and must equal the listing | `test_listed_price_must_match_machine` |
+| P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, and unused money returns at the deadline | `test_buyer_moves_on_after_failure` |
+| P7 | Pass the GPU check with an unprotected GPU | NVIDIA evidence is verified by the buyer. Required on Base mainnet | `test_mainnet_policy_requires_gpu_check` |
+| P8 | Hide something in the configuration document, such as duplicate JSON keys or an extra start-up script | Duplicate keys are refused and every field must equal the approved value | `test_changed_software_is_refused` |
+
+### Attacks on other providers
+
+| # | Attack | Defence | Test |
+| --- | --- | --- | --- |
+| R1 | List a rival's URL under my name to collect its earnings | The machine's own payee must equal the listing owner | `test_copied_listing_neither_wins_nor_blocks_the_owner` |
+| R2 | Copy a rival's URL so buyers mark that machine as bad | Each machine is contacted once and compared with every listing for it. Only the copy fails | same test |
+| R3 | Fill the list with fakes so rivals are never contacted | Bond-weighted choice, a running fee, bounded work, and providers that worked before go first | `test_splitting_a_bond_gains_nothing`, `test_known_good_provider_survives_a_flood` |
+| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit | `test_junk_challenges_do_not_block_buyers` |
+| R5 | Point listings at a victim's website to flood it | At most one contact per address per search, and failed addresses are left alone for a while | `test_one_probe_per_address` |
+
+### Attacks on buyers' clients
+
+| # | Attack | Defence | Test |
+| --- | --- | --- | --- |
+| B1 | List a URL inside the buyer's own network | The connected address must be public. It is checked on the open socket, so changing DNS midway does not help | `test_private_addresses_are_refused` |
+| B2 | Answer one byte at a time, or never | A hard limit on the whole exchange, not on each read | `test_slow_machine_cannot_stall_search` |
+| B3 | Send a huge or malformed answer | Size limits, and any error rejects only that machine | `test_malformed_reports_are_refused` |
+| B4 | Put terminal control characters in a URL | Only plain `https://host[:port]` is accepted | `test_unsafe_urls_are_refused` |
+
+### Attacks on the contract
+
+| # | Attack | Defence | Test |
+| --- | --- | --- | --- |
+| C1 | Take another provider's bond, or withdraw twice | Only the owner can withdraw, state changes before transfer | Foundry unit tests and invariant |
+| C2 | Borrow a large bond briefly to dominate selection | The fee is charged at once and the bond is locked for 7 days after leaving | `test_exit_locks_bond` |
+| C3 | Block listings by making the fee transfer fail | Fees stay in the contract and are swept separately | `test_blocked_fee_recipient_does_not_stop_market` |
+| C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone once a listing expires | Foundry unit tests |
+
+### Attacks by buyers
+
+| # | Attack | Defence |
+| --- | --- | --- |
+| U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization. Anyone can settle it |
+| U2 | Many tiny jobs that cost more to settle than they earn | The buyer pays per job too, claims settle up to 16 at a time, and the keeper can hold uneconomic batches |
+| U3 | Hold connections open | Existing handshake, header and total time limits, and a connection cap |
+
+## Changes inside the machine
+
+Both ship in the provider image, so a market launch needs a new image build.
+
+- **New keys at each start** (`TIMP_EPHEMERAL_KEYS=1`). The current keys come from the *app*, which
+  its owner can later point at different software. A restart therefore changes the machine's
+  identity: buyers re-check it and open a new channel, and old deposits return at their deadline.
+- **Shared challenge.** The report for the current block-hash challenge is made once and reused.
+- The report includes the configuration document, so that buyers can compare it with the signed log.
+
+## What this does not solve
+
+- **Owners with physical access.** Published attacks on Intel TDX with memory-bus hardware can extract
+  signing keys. An operator who owns the server could then fake every check above. The policy field
+  `ppids` limits a buyer to known processors, for example those in named data centres. Without it, a
+  buyer trusts that the operator has not tampered with the hardware.
+- **Bonds are not insurance.** There is no slashing, because the contract cannot tell who caused a
+  failure, and a wrong rule would let attackers destroy honest bonds. A bond only makes flooding costly.
+- **A flood that outbonds everyone** delays a first-time buyer's search. It cannot make a fake machine
+  pass, and it does not affect buyers who already have a working provider.
+- **Network floods** against one provider are absorbed by moving buyers to others, not by the protocol.
+- **A dishonest blockchain connection** can hide listings or freeze them in time. Buyers should use
+  their own.
+- **Answer quality.** The checks prove which model and software ran, not that an answer is good.

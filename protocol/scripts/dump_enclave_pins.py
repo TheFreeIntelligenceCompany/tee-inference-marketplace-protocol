@@ -39,6 +39,7 @@ from timp.buyer import (
     _parse_tdx_quote_body,
     verify_dcap_tdx_attestation,
 )
+from timp.market import measured_compose_hash
 
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
@@ -80,28 +81,11 @@ def _https_get_json_with_spki(base_url: str, path: str, timeout: float = 30.0) -
 
 
 def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -> None:
-    """Prove that RTMR3 measures `app_compose`, and that it holds exactly our compose file.
-
-    Uses dstack's V1 runtime event digest (dstack/cc-eventlog/src/runtime_events.rs). Any other
-    format fails the replay.
-    """
-    events = json.loads(raw_events) if isinstance(raw_events, str) else raw_events or []
-    register = bytes(48)
-    compose_hash: str | None = None
-    booted = False
-    for event in events:
-        if event.get("imr") != 3:
-            continue
-        name, payload = str(event["event"]), bytes.fromhex(event["event_payload"])
-        preimage = (0x08000001).to_bytes(4, "little") + b":" + name.encode() + b":" + payload
-        register = hashlib.sha384(register + hashlib.sha384(preimage).digest()).digest()
-        booted = booted or name == "system-ready"
-        if name == "compose-hash" and not booted:
-            if compose_hash is not None:
-                raise SystemExit("FAIL: event log has two compose-hash events")
-            compose_hash = payload.hex()
-    if register.hex() != rtmr3:
-        raise SystemExit("FAIL: the event log does not reproduce RTMR3")
+    """Prove that RTMR3 measures `app_compose`, and that it holds exactly our compose file."""
+    try:
+        compose_hash = measured_compose_hash(raw_events, rtmr3)
+    except ValueError as exc:
+        raise SystemExit(f"FAIL: {exc}") from None
     if compose_hash != hashlib.sha256(app_compose.encode()).hexdigest():
         raise SystemExit("FAIL: RTMR3 does not measure this app-compose document")
     if json.loads(app_compose).get("docker_compose_file", "").strip() != compose.strip():

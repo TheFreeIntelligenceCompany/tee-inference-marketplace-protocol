@@ -285,7 +285,7 @@ def verify_dcap_tdx_attestation(
     collateral_provider: Callable[[bytes], Any] | None = None,
     now: int | None = None,
     allow_sw_hardening: bool = False,
-) -> None:
+) -> Any:
     """Cryptographically appraise an Intel TDX DCAP attestation report.
 
     Verifies:
@@ -303,7 +303,8 @@ def verify_dcap_tdx_attestation(
        with an acceptable TCB status (`OK` / `UpToDate`, plus `SW_HARDENING_NEEDED` only
        when `allow_sw_hardening=True`).
 
-    Raises `ValueError` on any verification failure, missing policy, or if `dcap_qvl` is unavailable.
+    Returns the verified `dcap_qvl` report. Raises `ValueError` on any verification failure,
+    missing policy, or if `dcap_qvl` is unavailable.
     """
     policy = expected_measurements if expected_measurements is not None else approved_measurements
     if policy is None:
@@ -464,6 +465,7 @@ def verify_dcap_tdx_attestation(
     )
     if status is None or str(status) not in allowed_statuses:
         raise ValueError(f"Intel TDX DCAP quote verification status rejected: {status!r}")
+    return verified
 
 
 def make_dcap_tdx_attestation_verifier(
@@ -521,6 +523,7 @@ def verify_provider_tls_attestation(
     cafile: str | None = None,
     attestation_verifier: AttestationVerifier | None = None,
     allow_unverified_dev_attestation: bool = False,
+    connect: Callable[..., socket.socket] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Fetch `/v1/attestation?nonce=...` over HTTPS, appraise attestation, and pin peer SPKI SHA-256.
 
@@ -536,6 +539,8 @@ def verify_provider_tls_attestation(
     5. `meter_address` is present and matches `expected_meter_addr` when supplied.
     6. `report_data` is present and equals
        `sha256(b"timp.attest.v1\\x00" + meter_bytes + peer_spki_sha256 + nonce)`.
+
+    `connect` replaces `socket.create_connection`, so a caller can vet the address it reached.
 
     Returns `(peer_spki_sha256, attestation_report)`.
     """
@@ -554,7 +559,10 @@ def verify_provider_tls_attestation(
     if not parsed.hostname:
         raise ValueError(f"invalid provider URL: {provider_url!r}")
 
-    nonce_b = secrets.token_bytes(32) if nonce is None else bytes(nonce)
+    if nonce is None:
+        # An open-market verifier supplies the challenge that all buyers share (timp/market.py).
+        nonce = getattr(attestation_verifier, "shared_nonce", lambda: secrets.token_bytes(32))()
+    nonce_b = bytes(nonce)
     if not (1 <= len(nonce_b) <= 64):
         raise ValueError("attestation nonce must be between 1 and 64 bytes")
 
@@ -567,6 +575,8 @@ def verify_provider_tls_attestation(
         timeout=timeout,
         context=ctx,
     )
+    if connect is not None:
+        conn._create_connection = connect  # type: ignore[attr-defined]
     try:
         conn.connect()
         if conn.sock is None:

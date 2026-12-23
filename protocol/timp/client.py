@@ -66,7 +66,7 @@ from timp.execution_evidence import (
     verify_execution_statement,
 )
 from timp.gpu_verification import verify_gpu_evidence
-from timp.settings import normalize_settings
+from timp.settings import SettingsValidationError, normalize_settings
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -179,6 +179,9 @@ class TimpConfig:
     require_gpu_attestation: bool = False
     # Highest rate this buyer will fund on any token class (micro-USDC per 1M tokens).
     max_price_per_1m_micro_usdc: int = 100_000_000
+    # Find providers in the open market (timp/market.py) instead of a fixed list.
+    market_address: Optional[str] = None
+    market_policy: Any = None  # MarketPolicy, or the path of its JSON file
 
     def __post_init__(self) -> None:
         if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
@@ -284,6 +287,20 @@ class TimpConfig:
         object.__setattr__(self, "registry_path", reg_path)
         object.__setattr__(self, "registry_url", reg_url)
         object.__setattr__(self, "registry_signer", reg_signer)
+
+        if (self.market_address is None) != (self.market_policy is None):
+            raise ValueError("market_address and market_policy must be set together")
+        if self.market_address is not None and (
+            urls
+            or self.registry is not None
+            or reg_path
+            or reg_url
+            or self.attestation_verifier is not None
+            or self.allow_unverified_dev_attestation
+            or self.allow_insecure_http
+            or self.require_gpu_attestation
+        ):
+            raise ValueError("the open market cannot be combined with other provider or attestation settings")
 
         if self.require_gpu_attestation:
             if self.allow_unverified_dev_attestation:
@@ -407,6 +424,31 @@ def _is_failover_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_market_provider_fault(exc: BaseException) -> bool:
+    """Return False only when the buyer's own request, budget or wallet caused `exc`."""
+    if isinstance(
+        exc,
+        (
+            SettingsValidationError,
+            IdempotencyConflictError,
+            InsufficientBudgetError,
+            InsufficientBalanceError,
+            InsufficientChannelCapacityError,
+        ),
+    ):
+        return False
+    # A checked machine runs approved software, so its 4xx answers are about the request.
+    return re.search(r"\bHTTP 4(?!08|29)\d\d\b", str(exc)) is None
+
+
+def _has_new_keys(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, TLSPinMismatchError):
+            return True
+        exc = exc.__cause__
+    return False
+
+
 def _load_or_create_reader_key(
     db_path: str | Path,
     reader_key_path: str | Path | None,
@@ -500,6 +542,28 @@ class TimpClient:
             raise ValueError(
                 f"rpc_chain_id_mismatch: expected {int(config.expected_chain_id)}, got {self.chain_id}"
             )
+
+        if config.market_address is not None:
+            from timp.market import MarketPolicy, MarketRegistry
+
+            policy = config.market_policy
+            if not isinstance(policy, MarketPolicy):
+                policy = MarketPolicy.load(policy)
+            if policy.chain_id != self.chain_id or policy.contract != config.contract_address:
+                raise ValueError("the market policy is for a different chain or payment contract")
+            market = MarketRegistry(
+                self._w3,
+                config.market_address,
+                policy,
+                history_path=(
+                    ":memory:"
+                    if str(config.db_path) == ":memory:"
+                    else f"{Path(config.db_path).expanduser()}.market"
+                ),
+                max_price=config.max_price_per_1m_micro_usdc,
+            )
+            object.__setattr__(config, "registry", market)
+            object.__setattr__(config, "attestation_verifier", policy.verifier(self._w3))
 
         pinned = getattr(config.attestation_verifier, "pinned_registers", None)
         if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and pinned is not None:
@@ -620,8 +684,27 @@ class TimpClient:
     # Provider Discovery & Model Listing
     # ------------------------------------------------------------------
 
+    def _current_identity(self, provider_url: str) -> tuple[str, bytes] | None:
+        """Return the (meter, TLS key) that an open-market check just proved for this address."""
+        if self._registry is None or not self._registry.open_market:
+            return None
+        for entry in self._registry.entries:
+            if entry.url == provider_url.rstrip("/"):
+                return entry.expected_meter_address, _normalize_bytes32(  # type: ignore[return-value]
+                    entry.expected_tls_pubkey_sha256, "entry.expected_tls_pubkey_sha256"
+                )
+        return None
+
+    def _is_stale_channel(self, channel: ChannelRecord) -> bool:
+        """A market provider gets new keys at each start and refuses channels made with the old ones."""
+        current = self._current_identity(channel.provider_url)
+        return current is not None and channel.meter_addr != current[0]
+
     def _find_pinned_spki_for_url(self, provider_url: str) -> bytes | None:
         normalized = provider_url.rstrip("/")
+        current = self._current_identity(provider_url)
+        if current is not None:
+            return current[1]
         for ch in self._wallet.list_channels(active_only=False):
             if ch.provider_url.rstrip("/") != normalized:
                 continue
@@ -869,6 +952,8 @@ class TimpClient:
             else:
                 verify_measurement_allowlist(entry, report)
 
+        if hasattr(base_verifier, "shared_nonce"):
+            _entry_verifier.shared_nonce = base_verifier.shared_nonce  # type: ignore[attr-defined]
         if entry.require_gpu_attestation:
             _entry_verifier._timp_require_fresh_gpu_attestation = True  # type: ignore[attr-defined]
             if model is not None and channel is not None:
@@ -1378,6 +1463,7 @@ class TimpClient:
                 ch
                 for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
                 if ch.provider_url.rstrip("/") == normalized
+                and not self._is_stale_channel(ch)
                 and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
             ]
             if not candidates:
@@ -1390,6 +1476,7 @@ class TimpClient:
                 ch
                 for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
                 if self._registry.is_healthy(ch.provider_url)
+                and not self._is_stale_channel(ch)
                 and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
             ]
             if candidates:
@@ -1921,7 +2008,9 @@ class TimpClient:
         if cand_url is not None:
             normalized = cand_url.rstrip("/")
             matching = [
-                ch for ch in active_for_model if ch.provider_url.rstrip("/") == normalized
+                ch
+                for ch in active_for_model
+                if ch.provider_url.rstrip("/") == normalized and not self._is_stale_channel(ch)
             ]
             if matching:
                 return matching[0].rates
@@ -2360,6 +2449,9 @@ class TimpClient:
             if q.provider_url.rstrip("/") == norm_url and isinstance(q.raw.get("execution_profile"), Mapping):
                 raw_ep = q.raw["execution_profile"]
                 break
+        if raw_ep is None and self._registry is not None and not self.config.provider_urls:
+            # Discovery only covers `provider_urls`, so ask this provider directly.
+            raw_ep = self._fetch_provider_quote(provider_url).raw.get("execution_profile")
         if raw_ep is None:
             env_mid = os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip()
             env_rid = os.environ.get("TIMP_EXECUTION_RUNTIME_ID", "").strip()
@@ -2484,14 +2576,28 @@ class TimpClient:
                 voucher_persisted = (
                     self._wallet.get_idempotency_record(attempt_idem) is not None
                 )
+                provider_fault = _is_failover_error(exc) or (
+                    self._registry is not None
+                    and self._registry.open_market
+                    and _is_market_provider_fault(exc)
+                )
+                if (
+                    voucher_persisted
+                    and provider_fault
+                    and cand_entry is not None
+                    and self._registry is not None
+                    and self._registry.open_market
+                ):
+                    # This request is committed to one provider, but the next one should avoid it.
+                    self._registry.provider_failed(cand_entry.url, _has_new_keys(exc))
                 if (
                     not resumed_existing_voucher
                     and not voucher_persisted
                     and cand_entry is not None
                     and self._registry is not None
-                    and _is_failover_error(exc)
+                    and provider_fault
                 ):
-                    self._registry.mark_unhealthy(cand_entry.url)
+                    self._registry.provider_failed(cand_entry.url, _has_new_keys(exc))
                     self._clear_verified_entry(cand_entry.url)
                     if not is_last:
                         _LOG.warning(
@@ -2513,6 +2619,8 @@ class TimpClient:
 
         With no provider reachable, a pending job can only be answered by `chat()`'s chain recovery.
         """
+        if self._registry is not None and self._registry.open_market:
+            return True
         if not self.config.provider_urls:
             return False
         try:

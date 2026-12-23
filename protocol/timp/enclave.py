@@ -347,7 +347,10 @@ class DstackTdxSigner(MeterSigner):
         nvattest_bin: str = "nvattest",
         gpu_verifier: str | None = None,
         timeout: float = 15.0,
+        ephemeral_keys: bool = False,
     ) -> None:
+        self.ephemeral_keys = ephemeral_keys
+        self._app_compose: str | None = None
         self.socket_path = socket_path or os.environ.get("DSTACK_SOCKET", DEFAULT_DSTACK_SOCKET)
         self.key_path = key_path
         self.key_subject = key_subject
@@ -412,6 +415,13 @@ class DstackTdxSigner(MeterSigner):
         with self._key_lock:
             if self._key is not None:
                 return self._key
+            if self.ephemeral_keys:
+                # dstack derives keys from the app, whose owner can later run other software under it.
+                # A random key exists only in this process, so only the measured software holds it.
+                key = SigningKey()
+                self._address = address_from_privkey(key)
+                self._key = key
+                return key
             resp = self._dstack_post(
                 ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
                 {"path": self.key_path, "purpose": self.key_subject, "subject": self.key_subject},
@@ -438,7 +448,10 @@ class DstackTdxSigner(MeterSigner):
 
         Using a stable dstack root-derived key ensures the enclave's TLS SPKI pin
         survives container restarts without invalidating buyer-pinned channels.
+        With `ephemeral_keys` the key is random, for the reason given in `_ensure_key`.
         """
+        if self.ephemeral_keys:
+            return _derive_p256_pem_from_seed(secrets.token_bytes(32), b"timp-ephemeral-tls")
         resp = self._dstack_post(
             ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
             {"path": key_path, "purpose": key_subject, "subject": key_subject},
@@ -456,6 +469,18 @@ class DstackTdxSigner(MeterSigner):
     def sign_digest(self, digest: bytes) -> bytes:
         key = self._ensure_key()
         return sign_digest(key, digest)
+
+    def app_compose(self) -> str | None:
+        """Return the deployed configuration document. Buyers compare it with the hash in RTMR3."""
+        if self._app_compose is None:
+            try:
+                info = self._dstack_post(("/Info", "/prpc/Dstack.Info", "/prpc/Tappd.Info"), {})
+                tcb = info.get("tcb_info")
+                tcb = json.loads(tcb) if isinstance(tcb, str) and tcb else tcb or {}
+                self._app_compose = info.get("app_compose") or tcb.get("app_compose")
+            except (RuntimeError, ValueError, AttributeError):
+                return None
+        return self._app_compose
 
     def _collect_gpu_evidence(self, report_data_hex: str) -> dict[str, Any] | None:
         if not self.enable_gpu_attestation:
@@ -630,6 +655,7 @@ class DstackTdxSigner(MeterSigner):
             "tdx_quote": raw_quote if quote_collected else None,
             "tdx_quote_bytes": len(parsed_quote) if parsed_quote is not None else 0,
             "event_log": quote_resp.get("event_log"),
+            "app_compose": self.app_compose(),
             "key_certificate_chain": list(self._key_chain),
             "gpu_evidence": gpu_evidence,
         }

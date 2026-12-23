@@ -144,6 +144,10 @@ def _verify_appraised_claims(
         "x-nvidia-gpu-driver-version": policy["driver_version"],
         "x-nvidia-gpu-vbios-version": policy["vbios_version"],
     }
+    # A policy may accept any unit of an approved model. The unit must still identify itself.
+    if policy["ueid"] == "*":
+        _require(isinstance(claims.get("ueid"), str) and bool(claims["ueid"]), "ueid")
+        del expected["ueid"]
     for name, value in expected.items():
         _require(type(claims.get(name)) is type(value) and claims.get(name) == value, name)
     _require(claims.get("secboot") is True, "GPU secure boot is not enabled")

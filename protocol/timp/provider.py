@@ -2879,6 +2879,10 @@ class ProviderService:
         self._attestation_sem = threading.BoundedSemaphore(max(1, int(config.max_concurrent_attestations)))
         self._attestation_rate_lock = threading.Lock()
         self._attestation_timestamps: deque[float] = deque()
+        self._shared_lock = threading.Lock()
+        self._shared_nonces: tuple[float, list[bytes]] = (-math.inf, [])
+        self._shared_reports: dict[bytes, dict[str, Any]] = {}
+        self._shared_retry_at = -math.inf
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
         self._stream_replay_lock = threading.Lock()
@@ -2954,8 +2958,49 @@ class ProviderService:
         h.update((caller_cache_salt or "").encode("utf-8"))
         return h.hexdigest()
 
+    def _shared_attestation(self, nonce: bytes) -> dict[str, Any] | None:
+        """Answer the challenge that all open-market buyers share, or return None for any other.
+
+        It is produced once per challenge and skips the rate limit, so junk challenges cannot stop
+        buyers from checking this machine.
+        """
+        w3 = getattr(self.verifier, "w3", None)
+        if w3 is None or self._tls_pubkey_sha256 is None:
+            return None
+        report = self._shared_reports.get(nonce)
+        if report is not None:
+            return report
+        with self._shared_lock:
+            now = time.monotonic()
+            if now - self._shared_nonces[0] > 5.0:
+                from timp.market import epoch_nonces
+
+                try:
+                    self._shared_nonces = (now, epoch_nonces(w3))
+                except Exception:
+                    self._shared_nonces = (now, self._shared_nonces[1])
+            if nonce not in self._shared_nonces[1]:
+                return None
+            report = self._shared_reports.get(nonce)
+            if report is None:
+                if now < self._shared_retry_at:
+                    raise RuntimeError("attestation is temporarily unavailable")
+                self._shared_retry_at = now + 5.0
+                report = self.signer.attestation_report(nonce, tls_pubkey_sha256=self._tls_pubkey_sha256)
+                self._shared_reports = {
+                    n: r for n, r in self._shared_reports.items() if n in self._shared_nonces[1]
+                } | {nonce: report}
+                self._shared_retry_at = -math.inf
+            return report
+
     def _run_bounded_attestation(self, nonce: bytes) -> dict[str, Any]:
         """Execute attestation generation under concurrency and rate-limit bounds."""
+        try:
+            shared = self._shared_attestation(nonce)
+        except RuntimeError as exc:
+            raise ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "attestation_error", str(exc)) from exc
+        if shared is not None:
+            return shared
         limit_per_min = max(1, int(self.config.max_attestations_per_minute))
         now_mono = time.monotonic()
         with self._attestation_rate_lock:
@@ -5773,6 +5818,7 @@ def _build_service_from_env() -> ProviderService:
         signer: MeterSigner = DstackTdxSigner(
             socket_path=os.environ.get("DSTACK_SOCKET"),
             key_path=os.environ.get("TIMP_DSTACK_KEY_PATH", "timp/v1/meter"),
+            ephemeral_keys=os.environ.get("TIMP_EPHEMERAL_KEYS", "0") == "1",
             model_id=model_id,
             enable_gpu_attestation=enable_gpu_attestation,
             nvattest_bin=nvattest_bin,

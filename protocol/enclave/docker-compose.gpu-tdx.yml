@@ -133,6 +133,8 @@ services:
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
       TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      # 1 = new random keys at every start. Required for the open market (spec/MARKET.md).
+      TIMP_EPHEMERAL_KEYS: "${TIMP_EPHEMERAL_KEYS:-0}"
       # Collect raw NVIDIA H200 CC evidence bound to TDX report_data on every
       # /v1/attestation request. Buyers independently appraise the raw evidence
       # locally via `nvattest --verifier local` (strict 8-field OCSP + RIM policy).
