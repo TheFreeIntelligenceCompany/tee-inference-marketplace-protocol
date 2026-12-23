@@ -164,9 +164,12 @@ def alone() -> Iterator[tuple[LocalMarket, Provider]]:
         yield running, item
 
 
-def wait(market: LocalMarket, seconds: int) -> None:
+def expire_deposits(market: LocalMarket, client: Any) -> int:
+    """Move the market's clock past the deadline of every deposit so far. Returns by how many seconds."""
+    seconds = client.config.channel_deadline_sec + 100
     market.w3.provider.make_request("evm_increaseTime", [seconds])
     market.w3.provider.make_request("evm_mine", [])
+    return seconds
 
 
 def usdc(market: LocalMarket, client: Any) -> int:
@@ -218,7 +221,7 @@ def test_deposit_comes_back_after_losing_the_wallet_file(
 
     assert timp([*command, "--from-block", "0"]) == 0  # Not expired yet.
     assert usdc(market, client) == start - 50_000
-    wait(market, 3_700)
+    expire_deposits(market, client)
     capsys.readouterr()
     assert timp(command) == 0 and "--from-block" in capsys.readouterr().out
     assert usdc(market, client) == start - 50_000
@@ -235,7 +238,7 @@ def test_reclaim_survives_a_refused_search_and_channels_closed_by_others(
     start = usdc(market, client)
     first = deposit(client, item, 5_000)
     second = deposit(client, item, 60_000)
-    wait(market, 3_700)
+    expire_deposits(market, client)
     market.w3.eth.wait_for_transaction_receipt(
         market.channel.functions.close(first.channel_id).transact({"from": market.owner})
     )
@@ -258,7 +261,7 @@ def test_proxy_takes_deposits_back_by_itself(alone: tuple[LocalMarket, Provider]
     start = usdc(market, client)
     small = deposit(client, item, 500)
     deposit(client, item, 6_000)
-    wait(market, 3_700)
+    expire_deposits(market, client)
     client.close()
 
     @contextmanager
@@ -291,7 +294,7 @@ def test_automatic_reclaim_does_not_disturb_requests(alone: tuple[LocalMarket, P
     market, item = alone
     client = market.buyer()
     old = deposit(client, item, 5_000)
-    wait(market, 3_700)
+    ahead = expire_deposits(market, client)
     entered, release, real = threading.Event(), threading.Event(), item.service.handle_infer
 
     def slow(body: Any) -> Any:
@@ -299,9 +302,9 @@ def test_automatic_reclaim_does_not_disturb_requests(alone: tuple[LocalMarket, P
         assert release.wait(60)
         return real(body)
 
-    # The market's clock is an hour ahead now. The first deposit has expired, new ones must be valid.
-    object.__setattr__(client.config, "channel_deadline_sec", 7_200)
-    object.__setattr__(client.config, "voucher_ttl_sec", 4_300)
+    # The market's clock is ahead now. The first deposit has expired, new ones must be valid.
+    object.__setattr__(client.config, "channel_deadline_sec", 3 * ahead)
+    object.__setattr__(client.config, "voucher_ttl_sec", 2 * ahead)
     client.wallet._db.execute("UPDATE channels SET deadline = ?", (int(time.time()) - 1,))
     before = deposit(client, item, 1_000)
     item.service.handle_infer = slow  # type: ignore[method-assign]
@@ -512,10 +515,10 @@ def test_budget_counts_only_money_that_is_locked_now(alone: tuple[LocalMarket, P
     with pytest.raises(InsufficientBudgetError, match="timp reclaim"):
         deposit(client, item, 59_000)
 
-    wait(market, 3_700)
+    ahead = expire_deposits(market, client)
     real = time.time
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(client_module.time, "time", lambda: real() + 3_700)
+        patch.setattr(client_module.time, "time", lambda: real() + ahead)
         # The first deposit is too small to matter. The second one is still in the contract.
         assert client._committed_budget() == live.deposit
         market.w3.eth.wait_for_transaction_receipt(
