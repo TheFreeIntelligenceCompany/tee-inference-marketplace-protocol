@@ -2815,6 +2815,7 @@ class ProviderConfig:
     rates: tuple[int, int, int, int]
     min_margin_seconds: int = 90
     outbox_bearer_token: str | None = None
+    market_address: str | None = None  # Open market only: where the payee names its daily key.
     max_request_bytes: int = 1_048_576
     require_request_binding: bool = True
     allow_eip1271: bool = False
@@ -3256,16 +3257,38 @@ class ProviderService:
         """
         return self.config.min_margin_seconds + float(getattr(self.backend, "timeout", 0.0))
 
+    def _is_daily_key(self, signer: str) -> bool:
+        """Ask the market contract. Anybody can sign something, so these questions share a few slots."""
+        w3 = getattr(self.verifier, "w3", None)
+        if w3 is None or not self.config.market_address:
+            return False
+        if not self._unpaid_slots.acquire(timeout=1.0):
+            raise ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "server_busy", "too many unverified requests")
+        try:
+            from timp.market import daily_key
+
+            return daily_key(w3, self.config.market_address, self.config.provider_address) == signer
+        except Exception as exc:
+            logging.getLogger(__name__).warning("could not read the daily key: %s", type(exc).__name__)
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE, "rpc_unavailable", "could not read the daily key from the market contract"
+            ) from None
+        finally:
+            self._unpaid_slots.release()
+
     def check_owner(self, signature: Any) -> None:
-        """Require the payee's signature. Holders of the outbox token must not be able to stop the machine."""
+        """Require the signature of the payee or its daily key. The outbox token must not be able to stop the machine."""
         text = f"TIMP drain {self.signer.address}"
         try:
             signer = Account.recover_message(encode_defunct(text=text), signature=signature)
         except Exception:
             signer = None
-        if signer != self.config.provider_address:
+        if signer != self.config.provider_address and (signer is None or not self._is_daily_key(signer)):
             raise ProviderError(
-                HTTPStatus.FORBIDDEN, "forbidden", f"needs the payee key's EIP-191 signature of {text!r}"
+                HTTPStatus.FORBIDDEN,
+                "forbidden",
+                f"needs an EIP-191 signature of {text!r} by the payee key, or by its daily key if the operator settings "
+                "of this machine have TIMP_MARKET_ADDRESS",
             )
 
     def drain(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -5859,7 +5882,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         self.server.keep_connection(self.client_address)
 
     def _require_drain_auth(self) -> None:
-        """Earnings are nobody else's business: accept the payee's signature or the keeper's token."""
+        """Earnings are nobody else's business: accept the signature that drains, or the keeper's token."""
         kind, _, signature = self.headers.get("Authorization", "").partition(" ")
         if kind != "TIMP-Drain":
             self._require_outbox_auth()
@@ -6084,7 +6107,7 @@ def _parse_confirmations_env(raw: str | None) -> int | None:
 
 
 def _load_operator_settings(path: Path = Path("/run/timp-operator.json")) -> None:
-    """Read the two settings that an open-market operator supplies outside the measured compose file.
+    """Read the settings that an open-market operator supplies outside the measured compose file.
 
     Market machines have no key service, so dstack cannot give them encrypted variables. Nothing
     here may affect what the provider does with prompts: a dishonest RPC can only deny service.
@@ -6096,6 +6119,9 @@ def _load_operator_settings(path: Path = Path("/run/timp-operator.json")) -> Non
         if not isinstance(settings.get(name), str) or not settings[name]:
             raise ValueError(f"operator settings need {name}")
         os.environ[name] = settings[name]
+    market = settings.get("TIMP_MARKET_ADDRESS")  # Optional: lets the payee's daily key drain the machine.
+    if market is not None:
+        os.environ["TIMP_MARKET_ADDRESS"] = to_checksum_address(market)
 
 
 def _build_service_from_env() -> ProviderService:
@@ -6166,6 +6192,7 @@ def _build_service_from_env() -> ProviderService:
         rates=rates,
         min_margin_seconds=int(os.environ.get("TIMP_MIN_MARGIN_SECONDS", "90")),
         outbox_bearer_token=outbox_token,
+        market_address=os.environ.get("TIMP_MARKET_ADDRESS") or None,
         allowed_model_aliases=allowed_aliases,
         max_concurrent_attestations=int(os.environ.get("TIMP_MAX_CONCURRENT_ATTESTATIONS", "2")),
         max_attestations_per_minute=int(os.environ.get("TIMP_MAX_ATTESTATIONS_PER_MINUTE", "60")),

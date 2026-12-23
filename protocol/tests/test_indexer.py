@@ -34,6 +34,11 @@ def story() -> Iterator[SimpleNamespace]:
         client = market.buyer()
         charge = client.chat(market.model, [{"role": "user", "content": "hi"}], max_tokens=16).charge_micro_usdc
         assert market.settle(good).settled_count == 1
+        market.send(good.account, market.usdc.functions.approve(market.contract.address, 2 * BOND))
+        market.send(good.account, fns["raise"](1, 2 * BOND))
+        daily = market.wallet()[0].address
+        for key in (market.owner, daily):
+            market.send(good.account, fns.setDailyKey(key))
         market.send(good.account, fns.update(1, list(CHEAPER), good.url.encode()))
         leaver = market.provider()
         leaver.list_directly(EVIL)  # 2
@@ -47,7 +52,7 @@ def story() -> Iterator[SimpleNamespace]:
         # A block only for each transaction, so that the head holds still.
         market.w3.provider.make_request("evm_setIntervalMining", [0])
         market.w3.provider.make_request("evm_setAutomine", [True])
-        yield SimpleNamespace(market=market, good=good, leaver=leaver, buyer=client, charge=charge)
+        yield SimpleNamespace(market=market, good=good, leaver=leaver, buyer=client, charge=charge, daily=daily)
 
 
 def args_for(story: SimpleNamespace, directory: Path, name: str = "market") -> list[str]:
@@ -73,10 +78,11 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
     assert good == {
         "id": 1,
         "provider": story.good.account.address,
+        "daily_key": story.daily,
         "model": model,
         "url": story.good.url,
         "rates": list(CHEAPER),
-        "bond": BOND,
+        "bond": 2 * BOND,
         "state": "active",
         "listed_at": paid_until - 30 * 86_400,
         "paid_until": paid_until,
@@ -84,11 +90,12 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
         "provider_gross": story.charge,
     }
     assert (evil["state"], evil["url"], gone["state"], gone["url"]) == ("leaving", None, "gone", None)
+    assert evil["daily_key"] is None
     assert evil["provider_jobs"] == evil["provider_gross"] == 0
     assert "script" not in (tmp_path / "market.json").read_text("utf-8")
     assert out["models"] == [{"model": model, "providers": 1, "min_rates": list(CHEAPER)}]
     creator = out["creator"]
-    assert (creator["listing_fees"], creator["answer_fees"], creator["unswept"]) == (3 * FEE, 0, 0)
+    assert (creator["listing_fees"], creator["answer_fees"], creator["unswept"]) == (4 * FEE, 0, 0)
     assert creator["daily"] == [
         {
             "date": time.strftime("%Y-%m-%d", time.gmtime(good["listed_at"])),
@@ -104,7 +111,7 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
         *creator["daily"][1:],  # The clock jumped a week, or the test ran over midnight.
     ]
     assert sum(d["listings"] for d in creator["daily"]) == 3
-    assert sum(d["listing_fees"] for d in creator["daily"]) == 3 * FEE
+    assert sum(d["listing_fees"] for d in creator["daily"]) == 4 * FEE
     again = (tmp_path / "market.json").read_bytes()
     run(story, tmp_path)
     assert (tmp_path / "market.json").read_bytes() == again
@@ -112,13 +119,15 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
 
 def test_continuing_equals_indexing_from_scratch(story: SimpleNamespace, tmp_path: Path) -> None:
     market = story.market
-    market.send(story.good.account, market.usdc.functions.approve(market.contract.address, FEE))
+    market.send(story.good.account, market.usdc.functions.approve(market.contract.address, 2 * FEE))
     before = run(story, tmp_path)  # The next event is in the very next block.
     market.send(story.good.account, market.contract.functions.renew(1))
     market.send(story.good.account, market.contract.functions.update(1, list(RATES), story.good.url.encode()))
+    market.send(story.good.account, market.contract.functions.setDailyKey("0x" + "00" * 20))
     after = run(story, tmp_path)
-    assert after["creator"]["listing_fees"] == before["creator"]["listing_fees"] + FEE
-    assert after["creator"]["unswept"] == FEE
+    assert (before["listings"][0]["daily_key"], after["listings"][0]["daily_key"]) == (story.daily, None)
+    assert after["creator"]["listing_fees"] == before["creator"]["listing_fees"] + 2 * FEE
+    assert after["creator"]["unswept"] == 2 * FEE
     assert after["listings"][0]["rates"] == list(RATES)
     assert after == run(story, tmp_path, "scratch")
 

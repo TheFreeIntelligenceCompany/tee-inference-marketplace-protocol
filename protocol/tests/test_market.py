@@ -702,7 +702,7 @@ def test_boot_log_names_cannot_hide_an_event() -> None:
         measured_compose_hash([{"imr": 3, "event": "compose-hash:", "event_payload": "00"}], "00" * 48)
 
 
-def test_operator_settings_are_limited_to_two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_operator_settings_are_limited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "environ", {})
     path = tmp_path / "operator.json"
     _load_operator_settings(path)
@@ -712,6 +712,13 @@ def test_operator_settings_are_limited_to_two(tmp_path: Path, monkeypatch: pytes
     path.write_text(json.dumps({**wanted, "TIMP_UPSTREAM_URL": "http://evil.example"}), "utf-8")
     _load_operator_settings(path)
     assert os.environ == wanted
+    market = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+    path.write_text(json.dumps({**wanted, "TIMP_MARKET_ADDRESS": market.lower()}), "utf-8")
+    _load_operator_settings(path)
+    assert os.environ == {**wanted, "TIMP_MARKET_ADDRESS": market}
+    path.write_text(json.dumps({**wanted, "TIMP_MARKET_ADDRESS": "0x12"}), "utf-8")
+    with pytest.raises(ValueError):
+        _load_operator_settings(path)
 
 
 def _entry(market: LocalMarket, url: str, meter: str) -> ProviderEntry:
@@ -920,6 +927,120 @@ def test_provider_life_cycle(market: LocalMarket, capsys: pytest.CaptureFixture[
     )
     assert "error" not in result, result
     assert bond == 100_000_000 and start - usdc.balanceOf(item.account.address).call() == bond + 2_000_000
+
+
+def test_bond_is_raised_without_leaving(alone: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    listing = str(_id_of(alone, item.url))
+    paid_until = _state(alone, int(listing))[1]
+    balance = alone.usdc.functions.balanceOf(item.account.address).call
+    before = balance()
+    capsys.readouterr()
+
+    assert item.cli("raise", listing, "--bond", "250000000") == 0
+    out = capsys.readouterr().out
+    assert f"raise listing {listing}" in out and "bond is now 250000000" in out and "at most 1500000 " in out
+    assert "30 days cost 2500000 " in out
+    assert _state(alone, int(listing))[3] == 250_000_000 and _state(alone, int(listing))[1] == paid_until
+    assert before - balance() == 151_500_000
+
+    # Paid 60 days ahead, 45 of them left: the added 100 USDC cost one and a half periods.
+    assert item.cli("renew", listing) == 0
+    _later(alone, 15)
+    before = balance()
+    assert item.cli("raise", listing, "--bond", "350000000") == 0
+    assert 101_499_000 < before - balance() <= 101_500_000
+    capsys.readouterr()
+
+    stranger, stranger_file = alone.wallet()
+    for args, options, text in (
+        (("raise", listing, "--bond", "350000000"), {}, "350000000 micro-USDC already"),
+        (("raise", listing, "--bond", "1"), {}, "must be higher"),
+        (("raise", "999", "--bond", "1"), {}, "does not exist"),
+        (("raise", listing, "--bond", "99000000000"), {}, "this costs"),
+        (("raise", listing, "--bond", "360000000"), {"key_file": stranger_file}, f"{stranger.address} is not its daily key"),
+    ):
+        assert item.cli(*args, **options) == 1, args
+        assert text in capsys.readouterr().err, args
+    _later(alone, 46)
+    assert item.cli("raise", listing, "--bond", "360000000") == 1
+    assert "`renew` it first" in capsys.readouterr().err
+    assert item.cli("exit", listing) == 0
+    capsys.readouterr()
+    assert item.cli("raise", listing, "--bond", "360000000") == 1
+    assert "left the market" in capsys.readouterr().err
+    assert _state(alone, int(listing))[3] == 350_000_000
+
+
+def test_daily_key_works_but_cannot_take_money(alone: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
+    item = alone.provider()
+    owner = item.account.address
+    daily, daily_file = alone.wallet()
+    policy = ("--policy", str(alone.policy_file))
+    assert item.register() == 0
+    listing = str(_id_of(alone, item.url))
+    capsys.readouterr()
+
+    def by_daily(*args: str) -> int:
+        return item.cli(*args, key_file=daily_file)
+
+    moved = item.url.replace("127.0.0.1", "localhost")
+    assert by_daily("update", listing, moved, *policy) == 1
+    assert "not its daily key" in capsys.readouterr().err
+    for wrong, text in ((daily.address.lower(), "not a checksummed address"), (owner, "must be another one")):
+        assert item.cli("daily-key", wrong) == 1
+        assert text in capsys.readouterr().err
+    assert item.cli("daily-key", daily.address) == 0
+    assert f"{daily.address} may update and raise the listings of {owner}" in capsys.readouterr().out
+    assert item.cli("daily-key", daily.address) == 0 and "Nothing to do" in capsys.readouterr().out
+    assert alone.cli("show", listing) == 0 and f"daily key {daily.address}" in capsys.readouterr().out
+
+    assert by_daily("update", listing, moved, *policy) == 0
+    assert by_daily("raise", listing, "--bond", "200000000") == 0
+    assert by_daily("renew", listing) == 0
+    state = Listing.from_chain(int(listing), _state(alone, int(listing)))
+    assert (state.provider, state.bond, state.url) == (owner, 200_000_000, moved)
+    alone.buyer().chat(alone.model, ASK, max_tokens=16)
+    assert alone.settle(item).settled_count == 1
+    earned = alone.channel.functions.credit(owner).call()
+    assert earned > 0
+
+    # A thief with the daily key.
+    thief = alone.wallet()[0]
+    capsys.readouterr()
+    assert by_daily("exit", listing) == 1 and "does not own that listing" in capsys.readouterr().err
+    assert by_daily("register", item.url, "--bond", "100000000", *policy) == 1
+    assert "a daily key cannot" in capsys.readouterr().err
+    assert by_daily("collect", "--contract", alone.channel.address, "--to", thief.address) == 0
+    assert "Only the key of the payee can collect" in capsys.readouterr().out
+    assert by_daily("daily-key", thief.address) == 0, "names a daily key of its own, which has no listings"
+    assert alone.contract.functions.dailyKeyOf(owner).call() == daily.address
+    assert alone.channel.functions.credit(owner).call() == earned
+
+    # The owner replaces it, leaves, and gets everything.
+    assert item.cli("daily-key", "none") == 0 and "no daily key any more" in capsys.readouterr().out
+    assert by_daily("raise", listing, "--bond", "300000000") == 1
+    assert "is not its daily key" in capsys.readouterr().err
+    assert item.cli("exit", listing) == 0
+    _later(alone, 7)
+    assert by_daily("withdraw", listing, "--to", thief.address) == 1
+    balance = alone.usdc.functions.balanceOf
+    before = balance(owner).call()
+    assert item.cli("withdraw", listing) == 0 and item.cli("collect", "--contract", alone.channel.address) == 0
+    assert balance(owner).call() - before == 200_000_000 + earned
+
+
+def test_update_refuses_a_listing_of_another_owner(alone: LocalMarket, capsys: pytest.CaptureFixture[str]) -> None:
+    """One daily key can work for two owners. It must not point the listing of one at the machine of the other."""
+    first, second = alone.provider(), alone.provider(CHEAP)
+    daily, daily_file = alone.wallet()
+    for item in (first, second):
+        assert item.register() == 0 and item.cli("daily-key", daily.address) == 0
+    listing = str(_id_of(alone, first.url))
+    capsys.readouterr()
+    assert first.cli("update", listing, second.url, "--policy", str(alone.policy_file), key_file=daily_file) == 1
+    assert f"belongs to {first.account.address}" in capsys.readouterr().err
 
 
 def test_commands_refuse_an_address_without_a_market(
