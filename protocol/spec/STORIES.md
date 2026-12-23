@@ -62,7 +62,7 @@ with the OpenAI interface, so checks of machines stay in one code base.
 | C11 | I set a limit per day. When it is reached I am told, and tomorrow it works again. | client | Missing: the budget is one total for all time |
 | C12 | I use my own rules: price cap, minimum bond, accepted software and hardware. | policy file | Works: `test_processor_allowlist`, `test_expired_departed_and_small_listings_are_not_used` |
 | C13 | I see balance, locked deposits, spending, and the cost of each answer. | `timp status`, Typo footer | Partly: `status` and the header `x-timp-charge` exist. Typo does not show it |
-| C14 | I create, back up and import a wallet in the app. My agent's tools cannot read the key. | Typo | Missing in Typo: no import or backup, the key file is not on its deny list |
+| C14 | I create, back up and import a wallet in the app. My agent's tools cannot read the key. | Typo | Planned in Typo |
 | C15 | The app starts the proxy itself, with one port and one token. | Typo | Missing in Typo: ports 8787 and 18799 and the default token do not match |
 | C16 | I read a long answer while it is written, and can stop it. | client, provider | Missing: in the market the whole answer is checked first |
 | C17 | A coding agent gets long answers. If one is cut off, it is told so. | provider | Partly: at most about 4,000 tokens per answer |
