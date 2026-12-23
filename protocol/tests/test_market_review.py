@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
 from pathlib import Path
@@ -636,6 +637,54 @@ def test_keeper_command_keeps_running_and_says_what_it_does(
             for keeper in running:
                 keeper.stop()
         assert done.result(30) == 0
+
+
+@pytest.mark.parametrize("node", ["down", "refuses"])
+@pytest.mark.parametrize("once", [True, False])
+def test_keeper_never_shows_the_address_of_its_node(
+    node: str, once: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    """The address holds the API key, and errors of the connection quote it, also in a traceback."""
+
+    class Refuses(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_error(401)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Refuses)
+    if node == "down":
+        server.server_close()
+    else:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", "0x" + "11" * 32)
+
+    def run_forever(self: Any, **_options: Any) -> None:
+        self._log_problems(self.settle_once())
+        try:
+            self.w3.eth.get_balance(self.sender)
+        except Exception:
+            keeper_module.logger.exception("Unhandled error")
+
+    monkeypatch.setattr(keeper_module.KeeperService, "run_forever", run_forever)
+    command = [
+        "--rpc-url", f"http://127.0.0.1:{server.server_port}/v2/SECRETKEY?key=SECRETKEY", "--contract", "0x" + "11" * 20,
+        "--provider-url", "http://127.0.0.1:1", "--allow-insecure-http", "--allow-unpinned-origins",
+        "--tx-state-path", str(tmp_path / "tx.json"), "--close-expired" if once else "--poll-interval",
+        "0x" + "22" * 32 if once else "1", *(["--once"] if once else []),
+    ]  # fmt: skip
+    try:
+        keeper_module.main(command)
+    finally:
+        if node == "refuses":
+            server.shutdown()
+            server.server_close()
+    shown = capsys.readouterr()
+    text = shown.out + shown.err + caplog.text
+    assert "the blockchain node failed" in text
+    assert "SECRETKEY" not in text
 
 
 def test_keeper_refuses_a_gas_rule_that_would_do_nothing(
