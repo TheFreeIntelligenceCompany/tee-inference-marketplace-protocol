@@ -5,7 +5,7 @@ import {BilateralChannel, ChannelToken} from "../src/BilateralChannel.sol";
 import {DeliveryChannel} from "../src/DeliveryChannel.sol";
 import {MarketChannel} from "../src/MarketChannel.sol";
 import {MockUSDC} from "./MockUSDC.sol";
-import {Vm} from "./DeliveryChannel.t.sol";
+import {DeliveryChannelHandler, Vm} from "./DeliveryChannel.t.sol";
 
 contract MarketChannelTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -139,5 +139,43 @@ contract MarketChannelTest {
         this._deploy(100, address(0));
         vm.expectRevert(MarketChannel.InvalidFee.selector);
         this._deploy(100, address(token));
+        // The address of the contract created next.
+        uint8 nonce = uint8(VmNonce(address(vm)).getNonce(address(this)));
+        address self = address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", address(this), nonce)))));
+        vm.expectRevert(MarketChannel.InvalidFee.selector);
+        this._deploy(100, self);
+    }
+}
+
+interface VmNonce {
+    function getNonce(address account) external view returns (uint64);
+}
+
+contract MarketChannelHandler is DeliveryChannelHandler {
+    address private constant CREATOR = address(0xFEE);
+
+    function _deploy(ChannelToken asset) internal override returns (DeliveryChannel) {
+        return new MarketChannel(asset, 500, CREATOR);
+    }
+
+    function _otherCredit() internal view override returns (uint256) {
+        return channel.credit(CREATOR);
+    }
+}
+
+contract MarketChannelInvariant {
+    MarketChannelHandler private handler;
+
+    function setUp() public {
+        handler = new MarketChannelHandler();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(handler);
+    }
+
+    function invariant_conservationOfFundsWithFee() public view {
+        handler.verify();
     }
 }

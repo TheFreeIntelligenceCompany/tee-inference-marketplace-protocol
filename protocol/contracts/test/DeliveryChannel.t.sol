@@ -1940,9 +1940,17 @@ contract DeliveryChannelHandler {
     uint256 private totalMinted;
     uint256 private saltNonce;
 
+    function _deploy(ChannelToken asset) internal virtual returns (DeliveryChannel) {
+        return new DeliveryChannel(asset);
+    }
+
+    function _otherCredit() internal view virtual returns (uint256) {
+        return 0;
+    }
+
     constructor() {
         token = new MockUSDC();
-        channel = new DeliveryChannel(ChannelToken(address(token)));
+        channel = _deploy(ChannelToken(address(token)));
         buyers[0] = vm.addr(BUYER_BASE_KEY);
         buyers[1] = vm.addr(BUYER_BASE_KEY + 1);
 
@@ -2080,7 +2088,7 @@ contract DeliveryChannelHandler {
 
         uint256 totalUnclaimedCredits =
             channel.credit(buyers[0]) + channel.credit(buyers[1]) + channel.credit(providers[0])
-                + channel.credit(providers[1]);
+                + channel.credit(providers[1]) + _otherCredit();
 
         uint256 totalPartyBalances =
             token.balanceOf(buyers[0]) + token.balanceOf(buyers[1]) + token.balanceOf(providers[0])

@@ -92,10 +92,14 @@ def test_both_contracts_are_deployed_and_recorded(chain: Any) -> None:
         ({"LISTING_FEE_BPS": "1%"}, "whole number"),
         ({"EXPECTED_CHAIN_ID": "8453"}, "EXPECTED_CHAIN_ID is 8453"),
         ({"TOKEN_ADDRESS": RECIPIENT}, "no contract at TOKEN_ADDRESS"),
+        ({"TOKEN_ADDRESS": "a contract that is no token"}, "not a token with 6 decimals"),
     ],
 )
 def test_deployment_stops_before_it_sends_anything(chain: Any, change: dict[str, str], message: str) -> None:
     w3, env, root = chain
+    if "no token" in change.get("TOKEN_ADDRESS", ""):
+        other, _ = devnet._deploy_contract(w3, w3.eth.accounts[0], "DeliveryChannel", env["TOKEN_ADDRESS"])
+        change = {"TOKEN_ADDRESS": other.address}
     block = w3.eth.block_number
     result = _run(root, {**env, **change})
     assert result.returncode == 1 and message in result.stderr, result.stderr
@@ -134,6 +138,29 @@ def test_sent_contracts_are_recorded_when_the_deployment_breaks_off(
     for key in ("provider_market", "market_channel"):
         assert w3.eth.get_code(w3.to_checksum_address(record[key])) and record[f"{key}_confirmed"] is node_answers
     assert "nothing was deployed" not in result.stderr
+
+
+@pytest.mark.parametrize("lost", ["all", "second"])
+def test_contracts_are_recorded_when_the_node_took_them_without_an_answer(
+    chain: Any, tmp_path: Path, lost: str
+) -> None:
+    w3, env, root = chain
+    run = root / "contracts/broadcast/DeployMarket.s.sol/31337/run-latest.json"
+    first = 0 if lost == "all" else 1
+    strip = f"""python3 -c '
+import json
+d = json.load(open("{run}"))
+d["receipts"] = d["receipts"][:{first}]
+for tx in d["transactions"][{first}:]:
+    tx["hash"] = None
+json.dump(d, open("{run}", "w"))'"""
+    _shim(tmp_path, "forge", f'"$REAL" "$@"\n{strip}\nexit 1')
+    out = tmp_path / "record.json"
+    result = _run(root, {**env, "DEPLOYMENT_OUT": str(out), "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert result.returncode != 0 and "nothing was deployed" not in result.stderr
+    record = json.loads(out.read_text())
+    for key in ("provider_market", "market_channel"):
+        assert w3.eth.get_code(w3.to_checksum_address(record[key])) and record[f"{key}_confirmed"] is True
 
 
 @pytest.mark.parametrize("ending", ["\r", "\n", "zz"])

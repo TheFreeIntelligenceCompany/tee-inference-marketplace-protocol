@@ -284,6 +284,15 @@ contract ProviderMarketTest {
         assert(market.get(id).paidUntil == T0 + 90 days);
     }
 
+    function test_renew_costsTheFeeForItsOwnBond() public {
+        vm.prank(ALICE);
+        uint256 id = market.register(A, _rates(), "https://a", 3 * MIN);
+        uint256 before = market.accruedFees();
+        vm.prank(BOB);
+        market.renew(id);
+        assert(market.accruedFees() - before == 3 * FEE && usdc.balanceOf(BOB) == 10_000e6 - 3 * FEE);
+    }
+
     function test_renew_whenExpiredStartsFromNow() public {
         uint256 id = _reg(ALICE, A);
         vm.warp(T0 + 45 days);

@@ -15,7 +15,8 @@ Required environment variables. None has a default, because no value can be chan
   MIN_BOND_MICRO_USDC  Smallest bond of a listing, in micro-USDC
   LISTING_FEE_BPS      Listing fee for each 30 days, in basis points of the bond (0 to 1000)
   ANSWER_FEE_BPS       Creator's share of each answer, in basis points (0 to 500)
-  FEE_RECIPIENT        Address that receives both fees, with checksum capitals
+  FEE_RECIPIENT        Address that receives both fees, with checksum capitals. It must be a wallet that can call
+                       withdraw on MarketChannel, so not a deposit address of an exchange.
 
 Optional environment variables:
   DEPLOYMENT_OUT       New file for the record (default: deployments/market-<chain id>-<UTC time>.json)
@@ -84,6 +85,9 @@ CHAIN_ID="$(cast chain-id --rpc-url "${RPC_URL}" | tr -d '[:space:]')"
 [[ "$(cast code "${TOKEN_ADDRESS}" --rpc-url "${RPC_URL}")" != "0x" ]] \
   || fail "there is no contract at TOKEN_ADDRESS ${TOKEN_ADDRESS} on chain ${CHAIN_ID}."
 
+[[ "$(cast call "${TOKEN_ADDRESS}" "decimals()(uint8)" --rpc-url "${RPC_URL}" 2>/dev/null)" == "6" ]] \
+  || fail "TOKEN_ADDRESS ${TOKEN_ADDRESS} is not a token with 6 decimals, as USDC is."
+
 # Decide on the record before anything is sent, so that a finished deployment is always recorded.
 OUT="${DEPLOYMENT_OUT:-${PROTOCOL_DIR}/deployments/market-${CHAIN_ID}-$(date -u +%Y%m%dT%H%M%SZ).json}"
 [[ "${OUT}" == /* ]] || OUT="${PWD}/${OUT}"
@@ -124,6 +128,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 source, out, started = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
 nothing = "Error: nothing was deployed."
@@ -142,9 +147,31 @@ record = {
     "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 sent = confirmed = 0
+
+
+def is_deployed(address):
+    """Ask for 10 seconds. The node can have taken a transaction although Foundry saw only an error."""
+    command = ["cast", "code", address, "--rpc-url", env["RPC_URL"]]
+    for _ in range(5):
+        try:
+            answer = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            if answer.returncode == 0 and len(answer.stdout.strip()) > 2:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(2)
+    print(f"Warning: check {address} before you run this again. A transaction may still be on its way.", file=sys.stderr)
+    return False
+
+
 for tx in run["transactions"]:
     key = {"ProviderMarket": "provider_market", "MarketChannel": "market_channel"}.get(tx.get("contractName"))
-    if key is None or not tx.get("hash"):
+    if key is None:
+        continue
+    if not tx.get("hash"):
+        if is_deployed(tx["contractAddress"]):
+            sent, confirmed = sent + 1, confirmed + 1
+            record |= {key: tx["contractAddress"], f"{key}_tx": None, f"{key}_confirmed": True}
         continue
     receipt = receipts.get(tx["hash"].lower())
     if receipt is None:  # Foundry stopped before it saw the receipt.
