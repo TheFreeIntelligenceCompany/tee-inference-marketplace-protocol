@@ -870,9 +870,12 @@ class ProviderRegistry:
             else:
                 self._unhealthy_until[key] = self._clock() + float(ttl_s)
 
-    def provider_failed(self, url: str, new_keys: bool = False) -> None:
-        """Record a fault during a request. `new_keys` means that the pinned TLS key changed."""
-        self.mark_unhealthy(url)
+    def provider_failed(self, entry: ProviderEntry, new_keys: bool = False) -> None:
+        """Record a fault during a request. `new_keys` means that the machine has other keys than `entry`."""
+        self.mark_unhealthy(entry.url)
+
+    def close(self) -> None:
+        """Release what the registry holds open."""
 
     def mark_healthy(self, url: str) -> None:
         """Clear any unhealthy mark for a provider URL immediately."""

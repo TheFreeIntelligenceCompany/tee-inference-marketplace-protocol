@@ -130,7 +130,7 @@ def test_quote_above_listed_price_or_buyer_cap_is_not_funded() -> None:
 # --- funding ---------------------------------------------------------------
 
 
-def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
+def test_interrupted_open_is_adopted_and_counts_as_locked(tmp_path) -> None:
     with _live_stack() as stack:
         key, addr = stack.fund_buyer(1_000_000)
         cfg = TimpConfig(
@@ -155,13 +155,9 @@ def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
             assert channel.deposit == deposited
             assert before - balance() == deposited, "retry must not deposit twice"
 
-            # Only the spent part of an expired channel counts against the budget.
-            spent = deposited // 4
-            with (
-                mock.patch.object(client._wallet, "channel_capacity", return_value=deposited - spent),
-                mock.patch("timp.client.time.time", return_value=channel.deadline + 1),
-            ):
-                assert client._committed_budget() == spent
+            # An expired channel counts with what it still holds: here everything, until it is reclaimed.
+            with mock.patch("timp.client.time.time", return_value=channel.deadline + 1):
+                assert client._committed_budget() == deposited
 
 
 def _open_but_do_not_adopt(client) -> int:

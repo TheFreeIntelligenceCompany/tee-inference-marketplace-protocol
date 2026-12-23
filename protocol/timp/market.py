@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import http.client
 import importlib.util
 import ipaddress
 import json
@@ -24,17 +25,25 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
 
 from eth_account import Account
+from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
 from timp.buyer import (
+    CollateralError,
+    TLSPinMismatchError,
+    _build_pinned_ssl_context,
     _decode_quote_bytes,
     _parse_tdx_quote_body,
+    _read_bounded,
+    extract_cert_spki_sha256,
+    guard_connection,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
 )
@@ -71,6 +80,9 @@ FULL_SEARCH_SECONDS = 3_600.0
 MIN_SEARCH_INTERVAL = 5.0
 MAX_COOLDOWN = 3_600.0
 KNOWN_COOLDOWN = 60.0
+MISMATCH_SECONDS = 600.0
+DRAIN_POLL_SECONDS = 3.0
+DEFAULT_MAX_PRICE = 100_000_000  # Also the default in `TimpConfig`.
 
 _LISTING = {
     "name": "listing",
@@ -116,9 +128,21 @@ MARKET_ABI: list[dict[str, Any]] = [
         view=True,
     ),
 ]
+# Plain text for each error of the contract. Without it, people see only a hexadecimal code.
+_CONTRACT_ERRORS = {
+    "InvalidListing": "the contract refused this model or address",
+    "BondTooSmall": "the bond is below the market's minimum",
+    "NotProvider": "this key does not own that listing, or its bond has already been withdrawn",
+    "NotActive": "that listing does not exist or has left the market",
+    "NotExpired": "that listing can only be removed 14 days after it expires",
+    "TooEarly": "that listing is already paid more than 30 days ahead",
+    "BondLocked": "the bond is locked until 7 days after the listing leaves the market",
+    "TransferFailed": "the token transfer failed; check the USDC balance and the receiving address",
+}
 _TOKEN_ABI = [
     _fn("approve", [("spender", "address"), ("amount", "uint256")], ["bool"]),
     _fn("allowance", [("owner", "address"), ("spender", "address")], ["uint256"], view=True),
+    _fn("balanceOf", [("owner", "address")], ["uint256"], view=True),
 ]
 
 
@@ -147,8 +171,8 @@ def epoch_nonces(w3: Any) -> list[bytes]:
 # ---------------------------------------------------------------------------
 
 
-_HOST = re.compile(r"(?=.{1,190}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
-_UNROUTABLE_V6 = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")]
+_HOST = re.compile(r"(?=.{1,186}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+_UNROUTABLE_V6 = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "::/96", "::ffff:0:0:0/96", "fec0::/10")]
 
 
 def clean_url(url: str) -> str:
@@ -269,6 +293,7 @@ class AttestedTerms:
     registers: Mapping[str, str]
     meter: str
     tls_spki: str
+    version: str = ""  # Which of the approved versions, such as "1 of 2".
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -330,6 +355,17 @@ def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
         )
 
 
+def _difference(text: str, compose: str, approved: Mapping[str, Any], doc: Mapping[str, Any]) -> str:
+    """Name the first thing that an honest operator has to fix. The check itself does not use this."""
+    for number, (want, got) in enumerate(zip(text.splitlines(), compose.strip("\n").splitlines()), 1):
+        if want != got and PROVIDER_SLOT not in want and RATES_SLOT not in want:
+            return f"compose line {number} is {got.strip()[:120]!r}, approved is {want.strip()[:120]!r}"
+    for name in sorted({*approved, *doc}):
+        if json.dumps(approved.get(name)) != json.dumps(doc.get(name)):
+            return f"setting {name!r} differs"
+    return "the payee, the prices or the length of the compose file differ"
+
+
 class NotListedError(ValueError):
     """The machine is genuine, but no listing matches it. That is the lister's fault, not the machine's."""
 
@@ -339,7 +375,8 @@ class MarketPolicy:
 
     JSON fields:
       chain_id, contract   the payment contract the approved software must use
-      models               {name: {"compose": text with @PROVIDER@ and @RATES@, "app_compose": {...}}}
+      models               {name: {"compose": text with @PROVIDER@ and @RATES@, "app_compose": {...}}},
+                           or a list of such versions for a name, the newest first
       platforms            [{"mrtd", "rtmr0", "rtmr1", "rtmr2"}], each approved as a set
       gpus                 [{"hwmodel", "driver_version", "vbios_version"}], required on Base mainnet
       ppids                optional list of accepted processor IDs
@@ -368,8 +405,13 @@ class MarketPolicy:
         if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and (not self.gpus or self.allow_private_hosts):
             raise ValueError("a mainnet market policy must check GPUs and refuse private addresses")
 
-        self.models: dict[str, tuple[re.Pattern[str], str]] = {}
-        for name, model in data["models"].items():
+        self.models: dict[str, list[tuple[re.Pattern[str], str, str]]] = {}
+        versions = [
+            (name, version)
+            for name, model in data["models"].items()
+            for version in (model if isinstance(model, list) else [model])
+        ]
+        for name, model in versions:
             text = model["compose"].strip("\n")
             _require_empty_start(name, model["app_compose"])
             if text.count(PROVIDER_SLOT) != 1 or text.count(RATES_SLOT) != 1:
@@ -381,27 +423,42 @@ class MarketPolicy:
                 .replace(re.escape(PROVIDER_SLOT), "(?P<provider>0x[0-9a-fA-F]{40})")
                 .replace(re.escape(RATES_SLOT), "(?P<rates>[0-9]{1,10}(?:,[0-9]{1,10}){3})")
             )
-            self.models[name] = (re.compile(pattern), json.dumps(model["app_compose"], sort_keys=True))
-        if not self.models:
-            raise ValueError("market policy approves no models")
+            approved = json.dumps(model["app_compose"], sort_keys=True)
+            self.models.setdefault(name, []).append((re.compile(pattern), approved, text))
+        if set(self.models) != set(data["models"]) or not self.models:
+            raise ValueError("market policy approves no models, or no version of one")
 
     @classmethod
     def load(cls, path: str | Path) -> MarketPolicy:
-        return cls(json.loads(Path(path).expanduser().read_text("utf-8")))
+        try:
+            return cls(json.loads(Path(path).expanduser().read_text("utf-8")))
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"market policy {path} is incomplete or malformed: {exc}") from exc
 
-    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int]]:
+    def require_tools(self) -> None:
+        """Without these every machine would fail, and each would be remembered as bad."""
+        if importlib.util.find_spec("dcap_qvl") is None:
+            raise ValueError("the open market needs dcap-qvl: pip install 'timp-protocol[dcap]'")
+        if self.gpus and shutil.which("nvattest") is None:
+            raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
+
+    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int], str]:
         doc = json.loads(app_compose, object_pairs_hook=_no_duplicates)
         compose = doc.pop("docker_compose_file")
         if not isinstance(doc.pop("name", ""), str):
             raise ValueError("configuration name must be text")
         # Compared as text because Python treats 1 and true as equal.
         rest = json.dumps(doc, sort_keys=True)
-        for name, (pattern, approved) in self.models.items():
-            match = pattern.fullmatch(compose.strip("\n"))
-            if match and rest == approved:
-                r = [int(v) for v in match["rates"].split(",")]
-                return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3])
-        raise ValueError("the machine does not run approved software")
+        difference = ""
+        for name, versions in self.models.items():
+            for number, (pattern, approved, text) in enumerate(versions, 1):
+                match = pattern.fullmatch(compose.strip("\n"))
+                if match and rest == approved:
+                    r = [int(v) for v in match["rates"].split(",")]
+                    version = f"{number} of {len(versions)}"
+                    return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3]), version
+                difference = difference or _difference(text, compose, json.loads(approved), doc)
+        raise ValueError(f"the machine does not run approved software: {difference}")
 
     def appraise(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> AttestedTerms:
         """Check everything about one machine. Raises unless it may be trusted with a prompt.
@@ -414,7 +471,8 @@ class MarketPolicy:
         parsed = _parse_tdx_quote_body(quote)
         registers = {r: str(parsed[r]).lower() for r in TDX_REGISTERS}
         if {r: registers[r] for r in _PLATFORM_REGISTERS} not in self.platforms:
-            raise ValueError("the machine's platform is not approved")
+            found = ", ".join(f"{r} {registers[r]}" for r in _PLATFORM_REGISTERS)
+            raise ValueError(f"the machine's platform is not approved; it reports, not verified yet: {found}")
         body = quote[48:] if parsed["version"] == 4 else quote[54:]
         if body[120] != 0:
             raise ValueError("the machine runs in a debug mode that lets its owner read memory")
@@ -425,7 +483,7 @@ class MarketPolicy:
         measured = measured_compose_hash(report.get("event_log"), registers["rtmr3"])
         if not secrets.compare_digest(measured, hashlib.sha256(app_compose.encode()).hexdigest()):
             raise ValueError("the boot log does not measure this configuration document")
-        model, provider, rates = self._match_software(app_compose)
+        model, provider, rates, version = self._match_software(app_compose)
 
         # Signature last: it needs network access, so junk is rejected before reaching it.
         verified = verify_dcap_tdx_attestation(
@@ -437,7 +495,7 @@ class MarketPolicy:
                 raise ValueError("the machine's processor is not on this buyer's list")
         if self.gpus:
             self._check_gpu(report, nonce, meter, tls_spki)
-        return AttestedTerms(model, provider, rates, registers, to_checksum_address(meter), tls_spki)
+        return AttestedTerms(model, provider, rates, registers, to_checksum_address(meter), tls_spki, version)
 
     def _check_gpu(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> None:
         spki = bytes.fromhex(tls_spki.removeprefix("0x"))
@@ -508,8 +566,13 @@ class Listing:
         )
 
 
-def read_listings(w3: Any, market: str, model: str, ids: Sequence[int] | None = None) -> list[Listing]:
-    """Read current listings for `model` at one block, skipping expired ones. `ids` reads only those."""
+def read_listings(
+    w3: Any, market: str, model: str, ids: Sequence[int] | None = None, *, expired: bool = False, sample: bool = True
+) -> list[Listing]:
+    """Read current listings for `model` at one block. `ids` reads only those. Skips expired ones by default.
+
+    A very long list is only sampled, unless `sample` is false.
+    """
     contract = w3.eth.contract(address=to_checksum_address(market), abi=MARKET_ABI)
     block = w3.eth.get_block("latest")
     at = {"block_identifier": block["number"]}
@@ -519,13 +582,15 @@ def read_listings(w3: Any, market: str, model: str, ids: Sequence[int] | None = 
     else:
         total = int(contract.functions.count(key).call(**at))
         starts = list(range(0, total, PAGE_SIZE))
-        if total > MAX_LISTINGS:
+        if sample and total > MAX_LISTINGS:
             # A random sample, so that filling the front of the list does not hide the rest.
             starts = secrets.SystemRandom().sample(starts, MAX_LISTINGS // PAGE_SIZE)
         with ThreadPoolExecutor(8) as pool:
             pages = pool.map(lambda s: contract.functions.page(key, s, PAGE_SIZE).call(**at), starts)
             found = [Listing.from_chain(i, raw) for page in pages for i, raw in page]
-    return [x for x in found if x.model == key and x.paid_until >= block["timestamp"] and x.unlock_at == 0]
+    return [
+        x for x in found if x.model == key and x.unlock_at == 0 and (expired or x.paid_until >= block["timestamp"])
+    ]
 
 
 def contact_order(groups: Mapping[str, Sequence[Listing]]) -> list[str]:
@@ -550,40 +615,71 @@ def bond_order(groups: Mapping[str, Sequence[Listing]]) -> list[str]:
     return sorted(keys, key=keys.__getitem__)
 
 
+def _advert(url: str, listings: Sequence[Listing]) -> Any:
+    return url, frozenset((item.id, item.provider, item.rates) for item in listings)
+
+
 class _History:
     """What this buyer has seen from each address. Local only: shared ratings can be faked."""
 
     def __init__(self, path: str) -> None:
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS peers (url TEXT PRIMARY KEY, last_ok REAL NOT NULL DEFAULT 0, "
-            "failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, listing INTEGER)"
-        )
+        try:
+            self._db = self._open(path)
+        except (sqlite3.DatabaseError, OSError) as exc:
+            # Only a cache. It must not keep the client, and with it `reclaim`, from starting.
+            _LOG.warning("starting without the market history in %s: %s", path, exc)
+            self._db = self._open(":memory:")
+
+    @staticmethod
+    def _open(path: str) -> sqlite3.Connection:
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
+        try:
+            # `url` also holds "meter:0x..." and "payee:0x...", see `MarketRegistry.provider_failed`.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS peers (url TEXT PRIMARY KEY, last_ok REAL NOT NULL DEFAULT 0, "
+                "failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, listing INTEGER)"
+            )
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def _run(self, query: str, values: Sequence[Any] = ()) -> list[Any]:
+        """Never raise: a full disk must not cost the buyer an answer that it has paid for."""
+        try:
+            return self._db.execute(query, values).fetchall()
+        except sqlite3.Error as exc:
+            _LOG.warning("market history is not available: %s", exc)
+            return []
 
     def get(self, url: str) -> tuple[float, int, float]:
         with self._lock:
-            row = self._db.execute("SELECT last_ok, failures, retry_at FROM peers WHERE url = ?", (url,)).fetchone()
-        return row or (0.0, 0, 0.0)
+            rows = self._run("SELECT last_ok, failures, retry_at FROM peers WHERE url = ?", (url,))
+        return rows[0] if rows else (0.0, 0, 0.0)
 
     def passed(self, url: str, listing_id: int) -> None:
         """Remember which listing led to a machine that passed, so a flood of others cannot hide it."""
         with self._lock:
-            self._db.execute(
+            self._run(
                 "INSERT INTO peers (url, listing) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET listing = excluded.listing",
                 (url, listing_id),
             )
 
     def known_listings(self) -> list[int]:
+        """Those that this buyer has used come first, because passing the check costs a flood little."""
         with self._lock:
-            rows = self._db.execute(
-                "SELECT listing FROM peers WHERE listing IS NOT NULL ORDER BY failures, last_ok DESC LIMIT 20"
+            rows = self._run(
+                "SELECT listing FROM peers WHERE listing IS NOT NULL "
+                "ORDER BY last_ok = 0, failures, last_ok DESC LIMIT 20"
             )
             return [int(row[0]) for row in rows]
 
     def succeeded(self, url: str) -> None:
         with self._lock:
-            self._db.execute(
+            self._run(
                 "INSERT INTO peers (url, last_ok) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET "
                 "last_ok = excluded.last_ok, failures = 0, retry_at = 0",
                 (url, time.time()),
@@ -596,10 +692,10 @@ class _History:
         request ranks a provider last.
         """
         with self._lock:
-            row = self._db.execute("SELECT failures FROM peers WHERE url = ?", (url,)).fetchone()
-            failures = min(20, (row[0] if row else 0) + 1)
+            rows = self._run("SELECT failures FROM peers WHERE url = ?", (url,))
+            failures = min(20, (rows[0][0] if rows else 0) + 1)
             cooldown = 0.0 if restarted and failures == 1 else min(limit, 30.0 * 2**failures)
-            self._db.execute(
+            self._run(
                 "INSERT INTO peers (url, failures, retry_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
                 "failures = excluded.failures, retry_at = excluded.retry_at",
                 (url, failures, time.time() + cooldown),
@@ -623,16 +719,14 @@ class MarketRegistry(ProviderRegistry):
         policy: MarketPolicy,
         *,
         history_path: str = ":memory:",
-        max_price: int = 100_000_000,
+        max_price: int = DEFAULT_MAX_PRICE,
     ) -> None:
         super().__init__()
-        # Without these every machine would fail, and each would be remembered as bad.
-        if importlib.util.find_spec("dcap_qvl") is None:
-            raise ValueError("the open market needs dcap-qvl: pip install 'timp-protocol[dcap]'")
-        if policy.gpus and shutil.which("nvattest") is None:
-            raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
+        policy.require_tools()
         self.w3 = w3
         self.market = to_checksum_address(market)
+        if not w3.eth.get_code(self.market):
+            raise ValueError(f"there is no market contract at {self.market} on this chain")
         self.policy = policy
         self.max_price = max_price
         self.history = _History(history_path)
@@ -640,6 +734,16 @@ class MarketRegistry(ProviderRegistry):
         self._searched: dict[str, float] = {}
         self._full_search: dict[str, float] = {}
         self._background: dict[str, threading.Thread] = {}
+        # ponytail: these two are lost when the program ends. Move them to the history file if new
+        # programs that start during a flood need them.
+        self._mismatched: dict[Any, float] = {}
+        self._unknown: set[str] = set()
+        self._payees: dict[str, str] = {}  # Payee of each meter key that passed.
+        self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
+        self._named: set[str] = set()  # Checked only because a request named them. Others do not use them.
+        self.last_search: dict[str, str] = {}  # What the last search for a model found, in words.
+        self._faults = 0  # Since the last answer.
+        self._proven_first = False
 
     def select_providers(
         self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
@@ -652,14 +756,32 @@ class MarketRegistry(ProviderRegistry):
                         # A provider that worked before answers at once. A whole search can take minutes.
                         known = self.history.known_listings()
                         found = self.search(model, known) if known else []
-                        self._store(model, found or self._search_all(model))
+                        # A machine that is about to stop still passes. Do not settle for it alone.
+                        if all(e.expected_meter_address in self._left for e in found):
+                            found = self._search_all(model)
+                        self._store(model, found)
             if self._usable(model):
                 self._refresh_in_background(model)
-        return super().select_providers(model, chain_id, require_gpu)
+        chosen = [e for e in super().select_providers(model, chain_id, require_gpu) if e.url not in self._named]
+        if self._faults > 1:
+            # Machines with a clean record fail one after another. Give every second request to those
+            # that worked before, even if one fault put them behind the others.
+            self._proven_first = not self._proven_first
+            if self._proven_first:
+                with self._lock:
+                    proven = [e for e in self._entries if model in e.models and e.url not in self._named and self._proven(e.url)]
+                proven.sort(key=lambda e: e.priority)
+                chosen = proven + [e for e in chosen if e not in proven]
+        return chosen
+
+    def _proven(self, url: str) -> bool:
+        return self.history.get(url)[0] > 0
 
     def _usable(self, model: str) -> bool:
         with self._lock:
-            return any(model in e.models and self.is_healthy(e.url) for e in self._entries)
+            return any(
+                model in e.models and e.url not in self._named and self.is_healthy(e.url) for e in self._entries
+            )
 
     def _search_all(self, model: str) -> list[ProviderEntry]:
         found = self.search(model)
@@ -667,8 +789,10 @@ class MarketRegistry(ProviderRegistry):
         return found
 
     def _store(self, model: str, found: list[ProviderEntry]) -> None:
-        with self._lock:
-            self._entries = [e for e in self._entries if model not in e.models] + found
+        if found:  # Otherwise keep what we have: its keys are pinned, and it may work again.
+            with self._lock:
+                self._entries = [e for e in self._entries if model not in e.models] + found
+                self._named -= {e.url for e in found}
         self._searched[model] = time.monotonic()
 
     def _refresh_in_background(self, model: str) -> None:
@@ -680,7 +804,8 @@ class MarketRegistry(ProviderRegistry):
         """
         now = time.monotonic()
         full = now - self._full_search.get(model, -math.inf) > FULL_SEARCH_SECONDS
-        if not full and now - self._searched.get(model, -math.inf) < RECHECK_SECONDS:
+        interval = MIN_SEARCH_INTERVAL if self._faults > 1 else RECHECK_SECONDS
+        if not full and now - self._searched.get(model, -math.inf) < interval:
             return
 
         def refresh() -> None:
@@ -703,23 +828,31 @@ class MarketRegistry(ProviderRegistry):
         url = clean_url(url)
         listings = []
         for listing in read_listings(self.w3, self.market, model):
+            if listing.bond < self.policy.min_bond:
+                continue
             try:
                 if clean_url(listing.url) == url:
                     listings.append(listing)
             except ValueError:
                 continue
         if model not in self.policy.models or not listings:
-            raise NotListedError(f"{url} has no market listing for model {model!r}")
-        entry = self._check(url, listings, epoch_nonces(self.w3)[0], model)
+            raise NotListedError(f"{url} has no market listing for model {model!r} with the bond that the policy asks for")
+        entry = self._check(url, listings, epoch_nonces(self.w3)[0], model, resting=True, named=True)
         with self._lock:
+            if all(e.url != url for e in self._entries):
+                self._named.add(url)
             self._entries = [e for e in self._entries if e.url != url or model not in e.models] + [entry]
         return entry
 
     def search(self, model: str, ids: Sequence[int] | None = None) -> list[ProviderEntry]:
         """Contact a bounded number of listed machines and return those that pass every check."""
         groups: dict[str, list[Listing]] = {}
+        small = dear = 0
+        self._refusal = ""
         for listing in read_listings(self.w3, self.market, model, ids):
             if listing.bond < self.policy.min_bond or max(listing.rates) > self.max_price:
+                small += listing.bond < self.policy.min_bond
+                dear += max(listing.rates) > self.max_price
                 continue
             try:
                 groups.setdefault(clean_url(listing.url), []).append(listing)
@@ -728,7 +861,14 @@ class MarketRegistry(ProviderRegistry):
 
         now = time.time()
         seen = {url: self.history.get(url) for url in groups}
-        order = [url for url in contact_order(groups) if seen[url][2] <= now]
+        every = contact_order(groups)
+        started = time.monotonic()
+        order = [
+            url
+            for url in every
+            if seen[url][2] <= now and self._mismatched.get(_advert(url, groups[url]), 0.0) <= started
+        ]
+        left_alone = len(every) - len(order)
         known = sorted((u for u in order if seen[u][0] > 0), key=lambda u: (seen[u][1], -seen[u][0]))
         # Known providers go first but never fill the first wave, so newcomers still get a chance.
         first = known[:KNOWN_GOOD_SLOTS]
@@ -748,19 +888,35 @@ class MarketRegistry(ProviderRegistry):
                 # One machine under several names counts once, so failover reaches another machine.
                 elif all(e.expected_meter_address != entry.expected_meter_address for e in found):
                     found.append(entry)
+                else:
+                    self._skip_for_now(url, groups[url])
             if len(found) >= WANT_QUALIFIED or time.monotonic() > give_up:
                 break
+        if not found or self._faults > 1:
+            # Better than machines that fail: those that worked before, or that Intel's service could not judge.
+            resting = [url for url in every if seen[url][2] > now and (seen[url][0] > 0 or url in self._unknown)]
+            resting.sort(key=lambda url: seen[url][0] == 0)  # Anyone can send a quote that Intel does not know.
+            for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
+                if entry is not None:
+                    found.append(entry)
+        self.last_search[model] = (
+            f"{len(groups)} addresses listed at an accepted price and bond, {len(found)} passed the check, "
+            f"{left_alone} left alone for some minutes after an earlier check, "
+            f"{dear} listings above the price limit, {small} below the bond that the policy asks for"
+            + (f"; one refusal: {self._refusal}" if self._refusal and not found else "")
+        )
         return found
 
     def _check_all(
-        self, urls: Sequence[str], groups: Mapping[str, Sequence[Listing]], nonce: bytes, model: str, patience: float
+        self, urls: Sequence[str], groups: Mapping[str, Sequence[Listing]], nonce: bytes, model: str, patience: float,
+        *, resting: bool = False,
     ) -> list[tuple[str, ProviderEntry | None]]:
         """Check `urls` at the same time. None means refused. Stops soon after enough machines pass."""
         results: queue.Queue[tuple[str, ProviderEntry | Exception]] = queue.Queue()
 
         def work(url: str) -> None:
             try:
-                results.put((url, self._check(url, groups[url], nonce, model)))
+                results.put((url, self._check(url, groups[url], nonce, model, resting)))
             except Exception as exc:
                 results.put((url, exc))
 
@@ -782,7 +938,15 @@ class MarketRegistry(ProviderRegistry):
                     until = min(until, time.monotonic() + 2.0)
                 continue
             _LOG.info("market provider %s refused: %s", url, result)
-            if not isinstance(result, NotListedError):
+            # A machine can put text into its error, so keep it short and printable.
+            self._refusal = "".join(c for c in f"{url}: {result}"[:300] if c.isprintable())
+            if isinstance(result, CollateralError):
+                self._unknown.add(url)
+            else:
+                self._unknown.discard(url)
+            if isinstance(result, NotListedError):
+                self._skip_for_now(url, groups[url])
+            else:
                 out.append((url, None))
         if len(passed) < WANT_QUALIFIED:
             out += [(url, None) for url in waiting]
@@ -790,17 +954,36 @@ class MarketRegistry(ProviderRegistry):
 
     def _refused(self, url: str) -> None:
         # This buyer's own network trouble looks the same, so do not drop a proven provider for long.
-        proven = self.history.get(url)[0] > 0
-        self.history.failed(url, limit=KNOWN_COOLDOWN if proven else MAX_COOLDOWN)
+        self.history.failed(url, limit=KNOWN_COOLDOWN if self._proven(url) else MAX_COOLDOWN)
 
-    def _check(self, url: str, listings: Sequence[Listing], nonce: bytes, model: str) -> ProviderEntry:
+    def _skip_for_now(self, url: str, listings: Sequence[Listing]) -> None:
+        """Do not contact the same advertisement again soon.
+
+        Someone can list thousands of names for one genuine machine. None of them fails a check, so
+        without this every search would contact all of them. A changed listing is contacted at once,
+        and a name that worked before is never skipped.
+        """
+        if self.history.get(url)[0] == 0:
+            now = time.monotonic()
+            self._mismatched = {k: t for k, t in self._mismatched.items() if t > now} | {
+                _advert(url, listings): now + MISMATCH_SECONDS
+            }
+
+    def _check(
+        self, url: str, listings: Sequence[Listing], nonce: bytes, model: str, resting: bool = False,
+        named: bool = False,
+    ) -> ProviderEntry:
         terms = self.policy.check_machine(url, nonce)
+        if not resting and self.history.get(f"meter:{terms.meter}")[2] > time.time():
+            raise ValueError("this machine failed recently under another name")
         # The machine names its own payee and price. A copied listing never matches, and does not
         # count against the machine it was copied from.
         listing = next((i for i in listings if i.provider == terms.provider and i.rates == terms.rates), None)
         if listing is None or terms.model != model:
             raise NotListedError("no listing for this address matches the machine's own payee, price and model")
-        self.history.passed(url, listing.id)
+        if not named:
+            self.history.passed(url, listing.id)
+        self._payees[terms.meter] = terms.provider
         return ProviderEntry(
             provider_id=f"market:{listing.id}",
             url=url,
@@ -811,25 +994,46 @@ class MarketRegistry(ProviderRegistry):
             expected_meter_address=terms.meter,
             price_per_1m_input_micro_usdc=max(terms.rates[:2]),
             price_per_1m_output_micro_usdc=max(terms.rates[2:]),
-            priority=self.history.get(url)[1],
+            # The payee is measured, so neither a new name nor a restart gives a clean record.
+            priority=max(self.history.get(url)[1], self.history.get(f"payee:{terms.provider}")[1]),
             **{f"expected_{r}": v for r, v in terms.registers.items()},
         )
 
-    def provider_failed(self, url: str, new_keys: bool = False) -> None:
-        cooldown = self.history.failed(clean_url(url), restarted=new_keys)
-        super().mark_unhealthy(url, cooldown)
-        if new_keys:
-            # Whatever we proved about this address no longer holds. Check again before the next use.
-            with self._lock:
-                self._entries = [e for e in self._entries if e.url != url]
+    def provider_failed(self, entry: ProviderEntry, new_keys: bool = False) -> None:
+        with self._lock:
+            current = [e for e in self._entries if e.url == entry.url]
+            if new_keys and all(e.expected_meter_address != entry.expected_meter_address for e in current):
+                return  # Another request already noticed this restart.
+            if new_keys:
+                # Whatever we proved about this address no longer holds. Check again before the next use.
+                self._entries = [e for e in self._entries if e.url != entry.url]
+                self._left.add(str(entry.expected_meter_address))
                 self._searched.clear()
+        self._failed(entry.url, current, new_keys)
+
+    def _failed(self, url: str, entries: Sequence[ProviderEntry], new_keys: bool = False) -> None:
+        self._faults += 1
+        cooldown = self.history.failed(clean_url(url), restarted=new_keys)
+        for entry in entries:
+            self.history.failed(f"payee:{self._payees.get(entry.expected_meter_address)}")
+            if not new_keys:
+                self.history.failed(f"meter:{entry.expected_meter_address}")
+        super().mark_unhealthy(url, cooldown)
 
     def mark_unhealthy(self, url: str, ttl_s: float = 60.0) -> None:
-        self.provider_failed(url)
+        self._failed(url, [e for e in self.entries if e.url == url])
 
     def mark_healthy(self, url: str) -> None:
+        self._faults = 0
         self.history.succeeded(clean_url(url))
+        for entry in self.entries:
+            if entry.url == url:
+                self.history.succeeded(f"payee:{self._payees.get(entry.expected_meter_address)}")
+                self.history.succeeded(f"meter:{entry.expected_meter_address}")
         super().mark_healthy(url)
+
+    def close(self) -> None:
+        self.history.close()
 
 
 # ---------------------------------------------------------------------------
@@ -849,11 +1053,111 @@ def _send(w3: Any, key: str, call: Any) -> Any:
     return receipt
 
 
-def _rates(raw: str) -> tuple[int, int, int, int]:
-    parts = [int(p) for p in raw.split(",")]
-    if len(parts) != 4 or any(not 0 <= p < 2**32 for p in parts):
-        raise argparse.ArgumentTypeError("needs four prices, for example 300000,60000,1200000,1200000")
-    return parts[0], parts[1], parts[2], parts[3]
+def _ask_machine(
+    policy: MarketPolicy, url: str, tls_spki: str, method: str, path: str, *, body: Any = None, auth: str | None = None
+) -> dict[str, Any]:
+    """Send one request to a machine that passed `check_machine`, over that same TLS key only."""
+    host, _, port = clean_url(url).removeprefix("https://").partition(":")
+    conn = http.client.HTTPSConnection(host, int(port or 443), context=_build_pinned_ssl_context())
+    dial = guard_connection(conn, policy, 3 * PROBE_SECONDS)
+    headers = {"Content-Type": "application/json", **({"Authorization": auth} if auth else {})}
+    try:
+        conn.connect()
+        peer = extract_cert_spki_sha256(conn.sock.getpeercert(binary_form=True) or b"")  # type: ignore[union-attr]
+        if peer.hex() != tls_spki.removeprefix("0x"):
+            raise TLSPinMismatchError("the machine shows another TLS key than the one that was checked")
+        conn.request(method, path, json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        text = _read_bounded(response, 65_536).decode("utf-8", "replace")
+        if response.status != 200:
+            raise RuntimeError(f"the machine answered HTTP {response.status}: {text[:300]}")
+        return dict(json.loads(text))
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"no connection to the machine: {exc}") from exc
+    finally:
+        conn.close()
+        dial.close()
+
+
+def _drain(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, wait: bool) -> int:
+    """Return 0 only when the machine can be stopped without losing a job."""
+    message = encode_defunct(text=f"TIMP drain {terms.meter}")
+    signature = Web3.to_hex(Account.sign_message(message, key).signature)
+    state = _ask_machine(policy, url, terms.tls_spki, "POST", "/v1/drain", body={"signature": signature})
+    failures, shown = 0, None
+    while True:
+        text = (
+            f"Draining: {state['running_requests']} running, {state['unsettled_jobs']} unsettled jobs worth "
+            f"{state['unsettled_micro_usdc']} micro-USDC."
+        )
+        if state["safe_to_stop"] is True:
+            print("The machine takes no new work, and no job is left to settle. It is safe to stop it.")
+            return 0
+        if text != shown:
+            print(text, flush=True)
+            shown = text
+        if not wait:
+            print("Not safe to stop yet. Keep the keeper running, and use --wait.")
+            return 1
+        time.sleep(DRAIN_POLL_SECONDS)
+        try:
+            state = _ask_machine(policy, url, terms.tls_spki, "GET", "/v1/drain", auth=f"TIMP-Drain {signature}")
+            failures = 0
+        except TLSPinMismatchError:
+            raise RuntimeError("the machine restarted before all jobs were settled") from None
+        except RuntimeError:
+            failures += 1
+            if failures >= 10:
+                raise
+
+
+def explain_error(exc: BaseException) -> str:
+    """Turn a contract error code into a sentence."""
+    text = str(exc)
+    for name, meaning in _CONTRACT_ERRORS.items():
+        if Web3.to_hex(keccak(text=f"{name}()")[:4]) in text:
+            return meaning
+    return text or type(exc).__name__
+
+
+def _day(timestamp: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(timestamp))
+
+
+def _days_left(item: Listing, now: int) -> str:
+    return f"{(item.paid_until - now) // 86_400} days left"
+
+
+def _runs_out(items: Sequence[Listing], now: int, days: int | None) -> bool:
+    """Whether the owner must act: a listing left the market, or its fee ends within `days`."""
+    return days is not None and (
+        not items or any(item.unlock_at or item.paid_until < now + days * 86_400 for item in items)
+    )
+
+
+def _describe(item: Listing) -> str:
+    try:
+        url = clean_url(item.url)
+    except ValueError:
+        url = "(unsafe address)"
+    return f"{item.id}\t{url}\t{','.join(map(str, item.rates))}\tbond {item.bond}\t{item.provider}"
+
+
+def _payout_address(raw: str) -> str:
+    """Money sent to a mistyped address is lost, and only an address with capital letters shows the mistake."""
+    if not Web3.is_checksum_address(raw):
+        raise ValueError(
+            f"{raw} is not a checksummed address; copy it from your wallet with its capital and small letters, "
+            "and check it for typing errors"
+        )
+    return raw
+
+
+def _address(raw: str) -> str:
+    """Refuse a mistyped address instead of correcting its checksum."""
+    if not Web3.is_address(raw) or (raw != raw.lower() and not Web3.is_checksum_address(raw)):
+        raise ValueError(f"{raw} is not a valid address; check it for typing errors")
+    return to_checksum_address(raw)
 
 
 def add_cli(subparsers: Any) -> None:
@@ -862,16 +1166,26 @@ def add_cli(subparsers: Any) -> None:
 
     def action(name: str, text: str, *, sends: bool = False, policy: bool = False) -> argparse.ArgumentParser:
         p = actions.add_parser(name, help=text)
-        p.add_argument("--rpc-url", default=os.environ.get("TIMP_RPC_URL"))
-        p.add_argument("--market", default=os.environ.get("TIMP_MARKET_ADDRESS"), help="ProviderMarket address.")
+        # SUPPRESS keeps a value that was given before the word `market`.
+        p.add_argument("--rpc-url", default=argparse.SUPPRESS, help="Or TIMP_RPC_URL.")
+        p.add_argument("--market", default=argparse.SUPPRESS, help="ProviderMarket address, or TIMP_MARKET_ADDRESS.")
         if policy:
-            p.add_argument("--policy", default=os.environ.get("TIMP_MARKET_POLICY"), help="Market policy JSON file.")
+            p.add_argument("--policy", default=argparse.SUPPRESS, help="Market policy file, or TIMP_MARKET_POLICY.")
         if sends:
             p.add_argument("--private-key-file", required=True, help="File with the provider's private key.")
         return p
 
     p = action("list", "Show listings for a model. Listings are not checked.")
     p.add_argument("model")
+    p.add_argument("--owner", help="Only this provider's listings, expired ones included.")
+    shown = action("show", "Show one listing: its state, expiry date and bond.")
+    shown.add_argument("id", type=int)
+    for warns in (p, shown):
+        warns.add_argument(
+            "--warn-days", type=int, metavar="N",
+            help="Exit with code 1 if the fee ends within N days, or if there is no such listing any more. "
+            "With several listings of one model, use `show ID` for each: `list` cannot miss a removed one.",
+        )  # fmt: skip
     p = action("check", "Run every buyer check against a machine.", policy=True)
     p.add_argument("url")
     p = action("register", "Check a machine, then list it.", sends=True, policy=True)
@@ -883,41 +1197,90 @@ def add_cli(subparsers: Any) -> None:
     for name, text in (
         ("renew", "Pay for 30 more days."),
         ("exit", "Leave the market now."),
-        ("prune", "Remove a listing that expired more than 3 days ago."),
+        ("prune", "Remove a listing that expired more than 14 days ago."),
     ):
         action(name, text, sends=True).add_argument("id", type=int)
+    p = action("drain", "Stop taking work, so that the machine can be restarted.", sends=True, policy=True)
+    p.add_argument("url")
+    p.add_argument("--wait", action="store_true", help="Return only when all jobs are settled.")
+    p = action("collect", "Move settled earnings to your wallet.", sends=True)
+    p.add_argument("--contract", default=argparse.SUPPRESS, help="DeliveryChannel address, or TIMP_CONTRACT_ADDRESS.")
+    p.add_argument("--to", help="Address that receives the earnings. Default: the address of the key.")
     p = action("withdraw", "Take the bond back, 7 days after leaving.", sends=True)
     p.add_argument("id", type=int)
-    p.add_argument("--to", required=True, help="Address that receives the bond.")
+    p.add_argument("--to", help="Address that receives the bond. Default: the address of the key.")
 
 
 def run_cli(args: argparse.Namespace) -> int:
     from timp.buyer import _read_secret_file
 
-    for name in ("rpc_url", "market", "policy"):
-        if hasattr(args, name) and not getattr(args, name):
-            raise ValueError(f"--{name.replace('_', '-')} is required")
+    needs = {"rpc_url": "TIMP_RPC_URL", "market": "TIMP_MARKET_ADDRESS"}
+    if args.action in ("check", "register", "update", "drain"):
+        needs["policy"] = "TIMP_MARKET_POLICY"
+    if args.action == "collect":
+        needs["contract"] = "TIMP_CONTRACT_ADDRESS"
+    for name, variable in needs.items():
+        value = getattr(args, name, None) or os.environ.get(variable)
+        if not value:
+            raise ValueError(f"--{name.replace('_', '-')} or {variable} is required")
+        setattr(args, name, value)
     w3 = Web3(Web3.HTTPProvider(args.rpc_url))
-    contract = w3.eth.contract(address=to_checksum_address(args.market), abi=MARKET_ABI)
+    chain = int(w3.eth.chain_id)
+    market = _address(args.market)
+    if not w3.eth.get_code(market):
+        # A transaction to an empty address succeeds and does nothing.
+        raise ValueError(f"there is no market contract at {market} on chain {chain}; check --market and --rpc-url")
+    contract = w3.eth.contract(address=market, abi=MARKET_ABI)
+    fns = contract.functions
 
     if args.action == "list":
-        for item in sorted(read_listings(w3, args.market, args.model), key=lambda i: max(i.rates)):
-            try:
-                url = clean_url(item.url)
-            except ValueError:
-                url = "(unsafe address)"
-            print(f"{item.id}\t{url}\t{','.join(map(str, item.rates))}\tbond {item.bond}\t{item.provider}")
-        return 0
+        if args.warn_days is not None and not args.owner:
+            raise ValueError("--warn-days needs --owner")
+        now = w3.eth.get_block("latest")["timestamp"]
+        if args.owner:
+            owner = _address(args.owner)
+            every = read_listings(w3, market, args.model, expired=True, sample=False)
+            listings = [item for item in every if item.provider == owner]
+        else:
+            listings = read_listings(w3, market, args.model)
+        for item in sorted(listings, key=lambda i: max(i.rates)):
+            paid = f"paid until {_day(item.paid_until)}, {_days_left(item, now)}"
+            print(f"{_describe(item)}\t{paid if item.paid_until >= now else f'EXPIRED {_day(item.paid_until)}'}")
+        if not listings:
+            print(f"No current listings for {args.model!r} on chain {chain}.", file=sys.stderr)
+        return int(_runs_out(listings, now, args.warn_days))
+    if args.action == "show":
+        item = Listing.from_chain(args.id, fns.get(args.id).call())
+        if not item.bond:
+            raise ValueError(f"listing {args.id} does not exist, or its bond has been withdrawn")
+        now = w3.eth.get_block("latest")["timestamp"]
+        if item.unlock_at:
+            state = f"left the market, bond can be withdrawn from {_day(item.unlock_at)}"
+        elif item.paid_until < now:
+            state = f"EXPIRED {_day(item.paid_until)}, buyers no longer see it, renew it to return"
+        else:
+            state = f"listed, paid until {_day(item.paid_until)}, {_days_left(item, now)}"
+        print(f"{_describe(item)}\t{state}")
+        return int(_runs_out([item], now, args.warn_days))
 
     terms: AttestedTerms | None = None
-    if hasattr(args, "policy"):
+    policy: MarketPolicy | None = None
+    if "policy" in needs:
         policy = MarketPolicy.load(args.policy)
-        if int(w3.eth.chain_id) != policy.chain_id:
+        if chain != policy.chain_id:
             raise ValueError("the policy is for a different chain")
         terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
-        print(f"Passed every check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
+        print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
+        print(f"Software: approved version {terms.version} in the policy")
         print(f"Keeper settings: meter {terms.meter}, TLS key {terms.tls_spki}")
+        print(
+            "These two change at every start. A restart erases unsettled earnings, so first run "
+            "`timp market drain`."
+        )
+        if max(terms.rates) > DEFAULT_MAX_PRICE:
+            print(f"Warning: buyers refuse prices above {DEFAULT_MAX_PRICE} unless they raise their limit.")
         if args.action == "check":
+            print("After you list it, buy one answer: this check does not test its blockchain node or its model.")
             return 0
 
     key = _read_secret_file(str(Path(args.private_key_file).expanduser()), "private_key")
@@ -925,11 +1288,44 @@ def run_cli(args: argparse.Namespace) -> int:
     if terms is not None and terms.provider != me:
         raise ValueError(f"the machine pays {terms.provider}, but this key is {me}")
 
-    fns = contract.functions
+    if args.action == "drain":
+        assert terms is not None and policy is not None
+        return _drain(policy, args.url, terms, key, args.wait)
+
+    if args.action == "collect":
+        from timp.recovery import DELIVERY_CHANNEL_ABI
+
+        channels = w3.eth.contract(address=_address(args.contract), abi=DELIVERY_CHANNEL_ABI)
+        if not w3.eth.get_code(channels.address):
+            raise ValueError(f"there is no payment contract at {channels.address} on chain {chain}")
+        earned = int(channels.functions.credit(me).call())
+        if not earned:
+            print("There are no settled earnings to collect. Run the keeper to settle finished jobs.")
+            return 0
+        to = _payout_address(args.to) if args.to else me
+        _send(w3, key, channels.functions.withdrawTo(to))
+        print(f"Done on chain {chain}: moved {earned} micro-USDC to {to}")
+        return 0
+
+    if args.action == "register":
+        assert terms is not None and policy is not None
+        least = max(int(fns.minBond().call()), policy.min_bond)
+        if args.bond < least:
+            raise ValueError(f"the bond must be at least {least} micro-USDC, or buyers will not see the listing")
+        for item in read_listings(w3, market, terms.model, expired=True):
+            if item.provider == me and item.url == clean_url(args.url):
+                raise ValueError(f"this machine is already listing {item.id}; use `update` or `renew`")
+    elif args.action == "update":
+        assert terms is not None
+        if bytes(fns.get(args.id).call()[4]) not in (bytes(32), model_key(terms.model)):
+            raise ValueError(f"listing {args.id} is for another model than {terms.model}; register a new listing")
     if args.action in ("register", "renew"):
         bond = args.bond if args.action == "register" else int(fns.get(args.id).call()[3])
         cost = int(fns.feeFor(bond).call()) + (bond if args.action == "register" else 0)
         token = w3.eth.contract(address=fns.token().call(), abi=_TOKEN_ABI)
+        balance = int(token.functions.balanceOf(me).call())
+        if balance < cost:
+            raise ValueError(f"this costs {cost} micro-USDC, but {me} has {balance}")
         if int(token.functions.allowance(me, contract.address).call()) < cost:
             _send(w3, key, token.functions.approve(contract.address, cost))
     if args.action == "register":
@@ -939,13 +1335,20 @@ def run_cli(args: argparse.Namespace) -> int:
         assert terms is not None
         call = fns.update(args.id, list(terms.rates), clean_url(args.url).encode())
     elif args.action == "withdraw":
-        call = fns.withdraw(args.id, to_checksum_address(args.to))
+        call = fns.withdraw(args.id, _payout_address(args.to) if args.to else me)
     else:
         call = getattr(fns, args.action)(args.id)
     receipt = _send(w3, key, call)
     listed = keccak(text="Listed(uint256,address,bytes32,uint128)")
+    listing_id = getattr(args, "id", None)
     for log in receipt["logs"]:
         if log["address"] == contract.address and bytes(log["topics"][0]) == listed:
-            print(f"Listing {int.from_bytes(bytes(log['topics'][1]), 'big')}")
-    print(f"Done: {Web3.to_hex(receipt['transactionHash'])}")
+            listing_id = int.from_bytes(bytes(log["topics"][1]), "big")
+    print(f"Done on chain {chain}: {args.action} listing {listing_id}, {Web3.to_hex(receipt['transactionHash'])}")
+    # Read at the block of the transaction, because another node may not have it yet.
+    item = Listing.from_chain(listing_id, fns.get(listing_id).call(block_identifier=receipt["blockNumber"]))
+    if args.action in ("register", "renew"):
+        print(f"Paid until {_day(item.paid_until)}. Renew before then.")
+    elif args.action in ("exit", "prune"):
+        print(f"The bond can be withdrawn from {_day(item.unlock_at)}.")
     return 0

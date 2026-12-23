@@ -13,7 +13,8 @@ contract ProviderMarket {
     uint256 public constant PERIOD = 30 days;
     uint256 public constant UNBOND_DELAY = 7 days;
     /// @notice Time after expiry in which only a renewal is possible, so a rival cannot race a late one.
-    uint256 public constant PRUNE_GRACE = 3 days;
+    ///         Long enough to outlast a short pause of the token, during which nobody can renew.
+    uint256 public constant PRUNE_GRACE = 14 days;
     uint256 public constant MAX_URL_BYTES = 200;
     uint256 public constant MAX_FEE_BPS = 1_000;
 
@@ -64,8 +65,10 @@ contract ProviderMarket {
     event FeesSwept(uint256 amount);
 
     constructor(ChannelToken token_, uint128 minBond_, uint256 feeBps_, address feeRecipient_) {
-        if (address(token_).code.length == 0 || minBond_ == 0 || feeBps_ > MAX_FEE_BPS || feeRecipient_ == address(0))
-        {
+        if (
+            address(token_).code.length == 0 || minBond_ == 0 || feeBps_ > MAX_FEE_BPS || feeRecipient_ == address(0)
+                || feeRecipient_ == address(this) || feeRecipient_ == address(token_)
+        ) {
             revert InvalidConfig();
         }
         token = token_;

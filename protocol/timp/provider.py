@@ -21,7 +21,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -40,6 +40,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -52,6 +53,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from eth_account import Account
+from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
 from nacl.public import PublicKey as X25519PublicKey
@@ -663,6 +666,17 @@ class AdmissionJournal:
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
+
+    def release_abandoned(self) -> None:
+        """Free what an earlier process reserved for requests that it never finished.
+
+        Call only before this process accepts requests. Otherwise a crash blocks a buyer's deposit
+        until its authorization ends.
+        """
+        with self._lock:
+            rows = self.db.execute("SELECT channel, job FROM jobs WHERE status = 'reserved'").fetchall()
+        for row in rows:
+            self.release_reservation(bytes(row["channel"]), bytes(row["job"]))
 
     def get_idempotent_stream(self, channel: bytes, idempotency_key: str) -> dict[str, Any] | None:
         """Look up a previously committed streamed completion by `(channel, idempotency_key)`."""
@@ -1346,6 +1360,19 @@ class AdmissionJournal:
             channels=channels,
         )
 
+    def unfinished(self, now: int | None) -> tuple[int, int, int]:
+        """Return running requests, then the number and the value of jobs that can still be settled."""
+        with self._lock:
+            running = self.db.execute("SELECT COUNT(*) AS n FROM jobs WHERE status = 'reserved'").fetchone()["n"]
+            rows = self.db.execute(
+                """
+                SELECT j.actual_charge FROM claim_envelopes e JOIN jobs j ON j.channel = e.channel AND j.job = e.job
+                WHERE e.settled = 0 AND e.expired = 0 AND e.valid_until > ?
+                """,
+                (now or 0,),
+            ).fetchall()
+        return int(running), len(rows), sum(int(row["actual_charge"] or 0) for row in rows)
+
     def channel_summary(self, channel: bytes) -> dict[str, Any] | None:
         """Return confirmed deposit, anchor coordinates, generation, and reservation totals."""
         with self._lock:
@@ -1861,6 +1888,12 @@ class OpenAICompatBackend(InferenceBackend):
             finally:
                 exc.close()
             detail = detail_bytes.decode("utf-8", "replace")
+            if exc.code == HTTPStatus.BAD_REQUEST:  # Such as a prompt that is too long for the model.
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "model_refused_request",
+                    f"the model server refused the request: {detail}",
+                ) from exc
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
                 "upstream_http_error",
@@ -2111,6 +2144,12 @@ class OpenAICompatBackend(InferenceBackend):
             finally:
                 exc.close()
             detail = detail_bytes.decode("utf-8", "replace")
+            if exc.code == HTTPStatus.BAD_REQUEST:  # Such as a prompt that is too long for the model.
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "model_refused_request",
+                    f"the model server refused the request: {detail}",
+                ) from exc
             raise ProviderError(
                 HTTPStatus.BAD_GATEWAY,
                 "upstream_http_error",
@@ -2432,6 +2471,8 @@ class Web3ChannelVerifier(ChannelVerifier):
         self.rpc_max_retries = max(1, int(rpc_max_retries))
         self.rpc_backoff_base_sec = max(0.01, float(rpc_backoff_base_sec))
         self._anchor_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._refresh_began = -math.inf
         self._cached_anchor: Any | None = None
         self._cached_anchor_mono: float = 0.0
         self._cached_latest_ts: int | None = None
@@ -2466,8 +2507,36 @@ class Web3ChannelVerifier(ChannelVerifier):
             self._cached_latest_ts = None
             self._cached_latest_ts_mono = 0.0
 
+    def _refreshed_anchor(self) -> Any:
+        """Read a new anchor. Calls at the same time share one, so junk channels cannot queue up here."""
+        began = time.monotonic()
+        with self._refresh_lock:
+            if self._refresh_began >= began and self._cached_anchor is not None:
+                return self._cached_anchor
+            started = time.monotonic()
+            anchor = self._read_anchor()  # Without `_anchor_lock`, so others go on with the cached one.
+            if self.anchor_cache_ttl_sec > 0.0:
+                with self._anchor_lock:
+                    self._cached_anchor, self._cached_anchor_mono = anchor, time.monotonic()
+                self._refresh_began = started
+            return anchor
+
+    def _read_anchor(self) -> Any:
+        if self.confirmations is None:
+            return self._rpc_call(lambda: self.w3.eth.get_block("finalized"))
+        head = self._rpc_call(lambda: self.w3.eth.block_number)
+        if head < self.confirmations:
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "insufficient_confirmations",
+                "chain has insufficient block depth for confirmed read",
+            )
+        return self._rpc_call(lambda: self.w3.eth.get_block(head - self.confirmations))
+
     def _anchor_block_with_hit(self, *, force_refresh: bool = False) -> tuple[Any, bool]:
-        if not force_refresh and self.anchor_cache_ttl_sec > 0.0:
+        if force_refresh:
+            return self._refreshed_anchor(), False
+        if self.anchor_cache_ttl_sec > 0.0:
             now_mono = time.monotonic()
             with self._anchor_lock:
                 if (
@@ -2478,24 +2547,12 @@ class Web3ChannelVerifier(ChannelVerifier):
         with self._anchor_lock:
             now_mono = time.monotonic()
             if (
-                not force_refresh
-                and self.anchor_cache_ttl_sec > 0.0
+                self.anchor_cache_ttl_sec > 0.0
                 and self._cached_anchor is not None
                 and (now_mono - self._cached_anchor_mono) < self.anchor_cache_ttl_sec
             ):
                 return self._cached_anchor, True
-            if self.confirmations is None:
-                anchor = self._rpc_call(lambda: self.w3.eth.get_block("finalized"))
-            else:
-                head = self._rpc_call(lambda: self.w3.eth.block_number)
-                if head < self.confirmations:
-                    raise ProviderError(
-                        HTTPStatus.SERVICE_UNAVAILABLE,
-                        "insufficient_confirmations",
-                        "chain has insufficient block depth for confirmed read",
-                    )
-                target_block = head - self.confirmations
-                anchor = self._rpc_call(lambda: self.w3.eth.get_block(target_block))
+            anchor = self._read_anchor()
             if self.anchor_cache_ttl_sec > 0.0:
                 self._cached_anchor = anchor
                 self._cached_anchor_mono = time.monotonic()
@@ -2683,6 +2740,10 @@ class Web3ChannelVerifier(ChannelVerifier):
         raw_terms, buyer, deposited, spent, closed = raw_state
         buyer_cs = to_checksum_address(buyer)
         if buyer_cs == ZERO_ADDRESS and from_cache:
+            # One cheap question stops junk. Only a channel that exists is worth a new anchor.
+            newest = self._rpc_call(lambda: self.contract.functions.state(channel).call())
+            from_cache = to_checksum_address(newest[1]) != ZERO_ADDRESS
+        if buyer_cs == ZERO_ADDRESS and from_cache:
             anchor, _ = self._anchor_block_with_hit(force_refresh=True)
             raw_state = self._rpc_call(
                 lambda: self.contract.functions.state(channel).call(block_identifier=anchor.number)
@@ -2798,6 +2859,47 @@ class ProviderConfig:
             )
 
 
+def _encode_cut_to_fit(result: InferenceResult, encode: Callable[[InferenceResult], bytes]) -> bytes:
+    """Encode an answer for delivery. One that is too long is cut and says so with finish_reason "length".
+
+    Refusing it after the work would give the work for nothing, again and again with the same deposit.
+    """
+
+    def attempt(candidate: InferenceResult) -> bytes | None:
+        try:
+            plaintext = encode(candidate)
+        except ValueError:
+            return None
+        return plaintext if len(plaintext) + _DELIVERY_ENCRYPTION_OVERHEAD_BYTES <= MAX_PACKAGE else None
+
+    plaintext = attempt(result)
+    if plaintext is not None:
+        return plaintext
+    result = replace(result, finish_reason="length")
+    if attempt(replace(result, content="", reasoning_content=None)) is None:
+        result = replace(result, tool_calls=None)  # Half a call is useless.
+    for name in ("reasoning_content", "content"):  # The answer is worth more than the reasoning.
+        text = getattr(result, name)
+        if not text:
+            continue
+        low, high = 0, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if attempt(replace(result, **{name: text[:middle]})) is None:
+                high = middle - 1
+            else:
+                low = middle
+        result = replace(result, **{name: text[:low]})
+        plaintext = attempt(result)
+        if plaintext is not None:
+            return plaintext
+    return encode(result)  # Raises, because not even an empty answer fits.
+
+
+def _draining_error() -> ProviderError:
+    return ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "draining", "this machine is about to stop")
+
+
 class ProviderService:
     """Core provider admission, metering, encryption, signing, and outbox service."""
 
@@ -2881,12 +2983,18 @@ class ProviderService:
         self._attestation_rate_lock = threading.Lock()
         self._attestation_timestamps: deque[float] = deque()
         self._shared_lock = threading.Lock()
+        self._shared_waiters = threading.BoundedSemaphore(16)
         self._nonce_lock = threading.Lock()
         self._shared_nonces: tuple[float, list[bytes]] = (-math.inf, [])
         self._shared_reports: dict[bytes, dict[str, Any]] = {}
         self._shared_retry_at = -math.inf
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
+        self._unpaid_slots = threading.BoundedSemaphore(16)
+        # Set by the server for its thread: `keep` protects the connection of the request from being dropped.
+        self.current_request = threading.local()
+        self.draining = False
+        self._drain_lock = threading.Lock()
         self._stream_replay_lock = threading.Lock()
         self._stream_replay_cache: OrderedDict[
             tuple[bytes, str], tuple[str, str | None, list[dict[str, Any]] | None]
@@ -2986,8 +3094,30 @@ class ProviderService:
             finally:
                 self._shared_nonces = (time.monotonic(), nonces)
                 self._nonce_lock.release()
+            if len(nonces) == 3 and nonces[2] not in self._shared_reports:
+                # The next challenge. Buyers who wait for a slow report hold connections, which a flood
+                # of others would push out. So have it ready before they ask.
+                threading.Thread(target=self._prepare_shared, args=(nonces[2],), daemon=True).start()
         if nonce not in self._shared_nonces[1]:
             return None
+        return self._make_shared(nonce)
+
+    def _prepare_shared(self, nonce: bytes) -> None:
+        try:
+            self._make_shared(nonce)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("could not prepare the next market report: %s", exc)
+
+    def _make_shared(self, nonce: bytes) -> dict[str, Any]:
+        if not self._shared_waiters.acquire(blocking=False):
+            # Each one that waits holds a connection, which paid work and the keeper need too.
+            raise RuntimeError("attestation is temporarily unavailable")
+        try:
+            return self._make_shared_locked(nonce)
+        finally:
+            self._shared_waiters.release()
+
+    def _make_shared_locked(self, nonce: bytes) -> dict[str, Any]:
         with self._shared_lock:
             now = time.monotonic()
             report = self._shared_reports.get(nonce)
@@ -2999,6 +3129,8 @@ class ProviderService:
                 gpu = report.get("gpu_evidence")
                 if gpu is not None and gpu.get("collected") is not True:
                     raise RuntimeError("GPU evidence is temporarily unavailable")
+                if not report.get("tdx_quote") or not report.get("app_compose"):
+                    raise RuntimeError("the machine's report is temporarily incomplete")
                 self._shared_reports = {
                     n: r for n, r in self._shared_reports.items() if n in self._shared_nonces[1]
                 } | {nonce: report}
@@ -3052,6 +3184,8 @@ class ProviderService:
         nonce: bytes | None = None,
     ) -> dict[str, Any]:
         """Return a meter-signed provider quote (and optional attestation bundle)."""
+        if self.draining:
+            raise _draining_error()
         now = self.clock()
         quote_body: dict[str, Any] = {
             "protocol": "TIMP/1",
@@ -3097,6 +3231,60 @@ class ProviderService:
         report = dict(self._run_bounded_attestation(nonce))
         report["e2ee_x25519_pubkey"] = self.e2ee_pubkey_hex
         return report
+
+    def _reserve(self, **claim: Any) -> None:
+        """Admit a job, unless draining. The lock lets `drain_status` count every job that got in before."""
+        with self._drain_lock:
+            if self.draining:
+                raise _draining_error()
+            self.journal.reserve(**claim)
+
+    def _verify_channel(self, channel: bytes, job: bytes) -> ChannelState:
+        """Read the channel of a request that nobody has paid for yet. Such requests share a few slots."""
+        if not self._unpaid_slots.acquire(timeout=1.0):
+            raise ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "server_busy", "too many unverified requests")
+        try:
+            getattr(self.current_request, "keep", lambda: None)()
+            return self.verifier.verify_channel(channel, job)
+        finally:
+            self._unpaid_slots.release()
+
+    def _admission_margin(self) -> float:
+        """Time that an authorization must have left, so that it is still valid after the longest answer.
+
+        Otherwise a buyer gets the work for nothing: an answer that comes too late cannot be charged.
+        """
+        return self.config.min_margin_seconds + float(getattr(self.backend, "timeout", 0.0))
+
+    def check_owner(self, signature: Any) -> None:
+        """Require the payee's signature. Holders of the outbox token must not be able to stop the machine."""
+        text = f"TIMP drain {self.signer.address}"
+        try:
+            signer = Account.recover_message(encode_defunct(text=text), signature=signature)
+        except Exception:
+            signer = None
+        if signer != self.config.provider_address:
+            raise ProviderError(
+                HTTPStatus.FORBIDDEN, "forbidden", f"needs the payee key's EIP-191 signature of {text!r}"
+            )
+
+    def drain(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Take no new work until the next start, so that the machine can be stopped without losing a job."""
+        self.check_owner(payload.get("signature"))
+        with self._drain_lock:
+            self.draining = True
+        return self.drain_status()
+
+    def drain_status(self) -> dict[str, Any]:
+        draining = self.draining  # Before counting: a job may still get in until it is set.
+        running, jobs, amount = self.journal.unfinished(self._refresh_settlement_state())
+        return {
+            "draining": draining,
+            "running_requests": running,
+            "unsettled_jobs": jobs,
+            "unsettled_micro_usdc": amount,
+            "safe_to_stop": draining and not running and not jobs,
+        }
 
     def _parse_voucher(self, payload: Mapping[str, Any]) -> tuple[bytes, JobVoucher, bytes, bytes]:
         channel = _from_hex(payload.get("channel"), expected_len=32, name="channel")
@@ -3415,7 +3603,7 @@ class ProviderService:
         state: ChannelState | None = None
         for attempt in range(3):
             pre_gen = self.journal.channel_reservation_gen(channel)
-            state = self.verifier.verify_channel(channel, voucher.job)
+            state = self._verify_channel(channel, voucher.job)
             if state.buyer == ZERO_ADDRESS or state.closed:
                 raise ProviderError(
                     HTTPStatus.PAYMENT_REQUIRED,
@@ -3460,18 +3648,18 @@ class ProviderService:
                 )
 
             now = max(self.clock(), state.chain_timestamp)
-            if not (now + self.config.min_margin_seconds < voucher.valid_until <= state.terms.deadline):
+            if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
                     "voucher_expired_or_short_window",
-                    "voucher valid_until must exceed now + min_margin_seconds and not exceed channel deadline",
+                    "voucher valid_until leaves too little time for the answer and its settlement, or exceeds the channel deadline",
                 )
 
             anchor_hash_hex = (
                 "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
             )
             try:
-                self.journal.reserve(
+                self._reserve(
                     channel=channel,
                     job=voucher.job,
                     buyer=state.buyer,
@@ -3583,72 +3771,74 @@ class ProviderService:
                     "remaining voucher validity window after inference is below min_margin_seconds",
                 )
 
-            if e2ee_req is not None:
-                sealed_inner: dict[str, Any] = {
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                }
-                if e2ee_req.request_id is not None:
-                    sealed_inner["rid"] = e2ee_req.request_id
-                if result.reasoning_content is not None:
-                    sealed_inner["reasoning_content"] = result.reasoning_content
-                if result.tool_calls is not None:
-                    sealed_inner["tool_calls"] = result.tool_calls
-                wire_content = seal_e2ee_payload(
-                    enclave_privkey=self._e2ee_privkey,
-                    client_pubkey=e2ee_req.client_pubkey_hex,
-                    payload=sealed_inner,
-                    chunk=False,
-                )
-                delivery_payload: dict[str, Any] = {
-                    "model": result.model,
-                    "content": wire_content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": result.counts.uncached,
-                        "cached": result.counts.cached,
-                        "visible": result.counts.visible,
-                        "reasoning": result.counts.reasoning,
-                    },
-                }
-            else:
-                delivery_payload = {
-                    "model": result.model,
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": result.counts.uncached,
-                        "cached": result.counts.cached,
-                        "visible": result.counts.visible,
-                        "reasoning": result.counts.reasoning,
-                    },
-                }
-                if result.reasoning_content is not None:
-                    delivery_payload["reasoning_content"] = result.reasoning_content
-                if result.tool_calls is not None:
-                    delivery_payload["tool_calls"] = result.tool_calls
-            active_execution = self.execution_profile or self.synthetic_execution
-            if active_execution is not None:
-                assert normalized_settings is not None
-                try:
-                    plaintext = active_execution.encode_result(
+            def encode(result: InferenceResult) -> bytes:
+                if e2ee_req is not None:
+                    sealed_inner: dict[str, Any] = {
+                        "content": result.content,
+                        "finish_reason": result.finish_reason,
+                    }
+                    if e2ee_req.request_id is not None:
+                        sealed_inner["rid"] = e2ee_req.request_id
+                    if result.reasoning_content is not None:
+                        sealed_inner["reasoning_content"] = result.reasoning_content
+                    if result.tool_calls is not None:
+                        sealed_inner["tool_calls"] = result.tool_calls
+                    wire_content = seal_e2ee_payload(
+                        enclave_privkey=self._e2ee_privkey,
+                        client_pubkey=e2ee_req.client_pubkey_hex,
+                        payload=sealed_inner,
+                        chunk=False,
+                    )
+                    delivery_payload: dict[str, Any] = {
+                        "model": result.model,
+                        "content": wire_content,
+                        "finish_reason": result.finish_reason,
+                        "usage": {
+                            "uncached": result.counts.uncached,
+                            "cached": result.counts.cached,
+                            "visible": result.counts.visible,
+                            "reasoning": result.counts.reasoning,
+                        },
+                    }
+                else:
+                    delivery_payload = {
+                        "model": result.model,
+                        "content": result.content,
+                        "finish_reason": result.finish_reason,
+                        "usage": {
+                            "uncached": result.counts.uncached,
+                            "cached": result.counts.cached,
+                            "visible": result.counts.visible,
+                            "reasoning": result.counts.reasoning,
+                        },
+                    }
+                    if result.reasoning_content is not None:
+                        delivery_payload["reasoning_content"] = result.reasoning_content
+                    if result.tool_calls is not None:
+                        delivery_payload["tool_calls"] = result.tool_calls
+                active_execution = self.execution_profile or self.synthetic_execution
+                if active_execution is not None:
+                    assert normalized_settings is not None
+                    return active_execution.encode_result(
                         channel=channel,
                         job_id=voucher.job,
                         settings_id=bytes.fromhex(normalized_settings.digest),
                         result={"status": "complete", **delivery_payload},
                     )
-                except ValueError as exc:
-                    raise ProviderError(
-                        HTTPStatus.UNPROCESSABLE_ENTITY,
-                        "package_size_out_of_bounds",
-                        str(exc),
-                    ) from exc
-            else:
-                plaintext = json.dumps(
+                return json.dumps(
                     delivery_payload,
                     sort_keys=True,
                     separators=(",", ":"),
                 ).encode("utf-8")
+
+            try:
+                plaintext = _encode_cut_to_fit(result, encode)
+            except ValueError as exc:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    str(exc),
+                ) from exc
 
             try:
                 encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
@@ -3894,7 +4084,7 @@ class ProviderService:
         replay_record: dict[str, Any] | None = None
         for attempt in range(3):
             pre_gen = self.journal.channel_reservation_gen(channel)
-            state = self.verifier.verify_channel(channel, voucher.job)
+            state = self._verify_channel(channel, voucher.job)
             if state.buyer == ZERO_ADDRESS or state.closed:
                 raise ProviderError(
                     HTTPStatus.PAYMENT_REQUIRED,
@@ -3962,18 +4152,18 @@ class ProviderService:
                 )
 
             now = max(self.clock(), state.chain_timestamp)
-            if not (now + self.config.min_margin_seconds < voucher.valid_until <= state.terms.deadline):
+            if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
                     "voucher_expired_or_short_window",
-                    "voucher valid_until must exceed now + min_margin_seconds and not exceed channel deadline",
+                    "voucher valid_until leaves too little time for the answer and its settlement, or exceeds the channel deadline",
                 )
 
             anchor_hash_hex = (
                 "0x" + state.anchor_block_hash.hex() if state.anchor_block_hash else None
             )
             try:
-                self.journal.reserve(
+                self._reserve(
                     channel=channel,
                     job=voucher.job,
                     buyer=state.buyer,
@@ -4760,14 +4950,8 @@ class ProviderService:
             channels=list(verified_anchors.keys()),
         )
 
-    def get_outbox(
-        self,
-        *,
-        limit: int = 100,
-        include_settled: bool = False,
-        include_expired: bool = False,
-        cursor: str | None = None,
-    ) -> dict[str, Any]:
+    def _refresh_settlement_state(self) -> int | None:
+        """Record confirmed settlements and expired jobs. Return the confirmed chain time, if known."""
         # Throttled, bounded provisional reconciliation decoupled from hot outbox reads.
         now_mono = time.monotonic()
         should_reconcile = False
@@ -4783,7 +4967,17 @@ class ProviderService:
         if confirmed_anchor is not None:
             anchor_ts, anchor_blk, anchor_hash = confirmed_anchor
             self._retire_expired_channels(anchor_ts, anchor_blk, anchor_hash)
+        return confirmed_ts
 
+    def get_outbox(
+        self,
+        *,
+        limit: int = 100,
+        include_settled: bool = False,
+        include_expired: bool = False,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        confirmed_ts = self._refresh_settlement_state()
         items = self.journal.get_outbox(
             limit=limit,
             include_settled=include_settled,
@@ -4792,7 +4986,7 @@ class ProviderService:
             cursor=cursor,
         )
         next_cursor = items[-1]["cursor"] if len(items) == max(1, min(int(limit), 1000)) else None
-        return {"items": items, "count": len(items), "next_cursor": next_cursor}
+        return {"items": items, "count": len(items), "next_cursor": next_cursor, "draining": self.draining}
 
     def ack_outbox(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Process settlement hints by verifying canonical on-chain payment at the anchor block.
@@ -4957,6 +5151,12 @@ class ProviderService:
         }
 
 
+def _internal_error(exc: Exception) -> str:
+    """Keep the text of unexpected errors away from clients: it can hold the RPC URL and its API key."""
+    logging.getLogger(__name__).error("internal error: %s", type(exc).__name__)
+    return "internal error"
+
+
 class ProviderServer(ThreadingHTTPServer):
     """Standalone multi-threaded HTTP/HTTPS server exposing the TIMP v1 provider API."""
 
@@ -4986,6 +5186,9 @@ class ProviderServer(ThreadingHTTPServer):
         self.request_total_timeout_sec = max(0.5, float(request_total_timeout_sec))
         self.max_concurrent_requests = max(1, int(max_concurrent_requests))
         self._request_semaphore = threading.BoundedSemaphore(self.max_concurrent_requests)
+        # Connections, oldest first, that may be dropped to make room: client address -> socket.
+        self._droppable: dict[int, socket.socket] = {}
+        self._droppable_lock = threading.Lock()
         self.tls_enabled = False
         self.tls_pubkey_sha256: bytes | None = None
         self._ssl_context: ssl.SSLContext | None = None
@@ -5105,9 +5308,36 @@ class ProviderServer(ThreadingHTTPServer):
         self._load_pem_pair_ephemeral(ctx, cert_pem, key_pem)
         return ctx, spki_fp
 
+    def keep_connection(self, client_address: Any) -> None:
+        """Never drop this connection: it carries a request that is being verified or done, or an authorized one."""
+        with self._droppable_lock:
+            handle = self._droppable.pop(id(client_address), None)
+        if handle is not None:
+            handle.close()
+
+    def _drop_oldest(self) -> bool:
+        with self._droppable_lock:
+            if not self._droppable:
+                return False
+            handle = self._droppable.pop(next(iter(self._droppable)))
+        try:
+            handle.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+        return True
+
     def process_request(self, request: Any, client_address: Any) -> None:
-        """Enforce bounded worker concurrency before spawning a request thread."""
-        if not self._request_semaphore.acquire(blocking=False):
+        """Enforce bounded worker concurrency before spawning a request thread.
+
+        When most slots hold connections without real work, the oldest of them gives way, so that a
+        few idle clients cannot keep everyone else out. Counting by IP address would not work:
+        behind a gateway or a virtual machine's port mapping, all clients can share one.
+        """
+        if not self._request_semaphore.acquire(blocking=False) and not (
+            self._drop_oldest() and self._request_semaphore.acquire(timeout=0.25)
+        ):
             try:
                 if not self.tls_enabled:
                     request.settimeout(2.0)
@@ -5126,8 +5356,17 @@ class ProviderServer(ThreadingHTTPServer):
                 self.shutdown_request(request)
             return
         try:
+            # TLS takes over `request`, so dropping it needs a separate handle.
+            handle = request.dup()
+            with self._droppable_lock:
+                # By identity: a client can reuse a port while its previous connection is still ending.
+                self._droppable[id(client_address)] = handle
+                crowded = len(self._droppable) > max(1, self.max_concurrent_requests * 3 // 4)
+            if crowded:  # Make room early, because a dropped connection needs a moment to end.
+                self._drop_oldest()
             super().process_request(request, client_address)
         except BaseException:
+            self.keep_connection(client_address)
             self._request_semaphore.release()
             raise
 
@@ -5151,8 +5390,13 @@ class ProviderServer(ThreadingHTTPServer):
         except Exception:
             self.handle_error(conn, client_address)
         finally:
+            self.keep_connection(client_address)
             self.shutdown_request(conn)
             self._request_semaphore.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exc_info()[1], OSError):  # A lost connection is normal and needs no log.
+            super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         try:
@@ -5612,6 +5856,16 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         provided = header[len(prefix) :]
         if not hmac.compare_digest(provided, expected):
             raise ProviderError(HTTPStatus.FORBIDDEN, "forbidden", "invalid bearer token")
+        self.server.keep_connection(self.client_address)
+
+    def _require_drain_auth(self) -> None:
+        """Earnings are nobody else's business: accept the payee's signature or the keeper's token."""
+        kind, _, signature = self.headers.get("Authorization", "").partition(" ")
+        if kind != "TIMP-Drain":
+            self._require_outbox_auth()
+            return
+        self.server.service.check_owner(signature)
+        self.server.keep_connection(self.client_address)
 
     def _dispatch(self, fn: Callable[[], dict[str, Any]]) -> None:
         try:
@@ -5622,7 +5876,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"error": "internal_error", "message": str(exc)},
+                {"error": "internal_error", "message": _internal_error(exc)},
             )
 
     def do_GET(self) -> None:
@@ -5669,6 +5923,14 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             self._dispatch(_attest)
             return
 
+        if parsed.path == "/v1/drain":
+            def _drain_status() -> dict[str, Any]:
+                self._require_drain_auth()
+                return self.server.service.drain_status()
+
+            self._dispatch(_drain_status)
+            return
+
         if parsed.path == "/v1/outbox":
             def _outbox() -> dict[str, Any]:
                 self._require_outbox_auth()
@@ -5702,10 +5964,14 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"error": "internal_error", "message": str(exc)},
+                {"error": "internal_error", "message": _internal_error(exc)},
             )
             return
 
+        # Not yet safe from being dropped: anyone can send a request with an unknown channel. The service
+        # calls this once the request has one of the few slots for unpaid requests.
+        current = self.server.service.current_request
+        current.keep = lambda: self.server.keep_connection(self.client_address)
         raw_stream = body.get("stream", False)
         if raw_stream is None:
             raw_stream = False
@@ -5729,7 +5995,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"error": "internal_error", "message": str(exc)},
+                {"error": "internal_error", "message": _internal_error(exc)},
             )
             return
 
@@ -5761,7 +6027,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - defensive fallback
             try:
                 err_frame = (
-                    f"data: {json.dumps({'error': {'code': 'internal_error', 'message': str(exc)}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'code': 'internal_error', 'message': _internal_error(exc)}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 self.wfile.write(err_frame)
                 self.wfile.flush()
@@ -5785,6 +6051,10 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
                 return self.server.service.ack_outbox(self._read_json())
 
             self._dispatch(_ack)
+            return
+
+        if parsed.path == "/v1/drain":
+            self._dispatch(lambda: self.server.service.drain(self._read_json()))
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "message": f"unknown path {parsed.path}"})
@@ -6025,6 +6295,8 @@ def main() -> None:
         handshake_timeout_sec=handshake_timeout,
         request_total_timeout_sec=request_total_timeout,
     )
+    # Only now: the port proves that no other process is still working on these jobs.
+    service.journal.release_abandoned()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

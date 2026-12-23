@@ -11,38 +11,20 @@ Status: built and tested locally. Not deployed on any public chain.
 | Part | Where | Job |
 | --- | --- | --- |
 | `ProviderMarket` contract | `contracts/src/ProviderMarket.sol` | Holds listings, bonds and listing fees. No owner, no pause, no upgrade, no slashing. |
-| `DeliveryChannel` contract | already live on Base, unchanged | Holds buyer deposits and pays providers. The market never touches this money. |
+| `MarketChannel` contract | `contracts/src/MarketChannel.sol` | Holds buyer deposits and pays providers. It is `DeliveryChannel`, which is live on Base, plus a share of each answer for the creator: at most 5%, fixed at deployment, rounded down, taken from the provider's part. The market never touches this money. |
 | Market client | `timp/market.py` | Reads listings, picks which to contact, checks the machine, ranks by price. |
 | Buyer client | `timp/client.py` | Existing payment and inference code, fed by the market client. |
-| Provider | `timp/provider.py`, `timp/enclave.py` | Existing provider, plus the two changes in "Changes inside the machine". |
+| Provider | `timp/provider.py`, `timp/enclave.py` | Existing provider, plus "Changes inside the machine". |
+| Keeper | `timp/keeper.py` | Turns finished jobs into payments. Anyone can run one. |
+| Indexer | `timp/indexer.py` | Writes listings, volume and fees into one JSON file, see [INDEXER.md](INDEXER.md). No client depends on it. |
 | Policy file | supplied to each buyer | Which software, hardware platforms and GPUs this buyer accepts. |
 
-The policy file is what replaces a gatekeeper. We publish one, and a buyer can edit it or use
-someone else's. A provider that runs published software needs nobody's permission to satisfy it.
+The policy file is what replaces a gatekeeper. Anyone can publish one, and a buyer can edit it. None is
+published yet, because the market software has no released image. A provider that runs published software needs nobody's permission to satisfy it.
 
 ## User stories
 
-### Provider
-
-1. **I check my machine before I pay anything.** `timp market check <url>` runs exactly the checks a buyer runs and names the first one that fails.
-2. **I list without asking anyone.** `timp market register` posts a bond and the first listing fee. Buyers can find me in the next block.
-3. **I get paid directly.** Buyers pay into `DeliveryChannel` with my address as the payee. The market cannot hold or redirect it.
-4. **I change my price or address.** I redeploy, then `timp market update`. Channels opened at the old price keep that price until they end.
-5. **I stay listed or leave.** `renew` extends for 30 days. `exit` removes the listing at once, and `withdraw` returns the whole bond after 7 days.
-6. **Nobody can list my machine as theirs, and nobody can push me off the market.**
-
-### Buyer
-
-1. **I name a model and get an answer.** The client finds, checks and pays a provider without me choosing one.
-2. **My prompt only reaches approved software on genuine hardware.** This is checked before anything private is sent.
-3. **I pay the listed price or less,** never more than the maximum I signed for that request.
-4. **A bad provider costs me a retry, not my money.** The client moves on, and the next request avoids it. An unused deposit comes back at its deadline.
-5. **I can use my own rules:** price cap, minimum bond, accepted software, hardware and data centres.
-
-### Everyone else
-
-1. A keeper settles for any provider. Settlement needs no permission.
-2. Anyone can remove a listing whose fee has run out.
+[STORIES.md](STORIES.md) lists what providers, consumers, keepers and the creator can do, and the test of each.
 
 ## How a buyer picks a provider
 
@@ -56,11 +38,22 @@ someone else's. A provider that runs published software needs nobody's permissio
    register, boot log measures this exact configuration, configuration equals approved software with
    only the payee and price changed, genuine approved GPU, and payee and price equal the listing.
 6. Use the cheapest machine that passed. If it fails before the payment authorization, use the next one
-   at once. After the authorization, this request fails and the next request avoids that machine.
+   at once. After the authorization, this request fails and the next request avoids that machine. If no
+   other machine passes, the client tries one that worked before again. A machine that restarted or answers
+   `draining` is left without a waiting time. After two faults in a row, every second request goes to a provider
+   that worked before.
 7. Check known providers again every 5 minutes, and search the whole market again every hour. Both run in
    the background while the buyer has a working provider. A new program tries known providers first.
 
+A payment authorization lasts two hours, and never longer than its channel. A channel lives for two hours, and
+the client opens a new one after half of that, so the keeper has at least one hour for every normal job. Only a
+buyer whose budget or balance is too small for a new channel goes on with the old one, until 4 minutes before
+its end.
+
 ## What a flood costs and does
+
+Names that point at a genuine machine pass or mismatch instead of failing. The client leaves such a name
+alone for 10 minutes, unless its listing changes.
 
 Measured with one honest provider among 2,000 fakes at the 25 USDC minimum bond, half of them slow on
 purpose. That ties up $50,000 in bonds and costs $500 in fees each month.
@@ -88,8 +81,9 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | P3 | Send a genuine report from another machine | The report covers this connection's TLS key and signing key | `test_replayed_report_is_refused` |
 | P4 | Run own software under the same app, copy the keys, then switch to approved software | Market software makes new random keys at each start, inside the machine | `test_keys_are_not_recoverable_from_the_app` |
 | P5 | List a low price and charge a high one | The price is part of the measured configuration and must equal the listing | `test_listed_price_must_match_machine` |
-| P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, asks for everything it needs before it deposits, and unused money returns at the deadline | `test_buyer_moves_on_after_failure`, `test_refusal_before_payment_costs_no_deposit` |
+| P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, also under another name, asks for everything it needs before it deposits, and can reclaim unused money after the deadline | `test_buyer_moves_on_after_failure`, `test_refusal_before_payment_costs_no_deposit`, `test_second_name_does_not_clear_a_bad_record` |
 | P6b | Pass the check, then have the network answer with errors or one byte at a time | Every later connection has the same address check and total time limit. Only errors about the request itself, from the checked machine, count as the buyer's fault. The client decides by where an error came from, never by its text | `test_network_that_turns_hostile_after_the_search`, `test_only_faults_of_the_provider_count_against_it` |
+| P6d | Write `draining` into an answer on the network, to drive buyers away from a rival | It counts exactly like a restart: no waiting time, and the machine is used again at once | `test_draining_answer_after_the_authorization_counts_as_a_restart` |
 | P6c | Give approved software a dishonest blockchain connection, so that it refuses paid work | Such refusals count against the provider | `test_buyer_moves_on_after_failure` |
 | P7 | Pass the GPU check with an unprotected GPU | NVIDIA evidence is verified by the buyer. Required on Base mainnet | `test_mainnet_policy_requires_gpu_check` |
 | P8 | Hide something in the configuration document, such as duplicate JSON keys or an extra start-up script | Duplicate keys are refused and every field must equal the approved value | `test_changed_software_is_refused` |
@@ -100,9 +94,13 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | --- | --- | --- | --- |
 | R1 | List a rival's URL under my name to collect its earnings | The machine's own payee must equal the listing owner | `test_copied_listing_neither_wins_nor_blocks_the_owner` |
 | R2 | Copy a rival's URL so buyers mark that machine as bad | Each machine is contacted once and compared with every listing for it. Only the copy fails, also when it names another model | same test, `test_unmatched_listing_is_not_held_against_the_machine` |
-| R3 | Fill the list with fakes so rivals are never contacted | Largest bonds first, a random share for others, a running fee, and providers that worked before go first. See the measurements above | `test_many_small_fakes_cannot_hide_a_larger_bond`, `test_newcomers_are_reached_in_proportion_to_their_bond`, `test_known_good_provider_survives_a_flood` |
-| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit | `test_junk_challenges_do_not_block_buyers`, `test_buyer_and_provider_may_be_some_blocks_apart` |
+| R3 | Fill the list with fakes so rivals are never contacted | Largest bonds first, a random share for others, a running fee, and providers that worked before go first. The fee recurs only if someone removes expired listings. See the measurements above | `test_many_small_fakes_cannot_hide_a_larger_bond`, `test_newcomers_are_reached_in_proportion_to_their_bond`, `test_known_good_provider_survives_a_flood`, `test_names_for_a_genuine_machine_are_not_contacted_in_every_search` |
+| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit. The provider makes the next one before it is needed. While one is made, only 16 requests may wait for it | `test_junk_challenges_do_not_block_buyers`, `test_buyer_and_provider_may_be_some_blocks_apart`, `test_next_report_is_ready_before_buyers_ask`, `test_waiting_for_a_slow_report_uses_only_some_slots` |
+| R4b | Open idle connections until a rival has no free slot | A nearly full server drops its oldest connection that carries no paid work | `test_idle_connections_do_not_keep_buyers_out`, `test_full_server_never_drops_paid_work` |
+| R4c | Send requests for work with unknown channels, which cost the attacker nothing | One question to the blockchain node refuses them, and at most 16 are examined at once | `test_unknown_channel_does_not_refresh_the_anchor`, `test_unverified_requests_use_only_some_slots` |
 | R5 | Point listings at a victim's website to flood it | One short contact per name and port, then failed ones are left alone. Someone who lists many names for one victim causes up to 1,000 small requests per new buyer | `test_one_probe_per_address` |
+| R6 | Stop a rival's machine with a false drain command, or with its keeper's token | Only a signature of the payee over the present meter key drains. Keys change at every start, so an old signature is worthless | `test_only_the_payee_can_drain` |
+| R7 | Pose as a rival's machine to its keeper, to get the outbox token | The keeper sends the token only to a pinned TLS key, or to a machine that passed the policy with the expected payee | `test_token_is_sent_only_to_a_verified_machine` |
 
 ### Attacks on buyers' clients
 
@@ -123,14 +121,16 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | C1 | Take another provider's bond, or withdraw twice | Only the owner can withdraw, state changes before transfer | Foundry unit tests and invariant |
 | C2 | Borrow a large bond briefly to dominate selection | The fee is charged at once and the bond is locked for 7 days after leaving | `test_exit_locks_bond` |
 | C3 | Block listings by making the fee transfer fail | Fees stay in the contract and are swept separately | `test_blocked_fee_recipient_does_not_stop_market` |
-| C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone 3 days after a listing expires | Foundry unit tests |
-| C5 | Remove a rival in the same second that its fee runs out | The 3 days are reserved for a late renewal | `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
+| C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone 14 days after a listing expires | Foundry unit tests |
+| C6 | Deploy with a fee recipient that can never be paid | The constructor refuses it | `test_constructor_refusesUnsweepableFeeRecipient` |
+| C5 | Remove a rival in the same second that its fee runs out, or while a pause of USDC blocks renewals | The 14 days are reserved for a late renewal | `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
 
 ### Attacks by buyers
 
 | # | Attack | Defence |
 | --- | --- | --- |
-| U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization. Anyone can settle it |
+| U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization that outlasts the longest answer. Anyone can settle it. Test: `test_authorization_that_ends_during_the_answer_is_refused_before_the_work` |
+| U1b | Ask for an answer that is too long to deliver, so that the work is done but cannot be charged | The answer is cut to 32 KB and charged. A request ID that would not fit is refused before the work. Tests: `test_answer_that_is_too_long_to_deliver_is_cut_and_paid`, `test_request_id_cannot_make_the_answer_undeliverable` |
 | U2 | Many tiny jobs that cost more to settle than they earn | The buyer pays per job too, claims settle up to 16 at a time, and the keeper can hold uneconomic batches |
 | U3 | Hold connections open | Existing handshake, header and total time limits, and a connection cap |
 
@@ -143,6 +143,10 @@ These ship in the provider image, so a market launch needs a new image build.
   identity: buyers re-check it and open a new channel, and old deposits return at their deadline.
 - **Shared challenge.** The report for the current block-hash challenge is made once and reused.
 - The report includes the configuration document, so that buyers can compare it with the signed log.
+- **Drain.** `POST /v1/drain`, signed by the payee (EIP-191, text `TIMP drain <meter address>`), ends new quotes
+  and new jobs with 503 `draining` until the next start. Running requests end normally, stored answers can still
+  be fetched, and attestation goes on. `GET /v1/drain`, with `Authorization: TIMP-Drain <signature>` or the outbox
+  token, reports running requests, unsettled jobs with their amount, and `safe_to_stop`.
 - **Two settings come from a file** (`/run/timp-operator.json`): the RPC URL and the outbox token.
 
 A market machine must start empty. dstack measures the configuration but not the data disk, and Docker
@@ -153,22 +157,163 @@ and there is no dstack gateway, so the operator publishes port 8788 directly.
 
 ## Running a provider
 
-Set the image digests, contract, payee (`TIMP_PROVIDER_ADDRESS`) and prices (`TIMP_RATES`) as in
-`enclave/base-mainnet.env`, then write the machine's configuration:
+You need a released provider image that contains the market code. The digests in
+`enclave/base-mainnet.env` are older and do not.
 
-    python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml > app-compose.json
+1. Copy the env file of the release that the policy approves. It has the layout of `enclave/base-mainnet.env`.
+   Set only your payee (`TIMP_PROVIDER_ADDRESS`, with `0x`) and your prices (`TIMP_RATES`, four numbers without
+   spaces). Buyers accept no other change: the image digests, for example, appear in several of its values. Then
+   write the machine's configuration:
 
-Start the machine with that file and with a dstack user config that holds
-`{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "..."}`. Then:
+       set -a; . ./my-provider.env; set +a
+       python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml > app-compose.json
 
-    timp market check https://host:8788 --policy policy.json
-    timp market register https://host:8788 --bond 100000000 --policy policy.json --private-key-file key
+2. Start the machine with that file and with a dstack user config that holds
+   `{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "..."}`.
+3. Check, list, and buy one answer:
 
-The policy author runs the same render command with `TIMP_PROVIDER_ADDRESS=@PROVIDER@` and
-`TIMP_RATES=@RATES@`. `docker_compose_file` from the result becomes `compose`, and every other field
-except `name` becomes `app_compose`. `MarketPolicy` in `timp/market.py` lists the remaining fields.
+       export TIMP_RPC_URL=... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
+       export TIMP_CONTRACT_ADDRESS=0x...
+       timp market check https://host:8788
+       timp market register https://host:8788 --bond 100000000 --private-key-file key
+       timp chat --provider https://host:8788 --model MODEL --private-key-file buyer-key "hello"
+
+### Getting paid
+
+A finished job is money only after a keeper has settled it, and before its payment authorization ends (at most
+two hours). Write `keeper.json`:
+
+    {"https://host:8788": {
+      "outbox_token": "...",
+      "market_policy": "policy.json",
+      "payee": "0xYourPayee"}}
+
+The keeper then checks the machine itself, at its own start and when the machine shows another TLS key, at most
+once a minute. It sends the token only to a machine that passed the policy and names this payee. The path of the
+policy is relative to `keeper.json`. The keeper needs the extra `dcap`, and `nvattest` if the policy has GPUs.
+
+Instead of `market_policy` and `payee`, an entry can hold fixed values from `timp market check`:
+`"tls_spki_sha256": "TLS key", "allowed_identities": [["0xYourPayee", "0xMeter"]]`. They change at every restart.
+
+Run the keeper all the time, with its own key that holds some ETH for gas:
+
+    export TIMP_KEEPER_PRIVATE_KEY=...
+    python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json
+
+It follows changes of `keeper.json` and of the policy without a restart. While a file is invalid, it keeps the earlier settings.
+
+Rules such as `--min-batch-size` or `--max-gas-to-value-ratio` (with `--eth-usd-price`) make the keeper wait for cheaper settlement. They
+never drop a job. A hold ends `--max-batch-wait-seconds` after the job, or after 15 minutes if that is 0. The gas rules
+hold for at least 15 minutes. A job that ends within 5 minutes is never held, and neither is any job of a provider
+that drains.
+
+Move settled earnings to your wallet, or to a checksummed address with `--to`:
+
+    timp market collect --private-key-file key
+
+### Stopping and restarting
+
+A restart erases the disk, with every job that is not settled, and makes new keys. So let it drain first, while
+the keeper runs:
+
+    timp market drain https://host:8788 --private-key-file key --wait
+
+If only the provider process crashes, the disk stays, and a keeper with `market_policy` still settles its jobs. The
+process then has new keys and takes work again, even if it was draining before.
+
+The command returns with code 0 when the last job is settled or can no longer be paid. Without `--wait` it returns at once,
+with code 1 if jobs are left. Drain cannot be undone, except by a restart. Afterwards run `timp market check`. The
+listing stays as it is.
+
+### Changing the price
+
+The price is part of the measured configuration, so a new one needs a restart: drain with `--wait`, write
+`app-compose.json` with the new `TIMP_RATES`, start the machine with it, and then make the listing match:
+
+    timp market update ID https://host:8788 --private-key-file key
+
+Between the restart and `update`, buyers refuse the machine because its price is not the listed one.
+
+### Leaving
+
+Drain with `--wait` and `collect` first. Then:
+
+    timp market exit ID --private-key-file key
+    timp market withdraw ID --private-key-file key     # 7 days later
+
+The whole bond comes back. The fee for the current 30 days does not.
+
+### Staying listed
+
+    timp market list MODEL --owner 0xYourPayee --warn-days 5
+
+prints the days left on each fee, and exits with code 1 if one ends within 5 days or if you have no listing for
+this model. `timp market show ID --warn-days 5` does the same for one listing. Put one of them in a cron job, and pay with
+`timp market renew ID`. With several listings of one model use `show` for each, because `list` cannot miss one that
+was removed. Anybody can pay a renewal, not only the owner.
+
+## Buying answers
+
+You need a key with USDC and a little ETH, the two contract addresses, and a policy file:
+
+    export TIMP_RPC_URL=... TIMP_CONTRACT_ADDRESS=0x... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
+    timp chat --model MODEL --private-key-file key "hello"
+    TIMP_PROXY_TOKEN=... timp up --private-key-file key
+
+`timp up` is a proxy with the OpenAI interface on `http://127.0.0.1:8787/v1`. Programs use the value of
+`TIMP_PROXY_TOKEN`, which you choose, as their API key.
+
+| Setting | Meaning |
+| --- | --- |
+| `--budget-usd`, `TIMP_BUDGET_USD` | Most money locked in deposits at one time. Default 1 USD |
+| `--daily-usd`, `TIMP_DAILY_USD` | Most money spent in any 24 hours. Default: same as the budget. Above it, requests get 402 |
+| `TIMP_MAX_PRICE_PER_1M_USD` | Highest accepted price for a million tokens. Default 100 USD |
+| `--allow-origin URL` | Lets web pages of this exact origin use the proxy. By default none can |
+| `--no-auto-reclaim` | Do not take expired deposits back every 10 minutes |
+
+Unused deposits come back at most two hours after they were made. `timp reclaim` does it by hand. If the wallet file
+is lost, `timp reclaim --from-block N` finds the deposits of the key on the chain, and names those that have not
+expired. N is a block before the first deposit. `timp status` shows balances, and `timp export` prints every job as CSV.
+
+For an API that pays for its users:
+
+- Answers carry `x-timp-charge`, `x-timp-job` and `x-timp-channel`.
+- Send an `Idempotency-Key` with every request, with a prefix for each user. A retry with the same key is not paid
+  twice. Without a key, do not repeat a request that failed with `x-should-retry: false`: it may be paid already.
+- `x-timp-provider` chooses the provider. Do not pass this header on from users, because the wallet pays the price of
+  the provider that they choose.
+- Use one wallet file for all processes with one key. Limits then hold for all of them together.
+
+## Publishing a policy
+
+    python3 enclave/render_compose.py --market-policy enclave/docker-compose.gpu-tdx.yml > policy.json
+
+This fills in the software. Add the `platforms` and `gpus` that you trust. The client refuses a policy without
+platforms, and on Base mainnet one without GPUs. When a machine's platform is refused, `timp market check` prints
+the four values that it reports. Compare them with values from a machine that you trust before you approve them. `MarketPolicy` in `timp/market.py` describes every field.
+
+A model can have several accepted versions: write a list `[{"compose": ..., "app_compose": ...}, ...]` instead of
+the single object, the newest first. Publish the new version next to the old one, and remove the old one when
+providers have moved. `timp market check` says which version a machine runs.
+
+## Trying it out
 
 To run the whole market on one computer, with hostile providers: `python scripts/market_simulator.py`.
+
+## Deploying the contracts
+
+    scripts/deploy_market.sh --help
+
+It deploys `ProviderMarket` and `MarketChannel` together and writes a new file in `deployments/`. The fees, their
+recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
+`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. If the script stops early, it
+records what is on the chain.
+
+Anybody can send the collected listing fees to the recipient:
+
+    cast send MARKET_ADDRESS "sweepFees()" --rpc-url URL --private-key KEY
+
+The recipient collects its share of the answers with `timp market collect`, as a provider does.
 
 ## What this does not solve
 
@@ -187,4 +332,18 @@ To run the whole market on one computer, with hostile providers: `python scripts
 - **Network floods** against one provider are absorbed by moving buyers to others, not by the protocol.
 - **A dishonest blockchain connection** can hide listings or freeze them in time. Buyers should use
   their own.
+- **The issuer of USDC.** It can pause the token or block the market contract. Bonds and fees then stay
+  locked until it reverses that. A pause of more than 14 days can also cost a provider its listing.
+- **Very small jobs.** The payment contract cannot charge less than 1 micro-USDC. A very short answer from a
+  very cheap provider is refused.
+- **Unsettled earnings on a failed machine.** The disk is erased at every start, so a crash of the machine
+  loses the jobs that no keeper has settled. `timp market drain` helps only before a planned stop.
+- **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires only 210
+  seconds. The keeper must then be quick.
+- **Refusals after the authorization.** A provider that fails then can still settle later, so the client counts the
+  full amount as spent for up to two hours. A few failures can use up a small budget for that time.
+- **Secrecy for ever.** Each settled answer is on the chain for ever, encrypted for the buyer's reader key. Whoever
+  gets that key later can open all of them.
+- **Very long answers.** An answer is cut at about 4,000 tokens or 32 KB, reasoning included, and then has the
+  finish reason `length`. The buyer pays for every token that the model wrote, also for those that were cut off.
 - **Answer quality.** The checks prove which model and software ran, not that an answer is good.

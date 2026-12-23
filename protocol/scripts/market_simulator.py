@@ -2,8 +2,8 @@
 """Run a complete open market on this computer, with honest and hostile providers.
 
 Everything is the real code: contracts on a local chain, the provider started from the rendered
-mainnet compose file, the keeper, and the buyer client. Only the hardware is simulated, using
-`gpu_simulator.py`. `SimulatedIntel` stands in for Intel's signature check, and lives here so that
+mainnet compose file, the keeper, and the buyer client. The hardware is simulated, using
+`gpu_simulator.py`, and the policy does not check GPUs. `SimulatedIntel` stands in for Intel's signature check, and lives here so that
 no shipped client can be told to accept an unsigned machine.
 
     uv run python scripts/market_simulator.py
@@ -33,7 +33,7 @@ sys.path[:0] = [str(PROTOCOL), str(PROTOCOL / "enclave"), str(PROTOCOL / "script
 
 from eth_account import Account  # noqa: E402
 from gpu_simulator import SimulatedMachine, provider_settings  # noqa: E402
-from render_compose import market_app_compose  # noqa: E402
+from render_compose import market_app_compose, market_policy  # noqa: E402
 from web3 import Web3  # noqa: E402
 
 from timp import cli, devnet, provider  # noqa: E402
@@ -61,7 +61,7 @@ class SimulatedIntel(ModuleType):
     def get_collateral_and_verify(self, quote: bytes, _url: str | None = None) -> Any:
         self.calls += 1
         if not hmac.compare_digest(self.sign(quote), quote):
-            raise RuntimeError("quote is not signed by Intel")
+            raise ValueError("quote is not signed by Intel")  # As the real library does.
         return SimpleNamespace(status="UpToDate", ppid=b"\x01" * 16)
 
 
@@ -97,6 +97,10 @@ class Provider:
         self.start()
 
     def start(self) -> None:
+        """Start the machine. As on real hardware, every start erases the disk and makes new keys."""
+        journal = self.market.dir / f"{self.account.address}.db"
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{journal}{suffix}").unlink(missing_ok=True)
         settings = provider_settings(self.machine.compose)
         local = {
             "DSTACK_SOCKET": self.machine.socket_path,
@@ -105,7 +109,7 @@ class Provider:
             "TIMP_RPC_URL": self.market.rpc_url,
             "TIMP_CONFIRMATIONS": "1",
             "TIMP_OUTBOX_TOKEN": OUTBOX_TOKEN,
-            "TIMP_JOURNAL_PATH": str(self.market.dir / f"{self.account.address}.db"),
+            "TIMP_JOURNAL_PATH": str(journal),
         }
         with mock.patch.dict(os.environ, {**settings, **local}):
             self.service = provider._build_service_from_env()
@@ -117,6 +121,7 @@ class Provider:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+        self.service.journal.close()
 
     def cli(self, *args: str) -> int:
         """Run `timp market ...` the way an operator does."""
@@ -146,7 +151,7 @@ class LocalMarket:
         self.owner = self.w3.eth.accounts[0]
         self.usdc, _ = devnet._deploy_contract(self.w3, self.owner, "MockUSDC")
         self.channel, self.channel_abi = devnet._deploy_contract(
-            self.w3, self.owner, "DeliveryChannel", self.usdc.address
+            self.w3, self.owner, "MarketChannel", self.usdc.address, 100, self.w3.eth.accounts[9]
         )
         self.contract, _ = devnet._deploy_contract(
             self.w3, self.owner, "ProviderMarket", self.usdc.address, 25_000_000, 100, self.w3.eth.accounts[9]
@@ -160,19 +165,15 @@ class LocalMarket:
             "TIMP_PROVIDER_ADDRESS": PROVIDER_SLOT,
             "TIMP_RATES": RATES_SLOT,
         }
-        self.app_compose = market_app_compose(
-            (PROTOCOL / "enclave/docker-compose.gpu-tdx.yml").read_text("utf-8"), env
-        )
+        compose_file = (PROTOCOL / "enclave/docker-compose.gpu-tdx.yml").read_text("utf-8")
+        self.app_compose = market_app_compose(compose_file, env)
         self.template = self.app_compose["docker_compose_file"]
         self.model = provider_settings(self.template)["TIMP_MODEL_ID"]
         sample = SimulatedMachine(app_compose=self.app_compose)
-        approved = {k: v for k, v in self.app_compose.items() if k not in ("docker_compose_file", "name")}
         platform = {r: sample.registers[r].hex() for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2")}
         sample.close()
         self.policy_data = {
-            "chain_id": self.w3.eth.chain_id,
-            "contract": self.channel.address,
-            "models": {self.model: {"compose": self.template, "app_compose": approved}},
+            **market_policy(compose_file, env),
             "platforms": [platform],
             "allow_private_hosts": True,
         }

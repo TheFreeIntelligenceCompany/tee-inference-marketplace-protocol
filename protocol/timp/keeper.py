@@ -34,6 +34,7 @@ from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Reque
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_utils import keccak, to_checksum_address
+from requests.exceptions import RequestException
 from web3 import Web3
 from web3.contract import Contract
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound, Web3Exception
@@ -90,8 +91,13 @@ _ADAPTIVE_PAGE_RECOVERY_CLEAN_PAGES = 3
 _ADAPTIVE_PAGE_STEP_UP = 2
 _MAX_SETTLED_COORDS_CACHE = 4096
 _MAX_FIRST_SEEN_CACHE = 4096
+MARKET_CHECK_INTERVAL_SEC = 60.0
+MARKET_FIRST_CHECK_SEC = 60.0
+PROBLEM_LOG_INTERVAL_SEC = 60.0
 DEFAULT_MIN_BATCH_SIZE = 1
 DEFAULT_MAX_BATCH_WAIT_SECONDS = 0.0
+# Longest hold when no wait is set. A job has at least an hour, so 15 minutes leave time for an outage.
+DEFAULT_HOLD_SECONDS = 900.0
 DEFAULT_DEADLINE_URGENCY_SECONDS = 300.0
 DEFAULT_MIN_BATCH_VALUE_MICRO_USDC = 0
 DEFAULT_MAX_BATCH_BYTES = 110_000
@@ -378,6 +384,10 @@ class _DeadlineHTTPHandler(HTTPHandler):
         return self.do_open(_DeadlineHTTPConnection, req, deadline=self._deadline)
 
 
+class _TLSKeyChangedError(ssl.SSLError):
+    """The provider shows another TLS key than the pinned one, as a market machine does after a restart."""
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection verifying peer certificate SPKI SHA-256 and enforcing a hard monotonic deadline."""
 
@@ -413,7 +423,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             peer_spki = _extract_cert_spki_sha256(peer_der)
             if not secrets.compare_digest(peer_spki, self._expected_spki_sha256):
                 self.close()
-                raise ssl.SSLError("provider TLS certificate SPKI SHA-256 pin mismatch")
+                raise _TLSKeyChangedError("provider TLS certificate SPKI SHA-256 pin mismatch")
 
     def send(self, data: Any) -> None:
         if self._deadline is not None and self.sock is not None:
@@ -1094,6 +1104,36 @@ class KeeperConfig:
             raise ValueError("l1_data_fee_per_byte_wei must be None or a non-negative integer")
 
 
+@dataclass(frozen=True)
+class ProvidersConfig:
+    """The providers that a keeper serves. All maps are keyed by provider URL."""
+
+    urls: list[str]
+    auth_headers: Mapping[str, Mapping[str, str]] = field(repr=False)
+    tls_pins: Mapping[str, str | bytes]
+    identities: Mapping[str, Iterable[tuple[str, str]]]
+    market: Mapping[str, tuple[Path, str, str]]  # Policy file, its hash, and payee, instead of a pin and identities.
+
+
+@dataclass
+class _MarketOrigin:
+    """A provider whose keys come from its attestation. `terms` is a result that is not applied yet."""
+
+    url: str
+    policy: Path
+    policy_hash: str
+    payee: str
+    stale: bool = True
+    checked_at: float = -math.inf
+    thread: threading.Thread | None = None
+    terms: Any = None
+    error: str = "the check has not finished"
+
+    @property
+    def settings(self) -> tuple[str, Path, str, str]:
+        return self.url, self.policy, self.policy_hash, self.payee
+
+
 @dataclass
 class SettlementReport:
     """Structured summary of one keeper settlement cycle."""
@@ -1180,6 +1220,8 @@ class KeeperService:
         max_gas_to_value_ratio: float | None = None,
         max_batch_bytes: int | None = None,
         l1_data_fee_per_byte_wei: int | None = None,
+        market_origins: Mapping[str, tuple[Path, str, str]] | None = None,
+        providers_config_path: str | Path | None = None,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -1298,7 +1340,6 @@ class KeeperService:
 
         self.w3 = w3
         self.contract = contract
-        self.provider_urls = [url.rstrip("/") for url in provider_urls]
         self.max_batch = max_batch
         self.deadline_margin_sec = deadline_margin_sec
         self.http_timeout = http_timeout
@@ -1313,44 +1354,7 @@ class KeeperService:
         self.max_channel_lookups_per_origin = max_channel_lookups_per_origin
 
         self.allow_insecure_http: bool = bool(allow_insecure_http)
-        self.origin_auth_headers: dict[str, dict[str, str]] = {}
-        if origin_auth_headers is not None:
-            for origin_url, hdrs in origin_auth_headers.items():
-                self.origin_auth_headers[_canonical_origin(origin_url)] = dict(hdrs)
-        elif auth_headers:
-            distinct_origins = {_canonical_origin(u) for u in self.provider_urls}
-            if len(distinct_origins) != 1:
-                raise ValueError(
-                    "auth_headers is only supported for a single provider origin; "
-                    "use origin_auth_headers to scope credentials per origin"
-                )
-            only_origin = next(iter(distinct_origins))
-            self.origin_auth_headers[only_origin] = dict(auth_headers)
-
-        for auth_origin, hdrs in self.origin_auth_headers.items():
-            _validate_authenticated_origin_transport(
-                auth_origin,
-                hdrs,
-                allow_insecure_http=self.allow_insecure_http,
-            )
-
         self.allow_any_origin_identity: bool = bool(allow_any_origin_identity)
-        self.allowed_identities_by_origin: dict[str, set[tuple[str, str]]] = {}
-        if allowed_identities_by_origin is not None:
-            for origin_url, pairs in allowed_identities_by_origin.items():
-                canon = _canonical_origin(origin_url)
-                bucket = self.allowed_identities_by_origin.setdefault(canon, set())
-                for prov, mtr in pairs:
-                    bucket.add((to_checksum_address(prov).lower(), to_checksum_address(mtr).lower()))
-
-        self.origin_tls_pins: dict[str, str] = {}
-        self._origin_tls_pin_bytes: dict[str, bytes] = {}
-        if origin_tls_pins is not None:
-            for origin_url, pin_val in origin_tls_pins.items():
-                canon = _canonical_origin(origin_url)
-                pin_bytes = _normalize_bytes32(pin_val)
-                self.origin_tls_pins[canon] = pin_bytes.hex()
-                self._origin_tls_pin_bytes[canon] = pin_bytes
         self.ssl_context = ssl_context
 
         self.confirmations = confirmations
@@ -1380,6 +1384,9 @@ class KeeperService:
         self._pending_acks: dict[tuple[bytes, bytes], PendingSettlement] = {}
         self._settled_coords: dict[tuple[bytes, bytes], tuple[bytes, int, bytes]] = {}
         self._claim_first_seen: dict[tuple[bytes, bytes], float] = {}
+        self._draining_origins: set[str] = set()
+        self._reported_errors: dict[str, tuple[str, float]] = {}
+        self._reported_jobs: set[tuple[bytes, bytes, str]] = set()
         self._poll_cursors: dict[str, str | None] = {}
         self._deferred_page_offsets: dict[str, int] = {}
         self._origin_page_limits: dict[str, int] = {}
@@ -1397,6 +1404,31 @@ class KeeperService:
         self._inflight_tx: PendingTxIntent | None = None
         self._last_close_errors: dict[str, str] = {}
         self._load_quarantine()
+
+        if auth_headers:
+            distinct_origins = {_canonical_origin(u) for u in provider_urls}
+            if len(distinct_origins) != 1:
+                raise ValueError(
+                    "auth_headers is only supported for a single provider origin; "
+                    "use origin_auth_headers to scope credentials per origin"
+                )
+            origin_auth_headers = {next(iter(distinct_origins)): auth_headers}
+        self.provider_urls: list[str] = []
+        self.origin_auth_headers: dict[str, dict[str, str]] = {}
+        self.allowed_identities_by_origin: dict[str, set[tuple[str, str]]] = {}
+        self.origin_tls_pins: dict[str, str] = {}
+        self._origin_tls_pin_bytes: dict[str, bytes] = {}
+        self._market_origins: dict[str, _MarketOrigin] = {}
+        self.set_providers(
+            ProvidersConfig(
+                list(provider_urls), origin_auth_headers or {}, origin_tls_pins or {},
+                allowed_identities_by_origin or {}, market_origins or {},
+            )
+        )  # fmt: skip
+        self.providers_config_path = Path(providers_config_path) if providers_config_path is not None else None
+        self._providers_config_text: str | None = None
+        self._providers_config_error: str | None = None
+        self._first_cycle = True
 
         self._private_key: bytes | None = None
         if private_key is not None:
@@ -1419,6 +1451,125 @@ class KeeperService:
         with self._get_tx_lock():
             self._load_tx_state()
         self._stop_event = threading.Event()
+
+    # ------------------------------------------------------------------
+    # Providers
+    # ------------------------------------------------------------------
+
+    def set_providers(self, config: ProvidersConfig) -> None:
+        """Serve these providers from now on. Raises before it changes anything."""
+        headers = {_canonical_origin(url): dict(value) for url, value in config.auth_headers.items()}
+        for origin, value in headers.items():
+            _validate_authenticated_origin_transport(origin, value, allow_insecure_http=self.allow_insecure_http)
+        identities: dict[str, set[tuple[str, str]]] = {}
+        for url, pairs in config.identities.items():
+            identities.setdefault(_canonical_origin(url), set()).update(
+                (to_checksum_address(payee).lower(), to_checksum_address(meter).lower()) for payee, meter in pairs
+            )
+        pins = {_canonical_origin(url): _normalize_bytes32(pin) for url, pin in config.tls_pins.items()}
+        market: dict[str, _MarketOrigin] = {}
+        for url, (policy, policy_hash, payee) in config.market.items():
+            origin, item = _canonical_origin(url), _MarketOrigin(url, policy, policy_hash, payee)
+            if origin in market or origin in pins or origin in identities:
+                raise ValueError(f"{url!r} is listed twice, with different ways to verify it")
+            known = self._market_origins.get(origin)
+            if known is not None and known.settings == item.settings:
+                item = known  # It keeps the keys that we have verified.
+                if origin in self._origin_tls_pin_bytes:
+                    pins[origin] = self._origin_tls_pin_bytes[origin]
+                    identities[origin] = self.allowed_identities_by_origin[origin]
+            market[origin] = item
+
+        urls = [url.rstrip("/") for url in config.urls]
+        served = {_canonical_origin(url) for url in urls}
+        old = (self.origin_auth_headers, self._origin_tls_pin_bytes, self.allowed_identities_by_origin)
+        for origin in {_canonical_origin(url) for url in self.provider_urls}:
+            if any(before.get(origin) != after.get(origin) for before, after in zip(old, (headers, pins, identities))):
+                self._forget_origin(origin)
+        # A provider that comes back learns about these payments when its jobs are read again.
+        self._pending_acks = {
+            key: item
+            for key, item in self._pending_acks.items()
+            if not item.provider_url or _canonical_origin(item.provider_url) in served
+        }
+        self.provider_urls = urls
+        self.origin_auth_headers = headers
+        self.allowed_identities_by_origin = identities
+        self._origin_tls_pin_bytes = pins
+        self.origin_tls_pins = {origin: pin.hex() for origin, pin in pins.items()}
+        self._market_origins = market
+
+    def _forget_origin(self, origin: str) -> None:
+        """Read the jobs of a provider from the start, and judge them anew."""
+        self._memory_quarantine.pop(origin, None)
+        for positions in (self._poll_cursors, self._deferred_page_offsets):
+            for base in [base for base in positions if _canonical_origin(base) == origin]:
+                del positions[base]
+
+    def reload_providers(self) -> None:
+        """Follow changes of the configuration file and its policies. Keep the earlier configuration while it is invalid."""
+        if self.providers_config_path is None:
+            return
+        try:
+            text = self.providers_config_path.read_text(encoding="utf-8")
+            if text == self._providers_config_text and all(
+                _file_hash(item.policy) == item.policy_hash for item in self._market_origins.values()
+            ):
+                return
+            self.set_providers(_parse_providers_config(text, self.providers_config_path))
+        except Exception as exc:
+            if str(exc) != self._providers_config_error:
+                logger.error("Keeping the earlier provider configuration: %s", exc)
+            self._providers_config_error = str(exc)
+            return
+        if self._providers_config_text is not None:
+            logger.info("Loaded the changed provider configuration: %d provider(s)", len(self.provider_urls))
+        self._providers_config_text, self._providers_config_error = text, None
+
+    def _check_market_origins(self, wait: float) -> None:
+        """Verify machines that are new or show another TLS key. Slow ones do not hold up the others."""
+        for item in self._market_origins.values():
+            if item.stale and item.thread is None and time.monotonic() - item.checked_at >= MARKET_CHECK_INTERVAL_SEC:
+                item.checked_at = time.monotonic()
+                item.thread = threading.Thread(target=self._check_market_origin, args=(item,), daemon=True)
+                item.thread.start()
+        until = time.monotonic() + wait
+        for origin, item in self._market_origins.items():
+            if item.thread is None:
+                continue
+            item.thread.join(max(0.0, until - time.monotonic()))
+            if item.thread.is_alive():
+                continue
+            item.thread = None
+            if item.terms is None:
+                logger.warning("Provider %s was not verified: %s", item.url, item.error)
+                continue
+            terms, item.terms, item.stale = item.terms, None, False
+            logger.info("Verified provider %s: meter %s", item.url, terms.meter)
+            self._origin_tls_pin_bytes[origin] = _normalize_bytes32(terms.tls_spki)
+            self.origin_tls_pins[origin] = self._origin_tls_pin_bytes[origin].hex()
+            self.allowed_identities_by_origin.setdefault(origin, set()).add(
+                (terms.provider.lower(), terms.meter.lower())
+            )
+            self._forget_origin(origin)
+
+    def _check_market_origin(self, item: _MarketOrigin) -> None:
+        from .market import MarketPolicy, epoch_nonces
+
+        try:
+            policy = MarketPolicy.load(item.policy)
+            try:
+                chain_id, nonce = self._get_chain_id(), epoch_nonces(self.w3)[0]
+            except Exception as exc:  # Only the type: the text can hold the RPC URL and its API key.
+                raise RuntimeError(f"the blockchain node did not answer: {type(exc).__name__}") from None
+            if (policy.chain_id, policy.contract) != (chain_id, self.contract.address):
+                raise ValueError("the market policy is for another chain or payment contract")
+            terms = policy.check_machine(item.url, nonce)
+            if terms.provider != item.payee:
+                raise ValueError(f"the machine pays {terms.provider}, not {item.payee}")
+            item.terms = terms
+        except Exception as exc:
+            item.error = str(exc) or type(exc).__name__
 
     # ------------------------------------------------------------------
     # Quarantine & Confirmation Anchor Helpers
@@ -1889,6 +2040,11 @@ class KeeperService:
                     f"refusing to send bearer/auth credentials over plaintext HTTP to non-loopback host "
                     f"{req.full_url!r}; use https:// or pass --allow-insecure-http"
                 )
+        origin = _canonical_origin(req.full_url)
+        market_origin = getattr(self, "_market_origins", {}).get(origin)
+        if market_origin is not None and origin not in self._origin_tls_pin_bytes:
+            # Never fall back to an ordinary certificate: the request carries the outbox token.
+            raise RuntimeError(f"this provider has not been verified: {market_origin.error}")
         open_timeout = _remaining_timeout(deadline, timeout)
         pin_bytes = getattr(self, "_origin_tls_pin_bytes", None)
         if pin_bytes is None:
@@ -1907,7 +2063,12 @@ class KeeperService:
             _DeadlineHTTPHandler(deadline=deadline),
             _PinnedHTTPSHandler(origin_tls_pins=pin_bytes, ssl_context=ssl_ctx, deadline=deadline),
         )
-        return opener.open(req, timeout=open_timeout)
+        try:
+            return opener.open(req, timeout=open_timeout)
+        except URLError as exc:
+            if market_origin is not None and isinstance(exc.reason, _TLSKeyChangedError):
+                market_origin.stale = True
+            raise
 
     def _poll_outbox_page(
         self,
@@ -2060,6 +2221,11 @@ class KeeperService:
             try:
                 if isinstance(item, Mapping) and "envelope" in item and isinstance(item["envelope"], Mapping):
                     envelopes.append(envelope_from_dict(item["envelope"]))
+                    created = item.get("created_at")
+                    if isinstance(created, int):
+                        # A hold counts from the end of the job, so a backlog is not held page by page.
+                        key = (envelopes[-1].channel, envelopes[-1].receipt.job)
+                        self._record_claim_first_seen(key, self._monotonic_now() - max(0.0, time.time() - created))
                     raw_item_cursor = item.get("cursor")
                     item_cursors.append(
                         raw_item_cursor if isinstance(raw_item_cursor, str) and raw_item_cursor else None
@@ -2069,6 +2235,12 @@ class KeeperService:
                     item_cursors.append(None)
             except Exception:
                 continue
+
+        draining: set[str] = self.__dict__.setdefault("_draining_origins", set())
+        if isinstance(payload, Mapping) and payload.get("draining") is True:
+            draining.add(origin)
+        else:
+            draining.discard(origin)
 
         if page_meta is not None:
             page_meta["start_cursor"] = cursor
@@ -2387,6 +2559,8 @@ class KeeperService:
         allowed_pairs = allowed_map.get(origin)
         if not allowed_pairs:
             return False
+        if origin in getattr(self, "_market_origins", {}):
+            return True  # See `_is_origin_explicitly_authorized`.
         meter_lower = meter_addr.lower()
         return any(mtr == meter_lower for _prov, mtr in allowed_pairs)
 
@@ -2404,6 +2578,10 @@ class KeeperService:
         allowed_pairs = allowed_map.get(origin)
         if not allowed_pairs:
             return False
+        if origin in getattr(self, "_market_origins", {}):
+            # Verified software. After a crash of its process, it has a new meter but still holds jobs of the
+            # old one. The contract compares each receipt with the meter of its channel.
+            return any(ch.provider.lower() == payee for payee, _meter in allowed_pairs)
         return (ch.provider.lower(), ch.meter.lower()) in allowed_pairs
 
     def _is_origin_identity_allowed(self, url: str | None, ch: _ChannelSnapshot) -> bool:
@@ -3312,6 +3490,11 @@ class KeeperService:
         if not (has_size_guard or has_value_guard or has_gas_cap or has_ratio_guard):
             return None
 
+        # The owner waits for these jobs before it stops the machine.
+        draining = getattr(self, "_draining_origins", ())
+        if draining and any(self._origin_key(url) in draining for _env, url in live_batch):
+            return None
+
         # SAFETY INVARIANT: if ANY ready claim's deadline is within `deadline_urgency_seconds`
         # of `batch_now`, ALWAYS bypass min_batch_size and profitability holds and submit now.
         for env, _url in live_batch:
@@ -3330,10 +3513,10 @@ class KeeperService:
             for env, _url in live_batch
         ]
         oldest_wait = now_mono - min(first_seen_times) if first_seen_times else 0.0
-        wait_expired = (
-            cfg.max_batch_wait_seconds > 0.0
-            and oldest_wait >= cfg.max_batch_wait_seconds
-        )
+        # Holding until the deadline is near would lose the job if the keeper then has an outage.
+        wait_expired = oldest_wait >= (cfg.max_batch_wait_seconds or DEFAULT_HOLD_SECONDS)
+        if oldest_wait >= max(cfg.max_batch_wait_seconds, DEFAULT_HOLD_SECONDS):
+            return None
 
         if has_size_guard and len(live_batch) < cfg.min_batch_size and not wait_expired:
             return "min_batch_size"
@@ -3428,6 +3611,9 @@ class KeeperService:
                     use_single_claim=use_single_claim,
                 )
 
+            self.reload_providers()
+            self._check_market_origins(MARKET_FIRST_CHECK_SEC if self._first_cycle else 0.0)
+            self._first_cycle = False
             report = SettlementReport()
             try:
                 report.acknowledged.extend(self.reconcile_pending())
@@ -3546,6 +3732,7 @@ class KeeperService:
                         base_offset = saved_offset
 
                     if page_envs:
+                        held_before = report.deferred_count
                         first_deferred_idx = self._settle_pass(
                             [(env, url) for env in page_envs],
                             report=report,
@@ -3558,7 +3745,12 @@ class KeeperService:
                             filter_expired=filter_expired,
                             use_single_claim=use_single_claim,
                         )
-                        if first_deferred_idx is not None:
+                        if report.deferred_count > held_before:
+                            # Read from the start again: a newer job that ends sooner comes before the held one.
+                            cursors.pop(base, None)
+                            deferred_offsets.pop(base, None)
+                            state["done"] = True
+                        elif first_deferred_idx is not None:
                             # R5-M1: Preserve the first deferred cursor/offset so the next
                             # settle_once() cycle resumes there instead of re-scanning the same
                             # capped channels forever and starving later payable claims.
@@ -4771,18 +4963,48 @@ class KeeperService:
     # Optional Polling Loop
     # ------------------------------------------------------------------
 
+    def _log_problems(self, report: SettlementReport) -> None:
+        """Say what costs the owner money: errors, unreachable providers, and jobs that are not paid."""
+        if self._tx_halted_in_report(report) or report.errors:
+            logger.error(
+                "Keeper settle_once halted/errored (reason=%s, errors=%s)",
+                getattr(report, "_tx_halted_reason", None),
+                report.errors,
+            )
+        now = time.monotonic()
+        before, self._reported_errors = self._reported_errors, {}
+        for url, error in report.provider_errors.items():
+            text, at = before.get(url, ("", -math.inf))
+            if error != text or now - at >= PROBLEM_LOG_INTERVAL_SEC:
+                logger.warning("Provider %s: %s", url, error)
+                text, at = error, now
+            self._reported_errors[url] = (text, at)
+        fresh = 0
+        for item in report.skipped:
+            key = (item.channel, item.job, item.reason)
+            if item.reason in ("already_paid", "pending_finality", "quarantined") or key in self._reported_jobs:
+                continue
+            if len(self._reported_jobs) >= _MAX_FIRST_SEEN_CACHE:
+                self._reported_jobs.clear()
+            self._reported_jobs.add(key)
+            fresh += 1
+            logger.warning("Job 0x%s of %s is not settled: %s", item.job.hex(), item.provider_url, item.reason)
+        if fresh:
+            try:
+                wei = int(self.w3.eth.get_balance(self.sender))
+            except Exception:
+                return
+            logger.warning("The keeper wallet %s holds %.6f ETH for gas", self.sender, wei / 1e18)
+        if report.settled_count:
+            logger.info("Settled %d job(s) worth %d micro-USDC", report.settled_count, report.total_amount)
+
     def run_forever(self, poll_interval_sec: float = 2.0) -> None:
         """Continuously poll provider outboxes until `stop()` is called."""
         self._stop_event.clear()
         while not self._stop_event.is_set():
             try:
                 report = self.settle_once()
-                if self._tx_halted_in_report(report) or report.errors:
-                    logger.error(
-                        "Keeper settle_once halted/errored (reason=%s, errors=%s)",
-                        getattr(report, "_tx_halted_reason", None),
-                        report.errors,
-                    )
+                self._log_problems(report)
             except Exception:
                 logger.exception("Unhandled error in keeper settle_once cycle")
             self._stop_event.wait(poll_interval_sec)
@@ -4844,22 +5066,10 @@ def _gwei_to_wei(value: float, flag_name: str) -> int:
     return wei
 
 
-def _load_providers_config(
-    path: str | Path,
-) -> tuple[
-    list[str],
-    dict[str, dict[str, str]],
-    dict[str, str],
-    dict[str, list[tuple[str, str]]],
-]:
-    """Load and validate `--providers-config` JSON mapping origin/outbox URL to provider settings."""
-    cfg_path = Path(path)
+def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
+    """Validate `--providers-config` JSON, which maps each provider URL to its settings."""
     try:
-        raw_text = cfg_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ValueError(f"failed to read --providers-config {cfg_path}: {exc}") from exc
-    try:
-        parsed = json.loads(raw_text)
+        parsed = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON in --providers-config {cfg_path}: {exc}") from exc
 
@@ -4870,6 +5080,7 @@ def _load_providers_config(
     origin_auth_headers: dict[str, dict[str, str]] = {}
     origin_tls_pins: dict[str, str] = {}
     allowed_identities_by_origin: dict[str, list[tuple[str, str]]] = {}
+    market: dict[str, tuple[Path, str]] = {}
 
     for url, entry in parsed.items():
         if not isinstance(url, str) or not url.strip():
@@ -4888,6 +5099,9 @@ def _load_providers_config(
             token_clean = token.strip()
             if token_clean:
                 origin_auth_headers[clean_url] = {"Authorization": f"Bearer {token_clean}"}
+
+        if "market_policy" in entry or "payee" in entry:
+            market[clean_url] = _parse_market_entry(clean_url, entry, cfg_path)
 
         pin = entry.get("tls_spki_sha256")
         if pin is not None:
@@ -4918,7 +5132,29 @@ def _load_providers_config(
                 pairs.append((to_checksum_address(pair[0]), to_checksum_address(pair[1])))
             allowed_identities_by_origin[clean_url] = pairs
 
-    return provider_urls, origin_auth_headers, origin_tls_pins, allowed_identities_by_origin
+    return ProvidersConfig(provider_urls, origin_auth_headers, origin_tls_pins, allowed_identities_by_origin, market)
+
+
+def _file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> tuple[Path, str, str]:
+    from .market import MarketPolicy, clean_url
+
+    policy, payee = entry.get("market_policy"), entry.get("payee")
+    if not isinstance(policy, str) or not isinstance(payee, str) or not Web3.is_address(payee):
+        raise ValueError(f"{url!r} needs both market_policy (a file) and payee (an address)")
+    if "tls_spki_sha256" in entry or "allowed_identities" in entry:
+        raise ValueError(f"{url!r}: market_policy replaces tls_spki_sha256 and allowed_identities; remove them")
+    clean_url(url)
+    path = cfg_path.parent / Path(policy).expanduser()
+    try:
+        policy_hash = _file_hash(path)  # First, so that a change in between is noticed later.
+        MarketPolicy.load(path).require_tools()
+    except OSError as exc:
+        raise ValueError(f"failed to read the market policy for {url!r}: {exc}") from exc
+    return path, policy_hash, to_checksum_address(payee)
 
 
 def _settlement_report_to_dict(
@@ -5024,7 +5260,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Path to JSON file mapping provider/outbox URL -> "
-            '{"outbox_token": ..., "tls_spki_sha256": ..., "allowed_identities": [["0xProvider", "0xMeter"]]}.'
+            '{"outbox_token": ..., "tls_spki_sha256": ..., "allowed_identities": [["0xProvider", "0xMeter"]]} '
+            'or, for a market machine, {"outbox_token": ..., "market_policy": "policy.json", "payee": "0x..."}. '
+            "A policy path is relative to this file. Changes are read without a restart."
         ),
     )
     parser.add_argument(
@@ -5094,7 +5332,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--max-batch-wait-seconds",
         type=float,
         default=DEFAULT_MAX_BATCH_WAIT_SECONDS,
-        help=f"Max seconds to hold a partial/small-value batch before flushing (default: {DEFAULT_MAX_BATCH_WAIT_SECONDS}).",
+        help=(
+            "Max seconds to hold a partial/small-value batch before flushing. 0 (default) means "
+            f"{DEFAULT_HOLD_SECONDS:g}. The gas rules hold for at least {DEFAULT_HOLD_SECONDS:g} seconds, then also submit."
+        ),
     )
     parser.add_argument(
         "--deadline-urgency-seconds",
@@ -5170,6 +5411,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated 32-byte hex channel IDs to close if expired.",
     )
     return parser
+
+
+class _NodeConnection(Web3.HTTPProvider):
+    """Keeps the address of the node, which often holds an API key, out of errors, logs and tracebacks."""
+
+    def make_request(self, method: Any, params: Any) -> Any:
+        try:
+            return super().make_request(method, params)
+        except RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            detail = type(exc).__name__ + (f", HTTP {status}" if status else "")
+            exc.args = (f"the blockchain node failed ({detail})",)
+            raise exc from None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -5283,27 +5537,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--tls-pin, --allowed-provider, or --allowed-meter"
         )
 
+    if args.max_gas_to_value_ratio is not None and args.eth_usd_price is None:
+        parser.error("--max-gas-to-value-ratio needs --eth-usd-price")
+
     provider_urls: list[str] = []
-    origin_auth_headers: dict[str, dict[str, str]] | None = None
-    origin_tls_pins: dict[str, str] | None = None
-    allowed_identities_by_origin: dict[str, list[tuple[str, str]]] | None = None
+    origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None
+    origin_tls_pins: Mapping[str, str | bytes] | None = None
+    allowed_identities_by_origin: Mapping[str, Iterable[tuple[str, str]]] | None = None
+    market_origins: Mapping[str, tuple[Path, str, str]] | None = None
 
     if args.providers_config:
         try:
-            (
-                provider_urls,
-                parsed_auth,
-                parsed_pins,
-                parsed_identities,
-            ) = _load_providers_config(args.providers_config)
+            providers = _parse_providers_config(
+                Path(args.providers_config).read_text(encoding="utf-8"), Path(args.providers_config)
+            )
+        except OSError as exc:
+            parser.error(f"failed to read --providers-config: {exc}")
         except ValueError as exc:
             parser.error(str(exc))
-        if parsed_auth:
-            origin_auth_headers = parsed_auth
-        if parsed_pins:
-            origin_tls_pins = parsed_pins
-        if parsed_identities:
-            allowed_identities_by_origin = parsed_identities
+        provider_urls = providers.urls
+        origin_auth_headers = providers.auth_headers
+        origin_tls_pins = providers.tls_pins
+        allowed_identities_by_origin = providers.identities
+        market_origins = providers.market
     elif args.provider_url is not None:
         clean_url = args.provider_url.strip()
         if not clean_url:
@@ -5353,7 +5609,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ValueError as exc:
                 parser.error(str(exc))
 
-    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 30}))
+    w3 = Web3(_NodeConnection(rpc_url, request_kwargs={"timeout": 30}))
     if expected_chain_id is not None:
         try:
             actual_chain_id = int(w3.eth.chain_id)
@@ -5379,6 +5635,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         origin_auth_headers=origin_auth_headers,
         allowed_identities_by_origin=allowed_identities_by_origin,
         origin_tls_pins=origin_tls_pins,
+        market_origins=market_origins,
+        providers_config_path=args.providers_config,
         confirmations=confirmations,
         quarantine_path=args.quarantine_path,
         tx_state_path=args.tx_state_path,
@@ -5450,12 +5708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             while not keeper._stop_event.is_set():
                 try:
                     report = keeper.settle_once()
-                    if keeper._tx_halted_in_report(report) or report.errors:
-                        logger.error(
-                            "Keeper settle_once halted/errored (reason=%s, errors=%s)",
-                            getattr(report, "_tx_halted_reason", None),
-                            report.errors,
-                        )
+                    keeper._log_problems(report)
                 except Exception:
                     logger.exception("Unhandled error in keeper settle_once cycle")
                 if remaining_close and not keeper._stop_event.is_set():

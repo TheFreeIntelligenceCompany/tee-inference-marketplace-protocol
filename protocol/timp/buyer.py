@@ -102,6 +102,26 @@ class TLSPinMismatchError(RuntimeError):
     """Raised when a provider presents a TLS SPKI SHA-256 different from the pinned key."""
 
 
+class TimpClientError(RuntimeError):
+    """Base error raised by `TimpClient`."""
+
+
+class InsufficientBudgetError(TimpClientError):
+    """Raised when a job's worst-case ceiling exceeds the locked-money cap or the daily limit."""
+
+
+class DailyLimitError(InsufficientBudgetError):
+    """Raised when a job would take the last 24 hours of spending over the daily limit."""
+
+
+class ProviderRestartedError(RuntimeError):
+    """The machine attests another meter key than expected, as an open-market machine does after a restart."""
+
+
+class CollateralError(ValueError):
+    """Intel's certificates could not be downloaded, so nothing is known about the machine."""
+
+
 def _read_bounded(stream: Any, max_bytes: int, label: str = "response") -> bytes:
     data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -450,9 +470,12 @@ def verify_dcap_tdx_attestation(
             raise ValueError(
                 "dcap_qvl lacks get_collateral_and_verify and no collateral_provider was supplied"
             )
-    except ValueError:
-        raise
     except Exception as exc:
+        # The library raises ValueError for both, and reports a malformed quote as missing collateral.
+        if "Failed to get collateral" in str(exc) and "parse quote" not in str(exc):
+            raise CollateralError(f"Intel's certificates are not available: {exc}") from exc
+        if isinstance(exc, ValueError):
+            raise
         raise ValueError(f"Intel TDX DCAP quote verification failed: {exc}") from exc
 
     status = getattr(verified, "status", None)
@@ -655,7 +678,7 @@ def verify_provider_tls_attestation(
     if expected_meter_addr is not None:
         expected_cs = to_checksum_address(expected_meter_addr)
         if meter_checksum != expected_cs:
-            raise RuntimeError(
+            raise ProviderRestartedError(
                 f"provider attestation meter_address mismatch: expected {expected_cs}, got {meter_checksum}"
             )
 
@@ -896,6 +919,8 @@ class BuyerWallet:
         self.allow_insecure_http: bool = bool(allow_insecure_http)
         self.attestation_verifier: AttestationVerifier | None = attestation_verifier
         self.allow_unverified_dev_attestation: bool = bool(allow_unverified_dev_attestation)
+        # Most that new vouchers may cost in any 24 hours; None for no limit.
+        self.daily_micro_usdc: int | None = None
         self._pinned_spki: dict[tuple[str, str], bytes] = {}
         self._pinned_appraisal_mode: dict[tuple[str, str], str] = {}
         if reader_private_key is None and self.db_path != ":memory:":
@@ -2644,7 +2669,7 @@ class BuyerWallet:
                 )
                 if int(open_receipt.status) != 1:
                     self._update_open_intent(resolved_intent_id, status="failed")
-                    raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
+                    raise ChannelFundingError(f"on-chain open transaction reverted: {open_tx_hex}")
                 open_block_num = (
                     int(open_receipt["blockNumber"])
                     if isinstance(open_receipt, Mapping)
@@ -2676,7 +2701,7 @@ class BuyerWallet:
                 if intent.status in ("confirmed", "active"):
                     return ch_id
             if intent.status == "failed":
-                raise RuntimeError(
+                raise ChannelFundingError(
                     f"on-chain open transaction failed for channel 0x{ch_id.hex()}"
                 )
             if intent.status == "abandoned":
@@ -3404,17 +3429,7 @@ class BuyerWallet:
         if int(receipt.status) != 1:
             raise RuntimeError(f"on-chain close transaction reverted: {tx_hash_hex}")
 
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                self._db.execute(
-                    "UPDATE channels SET closed = 1 WHERE channel_id = ?",
-                    (ch_id,),
-                )
-                self._db.execute("COMMIT")
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
+        self.mark_closed(ch_id)
         return tx_hash_hex
 
     def withdraw(
@@ -3504,6 +3519,97 @@ class BuyerWallet:
             ).fetchone()
         return self._row_to_idempotency(row) if row is not None else None
 
+    def _check_daily_unlocked(self, chain_id: int, ceiling: int, now: int) -> None:
+        """Raise if `ceiling` more would exceed the daily limit. Call inside the voucher transaction."""
+        limit = self.daily_micro_usdc
+        if limit is None:
+            return
+        spent = [
+            (int(row["created_at"]), int(row["ceiling"] if row["actual_charge"] is None else row["actual_charge"]))
+            for row in self._db.execute(
+                """
+                SELECT v.created_at, v.ceiling, v.actual_charge
+                FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status != 'expired' AND v.created_at > ?
+                ORDER BY v.created_at
+                """,
+                (chain_id, now - 86_400),
+            )
+        ]
+        used = sum(amount for _, amount in spent)
+        if used + ceiling <= limit:
+            return
+        when = "a request this large never fits; raise the daily limit or ask for fewer tokens"
+        left = used
+        for created_at, amount in spent:
+            left -= amount
+            if left + ceiling <= limit:
+                free_at = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(created_at + 86_400))
+                when = f"enough frees up at {free_at}"
+                break
+        raise DailyLimitError(
+            f"daily limit of {limit} micro-USDC reached: {used} used in the last 24 hours and "
+            f"this request can cost {ceiling}; {when}"
+        )
+
+    def check_daily_limit(self, chain_id: int, ceiling: int) -> None:
+        """Refuse before a deposit is made. The authorize functions enforce the limit atomically."""
+        with self._lock:
+            self._check_daily_unlocked(chain_id, ceiling, int(time.time()))
+
+    def has_lapsed_jobs(self, chain_id: int) -> bool:
+        """Return whether a job that counts as spending can no longer be paid, unless it already was."""
+        with self._lock:
+            return self._db.execute(
+                """
+                SELECT 1 FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status IN ('pending', 'delivered', 'settled_pending_amount')
+                  AND v.valid_until <= ? LIMIT 1
+                """,
+                (chain_id, int(time.time())),
+            ).fetchone() is not None
+
+    def export_jobs(self) -> list[tuple[Any, ...]]:
+        """Return one row for each job, oldest first, in the column order of `timp export`."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT v.*, c.chain_id, c.contract, c.provider_addr, c.provider_url, c.model, i.idempotency_key
+                FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                LEFT JOIN idempotency_records i ON i.channel_id = v.channel_id AND i.job_id = v.job_id
+                ORDER BY v.created_at, v.rowid
+                """
+            ).fetchall()
+        return [
+            (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row["created_at"])),
+                "0x" + bytes(row["job_id"]).hex(),
+                "0x" + bytes(row["channel_id"]).hex(),
+                int(row["chain_id"]),
+                row["contract"],
+                row["provider_addr"],
+                row["provider_url"],
+                row["model"],
+                int(row["ceiling"]),
+                "" if row["actual_charge"] is None else int(row["actual_charge"]),
+                row["status"],
+                "yes" if row["status"] in ("settled", "settled_pending_amount") else "no",
+                row["idempotency_key"] or "",
+            )
+            for row in rows
+        ]
+
+    def mark_closed(self, channel_id: bytes | str) -> None:
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("UPDATE channels SET closed = 1 WHERE channel_id = ?", (ch_id,))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
     def authorize_or_resume_job(
         self,
         *,
@@ -3572,6 +3678,7 @@ class BuyerWallet:
                         f"ceiling {ceiling} exceeds remaining channel capacity "
                         f"{channel.deposit - committed} (deposit={channel.deposit}, committed={committed})"
                     )
+                self._check_daily_unlocked(channel.chain_id, ceiling, now)
 
                 voucher = JobVoucher(
                     channel=ch_id,
@@ -3762,6 +3869,7 @@ class BuyerWallet:
                         f"ceiling {ceiling} exceeds remaining channel capacity "
                         f"{channel.deposit - committed} (deposit={channel.deposit}, committed={committed})"
                     )
+                self._check_daily_unlocked(channel.chain_id, ceiling, now)
 
                 voucher = JobVoucher(
                     channel=ch_id,
@@ -4321,7 +4429,7 @@ class BuyerWallet:
         channel_id: bytes | str | None = None,
         idempotency_key: str | None = None,
         ceiling: int | None = None,
-        voucher_ttl: int = 300,
+        voucher_ttl: int = 7200,
         timeout: float = 120.0,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] | None = None,
         provider_stream_caller: Callable[..., Iterator[dict[str, Any]]] | None = None,
@@ -6115,7 +6223,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         api_key: str,
         *,
         default_max_tokens: int = 256,
-        voucher_ttl: int = 300,
+        voucher_ttl: int = 7200,
         provider_timeout: float = 120.0,
         provider_caller: Callable[..., dict[str, Any]] = default_provider_infer,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
@@ -6478,8 +6586,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_open.add_argument(
         "--deadline-seconds",
         type=int,
-        default=3600,
-        help="Channel lifetime in seconds from now (default: 3600).",
+        default=7200,
+        help="Channel lifetime in seconds from now (default: 7200).",
     )
     p_open.add_argument(
         "--rates",
