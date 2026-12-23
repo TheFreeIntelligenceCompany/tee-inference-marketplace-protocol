@@ -1418,7 +1418,7 @@ def test_buyer_gets_an_unused_deposit_back_with_reclaim(alone: LocalMarket) -> N
 
 
 def test_every_test_that_the_specification_names_exists() -> None:
-    text = (PROTOCOL / "spec/MARKET.md").read_text("utf-8")
+    text = "".join((PROTOCOL / "spec" / name).read_text("utf-8") for name in ("MARKET.md", "STORIES.md"))
     code = Path(__file__).read_text("utf-8") + (PROTOCOL / "contracts/test/ProviderMarket.t.sol").read_text("utf-8")
     named = set(re.findall(r"`(test_\w+)`", text))
     assert len(named) > 40 and not {name for name in named if f" {name}(" not in code}

@@ -22,58 +22,7 @@ published yet, because the market software has no released image. A provider tha
 
 ## User stories
 
-Each story names the test that walks through it. All tests are in `tests/test_market.py` unless noted.
-Tests use simulated hardware.
-
-### Provider: start earning
-
-| # | Story | Command | Test |
-| --- | --- | --- | --- |
-| S1 | **I check my machine before I pay anything.** I see the first check that fails, and for changed software the line that differs. | `timp market check <url>` | `test_provider_life_cycle`, `test_common_mistakes_get_a_sentence` |
-| S2 | **I buy one answer from my own machine.** `check` proves identity and software. Only a purchase proves that the model, the blockchain node and payments work. A machine must be listed first. | `timp chat --provider <url>` | `test_buyer_commands` |
-| S3 | **I list without asking anyone.** I post a bond and pay the first fee. I see my listing number and its expiry date. The command refuses a bond that buyers would skip, a second listing for one address, and a balance that is too low. | `timp market register <url> --bond N` | `test_provider_life_cycle`, `test_common_mistakes_get_a_sentence` |
-| S4 | **I see what buyers see,** and the state, expiry date and bond of my listing. | `timp market list <model>`, `show <id>` | `test_provider_life_cycle` |
-
-### Provider: get paid
-
-| # | Story | Command | Test |
-| --- | --- | --- | --- |
-| S5 | **Buyers pay my address, and the market cannot hold or redirect the money.** | none | `test_provider_is_paid_after_a_restart` |
-| S6 | **My finished jobs are settled.** I run a keeper with my outbox token. Without one, I am not paid. | `python -m timp.keeper` | `test_provider_is_paid_after_a_restart` |
-| S7 | **I move my earnings to my wallet.** | `timp market collect` | `test_provider_is_paid_after_a_restart` |
-| S8 | **I restart without losing money.** I settle first. The keeper then accepts the jobs of the old key and of the new one. | see "Getting paid" | `test_provider_is_paid_after_a_restart` |
-
-### Provider: change or leave
-
-| # | Story | Command | Test |
-| --- | --- | --- | --- |
-| S9 | **I change my price or address.** I redeploy, then update the listing. The command refuses a machine with another model. | `timp market update <id> <url>` | `test_provider_life_cycle`, `test_update_refuses_a_machine_with_another_model` |
-| S10 | **I stay listed.** Each renewal adds 30 days, up to two periods ahead. After expiry buyers no longer see me, and for 14 days only a renewal is possible. | `timp market renew <id>` | `test_provider_life_cycle`, `test_prune_afterExpiryByStrangerPaysOnlyProvider` (Solidity) |
-| S11 | **I leave and get my whole bond back** after 7 days, at my address or another one. A mistyped address is refused. | `timp market exit <id>`, `withdraw <id>` | `test_provider_life_cycle`, `test_bond_is_not_sent_to_a_mistyped_address` |
-| S12 | **A command that did nothing never says that it worked.** | all | `test_commands_refuse_an_address_without_a_market` |
-| S13 | **Nobody can list my machine as theirs, block me with copies, or fill my server with idle connections.** | none | `test_copied_listing_neither_wins_nor_blocks_the_owner`, `test_idle_connections_do_not_keep_buyers_out` |
-
-### Buyer
-
-| # | Story | Command | Test |
-| --- | --- | --- | --- |
-| S14 | **I name a model and get an answer,** from the command line or with the OpenAI interface. The client finds, checks and pays a provider. | `timp chat --market A --market-policy F` | `test_buyer_commands`, `test_buyer_uses_the_openai_interface` |
-| S15 | **My prompt only reaches approved software on genuine hardware.** This is checked before anything private is sent. | none | `test_changed_software_is_refused`, `test_quote_without_intel_signature_is_refused` |
-| S16 | **I pay the listed price or less,** never more than the maximum that I signed for that request. | none | `test_listed_price_must_match_machine` |
-| S17 | **A bad provider costs me a retry, not my money.** The next request avoids it, also under another name. | none | `test_buyer_moves_on_after_failure`, `test_second_name_does_not_clear_a_bad_record` |
-| S18 | **One brief fault does not leave me without service,** also when only one provider exists, it restarts, or Intel's service is down. | none | `test_one_brief_fault_does_not_lose_the_only_provider`, `test_restart_during_parallel_requests_counts_once`, `test_outage_at_intel_is_not_held_against_providers` |
-| S19 | **My own bad request does not count against providers.** | none | `test_a_request_that_the_model_refuses_blames_nobody` |
-| S20 | **I get the answer that I paid for,** also when my disk is full. | none | `test_paid_answer_survives_a_broken_history_file` |
-| S21 | **I take back unused deposits after their deadline.** This does not happen by itself. | `timp reclaim` | `test_buyer_gets_an_unused_deposit_back_with_reclaim` |
-| S22 | **I use my own rules:** price cap, minimum bond, accepted software, hardware and processors. | policy file | `test_processor_allowlist`, `test_expired_departed_and_small_listings_are_not_used` |
-
-### Everyone else
-
-| # | Story | Command | Test |
-| --- | --- | --- | --- |
-| S23 | **I publish a policy** for software that I trust, and buyers can use it. | `render_compose.py --market-policy` | every test uses such a policy |
-| S24 | **I settle for any provider that gives me its outbox token.** The contract needs no permission. | `python -m timp.keeper` | `test_provider_is_paid_after_a_restart` |
-| S25 | **I remove a listing that expired more than 14 days ago.** | `timp market prune <id>` | `test_prune_afterExpiryByStrangerPaysOnlyProvider` (Solidity) |
+[STORIES.md](STORIES.md) lists what providers, consumers, keepers and the creator can do, and the test of each.
 
 ## How a buyer picks a provider
 
