@@ -668,6 +668,8 @@ class TimpClient:
             lambda: None if db_arg == ":memory:" else Path(db_arg)
         )
 
+        self._reconcile_failure = ""
+
         self._token_lock = threading.Lock()
         self._token_address: str | None = None
 
@@ -1629,7 +1631,9 @@ class TimpClient:
                 self._wallet.reconcile_expired(self._w3, expected_chain_id=self.chain_id)
         except Exception as exc:
             # Unresolved vouchers stay counted at their full amount below.
-            _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
+            if str(exc) != self._reconcile_failure:  # Automatic reclaim comes here every 10 minutes.
+                _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
+            self._reconcile_failure = str(exc)
         return min((int(i.open_nonce) for i in unfinished), default=None)
 
     def _unfinished_opens(self) -> list[Any]:
@@ -1679,6 +1683,23 @@ class TimpClient:
             total += held
         return total
 
+    def _has_expired_deposit(self) -> bool:
+        now = int(time.time())
+        return any(
+            not ch.closed
+            and ch.deadline <= now
+            and ch.chain_id == self.chain_id
+            and to_checksum_address(ch.contract) == self.config.contract_address
+            and self._most_unused(ch) >= WORTH_RECLAIMING_MICRO_USDC
+            for ch in self._wallet.list_channels(active_only=False)
+        )
+
+    def _refuse_if_transaction_pending(self) -> None:
+        """A stuck transaction blocks all later ones, and repeating it would pay gas for each copy."""
+        count = self._w3.eth.get_transaction_count
+        if count(self.buyer_address, "pending") > count(self.buyer_address, "latest"):
+            raise TimpClientError("an earlier transaction of this wallet is still pending; retry once it is mined")
+
     def _most_unused(self, channel: ChannelRecord) -> int:
         """Return the deposit minus jobs known to be settled. The contract can only hold as much or less."""
         return self._wallet.channel_capacity(channel.channel_id) + self._wallet.outstanding_ceiling(
@@ -1695,6 +1716,8 @@ class TimpClient:
         try:
             self._wallet.check_daily_limit(self.chain_id, ceiling)
         except DailyLimitError:
+            if not self._wallet.has_lapsed_jobs(self.chain_id):
+                raise
             try:
                 # Jobs that expired unpaid stop counting.
                 self._wallet.reconcile_expired(
@@ -1785,6 +1808,15 @@ class TimpClient:
 
             already_committed = self._committed_budget()
             remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
+            if min_capacity > remaining_budget and self._has_expired_deposit():
+                # Expired deposits use up the budget. Take them back now instead of refusing.
+                self.reclaim(
+                    min_unused_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
+                    min_withdraw_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
+                )
+                max_nonce = self._settle_earlier_opens()
+                already_committed = self._committed_budget()
+                remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
             if min_capacity > remaining_budget:
                 raise InsufficientBudgetError(
                     f"required capacity {min_capacity} micro-USDC exceeds what may still be locked "
@@ -3307,6 +3339,7 @@ class TimpClient:
                         return
                     if state[0][3] > now or self._unused_deposit(state) < min_unused_micro_usdc:
                         return
+                    self._refuse_if_transaction_pending()
                     self._wallet.close_channel(
                         self._w3,
                         self.config.contract_address,
@@ -3348,6 +3381,7 @@ class TimpClient:
             with self._funding_lock:
                 credit = int(self._contract.functions.credit(self.buyer_address).call())
                 if credit >= max(1, min_withdraw_micro_usdc):
+                    self._refuse_if_transaction_pending()
                     withdraw_tx_hash, withdrawn_micro_usdc = self._wallet.withdraw(
                         self._w3,
                         self.config.contract_address,

@@ -3557,6 +3557,18 @@ class BuyerWallet:
         with self._lock:
             self._check_daily_unlocked(chain_id, ceiling, int(time.time()))
 
+    def has_lapsed_jobs(self, chain_id: int) -> bool:
+        """Return whether a job that counts as spending can no longer be paid, unless it already was."""
+        with self._lock:
+            return self._db.execute(
+                """
+                SELECT 1 FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status IN ('pending', 'delivered', 'settled_pending_amount')
+                  AND v.valid_until <= ? LIMIT 1
+                """,
+                (chain_id, int(time.time())),
+            ).fetchone() is not None
+
     def export_jobs(self) -> list[tuple[Any, ...]]:
         """Return one row for each job, oldest first, in the column order of `timp export`."""
         with self._lock:

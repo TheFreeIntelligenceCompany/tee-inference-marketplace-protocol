@@ -87,7 +87,9 @@ def _parse_origins(values: Sequence[str]) -> frozenset[str]:
         value = raw.strip().rstrip("/").lower()
         if not re.fullmatch(r"[a-z][a-z0-9+.-]*://[^/?#@*\s]+", value):
             raise ValueError(f"--allow-origin needs an exact origin like https://example.com, not {raw!r}")
-        origins.add(value)
+        # Browsers leave out the default port.
+        default = {"https": ":443", "http": ":80"}.get(value.split(":")[0], "")
+        origins.add(value.removesuffix(default))
     return frozenset(origins)
 
 
@@ -957,7 +959,7 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         if not is_loopback_host(host):
             raise ValueError(
                 f"refusing to bind plaintext HTTP proxy to non-loopback host {host!r}; "
-                "bind to 127.0.0.1/localhost/::1 and front with TLS/SSH/Tailscale for remote access"
+                "bind to 127.0.0.1/localhost/::1 and use SSH, or a TLS front end that sends Host: 127.0.0.1, for remote access"
             )
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("api_key must be a non-empty string")
@@ -1035,7 +1037,7 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     if not is_loopback_host(host):
         raise ValueError(
             f"refusing to bind plaintext HTTP proxy to non-loopback host {host!r}; "
-            "bind to 127.0.0.1/localhost/::1 and front with TLS/SSH/Tailscale for remote access"
+            "bind to 127.0.0.1/localhost/::1 and use SSH, or a TLS front end that sends Host: 127.0.0.1, for remote access"
         )
 
     token, is_ephemeral = _resolve_proxy_token(
@@ -1445,7 +1447,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Do not take unused deposits back automatically. Otherwise the proxy does so at start and every "
-            "10 minutes, for amounts of at least 0.01 USD."
+            "10 minutes, for amounts of at least 0.01 USD. A request that needs the money of an expired deposit "
+            "to stay within --budget-usd still takes it back."
         ),
     )
     p_up.set_defaults(_handler=_cmd_up)

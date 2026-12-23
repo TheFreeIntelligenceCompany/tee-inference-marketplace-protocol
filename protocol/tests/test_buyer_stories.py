@@ -109,7 +109,7 @@ def test_foreign_web_pages_are_refused_on_every_route(headers: dict[str, str]) -
 
 def test_programs_and_allowed_pages_can_use_the_proxy() -> None:
     client = SimpleNamespace(list_models=lambda: [{"id": "m"}])
-    with proxy_for(client, allow_origins=[PAGE + "/", "http://localhost:3000"]) as server:
+    with proxy_for(client, allow_origins=[PAGE + ":443/", "http://localhost:3000"]) as server:
         port = server.server_address[1]
         for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", "localhost"):
             status, answer, body = call(server, "GET", "/v1/models", Host=host)
@@ -330,6 +330,46 @@ def test_automatic_reclaim_does_not_disturb_requests(alone: tuple[LocalMarket, P
     assert not client.wallet.get_channel(before.channel_id).closed
 
 
+def test_stuck_transaction_is_not_repeated(
+    alone: tuple[LocalMarket, Provider], caplog: pytest.LogCaptureFixture
+) -> None:
+    market, item = alone
+    client = market.buyer()
+    start = usdc(market, client)
+    client.chat(market.model, ASK, max_tokens=16)  # Not settled, so each run tries to look it up.
+    deposit(client, item, 5_000)
+    expire_deposits(market, client)
+    count = market.w3.eth.get_transaction_count
+    sent = count(client.buyer_address)
+    market.w3.provider.make_request("evm_setIntervalMining", [0])
+    market.w3.provider.make_request("evm_setAutomine", [False])
+    caplog.clear()
+    object.__setattr__(client.config, "tx_timeout_sec", 1)
+    assert client.reclaim(min_unused_micro_usdc=10_000).errors
+    for _ in range(2):
+        assert "still pending" in client.reclaim(min_unused_micro_usdc=10_000).errors[0]
+    assert count(client.buyer_address, "pending") == sent + 1
+    assert sum("Could not reconcile" in r.message for r in caplog.records) <= 1
+    market.w3.provider.make_request("evm_setIntervalMining", [1])
+    object.__setattr__(client.config, "tx_timeout_sec", 60)
+    time.sleep(2)
+    assert client.reclaim().errors == [] and usdc(market, client) == start
+
+
+def test_expired_deposits_do_not_lock_the_buyer_out(alone: tuple[LocalMarket, Provider]) -> None:
+    market, item = alone
+    client = market.buyer(budget_micro_usdc=50_000)
+    start = usdc(market, client)
+    old = deposit(client, item, 5_000)
+    assert old.deposit == 50_000  # The whole budget.
+    ahead = expire_deposits(market, client)
+    real = time.time
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(client_module.time, "time", lambda: real() + ahead)
+        new = deposit(client, item, 5_000)
+    assert new.channel_id != old.channel_id and usdc(market, client) == start - 50_000
+
+
 def test_automatic_reclaim_reports_a_repeated_failure_once(capsys: pytest.CaptureFixture[str]) -> None:
     stop, runs = threading.Event(), []
 
@@ -464,6 +504,22 @@ def test_daily_limit_counts_the_last_24_hours(tmp_path: Path, key: str | None) -
         attempt(1, "g")
     wallet._db.execute("UPDATE vouchers SET created_at = created_at - 10")
     attempt(10_000, "h")
+
+
+def test_refusal_asks_the_chain_only_about_jobs_that_can_have_expired(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer(daily_micro_usdc=1_000)
+    client.chat(market.model, ASK, max_tokens=16)
+    looked: list[int] = []
+    real = client.wallet.reconcile_expired
+    monkeypatch.setattr(client.wallet, "reconcile_expired", lambda *a, **k: looked.append(1) or real(*a, **k))
+    with pytest.raises(DailyLimitError):
+        client._check_daily_limit(1_000)
+    assert looked == []
+    client.wallet._db.execute("UPDATE vouchers SET valid_until = 1")
+    client._check_daily_limit(1_000)  # The job expired unpaid, so it does not count any more.
+    assert looked == [1]
 
 
 def test_refusal_by_the_daily_limit_costs_no_deposit(market: LocalMarket, honest: Provider) -> None:
