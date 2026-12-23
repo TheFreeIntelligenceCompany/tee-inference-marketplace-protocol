@@ -17,7 +17,7 @@ final class AppViewModel: ObservableObject {
     @Published var showDepositSheet: Bool = false
 
     private let attestationClient = AttestationClient()
-    private let rpc = BaseSepoliaRPC()
+    private let rpc = BaseRPC()
     private let backend = TimpBackendManager()
 
     init() {
@@ -58,7 +58,7 @@ final class AppViewModel: ObservableObject {
         attestation = direct
     }
 
-    // MARK: - Wallet & Base Sepolia Balances
+    // MARK: - Wallet & Base Mainnet Balances
 
     func initializeAndRefreshWallet() async {
         if wallet.address == nil {
@@ -77,7 +77,7 @@ final class AppViewModel: ObservableObject {
             wallet.address = backend.readWalletAddress()
         }
 
-        // 1. Direct Base Sepolia JSON-RPC read (zero dependencies)
+        // 1. Direct Base Mainnet JSON-RPC read (zero dependencies)
         if let addr = wallet.address {
             do {
                 let onchain = try await rpc.fetchBalances(for: addr)
@@ -111,28 +111,6 @@ final class AppViewModel: ObservableObject {
                 wallet.activeChannelTTLSeconds = 0
             }
             wallet.lastUpdated = Date()
-        }
-    }
-
-    func dripFaucet() async {
-        isWalletBusy = true
-        walletBanner = ("Requesting Base Sepolia starter ETH + USDC…", false)
-        defer { isWalletBusy = false }
-
-        if wallet.address == nil {
-            let res = await backend.ensureWalletExists()
-            wallet.address = res.address
-        }
-        guard let addr = wallet.address else {
-            walletBanner = ("No wallet address available. Install TIMP runtime first.", true)
-            return
-        }
-
-        let res = await rpc.dripFaucet(address: addr)
-        walletBanner = (res.message, !res.ok)
-        if res.ok {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            await refreshWalletBalances()
         }
     }
 

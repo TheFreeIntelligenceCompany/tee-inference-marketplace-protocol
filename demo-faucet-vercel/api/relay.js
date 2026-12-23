@@ -41,7 +41,11 @@ function decodeChunked(bodyBuf) {
   return Buffer.concat(parts);
 }
 
-function forwardPinnedTls({ method, pathWithQuery, bodyBuf, timeoutMs = 55_000 }) {
+// Non-streaming inference is silent until the reply is done, so this idle timeout must cover a
+// full generation; keep it below vercel.json maxDuration (300s) so the relay answers before Vercel kills it.
+const UPSTREAM_TIMEOUT_MS = Number(process.env.TIMP_RELAY_UPSTREAM_TIMEOUT_MS || "285000");
+
+function forwardPinnedTls({ method, pathWithQuery, bodyBuf, timeoutMs = UPSTREAM_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (err, value) => {

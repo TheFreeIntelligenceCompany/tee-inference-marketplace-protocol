@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Propagate Base Mainnet contract + Phala H200 enclave pins across all client surfaces.
 
-Usage:
-  python3 protocol/scripts/apply_mainnet_pins.py \
-    --config protocol/deployments/base-mainnet-release.json \
+Usage (needs eth_utils from the protocol venv for address checksums):
+  cd protocol && uv run python scripts/apply_mainnet_pins.py \
+    --config deployments/base-mainnet-release.json \
     [--freepi-dir /Users/dennison/develop/free-pi] \
     [--enable-freepi] \
     [--check]
 
 Reads the single JSON manifest and updates every target with strict required-match checks,
 validates bash syntax on generated installers, and fails if any target file is missing.
+After writing, it fails if any value it replaced (old contract, meter, provider, SPKI,
+measurement or enclave URL) or any testnet wording is still present in a target file.
 """
 
 from __future__ import annotations
@@ -25,6 +27,19 @@ from urllib.parse import urlparse
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
 ENCLAVE_ORIGIN_RE = r"https://[a-z0-9-]+-8788s\.dstack-[a-z0-9.-]+"
+# Pin-shaped tokens: 32-byte hex, 20-byte address, 48-byte TDX register, enclave origin.
+TOKEN_RE = re.compile(
+    r"0x[0-9a-fA-F]{64}(?![0-9a-fA-F])"
+    r"|0x[0-9a-fA-F]{40}(?![0-9a-fA-F])"
+    r"|(?<![0-9a-fA-F])[0-9a-fA-F]{96}(?![0-9a-fA-F])"
+    r"|" + ENCLAVE_ORIGIN_RE
+)
+TESTNET_WORDS_RE = re.compile(r"sepolia|testnet|faucet|84532", re.IGNORECASE)
+
+# Every pin-shaped value a substitution replaced, and the final text of every target.
+REPLACED_TOKENS: set[str] = set()
+FINAL_TEXT: dict[Path, str] = {}
+ORIGINAL_TEXT: dict[Path, str] = {}
 
 
 def _norm_hex(value: str, *, prefix: bool) -> str:
@@ -35,6 +50,8 @@ def _norm_hex(value: str, *, prefix: bool) -> str:
 
 
 def _sub_required(text: str, pattern: str, replacement: str, *, label: str, count: int = 0) -> str:
+    for m in re.finditer(pattern, text, flags=re.MULTILINE):
+        REPLACED_TOKENS.update(TOKEN_RE.findall(m.group(0)))
     new_text, n = re.subn(pattern, replacement, text, count=count, flags=re.MULTILINE)
     if n == 0:
         raise ValueError(f"Pattern did not match for {label}: {pattern}")
@@ -49,14 +66,15 @@ def _update_file(path: Path, updater, *, check: bool, required: bool = True) -> 
         return False
     original = path.read_text(encoding="utf-8")
     updated = updater(original)
+    FINAL_TEXT[path] = updated
+    ORIGINAL_TEXT[path] = original
     if updated == original:
         print(f"  [ok]   {path} (already up to date)")
         return False
     if check:
         print(f"  [diff] {path} (would update)")
         return True
-    path.write_text(updated, encoding="utf-8")
-    print(f"  [edit] {path}")
+    print(f"  [edit] {path} (written after the stale-value scan passes)")
     return True
 
 
@@ -86,6 +104,7 @@ def main() -> int:
         *(f"pinned_{r}" for r in REGISTERS),
         "pinned_tls_spki_sha256",
         "model_id",
+        "rates",
     ]
     missing = [k for k in required if not str(cfg.get(k, "")).strip()]
     if missing:
@@ -111,8 +130,18 @@ def main() -> int:
     for name in ("delivery_channel", "provider_address", "meter_address"):
         if not re.fullmatch(r"0x[0-9a-fA-F]{40}", cfg[name].strip()):
             raise SystemExit(f"{name} must be 0x + 40 hex characters, got {cfg[name]!r}")
+    try:
+        from eth_utils import to_checksum_address
+    except ImportError:
+        raise SystemExit("eth_utils not found: run this from protocol/ with `uv run python scripts/apply_mainnet_pins.py`")
+    contract = to_checksum_address(contract)
+    provider = to_checksum_address(provider)
+    meter = to_checksum_address(meter)
+    rates = [int(r) for r in cfg["rates"]]
+    if len(rates) != 4 or any(r < 0 or r >= 2**32 for r in rates):
+        raise SystemExit(f"rates must be four uint32 values, got {cfg['rates']!r}")
     model_id = cfg["model_id"].strip()
-    usdc = cfg.get("usdc_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").strip()
+    usdc = to_checksum_address(cfg.get("usdc_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").strip())
     rpc_url = cfg.get("rpc_url", "https://mainnet.base.org").strip()
 
     root: Path = args.repo_root
@@ -133,8 +162,8 @@ def main() -> int:
             s = _sub_required(
                 s, rf'(pinned{r.capitalize()}:\s*)"[^"]*"', rf'\g<1>"{pins[r]}"', label=f"web3 {r}"
             )
-        if "pinnedTlsSpkiSha256:" in s:
-            s = _sub_required(s, r'(pinnedTlsSpkiSha256:\s*\n?\s*)"[^"]+"', rf'\g<1>"{spki}"', label="web3 pinnedTlsSpkiSha256")
+        s = _sub_required(s, r'(pinnedTlsSpkiSha256:\s*\n?\s*)"[^"]+"', rf'\g<1>"{spki}"', label="web3 pinnedTlsSpkiSha256")
+        s = _sub_required(s, r'(defaultRates:\s*)\[[^\]]*\]', rf'\g<1>[{", ".join(map(str, rates))}]', label="web3 defaultRates")
         return s
 
     if _update_file(root / "demo/timp-web3-chat.js", upd_web3_chat, check=args.check):
@@ -154,6 +183,12 @@ def main() -> int:
                 s, rf'(static let pinned{r.upper()} = )"[^"]*"', rf'\g<1>"{pins[r]}"', label=f"swift {r}"
             )
         s = _sub_required(s, r'(static let pinnedTLSSPKISHA256 = )"[^"]+"', rf'\g<1>"{spki}"', label="swift pinnedTLSSPKISHA256")
+        s = _sub_required(
+            s,
+            r'(static let defaultRatesMicroPerMillion: \[Double\] = )\[[^\]]*\]',
+            rf'\g<1>[{", ".join(f"{r:_}" for r in rates)}]',
+            label="swift defaultRates",
+        )
         return s
 
     if _update_file(root / "macos/Sources/TIMPPrivateChat/Config.swift", upd_swift, check=args.check):
@@ -232,8 +267,8 @@ def main() -> int:
         target = root / rel
         if _update_file(target, upd_setup, check=args.check):
             changed += 1
-        if not args.check:
-            subprocess.run(["bash", "-n", str(target)], check=True)
+        if target in FINAL_TEXT:
+            subprocess.run(["bash", "-n"], input=FINAL_TEXT[target], text=True, check=True)
 
     # 6. demo/index.html (origin-only replacement + all "Verify it yourself" rows)
     def upd_index(s: str) -> str:
@@ -317,6 +352,26 @@ def main() -> int:
 
         if _update_file(freepi_defaults, upd_freepi, check=args.check):
             changed += 1
+
+    # Fail if anything this run replaced, or any testnet wording, survived in a target.
+    new_tokens = {t.lower() for t in [contract, provider, meter, usdc, spki, enclave_url, *pins.values()]}
+    stale = {t for t in REPLACED_TOKENS if t.lower() not in new_tokens}
+    leftovers: list[str] = []
+    for path, text in FINAL_TEXT.items():
+        lowered = text.lower()
+        for token in sorted(stale):
+            if token.lower() in lowered:
+                leftovers.append(f"{path}: stale value {token}")
+        for line_no, line in enumerate(text.replace(relay_url, "").splitlines(), 1):
+            if TESTNET_WORDS_RE.search(line):
+                leftovers.append(f"{path}:{line_no}: testnet wording: {line.strip()[:120]}")
+    if leftovers:
+        print("\nFAIL: stale release values remain (no file was written):\n  " + "\n  ".join(leftovers))
+        return 1
+    if not args.check:
+        for path, text in FINAL_TEXT.items():
+            if text != ORIGINAL_TEXT[path]:
+                path.write_text(text, encoding="utf-8")
 
     if args.check and changed > 0:
         print(f"\n{changed} file(s) need updates.")

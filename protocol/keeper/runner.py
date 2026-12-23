@@ -74,6 +74,7 @@ class _KeeperTelemetry:
         provider_urls: list[str],
         registry_url: str | None,
         low_gas_threshold_wei: int = 1_000_000_000_000_000,  # 0.001 ETH
+        critical_gas_threshold_wei: int = 50_000_000_000_000,  # 0.00005 ETH
     ) -> None:
         self._lock = threading.Lock()
         self.started_at = int(time.time())
@@ -83,6 +84,7 @@ class _KeeperTelemetry:
         self.provider_urls = provider_urls
         self.registry_url = registry_url
         self.low_gas_threshold_wei = low_gas_threshold_wei
+        self.critical_gas_threshold_wei = critical_gas_threshold_wei
         self.keeper_eth_balance_wei: int | None = None
         self.cycles_total = 0
         self.batches_settled = 0
@@ -175,6 +177,7 @@ class _KeeperTelemetry:
             avg_gas_per_job = int(sum(gas_samples) / len(gas_samples)) if gas_samples else None
             bal_wei = self.keeper_eth_balance_wei
             low_gas = bal_wei is not None and bal_wei < self.low_gas_threshold_wei
+            critical_gas = bal_wei is not None and bal_wei < self.critical_gas_threshold_wei
             return {
                 "status": "ok" if self.last_error is None else "degraded",
                 "uptime_seconds": max(0, now - self.started_at),
@@ -185,6 +188,7 @@ class _KeeperTelemetry:
                 "keeper_eth_balance_wei": str(bal_wei) if bal_wei is not None else None,
                 "keeper_eth_balance": f"{bal_wei / 1e18:.6f}" if bal_wei is not None else None,
                 "low_gas": low_gas,
+                "critical_gas": critical_gas,
                 "provider_urls": list(self.provider_urls),
                 "registry_url": self.registry_url,
                 "metrics": {
@@ -234,7 +238,11 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
                 metrics = snap["metrics"]
                 # `low_gas` is reported but is not a failure: a keeper below the warning level can
                 # still settle, and a 503 would make Railway reject the deployment.
-                unhealthy = metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3
+                # Below the critical level the keeper cannot pay for a settlement: settle_once only
+                # records skips, so without this check a dry wallet would look healthy.
+                unhealthy = (
+                    metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3
+                ) or bool(snap["critical_gas"])
                 status_code = 503 if unhealthy else 200
                 self._send_json(
                     status_code,
@@ -243,6 +251,7 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
                         "uptime_seconds": snap["uptime_seconds"],
                         "consecutive_errors": metrics["consecutive_errors"],
                         "low_gas": snap["low_gas"],
+                        "critical_gas": snap["critical_gas"],
                         "total_skipped": metrics["total_skipped"],
                     },
                 )
@@ -279,6 +288,7 @@ def main() -> int:
     allowed_provider = os.environ.get("TIMP_ALLOWED_PROVIDER_ADDRESS", "").strip() or None
     allowed_meter = os.environ.get("TIMP_ALLOWED_METER_ADDRESS", "").strip() or None
     low_gas_threshold_wei = _env_int("TIMP_LOW_GAS_THRESHOLD_WEI", 1_000_000_000_000_000)
+    critical_gas_threshold_wei = _env_int("TIMP_CRITICAL_GAS_THRESHOLD_WEI", 50_000_000_000_000)
 
     missing: list[str] = []
     if not rpc_url:
@@ -399,6 +409,7 @@ def main() -> int:
         provider_urls=[origin],
         registry_url=registry_url,
         low_gas_threshold_wei=low_gas_threshold_wei,
+        critical_gas_threshold_wei=critical_gas_threshold_wei,
     )
     telemetry.record_balance(initial_balance_wei)
 

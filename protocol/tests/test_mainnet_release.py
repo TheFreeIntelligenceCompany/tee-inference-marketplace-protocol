@@ -10,9 +10,12 @@ import shutil
 import subprocess
 import sys
 
+from eth_account import Account
+from eth_utils import keccak
 import pytest
 
 from timp.buyer import make_dcap_tdx_attestation_verifier
+from timp.wire import sign_digest
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
@@ -112,8 +115,17 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     quote = header + bytes(40) + bytes(body) + (64).to_bytes(4, "little") + bytes(64)
 
     dep = json.loads((ROOT / "protocol/deployments/base-mainnet.json").read_text("utf-8"))
-    meter, provider = "0x" + "34" * 20, "0x" + "12" * 20
+    meter_key = b"\x34" * 32
+    meter, provider = Account.from_key(meter_key).address, "0x" + "12" * 20
     report = {"meter_address": meter, "tdx_quote": quote.hex(), "event_log": json.dumps(events)}
+    fixed_nonce = b"\x07" * 32
+    monkeypatch.setattr(dump.secrets, "token_bytes", lambda n: fixed_nonce)
+    report["gpu_evidence"] = {
+        "collected": True,
+        "nonce": hashlib.sha256(
+            b"timp.attest.v1\x00" + bytes.fromhex(meter[2:]) + b"\x05" * 32 + fixed_nonce
+        ).hexdigest(),
+    }
     terms = {
         "provider": provider,
         "meter": meter,
@@ -121,7 +133,12 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
         "chain_id": 8453,
         "model_id": "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
         "rates": dump.CLIENT_RATES,
+        "tls_pubkey_sha256": "0x" + "05" * 32,
+        "e2ee_x25519_pubkey": "0x" + "06" * 32,
     }
+    # The enclave meter signs the quote body, as provider.get_quote() does.
+    quote_digest = keccak(b"TIMPQuoteV1/" + json.dumps(terms, sort_keys=True, separators=(",", ":")).encode())
+    terms = {**terms, "quote_digest": "0x" + quote_digest.hex(), "quote_sig": "0x" + sign_digest(meter_key, quote_digest).hex()}
     monkeypatch.setattr(
         dump,
         "_https_get_json_with_spki",

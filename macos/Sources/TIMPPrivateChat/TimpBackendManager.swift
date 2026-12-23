@@ -23,7 +23,7 @@ struct CommandActionResult {
     let message: String
 }
 
-/// Manages the local TIMP Python verifying proxy (`127.0.0.1:8787`), Base Sepolia wallet file,
+/// Manages the local TIMP Python verifying proxy (`127.0.0.1:8787`), Base Mainnet wallet file,
 /// channel deposit/withdraw commands, and OpenAI-compatible E2EE chat requests.
 final class TimpBackendManager: @unchecked Sendable {
     private let lock = NSLock()
