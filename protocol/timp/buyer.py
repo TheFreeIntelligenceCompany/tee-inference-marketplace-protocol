@@ -102,6 +102,18 @@ class TLSPinMismatchError(RuntimeError):
     """Raised when a provider presents a TLS SPKI SHA-256 different from the pinned key."""
 
 
+class TimpClientError(RuntimeError):
+    """Base error raised by `TimpClient`."""
+
+
+class InsufficientBudgetError(TimpClientError):
+    """Raised when a job's worst-case ceiling exceeds the locked-money cap or the daily limit."""
+
+
+class DailyLimitError(InsufficientBudgetError):
+    """Raised when a job would take the last 24 hours of spending over the daily limit."""
+
+
 class ProviderRestartedError(RuntimeError):
     """The machine attests another meter key than expected, as an open-market machine does after a restart."""
 
@@ -907,6 +919,8 @@ class BuyerWallet:
         self.allow_insecure_http: bool = bool(allow_insecure_http)
         self.attestation_verifier: AttestationVerifier | None = attestation_verifier
         self.allow_unverified_dev_attestation: bool = bool(allow_unverified_dev_attestation)
+        # Most that new vouchers may cost in any 24 hours; None for no limit.
+        self.daily_micro_usdc: int | None = None
         self._pinned_spki: dict[tuple[str, str], bytes] = {}
         self._pinned_appraisal_mode: dict[tuple[str, str], str] = {}
         if reader_private_key is None and self.db_path != ":memory:":
@@ -3415,17 +3429,7 @@ class BuyerWallet:
         if int(receipt.status) != 1:
             raise RuntimeError(f"on-chain close transaction reverted: {tx_hash_hex}")
 
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                self._db.execute(
-                    "UPDATE channels SET closed = 1 WHERE channel_id = ?",
-                    (ch_id,),
-                )
-                self._db.execute("COMMIT")
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
+        self.mark_closed(ch_id)
         return tx_hash_hex
 
     def withdraw(
@@ -3515,6 +3519,55 @@ class BuyerWallet:
             ).fetchone()
         return self._row_to_idempotency(row) if row is not None else None
 
+    def _check_daily_unlocked(self, chain_id: int, ceiling: int, now: int) -> None:
+        """Raise if `ceiling` more would exceed the daily limit. Call inside the voucher transaction."""
+        limit = self.daily_micro_usdc
+        if limit is None:
+            return
+        spent = [
+            (int(row["created_at"]), int(row["ceiling"] if row["actual_charge"] is None else row["actual_charge"]))
+            for row in self._db.execute(
+                """
+                SELECT v.created_at, v.ceiling, v.actual_charge
+                FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status != 'expired' AND v.created_at > ?
+                ORDER BY v.created_at
+                """,
+                (chain_id, now - 86_400),
+            )
+        ]
+        used = sum(amount for _, amount in spent)
+        if used + ceiling <= limit:
+            return
+        when = "a request this large never fits; raise the daily limit or ask for fewer tokens"
+        left = used
+        for created_at, amount in spent:
+            left -= amount
+            if left + ceiling <= limit:
+                free_at = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(created_at + 86_400))
+                when = f"enough frees up at {free_at}"
+                break
+        raise DailyLimitError(
+            f"daily limit of {limit} micro-USDC reached: {used} used in the last 24 hours and "
+            f"this request can cost {ceiling}; {when}"
+        )
+
+    def check_daily_limit(self, chain_id: int, ceiling: int) -> None:
+        """Refuse before a deposit is made. The authorize functions enforce the limit atomically."""
+        with self._lock:
+            self._check_daily_unlocked(chain_id, ceiling, int(time.time()))
+
+    def mark_closed(self, channel_id: bytes | str) -> None:
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("UPDATE channels SET closed = 1 WHERE channel_id = ?", (ch_id,))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
     def authorize_or_resume_job(
         self,
         *,
@@ -3583,6 +3636,7 @@ class BuyerWallet:
                         f"ceiling {ceiling} exceeds remaining channel capacity "
                         f"{channel.deposit - committed} (deposit={channel.deposit}, committed={committed})"
                     )
+                self._check_daily_unlocked(channel.chain_id, ceiling, now)
 
                 voucher = JobVoucher(
                     channel=ch_id,
@@ -3773,6 +3827,7 @@ class BuyerWallet:
                         f"ceiling {ceiling} exceeds remaining channel capacity "
                         f"{channel.deposit - committed} (deposit={channel.deposit}, committed={committed})"
                     )
+                self._check_daily_unlocked(channel.chain_id, ceiling, now)
 
                 voucher = JobVoucher(
                     channel=ch_id,
