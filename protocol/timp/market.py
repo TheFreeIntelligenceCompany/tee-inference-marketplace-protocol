@@ -427,6 +427,13 @@ class MarketPolicy:
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"market policy {path} is incomplete or malformed: {exc}") from exc
 
+    def require_tools(self) -> None:
+        """Without these every machine would fail, and each would be remembered as bad."""
+        if importlib.util.find_spec("dcap_qvl") is None:
+            raise ValueError("the open market needs dcap-qvl: pip install 'timp-protocol[dcap]'")
+        if self.gpus and shutil.which("nvattest") is None:
+            raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
+
     def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int]]:
         doc = json.loads(app_compose, object_pairs_hook=_no_duplicates)
         compose = doc.pop("docker_compose_file")
@@ -697,11 +704,7 @@ class MarketRegistry(ProviderRegistry):
         max_price: int = DEFAULT_MAX_PRICE,
     ) -> None:
         super().__init__()
-        # Without these every machine would fail, and each would be remembered as bad.
-        if importlib.util.find_spec("dcap_qvl") is None:
-            raise ValueError("the open market needs dcap-qvl: pip install 'timp-protocol[dcap]'")
-        if policy.gpus and shutil.which("nvattest") is None:
-            raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
+        policy.require_tools()
         self.w3 = w3
         self.market = to_checksum_address(market)
         if not w3.eth.get_code(self.market):

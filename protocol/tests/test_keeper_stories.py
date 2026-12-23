@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import dataclasses
+import json
 import os
 from pathlib import Path
 import secrets
@@ -28,7 +29,7 @@ from timp import client as client_module  # noqa: E402
 from timp import keeper as keeper_module  # noqa: E402
 from timp import market as market_module  # noqa: E402
 from timp import provider as provider_module  # noqa: E402
-from timp.keeper import KeeperConfig  # noqa: E402
+from timp.keeper import KeeperConfig, KeeperService  # noqa: E402
 from timp.market import MarketPolicy  # noqa: E402
 from timp.provider import AdmissionJournal, ProviderError  # noqa: E402
 from timp.wire import ChannelTerms, canonical_request_job_id, voucher_to_dict  # noqa: E402
@@ -241,3 +242,136 @@ def test_restart_without_drain_loses_the_unsettled_job(alone: LocalMarket) -> No
     item.start()
     assert alone.settle(item).settled_count == 0
     assert alone.channel.functions.credit(item.account.address).call() == 0
+
+
+# --- The keeper follows its providers --------------------------------------------------------------
+
+
+def _keeper(market: LocalMarket, config: Path, **options: Any) -> KeeperService:
+    w3 = Web3(Web3.HTTPProvider(market.rpc_url))
+    keeper = KeeperService(
+        w3, w3.eth.contract(address=market.channel.address, abi=market.channel_abi), sender=market.w3.eth.accounts[8],
+        confirmations=1, providers_config_path=config, **options,
+    )  # fmt: skip
+    keeper.http_timeout = 5.0
+    return keeper
+
+
+def _by_policy(market: LocalMarket, *items: Provider, **changes: Any) -> str:
+    entry = {"outbox_token": OUTBOX_TOKEN, "market_policy": str(market.policy_file)}
+    return json.dumps({i.url: {**entry, "payee": i.account.address, **changes} for i in items})
+
+
+def test_keeper_follows_a_machine_through_a_restart(alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(keeper_module, "MARKET_CHECK_INTERVAL_SEC", 0.0)
+    item, client = alone.provider(), alone.buyer()
+    assert item.register() == 0
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item))
+    keeper = _keeper(alone, config)
+    for _ in range(2):
+        charge = _chat(client, alone, provider_url=item.url).charge_micro_usdc
+        settled = 0
+        for _ in range(40):
+            settled += (report := keeper.settle_once()).total_amount
+            if settled:
+                break
+            time.sleep(0.25)
+        assert settled == charge, report
+        item.stop()
+        item.start()
+
+
+def test_keeper_command_needs_no_hand_edited_keys(
+    alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    _chat(alone.buyer(), alone)
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item))
+    account = Account.create()
+    alone.fund(account.address)
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", account.key.hex())
+    command = ["--rpc-url", alone.rpc_url, "--contract", alone.channel.address, "--providers-config", str(config),
+               "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--once"]  # fmt: skip
+    capsys.readouterr()
+    assert keeper_module.main(command) == 0
+    assert json.loads(capsys.readouterr().out)["settled_count"] == 1
+    config.write_text(_by_policy(alone, item, tls_spki_sha256="11" * 32))
+    with pytest.raises(SystemExit):
+        keeper_module.main(command)
+    assert "remove them" in capsys.readouterr().err
+
+
+def test_token_is_sent_only_to_a_verified_machine(alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another payee, changed software, or a restart that was not checked yet."""
+    item, changed = alone.provider(), alone.provider(compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
+    tokens: list[str] = []
+    real = provider_module._ProviderRequestHandler._require_outbox_auth
+    monkeypatch.setattr(
+        provider_module._ProviderRequestHandler, "_require_outbox_auth",
+        lambda self: (tokens.append(self.headers["Authorization"]), real(self))[1],
+    )  # fmt: skip
+    # Even with a certificate that an ordinary client would accept.
+    monkeypatch.setattr(keeper_module.ssl, "create_default_context", keeper_module._build_pinned_ssl_context)
+    config = tmp_path / "keeper.json"
+    for machine, payee, reason in (
+        (item, changed.account.address, "the machine pays"),
+        (changed, changed.account.address, "TIMP_LOG_PROMPTS"),
+    ):
+        config.write_text(_by_policy(alone, machine, payee=payee))
+        report = _keeper(alone, config).settle_once()
+        assert reason in report.provider_errors[machine.url]
+    assert tokens == []
+
+    checks: list[str] = []
+    check = MarketPolicy.check_machine
+    monkeypatch.setattr(MarketPolicy, "check_machine", lambda *args: (checks.append(args[1]), check(*args))[1])
+    config.write_text(_by_policy(alone, item))
+    keeper = _keeper(alone, config)
+    assert not keeper.settle_once().provider_errors
+    seen = len(tokens)
+    item.stop()
+    item.start()
+    for _ in range(5):
+        assert "pin mismatch" in keeper.settle_once().provider_errors[item.url]
+    assert len(tokens) == seen and checks == [item.url], "one check a minute"
+
+
+def test_changed_configuration_is_loaded_without_a_restart(alone: LocalMarket, tmp_path: Path) -> None:
+    first, second = alone.provider(), alone.provider()
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, first))
+    keeper = _keeper(alone, config)
+    assert not keeper.settle_once().provider_errors and keeper.provider_urls == [first.url]
+    pin, inflight = dict(keeper._origin_tls_pin_bytes), object()
+    keeper._inflight_tx = inflight  # type: ignore[assignment]
+    for broken in ("{", "{}", _by_policy(alone, first, payee="0x1"), _by_policy(alone, first, market_policy="none.json")):
+        config.write_text(broken)
+        assert not keeper.settle_once().provider_errors and keeper.provider_urls == [first.url]
+    config.unlink()
+    assert not keeper.settle_once().provider_errors and keeper.provider_urls == [first.url]
+
+    by_hand = {
+        "outbox_token": OUTBOX_TOKEN, "tls_spki_sha256": second.server.tls_pubkey_sha256.hex(),
+        "allowed_identities": [[second.account.address, second.service.signer.address]],
+    }  # fmt: skip
+    config.write_text(json.dumps({**json.loads(_by_policy(alone, first)), second.url: by_hand}))
+    assert not keeper.settle_once().provider_errors and keeper.provider_urls == [first.url, second.url]
+    assert keeper._inflight_tx is inflight and pin.items() <= keeper._origin_tls_pin_bytes.items()
+    config.write_text(json.dumps({second.url: by_hand}))
+    assert not keeper.settle_once().provider_errors and keeper.provider_urls == [second.url]
+    assert keeper._headers_for_url(first.url) == {}
+
+
+def test_jobs_refused_under_old_settings_are_read_again(alone: LocalMarket, tmp_path: Path) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    _chat(alone.buyer(), alone)
+    config = tmp_path / "keeper.json"
+    entry = {"outbox_token": OUTBOX_TOKEN, "tls_spki_sha256": item.server.tls_pubkey_sha256.hex()}
+    for meter, settled in ((item.account.address, 0), (item.service.signer.address, 1)):
+        config.write_text(json.dumps({item.url: {**entry, "allowed_identities": [[item.account.address, meter]]}}))
+        keeper = keeper if settled else _keeper(alone, config)
+        assert keeper.settle_once().settled_count == settled
