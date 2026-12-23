@@ -417,7 +417,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(502, text, "tls_pin_mismatch")
         elif isinstance(exc, ValueError):
             self._send_error_json(400, text, "invalid_request_error")
-        elif isinstance(exc, TimpClientError):
+        elif isinstance(exc, RuntimeError):  # Such as a provider that was named and does not answer.
             headers = {}
             if getattr(exc, "ambiguous_commitment", False):
                 # The provider may still be paid for this job. OpenAI's libraries repeat a 502 by themselves,
@@ -1235,6 +1235,9 @@ def _cmd_reclaim(client: TimpClient, args: argparse.Namespace) -> int:
     )
     if res.withdraw_tx_hash:
         print(f"Withdraw Tx:     {res.withdraw_tx_hash}")
+    for ch_id, amount, deadline in res.waiting:
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(deadline))
+        print(f"Found {ch_id} with {_format_usdc(amount)}. Run this again after {when} to take it back.")
     if from_block is None and not res.closed_channels and not res.errors:
         print(
             "No expired deposit found in this wallet file. If the file was lost or replaced, find its deposits "
@@ -1560,7 +1563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = build_config_from_args(args)
         with TimpClient(config) as client:
             return int(args._handler(client, args))
-    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError, OSError, Web3Exception) as exc:
+    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError, RuntimeError, OSError, Web3Exception) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

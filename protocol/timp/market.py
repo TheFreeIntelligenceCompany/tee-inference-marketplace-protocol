@@ -471,7 +471,8 @@ class MarketPolicy:
         parsed = _parse_tdx_quote_body(quote)
         registers = {r: str(parsed[r]).lower() for r in TDX_REGISTERS}
         if {r: registers[r] for r in _PLATFORM_REGISTERS} not in self.platforms:
-            raise ValueError("the machine's platform is not approved")
+            found = ", ".join(f"{r} {registers[r]}" for r in _PLATFORM_REGISTERS)
+            raise ValueError(f"the machine's platform is not approved; it reports, not verified yet: {found}")
         body = quote[48:] if parsed["version"] == 4 else quote[54:]
         if body[120] != 0:
             raise ValueError("the machine runs in a debug mode that lets its owner read memory")
@@ -625,13 +626,15 @@ class _History:
         self._lock = threading.Lock()
         try:
             self._db = self._open(path)
-        except sqlite3.DatabaseError as exc:
+        except (sqlite3.DatabaseError, OSError) as exc:
             # Only a cache. It must not keep the client, and with it `reclaim`, from starting.
             _LOG.warning("starting without the market history in %s: %s", path, exc)
             self._db = self._open(":memory:")
 
     @staticmethod
     def _open(path: str) -> sqlite3.Connection:
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         try:
             # `url` also holds "meter:0x..." and "payee:0x...", see `MarketRegistry.provider_failed`.
@@ -737,6 +740,8 @@ class MarketRegistry(ProviderRegistry):
         self._unknown: set[str] = set()
         self._payees: dict[str, str] = {}  # Payee of each meter key that passed.
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
+        self._named: set[str] = set()  # Checked only because a request named them. Others do not use them.
+        self.last_search: dict[str, str] = {}  # What the last search for a model found, in words.
         self._faults = 0  # Since the last answer.
         self._proven_first = False
 
@@ -757,14 +762,14 @@ class MarketRegistry(ProviderRegistry):
                         self._store(model, found)
             if self._usable(model):
                 self._refresh_in_background(model)
-        chosen = super().select_providers(model, chain_id, require_gpu)
+        chosen = [e for e in super().select_providers(model, chain_id, require_gpu) if e.url not in self._named]
         if self._faults > 1:
             # Machines with a clean record fail one after another. Give every second request to those
             # that worked before, even if one fault put them behind the others.
             self._proven_first = not self._proven_first
             if self._proven_first:
                 with self._lock:
-                    proven = [e for e in self._entries if model in e.models and self._proven(e.url)]
+                    proven = [e for e in self._entries if model in e.models and e.url not in self._named and self._proven(e.url)]
                 proven.sort(key=lambda e: e.priority)
                 chosen = proven + [e for e in chosen if e not in proven]
         return chosen
@@ -774,7 +779,9 @@ class MarketRegistry(ProviderRegistry):
 
     def _usable(self, model: str) -> bool:
         with self._lock:
-            return any(model in e.models and self.is_healthy(e.url) for e in self._entries)
+            return any(
+                model in e.models and e.url not in self._named and self.is_healthy(e.url) for e in self._entries
+            )
 
     def _search_all(self, model: str) -> list[ProviderEntry]:
         found = self.search(model)
@@ -785,6 +792,7 @@ class MarketRegistry(ProviderRegistry):
         if found:  # Otherwise keep what we have: its keys are pinned, and it may work again.
             with self._lock:
                 self._entries = [e for e in self._entries if model not in e.models] + found
+                self._named -= {e.url for e in found}
         self._searched[model] = time.monotonic()
 
     def _refresh_in_background(self, model: str) -> None:
@@ -829,16 +837,22 @@ class MarketRegistry(ProviderRegistry):
                 continue
         if model not in self.policy.models or not listings:
             raise NotListedError(f"{url} has no market listing for model {model!r} with the bond that the policy asks for")
-        entry = self._check(url, listings, epoch_nonces(self.w3)[0], model, resting=True)
+        entry = self._check(url, listings, epoch_nonces(self.w3)[0], model, resting=True, named=True)
         with self._lock:
+            if all(e.url != url for e in self._entries):
+                self._named.add(url)
             self._entries = [e for e in self._entries if e.url != url or model not in e.models] + [entry]
         return entry
 
     def search(self, model: str, ids: Sequence[int] | None = None) -> list[ProviderEntry]:
         """Contact a bounded number of listed machines and return those that pass every check."""
         groups: dict[str, list[Listing]] = {}
+        small = dear = 0
+        self._refusal = ""
         for listing in read_listings(self.w3, self.market, model, ids):
             if listing.bond < self.policy.min_bond or max(listing.rates) > self.max_price:
+                small += listing.bond < self.policy.min_bond
+                dear += max(listing.rates) > self.max_price
                 continue
             try:
                 groups.setdefault(clean_url(listing.url), []).append(listing)
@@ -854,6 +868,7 @@ class MarketRegistry(ProviderRegistry):
             for url in every
             if seen[url][2] <= now and self._mismatched.get(_advert(url, groups[url]), 0.0) <= started
         ]
+        left_alone = len(every) - len(order)
         known = sorted((u for u in order if seen[u][0] > 0), key=lambda u: (seen[u][1], -seen[u][0]))
         # Known providers go first but never fill the first wave, so newcomers still get a chance.
         first = known[:KNOWN_GOOD_SLOTS]
@@ -884,6 +899,12 @@ class MarketRegistry(ProviderRegistry):
             for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
                 if entry is not None:
                     found.append(entry)
+        self.last_search[model] = (
+            f"{len(groups)} addresses listed at an accepted price and bond, {len(found)} passed the check, "
+            f"{left_alone} left alone for some minutes after an earlier check, "
+            f"{dear} listings above the price limit, {small} below the bond that the policy asks for"
+            + (f"; one refusal: {self._refusal}" if self._refusal and not found else "")
+        )
         return found
 
     def _check_all(
@@ -917,6 +938,8 @@ class MarketRegistry(ProviderRegistry):
                     until = min(until, time.monotonic() + 2.0)
                 continue
             _LOG.info("market provider %s refused: %s", url, result)
+            # A machine can put text into its error, so keep it short and printable.
+            self._refusal = "".join(c for c in f"{url}: {result}"[:300] if c.isprintable())
             if isinstance(result, CollateralError):
                 self._unknown.add(url)
             else:
@@ -947,7 +970,8 @@ class MarketRegistry(ProviderRegistry):
             }
 
     def _check(
-        self, url: str, listings: Sequence[Listing], nonce: bytes, model: str, resting: bool = False
+        self, url: str, listings: Sequence[Listing], nonce: bytes, model: str, resting: bool = False,
+        named: bool = False,
     ) -> ProviderEntry:
         terms = self.policy.check_machine(url, nonce)
         if not resting and self.history.get(f"meter:{terms.meter}")[2] > time.time():
@@ -957,7 +981,8 @@ class MarketRegistry(ProviderRegistry):
         listing = next((i for i in listings if i.provider == terms.provider and i.rates == terms.rates), None)
         if listing is None or terms.model != model:
             raise NotListedError("no listing for this address matches the machine's own payee, price and model")
-        self.history.passed(url, listing.id)
+        if not named:
+            self.history.passed(url, listing.id)
         self._payees[terms.meter] = terms.provider
         return ProviderEntry(
             provider_id=f"market:{listing.id}",

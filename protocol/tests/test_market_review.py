@@ -429,6 +429,102 @@ def test_wrong_token_with_other_characters_is_refused(alone: LocalMarket) -> Non
         assert call(server, "GET", "/v1/models", Authorization="Bearer \xe9")[0] == 401
 
 
+def test_named_provider_is_not_used_for_other_requests(alone: LocalMarket) -> None:
+    """Behind a shared proxy, one user could otherwise send everybody to an expensive machine."""
+    dear, normal = alone.provider((900_000, 900_000, 9_000_000, 9_000_000)), alone.provider()
+    assert dear.register() == 0 and normal.register() == 0
+    client = alone.buyer()
+    assert client.chat(alone.model, ASK, max_tokens=16, provider_url=dear.url).provider_url == dear.url
+    assert client.chat(alone.model, ASK, max_tokens=16).provider_url == normal.url
+    assert client.chat(alone.model, ASK, max_tokens=16, provider_url=dear.url).provider_url == dear.url
+    assert client.chat(alone.model, ASK, max_tokens=16).provider_url == normal.url
+
+
+def test_provider_that_is_down_is_not_an_error_of_the_proxy(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str]
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    with proxy_for(client) as server:
+        item.stop()
+        body = {"model": alone.model, "messages": ASK, "max_tokens": 16}
+        status, _, text = call(server, "POST", "/v1/chat/completions", body, x_timp_provider=item.url)
+    assert status == 502 and b"internal proxy error" not in text
+    capsys.readouterr()
+    command = [*arguments(alone, client), "chat", "--model", alone.model, "--provider", item.url, "hello"]
+    assert timp(command) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_buyer_learns_why_there_is_no_provider(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = alone.buyer()
+    command = [*arguments(alone, client), "chat", "--max-tokens", "16", "hello", "--model"]
+
+    def says(text: str, model: str = alone.model) -> None:
+        capsys.readouterr()
+        assert timp([*command, model]) == 1
+        assert text in capsys.readouterr().err
+
+    says(f"the policy approves only {alone.model}", "No/Such-Model")
+    says("0 addresses listed")
+    item = alone.provider()
+    assert item.register() == 0
+    monkeypatch.setenv("TIMP_MAX_PRICE_PER_1M_USD", "1.19")
+    says("1 listings above the price limit")
+    monkeypatch.setenv("TIMP_MAX_PRICE_PER_1M_USD", "1.2")
+    assert timp([*command, alone.model]) == 0
+    monkeypatch.delenv("TIMP_MAX_PRICE_PER_1M_USD")
+    item.stop()
+    fresh = alone.buyer()
+    command = [*arguments(alone, fresh), "chat", "--max-tokens", "16", "hello", "--model"]
+    says(f"0 passed the check, 0 left alone for some minutes after an earlier check, 0 listings above the price limit, "
+         f"0 below the bond that the policy asks for; one refusal: {item.url}: provider TLS")  # fmt: skip
+    says("1 left alone for some minutes")
+
+
+def test_wallet_without_gas_gets_a_sentence(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    alone.w3.provider.make_request("anvil_setBalance", [client.buyer_address, "0x0"])
+    with pytest.raises(client_module.InsufficientBalanceError, match="has no ETH"):
+        client.chat(alone.model, ASK, max_tokens=16)
+
+
+def test_lost_deposits_are_shown_before_they_can_return(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str]
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    channel = deposit(client, item, 5_000)
+    command = arguments(alone, client)
+    command[command.index("--db") + 1] = str(alone.dir / "new-wallet.db")
+    capsys.readouterr()
+    assert timp([*command, "reclaim", "--from-block", "0"]) == 0
+    out = capsys.readouterr().out
+    day = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(channel.deadline))
+    assert f"Found 0x{channel.channel_id.hex()} with $0.050000. Run this again after {day}" in out
+
+
+def test_history_is_kept_from_the_first_program_on(market: LocalMarket, tmp_path: Path) -> None:
+    path = tmp_path / "new" / "history"
+    MarketRegistry(market.w3, market.contract.address, market.policy, history_path=str(path)).close()
+    assert path.is_file()
+
+
+def test_refused_platform_is_named(market: LocalMarket) -> None:
+    """The author of a policy needs these values."""
+    item = market.provider()
+    platform = {**market.policy_data["platforms"][0], "mrtd": "ab" * 48}
+    policy = MarketPolicy({**market.policy_data, "platforms": [platform]})
+    with pytest.raises(ValueError, match=item.machine.registers["mrtd"].hex()):
+        policy.check_machine(item.url, epoch_nonces(market.w3)[0])
+
+
 # --- The keeper ------------------------------------------------------------------------------------
 
 
@@ -469,7 +565,7 @@ def test_keeper_says_why_it_settles_nothing(
     report = keeper_module.SettlementReport()
     report.skipped += [keeper_module.SkippedJob(b"\x01" * 32, b"\x02" * 32, "expiring_soon", provider_url=item.url)] * 2
     keeper._log_problems(report)
-    assert ["not settled" in r.getMessage() for r in caplog.records] == [True]
+    assert ["not settled" in r.getMessage() for r in caplog.records] == [True, False]
 
     def down(*_args: Any, **_kwargs: Any) -> Any:
         raise OSError("Max retries exceeded with url: /v2/SECRETKEY")
@@ -480,6 +576,77 @@ def test_keeper_says_why_it_settles_nothing(
     fresh._check_market_origins(30)
     (origin,) = fresh._market_origins.values()
     assert "SECRETKEY" not in origin.error and "blockchain node did not answer" in origin.error
+
+
+def test_drain_command_waits_until_the_last_job_is_settled(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    alone.buyer().chat(alone.model, ASK, max_tokens=16)
+    monkeypatch.setattr(market_module, "DRAIN_POLL_SECONDS", 0.2)
+    capsys.readouterr()
+    with ThreadPoolExecutor(1) as pool:
+        command = pool.submit(item.cli, "drain", item.url, "--policy", str(alone.policy_file), "--wait")
+        time.sleep(4)
+        assert not command.done()
+        assert alone.settle(item).settled_count == 1
+        assert command.result(30) == 0
+    assert "safe to stop" in capsys.readouterr().out
+
+
+def test_keeper_command_keeps_running_and_says_what_it_does(
+    alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without --once, as spec/MARKET.md says. The wallet of the keeper is empty at first."""
+    item = alone.provider()
+    assert item.register() == 0
+    alone.buyer().chat(alone.model, ASK, max_tokens=16)
+    account = market_module.Account.create()
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", account.key.hex())
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item))
+    running: list[keeper_module.KeeperService] = []
+    real = keeper_module.KeeperService.run_forever
+
+    def run_forever(self: Any, **options: Any) -> None:
+        running.append(self)
+        real(self, **options)
+
+    monkeypatch.setattr(keeper_module.KeeperService, "run_forever", run_forever)
+    command = [
+        "--rpc-url", alone.rpc_url, "--contract", alone.channel.address, "--providers-config", str(config),
+        "--tx-state-path", str(tmp_path / "tx.json"), "--confirmations", "1", "--poll-interval", "0.2",
+    ]  # fmt: skip
+
+    def logged(text: str) -> None:
+        until = time.monotonic() + 30
+        while not any(text in r.getMessage() for r in list(caplog.records)):
+            assert time.monotonic() < until, [r.getMessage() for r in caplog.records]
+            time.sleep(0.1)
+
+    with caplog.at_level(logging.INFO), ThreadPoolExecutor(1) as pool:
+        done = pool.submit(keeper_module.main, command)
+        try:
+            logged("holds 0.000000 ETH")
+            alone.fund(account.address)
+            logged("Settled 1 job(s)")
+        finally:
+            for keeper in running:
+                keeper.stop()
+        assert done.result(30) == 0
+
+
+def test_keeper_refuses_a_gas_rule_that_would_do_nothing(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", "0x" + "11" * 32)
+    with pytest.raises(SystemExit):
+        keeper_module.main(
+            ["--rpc-url", "http://127.0.0.1:1", "--contract", "0x" + "11" * 20, "--provider-url", "https://a.example",
+             "--max-gas-to-value-ratio", "0.5", "--allow-ephemeral-tx-state"]
+        )  # fmt: skip
+    assert "needs --eth-usd-price" in capsys.readouterr().err
 
 
 # --- Junk requests to a provider -------------------------------------------------------------------

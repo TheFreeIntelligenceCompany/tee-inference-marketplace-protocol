@@ -609,6 +609,14 @@ def test_retry_with_the_same_key_is_not_paid_twice(market: LocalMarket, honest: 
         assert sum(client.wallet.voucher_counts_by_status().values()) == 2
         changed = call(server, "POST", "/v1/responses", {**body, "input": "bye"}, Idempotency_Key="one")
         assert changed[0] == 409
+        body = {"model": market.model, "messages": ASK, "max_tokens": 16}
+        for stream in (False, True):
+            jobs = [
+                call(server, "POST", "/v1/chat/completions", {**body, "stream": stream}, Idempotency_Key=f"chat {stream}")
+                for _ in "ab"
+            ]
+            assert jobs[0][1]["x-timp-job"] == jobs[1][1]["x-timp-job"]
+        assert sum(client.wallet.voucher_counts_by_status().values()) == 4
 
 
 def events(answer: bytes) -> list[dict[str, Any]]:

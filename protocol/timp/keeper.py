@@ -1385,7 +1385,7 @@ class KeeperService:
         self._claim_first_seen: dict[tuple[bytes, bytes], float] = {}
         self._draining_origins: set[str] = set()
         self._reported_errors: dict[str, tuple[str, float]] = {}
-        self._reported_jobs: set[tuple[bytes, bytes]] = set()
+        self._reported_jobs: set[tuple[bytes, bytes, str]] = set()
         self._poll_cursors: dict[str, str | None] = {}
         self._deferred_page_offsets: dict[str, int] = {}
         self._origin_page_limits: dict[str, int] = {}
@@ -4963,7 +4963,7 @@ class KeeperService:
     # ------------------------------------------------------------------
 
     def _log_problems(self, report: SettlementReport) -> None:
-        """Say what costs the owner money: errors, unreachable providers, and jobs that will not be paid."""
+        """Say what costs the owner money: errors, unreachable providers, and jobs that are not paid."""
         if self._tx_halted_in_report(report) or report.errors:
             logger.error(
                 "Keeper settle_once halted/errored (reason=%s, errors=%s)",
@@ -4978,14 +4978,24 @@ class KeeperService:
                 logger.warning("Provider %s: %s", url, error)
                 text, at = error, now
             self._reported_errors[url] = (text, at)
+        fresh = 0
         for item in report.skipped:
-            key = (item.channel, item.job)
-            lost = item.reason == "expiring_soon" or item.reason.startswith("local_invalid")
-            if lost and key not in self._reported_jobs:
-                if len(self._reported_jobs) >= _MAX_FIRST_SEEN_CACHE:
-                    self._reported_jobs.clear()
-                self._reported_jobs.add(key)
-                logger.warning("Job 0x%s of %s is not settled: %s", item.job.hex(), item.provider_url, item.reason)
+            key = (item.channel, item.job, item.reason)
+            if item.reason in ("already_paid", "pending_finality", "quarantined") or key in self._reported_jobs:
+                continue
+            if len(self._reported_jobs) >= _MAX_FIRST_SEEN_CACHE:
+                self._reported_jobs.clear()
+            self._reported_jobs.add(key)
+            fresh += 1
+            logger.warning("Job 0x%s of %s is not settled: %s", item.job.hex(), item.provider_url, item.reason)
+        if fresh:
+            try:
+                wei = int(self.w3.eth.get_balance(self.sender))
+            except Exception:
+                return
+            logger.warning("The keeper wallet %s holds %.6f ETH for gas", self.sender, wei / 1e18)
+        if report.settled_count:
+            logger.info("Settled %d job(s) worth %d micro-USDC", report.settled_count, report.total_amount)
 
     def run_forever(self, poll_interval_sec: float = 2.0) -> None:
         """Continuously poll provider outboxes until `stop()` is called."""
@@ -5512,6 +5522,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--providers-config cannot be combined with --provider-url, "
             "--tls-pin, --allowed-provider, or --allowed-meter"
         )
+
+    if args.max_gas_to_value_ratio is not None and args.eth_usd_price is None:
+        parser.error("--max-gas-to-value-ratio needs --eth-usd-price")
 
     provider_urls: list[str] = []
     origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None

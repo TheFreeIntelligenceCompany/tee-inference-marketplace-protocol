@@ -159,9 +159,10 @@ and there is no dstack gateway, so the operator publishes port 8788 directly.
 You need a released provider image that contains the market code. The digests in
 `enclave/base-mainnet.env` are older and do not.
 
-1. Set the image digests, contract, payee (`TIMP_PROVIDER_ADDRESS`, with `0x`) and prices (`TIMP_RATES`, four
-   numbers without spaces) in a copy of `enclave/base-mainnet.env`. Change nothing else: buyers accept only
-   the approved text. Then write the machine's configuration:
+1. Copy the env file of the release that the policy approves. It has the layout of `enclave/base-mainnet.env`.
+   Set only your payee (`TIMP_PROVIDER_ADDRESS`, with `0x`) and your prices (`TIMP_RATES`, four numbers without
+   spaces). Buyers accept no other change: the image digests, for example, appear in several of its values. Then
+   write the machine's configuration:
 
        set -a; . ./my-provider.env; set +a
        python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml > app-compose.json
@@ -200,7 +201,7 @@ Run the keeper all the time, with its own key that holds some ETH for gas:
 
 It follows changes of `keeper.json` and of the policy without a restart. While a file is invalid, it keeps the earlier settings.
 
-Rules such as `--min-batch-size` or `--max-gas-to-value-ratio` make the keeper wait for cheaper settlement. They
+Rules such as `--min-batch-size` or `--max-gas-to-value-ratio` (with `--eth-usd-price`) make the keeper wait for cheaper settlement. They
 never drop a job. A hold ends `--max-batch-wait-seconds` after the job, or after 15 minutes if that is 0. The gas rules
 hold for at least 15 minutes. A job that ends within 5 minutes is never held, and neither is any job of a provider
 that drains.
@@ -223,6 +224,24 @@ The command returns with code 0 when the last job is settled or can no longer be
 with code 1 if jobs are left. Drain cannot be undone, except by a restart. Afterwards run `timp market check`. The
 listing stays as it is.
 
+### Changing the price
+
+The price is part of the measured configuration, so a new one needs a restart: drain with `--wait`, write
+`app-compose.json` with the new `TIMP_RATES`, start the machine with it, and then make the listing match:
+
+    timp market update ID https://host:8788 --private-key-file key
+
+Between the restart and `update`, buyers refuse the machine because its price is not the listed one.
+
+### Leaving
+
+Drain with `--wait` and `collect` first. Then:
+
+    timp market exit ID --private-key-file key
+    timp market withdraw ID --private-key-file key     # 7 days later
+
+The whole bond comes back. The fee for the current 30 days does not.
+
 ### Staying listed
 
     timp market list MODEL --owner 0xYourPayee --warn-days 5
@@ -232,22 +251,55 @@ this model. `timp market show ID --warn-days 5` does the same for one listing. P
 `timp market renew ID`. With several listings of one model use `show` for each, because `list` cannot miss one that
 was removed. Anybody can pay a renewal, not only the owner.
 
-### Publishing a policy
+## Buying answers
+
+You need a key with USDC and a little ETH, the two contract addresses, and a policy file:
+
+    export TIMP_RPC_URL=... TIMP_CONTRACT_ADDRESS=0x... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
+    timp chat --model MODEL --private-key-file key "hello"
+    TIMP_PROXY_TOKEN=... timp up --private-key-file key
+
+`timp up` is a proxy with the OpenAI interface on `http://127.0.0.1:8787/v1`. Programs use the value of
+`TIMP_PROXY_TOKEN`, which you choose, as their API key.
+
+| Setting | Meaning |
+| --- | --- |
+| `--budget-usd`, `TIMP_BUDGET_USD` | Most money locked in deposits at one time. Default 1 USD |
+| `--daily-usd`, `TIMP_DAILY_USD` | Most money spent in any 24 hours. Default: same as the budget. Above it, requests get 402 |
+| `TIMP_MAX_PRICE_PER_1M_USD` | Highest accepted price for a million tokens. Default 100 USD |
+| `--allow-origin URL` | Lets web pages of this exact origin use the proxy. By default none can |
+| `--no-auto-reclaim` | Do not take expired deposits back every 10 minutes |
+
+Unused deposits come back at most two hours after they were made. `timp reclaim` does it by hand. If the wallet file
+is lost, `timp reclaim --from-block N` finds the deposits of the key on the chain, and names those that have not
+expired. N is a block before the first deposit. `timp status` shows balances, and `timp export` prints every job as CSV.
+
+For an API that pays for its users:
+
+- Answers carry `x-timp-charge`, `x-timp-job` and `x-timp-channel`.
+- Send an `Idempotency-Key` with every request, with a prefix for each user. A retry with the same key is not paid
+  twice. Without a key, do not repeat a request that failed with `x-should-retry: false`: it may be paid already.
+- `x-timp-provider` chooses the provider. Do not pass this header on from users, because the wallet pays the price of
+  the provider that they choose.
+- Use one wallet file for all processes with one key. Limits then hold for all of them together.
+
+## Publishing a policy
 
     python3 enclave/render_compose.py --market-policy enclave/docker-compose.gpu-tdx.yml > policy.json
 
 This fills in the software. Add the `platforms` and `gpus` that you trust. The client refuses a policy without
-platforms, and on Base mainnet one without GPUs. `MarketPolicy` in `timp/market.py` describes every field.
+platforms, and on Base mainnet one without GPUs. When a machine's platform is refused, `timp market check` prints
+the four values that it reports. Compare them with values from a machine that you trust before you approve them. `MarketPolicy` in `timp/market.py` describes every field.
 
 A model can have several accepted versions: write a list `[{"compose": ..., "app_compose": ...}, ...]` instead of
 the single object, the newest first. Publish the new version next to the old one, and remove the old one when
 providers have moved. `timp market check` says which version a machine runs.
 
-### Trying it out
+## Trying it out
 
 To run the whole market on one computer, with hostile providers: `python scripts/market_simulator.py`.
 
-### Deploying the contracts
+## Deploying the contracts
 
     scripts/deploy_market.sh --help
 
@@ -255,6 +307,12 @@ It deploys `ProviderMarket` and `MarketChannel` together and writes a new file i
 recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
 `withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. If the script stops early, it
 records what is on the chain.
+
+Anybody can send the collected listing fees to the recipient:
+
+    cast send MARKET_ADDRESS "sweepFees()" --rpc-url URL --private-key KEY
+
+The recipient collects its share of the answers with `timp market collect`, as a provider does.
 
 ## What this does not solve
 

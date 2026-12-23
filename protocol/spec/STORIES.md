@@ -27,16 +27,16 @@ and list → buy one answer from it → run a keeper → collect earnings → re
 | P3 | I check my machine before I pay. I see the first failure, and for changed software the line that differs. | `timp market check <url>` | Partly: the command works, `test_provider_life_cycle`, `test_common_mistakes_get_a_sentence`. There is no released image and no published policy to check against (O6, O7) |
 | P4 | I list without asking anyone, and see my number and expiry date. Mistakes are refused before they cost money. | `timp market register` | Partly: the command works, `test_provider_life_cycle`, `test_common_mistakes_get_a_sentence`. It needs a policy too, see P3 |
 | P5 | I buy one answer from my own machine, because `check` does not prove that the model and payments work. | `timp chat --provider <url>` | Works: `test_chat_uses_the_provider_that_is_named` |
-| P6 | I see what buyers see, and the state of my listing. | `timp market list`, `show <id>` | Works: `test_owner_is_warned_before_the_fee_runs_out`, `test_common_mistakes_get_a_sentence` |
+| P6 | I see what buyers see, and the state of my listing. | `timp market list`, `show <id>` | Works: `test_owner_is_warned_before_the_fee_runs_out`, `test_common_mistakes_get_a_sentence`, `test_commands_show_the_true_state_of_a_listing` |
 | P7 | Buyers pay my address. Nobody can hold or redirect the money, or list my machine as theirs. | none | Works: `test_provider_is_paid_after_a_restart`, `test_copied_listing_neither_wins_nor_blocks_the_owner` |
 | P8 | My finished jobs become money, by my own keeper or by one that I hire. | see Keeper | Works: `test_provider_is_paid_after_a_restart` |
 | P9 | I move my earnings to my wallet, or to another address. A mistyped address is refused. | `timp market collect --to` | Works: `test_provider_is_paid_after_a_restart`, `test_money_goes_to_the_named_address` |
-| P10 | I know when it is safe to restart, so that I lose no unpaid job. | `timp market drain <url> --wait` | Works: `test_provider_is_paid_after_a_restart`, `test_only_the_payee_can_drain`. Without it a restart loses unsettled jobs: `test_restart_without_drain_loses_the_unsettled_job` |
-| P11 | After a restart, my keeper accepts the new keys without a hand-edited file. | `market_policy` and `payee` in `keeper.json` | Works: `test_keeper_follows_a_machine_through_a_restart` |
-| P12 | I change my price or address. | `timp market update` | Works: `test_provider_life_cycle`, `test_update_refuses_a_machine_with_another_model` |
+| P10 | I know when it is safe to restart, so that I lose no unpaid job. | `timp market drain <url> --wait` | Works: `test_drain_command_waits_until_the_last_job_is_settled`, `test_provider_is_paid_after_a_restart`, `test_only_the_payee_can_drain`. Without it a restart loses unsettled jobs: `test_restart_without_drain_loses_the_unsettled_job` |
+| P11 | After a restart, my keeper accepts the new keys without a hand-edited file. | `market_policy` and `payee` in `keeper.json` | Works: `test_keeper_follows_a_machine_through_a_restart`, `test_job_from_before_a_crash_is_settled_by_a_new_keeper` |
+| P12 | I change my price or address. | `timp market update` | Works: `test_provider_life_cycle`, `test_update_refuses_a_machine_with_another_model`, `test_commands_show_the_true_state_of_a_listing` |
 | P13 | I stay listed. I am warned before my fee runs out, and have 14 days in which nobody can remove me. Anybody can pay my renewal. | `timp market renew`, `list <model> --owner <address> --warn-days 5` in a cron job | Works: `test_owner_is_warned_before_the_fee_runs_out`, `test_renew_byAnyoneExtendsAtMostTwoPeriodsAhead`, `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
 | P14 | I leave and get my whole bond back after 7 days. A mistyped address is refused. | `exit`, `withdraw --to` | Works: `test_money_goes_to_the_named_address`, `test_bond_is_not_sent_to_a_mistyped_address` |
-| P15 | A command that did nothing never says that it worked. | all | Works: `test_commands_refuse_an_address_without_a_market` |
+| P15 | A command that did nothing never says that it worked. | all | Works: `test_commands_refuse_an_address_without_a_market`, `test_failed_transaction_is_not_reported_as_done`, `test_keeper_says_why_it_settles_nothing` |
 | P16 | Rivals cannot fill my server with idle connections or bury me under fake listings. | none | Partly: idle connections, `test_idle_connections_do_not_keep_buyers_out`. Fakes cannot hide me from buyers that used me before, `test_known_good_provider_survives_a_flood`. New buyers find me quickly only if I bond more than the fakes do |
 | P17 | I see jobs, earnings, errors and unsettled value over time. | none | Later: provider dashboard. `drain` and `GET /v1/drain` show unsettled value, [INDEXER.md](INDEXER.md) shows settled jobs |
 | P18 | I stop the machine for a short planned outage and lose neither money nor my place. | `drain --wait`, stop, start, `check` | Works: `test_provider_is_paid_after_a_restart`, `test_draining_machine_sends_buyers_away_without_a_bad_record`. The listing stays, and its fee keeps running. Every start downloads the model again |
@@ -56,22 +56,22 @@ with the OpenAI interface, so checks of machines stay in one code base.
 | # | Story | Software | Status |
 | --- | --- | --- | --- |
 | C1 | I name a model and get an answer. The client finds, checks and pays a provider. | `timp chat`, SDK, `timp up` | Works: `test_buyer_commands`, `test_buyer_uses_the_openai_interface` |
-| C2 | My prompt only reaches approved software on genuine hardware, checked before anything private is sent. | client | Works: `test_changed_software_is_refused`, `test_quote_without_intel_signature_is_refused` |
-| C3 | I pay the listed price or less, never more than I signed for. | client | Works: `test_listed_price_must_match_machine` |
+| C2 | My prompt only reaches approved software on genuine hardware, checked before anything private is sent. | client | Works: `test_changed_software_is_refused`, `test_quote_without_intel_signature_is_refused`, `test_unapproved_machine_gets_neither_money_nor_prompt` |
+| C3 | I pay the listed price or less, never more than I signed for. | client | Works: `test_listed_price_must_match_machine`, `test_every_quoted_price_is_compared_with_the_listing` |
 | C4 | A bad provider costs me a retry, not my money. The next request avoids it, also under another name. | client | Partly: failover works, `test_buyer_moves_on_after_failure`, `test_second_name_does_not_clear_a_bad_record`. The deposit stays locked until its deadline, and a genuine machine can still charge for a bad answer |
-| C5 | One brief fault does not leave me without service. | client | Works: `test_one_brief_fault_does_not_lose_the_only_provider`, `test_restart_during_parallel_requests_counts_once`, `test_outage_at_intel_is_not_held_against_providers` |
+| C5 | One brief fault does not leave me without service. | client | Works: `test_one_brief_fault_does_not_lose_the_only_provider`, `test_restart_during_parallel_requests_counts_once`, `test_outage_at_intel_is_not_held_against_providers`, `test_outage_at_intel_during_a_request_blames_nobody`, `test_new_program_tries_a_resting_provider_when_there_is_no_other`, `test_used_provider_returns_soon_after_an_outage`, `test_faults_are_counted_once_and_forgiven_soon` |
 | C6 | My own bad request does not count against providers. | client | Works: `test_a_request_that_the_model_refuses_blames_nobody` |
 | C7 | I get the answer that I paid for, also when my disk is full or my connection drops. | client | Works: `test_paid_answer_survives_a_broken_history_file` |
 | C8 | I take back unused deposits after their deadline, at most two hours after the deposit. | `timp reclaim` | Works: `test_buyer_gets_an_unused_deposit_back_with_reclaim` |
-| C9 | I lose my computer or my wallet file, restore my key, and still find all my deposits. | `timp reclaim` | Missing: it only knows channels in the local file |
-| C10 | Unused deposits come back without my doing anything. | `timp up` | Missing: `reclaim` is manual |
-| C11 | I set a limit per day. When it is reached I am told, and tomorrow it works again. | client | Missing: the budget is one total for all time |
-| C12 | I use my own rules: minimum bond, accepted software and hardware in a policy file, and a price cap. | policy file, `TIMP_MAX_PRICE_PER_1M_USD` | Works: `test_processor_allowlist`, `test_expired_departed_and_small_listings_are_not_used`, `test_buyer_survives_provider_restart`. The price cap is an environment variable, not a policy field |
+| C9 | I lose my computer or my wallet file, restore my key, and still find all my deposits. | `timp reclaim --from-block N` | Works: `test_deposit_comes_back_after_losing_the_wallet_file`, `test_lost_deposits_are_shown_before_they_can_return`, `test_deposit_wrongly_marked_as_closed_can_be_found_again`. It needs `--from-block` |
+| C10 | Unused deposits come back without my doing anything. | `timp up` | Works: `test_proxy_takes_deposits_back_by_itself`, `test_automatic_reclaim_does_not_disturb_requests`. Amounts below 0.01 USD wait for `timp reclaim` |
+| C11 | I set a limit per day. When it is reached I am told, and tomorrow it works again. | client | Works: `test_refusal_by_the_daily_limit_costs_no_deposit`, `test_daily_limit_counts_the_last_24_hours`, `test_two_processes_cannot_exceed_the_daily_limit`. It counts the last 24 hours, not calendar days |
+| C12 | I use my own rules: minimum bond, accepted software and hardware in a policy file, and a price cap. | policy file, `TIMP_MAX_PRICE_PER_1M_USD` | Works: `test_processor_allowlist`, `test_expired_departed_and_small_listings_are_not_used`, `test_named_provider_needs_the_bond_of_the_policy`, `test_buyer_learns_why_there_is_no_provider`. The price cap is an environment variable, not a policy field |
 | C13 | I see balance, locked deposits, spending, and the cost of each answer. | `timp status`, Typo footer | Partly: `status` and the header `x-timp-charge` exist. Typo does not show it |
 | C14 | I create, back up and import a wallet in the app. My agent's tools cannot read the key. | Typo | Planned in Typo |
 | C15 | The app starts the proxy itself, with one port and one token. | Typo | Missing in Typo: ports 8787 and 18799 and the default token do not match |
 | C16 | I read a long answer while it is written, and can stop it. | client, provider | Missing: in the market the whole answer is checked first |
-| C17 | A coding agent gets long answers. If one is cut off, it is told so. | provider | Partly: at most about 4,000 tokens per answer |
+| C17 | A coding agent gets long answers. If one is cut off, it is told so. | provider | Partly: at most about 4,000 tokens per answer. A cut answer says so, `test_large_token_limits_work_and_a_cut_answer_says_so` |
 | C18 | My answers stay secret for ever. | reader key | Partly: every settled answer is published on the chain, encrypted, and can never be deleted. Whoever gets my reader key can open all of them |
 | C19 | Somebody who copies my files does not read my answers. | client | Missing: `wallet.db` keeps answers as plain text, so that a retry can return them. Only file permissions protect it |
 
@@ -85,15 +85,15 @@ Two modes. **Blind:** the user's program checks the machine and encrypts to it, 
 
 | # | Story | Software | Status |
 | --- | --- | --- | --- |
-| T1 | I pay for my users from one wallet, with many requests at once. | `timp up` | Partly: one process for each wallet. Two processes can each spend the budget, so every process group needs its own key and wallet file |
+| T1 | I pay for my users from one wallet, with many requests at once. | `timp up` | Works: `test_parallel_requests_share_the_budget_without_false_refusals`, `test_two_programs_with_one_wallet_file_fund_one_at_a_time`, `test_two_processes_cannot_exceed_the_daily_limit`. All processes must use the same wallet file |
 | T2 | My users' prompts stay hidden from me, and their program can prove it. | user's client + `timp up` | Partly: works for one fixed machine in FreePi. In the market, naming the machine is not enough: the user's own program must do the whole policy check on the machine that it seals to |
 | T3 | My users do not have to trust me about which machines are genuine. | user's client | Missing: the FreePi client takes the approved values from FreePi. It needs a policy from an independent signer (O7) |
-| T4 | I know what each answer cost and for which user, and bill from that. | headers of `timp up` | Partly: `x-timp-charge`, `x-timp-job` and `x-timp-channel` exist. FreePi ignores them |
-| T5 | A retry after a lost connection does not pay twice. | `Idempotency-Key` | Partly: `timp up` accepts it. FreePi does not send it. The key is shared by everybody who uses that wallet, so it needs a prefix for each user. Otherwise one user can get the stored answer of another, or a conflict |
-| T6 | I cap spending per day and the sum that is locked at any time. | `timp up` | Missing: see C11 |
-| T7 | Unused deposits return by themselves. | `timp up` | Missing: see C10 |
-| T8 | I am warned about low USDC, low ETH, no provider and failed answers. | `/healthz` of `timp up` | Partly: shows the wallet. No thresholds |
-| T9 | My books match the chain every day. | export | Missing: a list of jobs with cost, channel and settlement state |
+| T4 | I know what each answer cost and for which user, and bill from that. | headers of `timp up` | Partly: `timp up` sends `x-timp-charge`, `x-timp-job` and `x-timp-channel`, also with streamed answers, `test_streamed_answer_names_its_cost`. FreePi ignores them |
+| T5 | A retry after a lost connection does not pay twice. | `Idempotency-Key` | Partly: `timp up` does this, `test_retry_with_the_same_key_is_not_paid_twice`, and without a key it asks programs not to repeat a request that may be paid, `test_request_that_may_be_paid_is_not_repeated_automatically`. FreePi does not send the key. The key is shared by everybody who uses that wallet, so it needs a prefix for each user. Otherwise one user can get the stored answer of another, or a conflict |
+| T6 | I cap spending per day and the sum that is locked at any time. | `timp up` | Works: `test_two_processes_cannot_exceed_the_daily_limit`, `test_budget_counts_only_money_that_is_locked_now` |
+| T7 | Unused deposits return by themselves. | `timp up` | Works: `test_proxy_takes_deposits_back_by_itself` |
+| T8 | I am warned about low USDC, low ETH, no provider and failed answers. | `/healthz` of `timp up` | Partly: shows the wallet. No thresholds. A provider that is down gives 502, `test_provider_that_is_down_is_not_an_error_of_the_proxy` |
+| T9 | My books match the chain every day. | export | Works: `test_export_lists_every_job_and_its_settlement` |
 | T10 | If the private route fails, my API says so. It never sends the prompt elsewhere in plain text. | FreePi | Done in FreePi, which has its own tests: that route has one step and no fallback |
 
 ## Keeper
@@ -107,15 +107,15 @@ settle → send an invoice.
 
 | # | Story | Software | Status |
 | --- | --- | --- | --- |
-| K1 | I settle the jobs of a provider that gives me its outbox token. The contract needs no permission. | `timp.keeper` | Works: `test_provider_is_paid_after_a_restart` |
+| K1 | I settle the jobs of a provider that gives me its outbox token. The contract needs no permission. | `timp.keeper` | Works: `test_provider_is_paid_after_a_restart`, `test_keeper_command_keeps_running_and_says_what_it_does` |
 | K2 | I serve many providers with one keeper. | `--providers-config` | Partly: the command does, `test_changed_configuration_is_loaded_without_a_restart`. The Docker runner serves one |
 | K3 | If I am down for an hour, nobody loses money. | client, keeper | Works: `test_keeper_outage_of_an_hour_loses_nothing`, `test_old_channel_is_replaced_at_half_of_its_life`. A payment authorization lasts two hours, and at least one when the channel is older. A buyer with other software, or with too little money for a new channel, may give less |
 | K4 | I wait and settle several jobs together when that saves gas. | `--min-batch-size` | Works: `test_min_batch_size_holds_until_threshold_met`, `test_hold_rules_end_long_before_the_deadline`. A hold ends after 15 minutes unless `--max-batch-wait-seconds` says otherwise, and at once when the provider drains |
-| K5 | I wait with jobs that cost more gas than they are worth. | `--max-gas-to-value-ratio` | Works: `test_max_gas_to_value_ratio_defers_unprofitable_batch`, `test_hold_rules_end_long_before_the_deadline`. It only delays them: after the hold they are settled at a loss |
+| K5 | I wait with jobs that cost more gas than they are worth. | `--max-gas-to-value-ratio` | Works: `test_max_gas_to_value_ratio_defers_unprofitable_batch`, `test_hold_rules_end_long_before_the_deadline`. It only delays them: after the hold they are settled at a loss. It needs `--eth-usd-price`, `test_keeper_refuses_a_gas_rule_that_would_do_nothing` |
 | K6 | A crash in the middle of a transaction neither pays twice nor loses a job. | keeper state file | Works: `test_wal_persisted_before_send_raw_transaction_and_survives_crash`, `test_ambiguous_send_timeout_and_failed_nonce_lookup_retain_intent` |
 | K7 | Another keeper that settles the same job costs me little. | keeper | Works: `test_second_keeper_sends_nothing_for_a_paid_job`. A tie costs gas |
 | K8 | A provider that restarts does not need me to edit a file and restart. | `--providers-config` | Works: `test_keeper_follows_a_machine_through_a_restart`, `test_changed_configuration_is_loaded_without_a_restart`, `test_token_is_sent_only_to_a_verified_machine` |
-| K9 | I am warned about low gas, a fee cap that stops me, old jobs and expired jobs. | `/healthz`, `/api/status` | Partly: only the Docker runner (`keeper/runner.py`) has these addresses. `python -m timp.keeper` only writes a log. No alert for old or expired jobs |
+| K9 | I am warned about low gas, a fee cap that stops me, old jobs and expired jobs. | `/healthz`, `/api/status` | Partly: `python -m timp.keeper` writes unreachable providers, jobs that it cannot settle and its ETH balance into its log, `test_keeper_says_why_it_settles_nothing`. Only the Docker runner (`keeper/runner.py`) has the two addresses, and it cannot follow a machine that gets new keys. No alerts |
 | K10 | I am paid for my work. | agreement with the provider | Partly: outside the protocol |
 | K11 | A provider can take away my access without cutting off its other keepers. | outbox token | Missing: one token per machine. The token cannot drain the machine |
 
@@ -123,9 +123,9 @@ settle → send an invoice.
 
 | # | Story | Status |
 | --- | --- | --- |
-| O1 | I earn a listing fee, set at deployment, up to 10% of the bond per 30 days. It goes to an address that I choose, and anyone can trigger the payment. | Works: `test_reentrancy_sweepTwicePaysOnce`, `testFuzz_feeFor_isCeilAndAtMostBond` (Solidity) |
+| O1 | I earn a listing fee, set at deployment, up to 10% of the bond per 30 days. It goes to an address that I choose, and anyone can trigger the payment. | Works: `test_reentrancy_sweepTwicePaysOnce`, `testFuzz_feeFor_isCeilAndAtMostBond`, `test_constructor_rejectsBadConfig`, `test_renew_costsTheFeeForItsOwnBond` (Solidity) |
 | O2 | I can compute my income from public data. | Works: `timp/indexer.py`, `test_the_document_has_exact_numbers`, `test_an_answer_fee_is_counted_once` |
-| O3 | I earn a share of every answer, at most 5%, fixed at deployment. | Works: `MarketChannel`, `test_feeIsSplitFromTheProvidersPart` |
+| O3 | I earn a share of every answer, at most 5%, fixed at deployment. | Works: `MarketChannel`, `test_feeIsSplitFromTheProvidersPart`, `test_constructorRefusesABadFee`, `invariant_conservationOfFundsWithFee` |
 | O4 | I can release a new contract version without taking anyone's money or trust. | Partly: possible, but see "Upgrades" for who must move when |
 | O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Missing: addresses are settings and constants in several places. Later: a pointer on the chain |
 | O6 | I release provider images, and anyone can rebuild them and compare. | Partly: images exist for the fixed provider. None with the market code is released |

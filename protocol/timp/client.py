@@ -380,6 +380,8 @@ class ReclaimResult:
     withdrawn_micro_usdc: int
     withdraw_tx_hash: str | None
     errors: list[str]
+    # Deposits found on the chain that cannot be taken back yet: channel, micro-USDC, and the time when they can.
+    waiting: list[tuple[str, int, int]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1877,6 +1879,10 @@ class TimpClient:
                     f"insufficient USDC balance for {self.buyer_address}: "
                     f"have {usdc_balance} micro-USDC, need at least {min_capacity} micro-USDC"
                 )
+            if not self._w3.eth.get_balance(self.buyer_address):
+                raise InsufficientBalanceError(
+                    f"{self.buyer_address} has no ETH on chain {self.chain_id}, which pays the gas of a deposit"
+                )
             deposit = min(target_deposit, usdc_balance)
             self._check_daily_limit(min_capacity)  # Others may have spent while this waited for the lock.
             deadline = int(time.time()) + self.config.channel_deadline_sec
@@ -2173,7 +2179,7 @@ class TimpClient:
             reg_candidates = self._select_registry_candidates(model)
             if not reg_candidates:
                 raise ProviderNotFoundError(
-                    f"no registry provider offers model {model!r} on chain {self.chain_id}"
+                    f"no registry provider offers model {model!r} on chain {self.chain_id}{self._why_none(model)}"
                 )
             return [(entry.url, entry) for entry in reg_candidates]
 
@@ -2192,6 +2198,14 @@ class TimpClient:
                     return [(entry.url, entry) for entry in reg_candidates]
 
         return [(None, None)]
+
+    def _why_none(self, model: str) -> str:
+        if self._registry is None or not self._registry.open_market:
+            return ""
+        if model not in self._registry.policy.models:
+            return f": the policy approves only {', '.join(self._registry.policy.models)}"
+        found = self._registry.last_search.get(model)
+        return f": {found}" if found else ""
 
     def _rates_for_candidate(
         self,
@@ -3382,6 +3396,8 @@ class TimpClient:
             # A deposit still in flight must not stop refunds from other channels.
             errors.append(f"earlier opens: {error_text(exc)}")
 
+        waiting: list[tuple[str, int, int]] = []
+
         def close(channel_id: bytes) -> None:
             ch_hex = "0x" + channel_id.hex()
             try:
@@ -3390,7 +3406,10 @@ class TimpClient:
                     if state[4]:  # Anyone may close an expired channel.
                         self._wallet.mark_closed(channel_id)
                         return
-                    if state[0][3] > now or self._unused_deposit(state) < min_unused_micro_usdc:
+                    if state[0][3] > now:
+                        waiting.append((ch_hex, self._unused_deposit(state), int(state[0][3])))
+                        return
+                    if self._unused_deposit(state) < min_unused_micro_usdc:
                         return
                     self._refuse_if_transaction_pending()
                     self._wallet.close_channel(
@@ -3450,6 +3469,7 @@ class TimpClient:
             withdrawn_micro_usdc=withdrawn_micro_usdc,
             withdraw_tx_hash=withdraw_tx_hash,
             errors=errors,
+            waiting=waiting,
         )
 
 
