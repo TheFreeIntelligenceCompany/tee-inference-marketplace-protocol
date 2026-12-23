@@ -44,13 +44,16 @@ from timp.buyer import (
     BuyerWallet,
     ChannelFundingError,
     ChannelRecord,
+    DailyLimitError,
     IdempotencyConflictError,
+    InsufficientBudgetError,
     InsufficientChannelCapacityError,
     MAX_ERROR_RESPONSE_BYTES,
     MAX_INFER_RESPONSE_BYTES,
     ProviderHTTPError,
     ProviderRestartedError,
     TLSPinMismatchError,
+    TimpClientError,
     _build_pinned_ssl_context,
     _normalize_bytes32,
     _completion_to_sse_chunk_dicts,
@@ -73,6 +76,7 @@ from timp.execution_evidence import (
     verify_execution_statement,
 )
 from timp.gpu_verification import verify_gpu_evidence
+from timp.keeper import KeeperWalError, _ReentrantTxLock
 from timp.settings import STRICT_PROFILE_MAX_TOKENS, SettingsValidationError, normalize_settings
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
@@ -80,6 +84,7 @@ from timp.recovery import (
     ERC20_ABI,
     RecoveredDelivery,
     RecoveryReader,
+    get_logs_chunked,
 )
 from timp.registry import (
     FULL_MEASUREMENT_CHAIN_IDS,

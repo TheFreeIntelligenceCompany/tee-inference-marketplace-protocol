@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import sys
@@ -66,6 +67,23 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
+
+
+def _host_of(netloc: str) -> str:
+    """Return `host` of a Host header, or "" if it is malformed."""
+    match = re.fullmatch(r"(\[[^\[\]]*\]|[^:\[\]]*)(?::\d*)?", netloc.strip())
+    return match[1] if match else ""
+
+
+def _parse_origins(values: Sequence[str]) -> frozenset[str]:
+    """Return exact web origins as browsers send them: scheme, host and port, without a path."""
+    origins = set()
+    for raw in values:
+        value = raw.strip().rstrip("/").lower()
+        if not re.fullmatch(r"[a-z][a-z0-9+.-]*://[^/?#@*\s]+", value):
+            raise ValueError(f"--allow-origin needs an exact origin like https://example.com, not {raw!r}")
+        origins.add(value)
+    return frozenset(origins)
 
 
 def _env_flag(name: str) -> bool:
@@ -300,20 +318,44 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         provided = self.headers.get("Authorization", "")
         return secrets.compare_digest(provided, expected)
 
-    def _send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header(
-            "Access-Control-Expose-Headers",
-            "x-timp-channel, x-timp-job, x-timp-charge, x-timp-recovered",
-        )
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Max-Age", "86400")
+    def parse_request(self) -> bool:
+        """Refuse web pages before anything else, whatever the method or path.
+
+        Any page that the user opens can send requests here. Programs send no Origin. A foreign Host
+        means that a page's own name was pointed at this computer (DNS rebinding).
+        """
+        if not super().parse_request():
+            return False
+        if not all(is_loopback_host(_host_of(host)) for host in self.headers.get_all("Host", [])):
+            refusal = "this proxy only answers to a loopback Host"
+        elif not all(origin in self.server.allow_origins for origin in self.headers.get_all("Origin", [])):
+            refusal = "web pages may not use this proxy; start it with --allow-origin to permit this origin"
+        else:
+            return True
+        self.close_connection = True
+        self._send_error_json(403, refusal, "forbidden")
+        return False
+
+    def end_headers(self) -> None:
+        origin = self.headers.get("Origin") if hasattr(self, "headers") else None
+        if origin in self.server.allow_origins:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, Idempotency-Key, x-timp-provider",
+            )
+            self.send_header(
+                "Access-Control-Expose-Headers",
+                "x-timp-channel, x-timp-job, x-timp-charge, x-timp-recovered",
+            )
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Max-Age", "86400")
+        super().end_headers()
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self._send_cors_headers()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -325,7 +367,6 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
     ) -> None:
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
-        self._send_cors_headers()
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         if extra_headers:
@@ -366,7 +407,6 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         body_bytes = b"".join(_completion_to_sse_chunks(completion))
         self.send_response(200)
-        self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(body_bytes)))
@@ -872,6 +912,7 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         api_key: str,
         default_max_tokens: int = 256,
         allow_remote_bind: bool = False,
+        allow_origins: Sequence[str] = (),
     ) -> None:
         host, _port = server_address
         if not is_loopback_host(host):
@@ -887,6 +928,7 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         self.client = client
         self.api_key = api_key
         self.default_max_tokens = default_max_tokens
+        self.allow_origins = _parse_origins(allow_origins)
         self._thread: threading.Thread | None = None
         super().__init__(server_address, _AutoPilotProxyHandler)
 
@@ -947,6 +989,8 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
         client,
         api_key=token,
         default_max_tokens=int(args.default_max_tokens),
+        allow_origins=args.allow_origin
+        or [o for o in os.environ.get("TIMP_PROXY_ALLOW_ORIGIN", "").split(",") if o.strip()],
     )
 
     stop_event = threading.Event()
@@ -1261,6 +1305,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=256,
         help="Default max_tokens when omitted in OpenAI requests (default: 256).",
+    )
+    p_up.add_argument(
+        "--allow-origin",
+        action="append",
+        metavar="URL",
+        help=(
+            "Let web pages of this exact origin, such as https://example.com, use the proxy and spend from "
+            "the wallet. Repeatable (or comma-separated in TIMP_PROXY_ALLOW_ORIGIN). Default: no web page."
+        ),
     )
     p_up.set_defaults(_handler=_cmd_up)
 

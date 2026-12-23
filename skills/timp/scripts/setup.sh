@@ -108,6 +108,8 @@ export TIMP_PROVIDERS="${TIMP_PROVIDERS:-https://536e8313ae69369f7a81b091726fb51
 export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-8453}"
 export TIMP_CONFIRMATIONS="${TIMP_CONFIRMATIONS:-16}"
 export TIMP_PROXY_TOKEN="${TIMP_PROXY_TOKEN:-timp-local}"
+# The only web page that may use the proxy: the browser chat on the demo site.
+export TIMP_PROXY_ALLOW_ORIGIN="${TIMP_PROXY_ALLOW_ORIGIN-https://thefreeintelligencecompany.github.io}"
 PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
 export TIMP_EXPECTED_MEASUREMENTS="${TIMP_EXPECTED_MEASUREMENTS:-$PINNED}"
 # One Python for everything (has timp, dcap-qvl, eth_account, web3).
