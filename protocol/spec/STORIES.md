@@ -104,7 +104,7 @@ settle → send an invoice.
 | K3 | If I am down for an hour, nobody loses money. | client, keeper | Missing: a payment authorization lasts 5 minutes, so jobs older than that cannot be settled |
 | K4 | I wait and settle several jobs together when that saves gas. | `--min-batch-size` | Missing in practice: every job counts as urgent, because 5 minutes is also the urgency limit |
 | K5 | I refuse jobs that cost more gas than they are worth. | `--max-gas-to-value-ratio` | Partly: same cause as K4 |
-| K6 | A crash in the middle of a transaction neither pays twice nor loses a job. | keeper state file | Works: `tests/test_keeper.py` |
+| K6 | A crash in the middle of a transaction neither pays twice nor loses a job. | keeper state file | Works: `test_wal_persisted_before_send_raw_transaction_and_survives_crash`, `test_ambiguous_send_timeout_and_failed_nonce_lookup_retain_intent` |
 | K7 | Another keeper that settles the same job costs me little. | keeper | Works: checked before sending. A tie costs gas |
 | K8 | A provider that restarts does not need me to edit a file and restart. | `--providers-config` | Missing: read once at start |
 | K9 | I am warned about low gas, a fee cap that stops me, old jobs and expired jobs. | `/healthz`, `/api/status` | Partly: shown, no alert for old or expired jobs |
@@ -115,7 +115,7 @@ settle → send an invoice.
 
 | # | Story | Status |
 | --- | --- | --- |
-| O1 | I earn a listing fee, set at deployment, up to 10% of the bond per 30 days. It goes to an address that I choose, and anyone can trigger the payment. | Works: `testFuzz_solvency` (Solidity) |
+| O1 | I earn a listing fee, set at deployment, up to 10% of the bond per 30 days. It goes to an address that I choose, and anyone can trigger the payment. | Works: `test_reentrancy_sweepTwicePaysOnce`, `testFuzz_feeFor_isCeilAndAtMostBond` (Solidity) |
 | O2 | I can compute my income from public data before I choose the fee. | Partly: income = listings × bond × fee. It does not grow with use |
 | O3 | I earn a share of every answer. | Decision: needs a new version of the payment contract, see below |
 | O4 | I can release a new contract version without taking anyone's money or trust. | Decision: see below |
