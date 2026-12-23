@@ -21,7 +21,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -2859,6 +2859,43 @@ class ProviderConfig:
             )
 
 
+def _encode_cut_to_fit(result: InferenceResult, encode: Callable[[InferenceResult], bytes]) -> bytes:
+    """Encode an answer for delivery. One that is too long is cut and says so with finish_reason "length".
+
+    Refusing it after the work would give the work for nothing, again and again with the same deposit.
+    """
+
+    def attempt(candidate: InferenceResult) -> bytes | None:
+        try:
+            plaintext = encode(candidate)
+        except ValueError:
+            return None
+        return plaintext if len(plaintext) + _DELIVERY_ENCRYPTION_OVERHEAD_BYTES <= MAX_PACKAGE else None
+
+    plaintext = attempt(result)
+    if plaintext is not None:
+        return plaintext
+    result = replace(result, finish_reason="length")
+    if attempt(replace(result, content="", reasoning_content=None)) is None:
+        result = replace(result, tool_calls=None)  # Half a call is useless.
+    for name in ("reasoning_content", "content"):  # The answer is worth more than the reasoning.
+        text = getattr(result, name)
+        if not text:
+            continue
+        low, high = 0, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if attempt(replace(result, **{name: text[:middle]})) is None:
+                high = middle - 1
+            else:
+                low = middle
+        result = replace(result, **{name: text[:low]})
+        plaintext = attempt(result)
+        if plaintext is not None:
+            return plaintext
+    return encode(result)  # Raises, because not even an empty answer fits.
+
+
 def _draining_error() -> ProviderError:
     return ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "draining", "this machine is about to stop")
 
@@ -3734,72 +3771,74 @@ class ProviderService:
                     "remaining voucher validity window after inference is below min_margin_seconds",
                 )
 
-            if e2ee_req is not None:
-                sealed_inner: dict[str, Any] = {
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                }
-                if e2ee_req.request_id is not None:
-                    sealed_inner["rid"] = e2ee_req.request_id
-                if result.reasoning_content is not None:
-                    sealed_inner["reasoning_content"] = result.reasoning_content
-                if result.tool_calls is not None:
-                    sealed_inner["tool_calls"] = result.tool_calls
-                wire_content = seal_e2ee_payload(
-                    enclave_privkey=self._e2ee_privkey,
-                    client_pubkey=e2ee_req.client_pubkey_hex,
-                    payload=sealed_inner,
-                    chunk=False,
-                )
-                delivery_payload: dict[str, Any] = {
-                    "model": result.model,
-                    "content": wire_content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": result.counts.uncached,
-                        "cached": result.counts.cached,
-                        "visible": result.counts.visible,
-                        "reasoning": result.counts.reasoning,
-                    },
-                }
-            else:
-                delivery_payload = {
-                    "model": result.model,
-                    "content": result.content,
-                    "finish_reason": result.finish_reason,
-                    "usage": {
-                        "uncached": result.counts.uncached,
-                        "cached": result.counts.cached,
-                        "visible": result.counts.visible,
-                        "reasoning": result.counts.reasoning,
-                    },
-                }
-                if result.reasoning_content is not None:
-                    delivery_payload["reasoning_content"] = result.reasoning_content
-                if result.tool_calls is not None:
-                    delivery_payload["tool_calls"] = result.tool_calls
-            active_execution = self.execution_profile or self.synthetic_execution
-            if active_execution is not None:
-                assert normalized_settings is not None
-                try:
-                    plaintext = active_execution.encode_result(
+            def encode(result: InferenceResult) -> bytes:
+                if e2ee_req is not None:
+                    sealed_inner: dict[str, Any] = {
+                        "content": result.content,
+                        "finish_reason": result.finish_reason,
+                    }
+                    if e2ee_req.request_id is not None:
+                        sealed_inner["rid"] = e2ee_req.request_id
+                    if result.reasoning_content is not None:
+                        sealed_inner["reasoning_content"] = result.reasoning_content
+                    if result.tool_calls is not None:
+                        sealed_inner["tool_calls"] = result.tool_calls
+                    wire_content = seal_e2ee_payload(
+                        enclave_privkey=self._e2ee_privkey,
+                        client_pubkey=e2ee_req.client_pubkey_hex,
+                        payload=sealed_inner,
+                        chunk=False,
+                    )
+                    delivery_payload: dict[str, Any] = {
+                        "model": result.model,
+                        "content": wire_content,
+                        "finish_reason": result.finish_reason,
+                        "usage": {
+                            "uncached": result.counts.uncached,
+                            "cached": result.counts.cached,
+                            "visible": result.counts.visible,
+                            "reasoning": result.counts.reasoning,
+                        },
+                    }
+                else:
+                    delivery_payload = {
+                        "model": result.model,
+                        "content": result.content,
+                        "finish_reason": result.finish_reason,
+                        "usage": {
+                            "uncached": result.counts.uncached,
+                            "cached": result.counts.cached,
+                            "visible": result.counts.visible,
+                            "reasoning": result.counts.reasoning,
+                        },
+                    }
+                    if result.reasoning_content is not None:
+                        delivery_payload["reasoning_content"] = result.reasoning_content
+                    if result.tool_calls is not None:
+                        delivery_payload["tool_calls"] = result.tool_calls
+                active_execution = self.execution_profile or self.synthetic_execution
+                if active_execution is not None:
+                    assert normalized_settings is not None
+                    return active_execution.encode_result(
                         channel=channel,
                         job_id=voucher.job,
                         settings_id=bytes.fromhex(normalized_settings.digest),
                         result={"status": "complete", **delivery_payload},
                     )
-                except ValueError as exc:
-                    raise ProviderError(
-                        HTTPStatus.UNPROCESSABLE_ENTITY,
-                        "package_size_out_of_bounds",
-                        str(exc),
-                    ) from exc
-            else:
-                plaintext = json.dumps(
+                return json.dumps(
                     delivery_payload,
                     sort_keys=True,
                     separators=(",", ":"),
                 ).encode("utf-8")
+
+            try:
+                plaintext = _encode_cut_to_fit(result, encode)
+            except ValueError as exc:
+                raise ProviderError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "package_size_out_of_bounds",
+                    str(exc),
+                ) from exc
 
             try:
                 encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)

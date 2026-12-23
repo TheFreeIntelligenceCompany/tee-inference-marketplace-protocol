@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http import HTTPStatus
 import json
 import logging
@@ -782,3 +783,30 @@ def test_server_for_one_connection_answers(alone: LocalMarket) -> None:
     item.server._request_semaphore = threading.BoundedSemaphore(1)
     for _ in range(3):
         assert alone.policy.check_machine(item.url, epoch_nonces(alone.w3)[0]).provider == item.account.address
+
+
+@pytest.mark.parametrize("too_long", ["answer", "reasoning", "tool call"])
+def test_answer_that_is_too_long_to_deliver_is_cut_and_paid(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch, too_long: str
+) -> None:
+    """Refusing it after the work would let a buyer use the machine for nothing with one small deposit."""
+    item = alone.provider()
+    assert item.register() == 0
+    real = item.service.backend.generate
+    line = "\u2500" * 40_000  # The model has tokens for whole runs of this character.
+    call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": line}}
+    change = {
+        "answer": {"content": line},
+        "reasoning": {"content": "the answer", "reasoning_content": line},
+        "tool call": {"content": "the answer", "tool_calls": [call], "finish_reason": "tool_calls"},
+    }[too_long]
+    monkeypatch.setattr(item.service.backend, "generate", lambda request: replace(real(request), **change))
+    result = alone.buyer().chat(alone.model, ASK, max_tokens=4_000)
+    assert result.finish_reason == "length" and result.charge_micro_usdc > 0
+    if too_long == "answer":
+        assert line.startswith(result.content) and len(result.content) > 9_000
+    else:
+        assert result.content == "the answer" and not result.tool_calls
+    if too_long == "reasoning":
+        assert line.startswith(result.reasoning_content or "-") and len(result.reasoning_content or "") > 9_000
+    assert alone.settle(item).total_amount == result.charge_micro_usdc

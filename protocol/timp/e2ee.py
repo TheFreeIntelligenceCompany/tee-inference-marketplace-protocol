@@ -74,6 +74,9 @@ class UnsealedE2EERequest:
     cache_salt: str | None = None
 
 
+MAX_REQUEST_ID_CHARS = 256  # The answer repeats it, and has to fit into one delivery.
+
+
 def is_e2ee_messages(messages: Sequence[Mapping[str, Any]] | None) -> bool:
     if not messages or len(messages) != 1:
         return False
@@ -149,6 +152,8 @@ def open_e2ee_request(
     inner_msgs = inner.get("messages")
     if not isinstance(inner_msgs, list) or not inner_msgs:
         raise ValueError("decrypted TIMP-E2EE payload missing messages")
+    if len(str(inner.get("rid"))) > MAX_REQUEST_ID_CHARS:
+        raise ValueError(f"TIMP-E2EE request id is longer than {MAX_REQUEST_ID_CHARS} characters")
     tools = inner.get("tools")
     return UnsealedE2EERequest(
         client_pubkey_hex=format_x25519_pubkey(client_pub),

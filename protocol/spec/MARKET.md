@@ -130,6 +130,7 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | # | Attack | Defence |
 | --- | --- | --- |
 | U1 | Ask for work and not pay | The provider starts only after a signed, funded authorization that outlasts the longest answer. Anyone can settle it. Test: `test_authorization_that_ends_during_the_answer_is_refused_before_the_work` |
+| U1b | Ask for an answer that is too long to deliver, so that the work is done but cannot be charged | The answer is cut to 32 KB and charged. A request ID that would not fit is refused before the work. Tests: `test_answer_that_is_too_long_to_deliver_is_cut_and_paid`, `test_request_id_cannot_make_the_answer_undeliverable` |
 | U2 | Many tiny jobs that cost more to settle than they earn | The buyer pays per job too, claims settle up to 16 at a time, and the keeper can hold uneconomic batches |
 | U3 | Hold connections open | Existing handshake, header and total time limits, and a connection cap |
 
@@ -343,4 +344,6 @@ The recipient collects its share of the answers with `timp market collect`, as a
   full amount as spent for up to two hours. A few failures can use up a small budget for that time.
 - **Secrecy for ever.** Each settled answer is on the chain for ever, encrypted for the buyer's reader key. Whoever
   gets that key later can open all of them.
+- **Very long answers.** An answer is cut at about 4,000 tokens or 32 KB, reasoning included, and then has the
+  finish reason `length`. The buyer pays for every token that the model wrote, also for those that were cut off.
 - **Answer quality.** The checks prove which model and software ran, not that an answer is good.

@@ -71,7 +71,7 @@ with the OpenAI interface, so checks of machines stay in one code base.
 | C14 | I create, back up and import a wallet in the app. My agent's tools cannot read the key. | Typo | Planned in Typo |
 | C15 | The app starts the proxy itself, with one port and one token. | Typo | Missing in Typo: ports 8787 and 18799 and the default token do not match |
 | C16 | I read a long answer while it is written, and can stop it. | client, provider | Missing: in the market the whole answer is checked first |
-| C17 | A coding agent gets long answers. If one is cut off, it is told so. | provider | Partly: at most about 4,000 tokens per answer. A cut answer says so, `test_large_token_limits_work_and_a_cut_answer_says_so` |
+| C17 | A coding agent gets long answers. If one is cut off, it is told so. | provider | Partly: at most about 4,000 tokens or 32 KB per answer. A cut answer says so, `test_large_token_limits_work_and_a_cut_answer_says_so`, `test_answer_that_is_too_long_to_deliver_is_cut_and_paid` |
 | C18 | My answers stay secret for ever. | reader key | Partly: every settled answer is published on the chain, encrypted, and can never be deleted. Whoever gets my reader key can open all of them |
 | C19 | Somebody who copies my files does not read my answers. | client | Missing: `wallet.db` keeps answers as plain text, so that a retry can return them. Only file permissions protect it |
 

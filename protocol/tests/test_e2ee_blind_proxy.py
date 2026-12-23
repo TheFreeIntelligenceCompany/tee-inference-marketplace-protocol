@@ -10,6 +10,7 @@ and resists active MITM, tampering, splicing, reordering, and cap-bypass attacks
 from __future__ import annotations
 
 import base64
+import dataclasses
 import http.server
 import json
 import pathlib
@@ -622,6 +623,47 @@ class BlindProxyE2EETests(unittest.TestCase):
                         _aggregator_submit(fx, [{"role": "user", "content": bad_tok}], stream=False)
                     self.assertEqual(ctx.exception.code, "invalid_e2ee_envelope")
                     self.assertEqual(len(fx["journal"].get_outbox()), 0)
+            finally:
+                fx["journal"].close()
+
+    def test_request_id_cannot_make_the_answer_undeliverable(self) -> None:
+        """It is part of the answer. A huge one would be noticed only after the work, which nobody pays then."""
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            try:
+                work: list[Any] = []
+                fx["backend"].generate = work.append
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=fx["service"].get_quote()["e2ee_x25519_pubkey"],
+                    client_privkey=X25519PrivateKey.generate(),
+                    messages=[{"role": "user", "content": "hello"}],
+                    request_id="r" * 40_000,
+                )
+                with self.assertRaises(ProviderError) as ctx:
+                    _aggregator_submit(fx, wire_msgs)
+                self.assertEqual(ctx.exception.code, "invalid_e2ee_envelope")
+                self.assertEqual(work, [])
+            finally:
+                fx["journal"].close()
+
+    def test_long_answer_is_cut_and_still_readable_by_the_user_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            try:
+                real, text = fx["backend"].generate, "SECRET " * 10_000
+                fx["backend"].generate = lambda request: dataclasses.replace(real(request), content=text)
+                enclave_pub, user = fx["service"].get_quote()["e2ee_x25519_pubkey"], X25519PrivateKey.generate()
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub, client_privkey=user, messages=[{"role": "user", "content": "hello"}]
+                )
+                resp, delivery = _aggregator_submit(fx, wire_msgs)
+                opened = open_e2ee_payload(
+                    client_privkey=user, expected_enclave_pubkey=enclave_pub, wire_text=delivery["content"]
+                )
+                self.assertEqual((delivery["finish_reason"], opened["finish_reason"]), ("length", "length"))
+                self.assertTrue(text.startswith(opened["content"]) and len(opened["content"]) > 15_000)
+                self.assertGreater(resp["charge"], 0)
+                self.assertNotIn("SECRET", json.dumps(delivery))
             finally:
                 fx["journal"].close()
 
