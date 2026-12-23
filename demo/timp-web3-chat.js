@@ -76,10 +76,11 @@ const DELIVERY_CHANNEL_ABI = [
 
 const STORAGE_KEYS = {
   x25519: "timp_web_x25519_keypair_v1",
-  channelsPrefix: "timp_web_channels_v1_",
+  // v2 keys: Base Mainnet. The v1 keys held pre-mainnet channels and an old relay URL.
+  channelsPrefix: "timp_web_channels_v2_8453_",
   chatHistory: "timp_web_chat_history_v1",
-  mode: "timp_web_mode_v1",
-  endpoint: "timp_web_endpoint_v1",
+  mode: "timp_web_mode_v2",
+  endpoint: "timp_web_endpoint_v2",
 };
 
 // ---------------------------------------------------------------------------
@@ -708,7 +709,6 @@ function renderWallet() {
   const credEl = $("w3-bal-credit");
   const depositBtn = $("w3-deposit-btn");
   const withdrawBtn = $("w3-withdraw-btn");
-  const dripBtn = $("w3-drip-btn");
 
   if (connectBtn) {
     connectBtn.textContent = state.walletAddress
@@ -773,9 +773,6 @@ function renderWallet() {
       expired.length > 0
         ? `Close ${expired.length} Expired & Withdraw`
         : "Withdraw Credit to Wallet";
-  }
-  if (dripBtn) {
-    dripBtn.disabled = !state.walletAddress;
   }
 
   const sendBtn = $("w3-send-btn");

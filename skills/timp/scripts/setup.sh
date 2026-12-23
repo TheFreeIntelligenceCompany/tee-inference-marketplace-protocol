@@ -7,7 +7,7 @@
 # existing wallet. Installs only into your home folder (no sudo):
 #   ~/.timp-demo            TIMP protocol + Python environment
 #   ~/.local/bin/timp-demo  the launcher you run afterwards
-#   ~/.typo/timp/           your testnet wallet (created by Typo, mode 0600)
+#   ~/.typo/timp/           your Base Mainnet wallet (created by Typo, mode 0600)
 set -euo pipefail
 
 PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.2.0-timp/timp-protocol-v0.2.0.tar.gz}"

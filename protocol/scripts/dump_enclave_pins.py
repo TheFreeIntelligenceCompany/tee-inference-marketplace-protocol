@@ -34,11 +34,14 @@ from urllib.parse import urlparse
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
+from eth_utils import keccak, to_checksum_address
+
 from timp.buyer import (
     _decode_quote_bytes,
     _parse_tdx_quote_body,
     verify_dcap_tdx_attestation,
 )
+from timp.wire import recover_signer
 
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
@@ -106,6 +109,18 @@ def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -
         raise SystemExit("FAIL: RTMR3 does not measure this app-compose document")
     if json.loads(app_compose).get("docker_compose_file", "").strip() != compose.strip():
         raise SystemExit("FAIL: the machine runs a different compose file from --compose")
+
+
+def _verify_quote_signature(quote: dict[str, Any], meter_address: str) -> None:
+    """Same check the web client runs: the quote body must be signed by the attested meter."""
+    body = {k: v for k, v in quote.items() if k not in ("quote_digest", "quote_sig", "attestation")}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = keccak(b"TIMPQuoteV1/" + canonical)
+    if "0x" + digest.hex() != str(quote.get("quote_digest", "")).lower():
+        raise SystemExit("FAIL: /v1/quote quote_digest does not match the quote contents")
+    signer = recover_signer(digest, bytes.fromhex(str(quote.get("quote_sig", "")).removeprefix("0x")))
+    if signer.lower() != meter_address.lower():
+        raise SystemExit(f"FAIL: /v1/quote signed by {signer}, not attested meter {meter_address}")
 
 
 def main() -> int:
@@ -217,7 +232,12 @@ def main() -> int:
         raise SystemExit(
             f"FAIL: /v1/quote contract ({live_contract}) != base-mainnet.json delivery_channel ({expected_contract})"
         )
-    if live_chain_id is not None and int(live_chain_id) != expected_chain_id:
+    _verify_quote_signature(quote_resp, meter_address)
+    if not str(quote_resp.get("e2ee_x25519_pubkey") or "").startswith("0x"):
+        raise SystemExit("FAIL: /v1/quote missing e2ee_x25519_pubkey (web E2EE would not work)")
+    if str(quote_resp.get("tls_pubkey_sha256") or "").lower() != spki_hex.lower():
+        raise SystemExit("FAIL: /v1/quote tls_pubkey_sha256 != live TLS SPKI")
+    if live_chain_id is None or int(live_chain_id) != expected_chain_id:
         raise SystemExit(
             f"FAIL: /v1/quote chain_id ({live_chain_id}) != base-mainnet.json chain_id ({expected_chain_id})"
         )
@@ -232,14 +252,15 @@ def main() -> int:
         "chain_id": expected_chain_id,
         "rpc_url": args.rpc_url.strip(),
         "usdc_address": dep["token"],
-        "delivery_channel": expected_contract,
-        "provider_address": live_provider,
+        "delivery_channel": to_checksum_address(expected_contract),
+        "provider_address": to_checksum_address(live_provider),
         "enclave_url": enclave_url,
         "relay_url": args.relay_url.strip().rstrip("/"),
-        "meter_address": live_meter,
+        "meter_address": to_checksum_address(live_meter),
         **{f"pinned_{r}": observed[r] for r in REGISTERS},
         "pinned_tls_spki_sha256": spki_hex,
         "model_id": args.model_id.strip(),
+        "rates": CLIENT_RATES,
     }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

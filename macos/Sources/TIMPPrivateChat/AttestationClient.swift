@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -120,6 +121,7 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
             if let attMeter = attJSON["meter_address"] as? String, !attMeter.isEmpty {
                 snapshot.meterAddress = attMeter
             }
+            let meterMatchesPin = (snapshot.meterAddress ?? "").lowercased() == TIMPConfig.meterAddress.lowercased()
             if let attE2EE = attJSON["e2ee_x25519_pubkey"] as? String, !attE2EE.isEmpty {
                 if let quoteE2EE = snapshot.e2eeX25519Pubkey,
                    quoteE2EE.lowercased() != attE2EE.lowercased() {
@@ -151,7 +153,16 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
                 .replacingOccurrences(of: "0x", with: "", options: [.anchored, .caseInsensitive])
                 .lowercased()
             snapshot.reportData = reportDataRaw.isEmpty ? nil : "0x" + reportDataRaw
-            snapshot.reportDataMatchesQuote = (!reportDataRaw.isEmpty && parsed.reportData32.lowercased() == reportDataRaw)
+            // Never trust the response's own report_data field: recompute the binding locally.
+            let expectedReportData = Self.expectedReportDataHex(
+                meterAddress: TIMPConfig.meterAddress,
+                liveSPKISHA256: spki ?? "",
+                nonceHex: nonceHex
+            )
+            snapshot.reportDataMatchesQuote = meterMatchesPin
+                && expectedReportData != nil
+                && parsed.reportData32.lowercased() == expectedReportData
+                && reportDataRaw == expectedReportData
 
             // 4. NVIDIA H200 Confidential Computing evidence
             if let gpu = attJSON["gpu_evidence"] as? [String: Any] {
@@ -259,6 +270,32 @@ final class AttestationClient: NSObject, URLSessionDelegate, @unchecked Sendable
         } catch {
             return nil
         }
+    }
+
+    /// sha256("timp.attest.v1\0" || meter_20B || tls_spki_sha256_32B || nonce_32B), lowercase hex.
+    static func expectedReportDataHex(meterAddress: String, liveSPKISHA256: String, nonceHex: String) -> String? {
+        guard let meter = hexBytes(meterAddress), meter.count == 20,
+              let spki = hexBytes(liveSPKISHA256), spki.count == 32,
+              let nonce = hexBytes(nonceHex), nonce.count == 32 else { return nil }
+        var preimage = Data("timp.attest.v1".utf8)
+        preimage.append(0)
+        preimage.append(contentsOf: meter + spki + nonce)
+        return SHA256.hash(data: preimage).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hexBytes(_ hex: String) -> [UInt8]? {
+        var s = hex.lowercased()
+        if s.hasPrefix("0x") { s.removeFirst(2) }
+        guard s.count % 2 == 0 else { return nil }
+        var out: [UInt8] = []
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let next = s.index(idx, offsetBy: 2)
+            guard let b = UInt8(s[idx..<next], radix: 16) else { return nil }
+            out.append(b)
+            idx = next
+        }
+        return out
     }
 
     private func randomHex(byteCount: Int) -> String {

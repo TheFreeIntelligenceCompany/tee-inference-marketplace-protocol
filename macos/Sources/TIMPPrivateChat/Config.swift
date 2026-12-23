@@ -8,7 +8,6 @@ enum TIMPConfig {
     static let explorerBaseURL = "https://basescan.org"
     static let usdcAddress = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
     static let deliveryChannelAddress = "0x6da15Ff27118f7504641DaB20c2100C32E529963"
-    static let faucetURL = URL(string: "https://timp-sepolia-faucet.vercel.app/drip")!
 
     // Live Phala Intel TDX + NVIDIA H200 Enclave
     static let enclaveBaseURL = URL(string: "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network")!
