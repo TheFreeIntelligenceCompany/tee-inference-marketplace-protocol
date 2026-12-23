@@ -61,7 +61,7 @@ class SimulatedIntel(ModuleType):
     def get_collateral_and_verify(self, quote: bytes, _url: str | None = None) -> Any:
         self.calls += 1
         if not hmac.compare_digest(self.sign(quote), quote):
-            raise RuntimeError("quote is not signed by Intel")
+            raise ValueError("quote is not signed by Intel")  # As the real library does.
         return SimpleNamespace(status="UpToDate", ppid=b"\x01" * 16)
 
 

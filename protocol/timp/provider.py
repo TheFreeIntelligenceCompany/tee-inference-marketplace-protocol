@@ -5008,7 +5008,7 @@ class ProviderServer(ThreadingHTTPServer):
         self.max_concurrent_requests = max(1, int(max_concurrent_requests))
         self._request_semaphore = threading.BoundedSemaphore(self.max_concurrent_requests)
         # Connections, oldest first, that may be dropped to make room: client address -> socket.
-        self._droppable: dict[Any, socket.socket] = {}
+        self._droppable: dict[int, socket.socket] = {}
         self._droppable_lock = threading.Lock()
         self.tls_enabled = False
         self.tls_pubkey_sha256: bytes | None = None
@@ -5132,7 +5132,7 @@ class ProviderServer(ThreadingHTTPServer):
     def keep_connection(self, client_address: Any) -> None:
         """Never drop this connection: it carries a complete inference or an authorized request."""
         with self._droppable_lock:
-            handle = self._droppable.pop(client_address, None)
+            handle = self._droppable.pop(id(client_address), None)
         if handle is not None:
             handle.close()
 
@@ -5180,7 +5180,8 @@ class ProviderServer(ThreadingHTTPServer):
             # TLS takes over `request`, so dropping it needs a separate handle.
             handle = request.dup()
             with self._droppable_lock:
-                self._droppable[client_address] = handle
+                # By identity: a client can reuse a port while its previous connection is still ending.
+                self._droppable[id(client_address)] = handle
                 crowded = len(self._droppable) > self.max_concurrent_requests * 3 // 4
             if crowded:  # Make room early, because a dropped connection needs a moment to end.
                 self._drop_oldest()

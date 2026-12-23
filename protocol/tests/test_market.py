@@ -1174,7 +1174,7 @@ def test_outage_at_intel_is_not_held_against_providers(alone: LocalMarket) -> No
     client, real = alone.buyer(), alone.intel.get_collateral_and_verify
 
     def down(*_args: Any) -> Any:
-        raise RuntimeError("Failed to get collateral: timeout")
+        raise ValueError("Failed to get collateral: error sending request for url")  # As the real library does.
 
     alone.intel.get_collateral_and_verify = down  # type: ignore[method-assign]
     with pytest.raises(client_module.ProviderNotFoundError):
@@ -1422,3 +1422,18 @@ def test_every_test_that_the_specification_names_exists() -> None:
     code = Path(__file__).read_text("utf-8") + (PROTOCOL / "contracts/test/ProviderMarket.t.sol").read_text("utf-8")
     named = set(re.findall(r"`(test_\w+)`", text))
     assert len(named) > 40 and not {name for name in named if f" {name}(" not in code}
+
+
+def test_reused_port_keeps_its_place_in_the_queue(market: LocalMarket) -> None:
+    """A client that reconnects from the same port must not make its new connection undroppable."""
+    server = _small_provider(market).server
+    ours, theirs = socket.socketpair()
+    again, theirs_again = socket.socketpair()
+    old, new = tuple(["10.0.0.1", 4000]), tuple(["10.0.0.1", 4000])
+    with server._droppable_lock:
+        server._droppable[id(old)] = ours
+        server._droppable[id(new)] = again
+    server.keep_connection(old)
+    assert id(new) in server._droppable and server._drop_oldest()
+    theirs.close()
+    theirs_again.close()

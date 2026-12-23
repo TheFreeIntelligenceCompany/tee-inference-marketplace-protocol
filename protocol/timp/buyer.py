@@ -458,11 +458,13 @@ def verify_dcap_tdx_attestation(
             raise ValueError(
                 "dcap_qvl lacks get_collateral_and_verify and no collateral_provider was supplied"
             )
-    except ValueError:
-        raise
     except Exception as exc:
-        kind = CollateralError if "Failed to get collateral" in str(exc) else ValueError
-        raise kind(f"Intel TDX DCAP quote verification failed: {exc}") from exc
+        # The library raises ValueError for both, and reports a malformed quote as missing collateral.
+        if "Failed to get collateral" in str(exc) and "parse quote" not in str(exc):
+            raise CollateralError(f"Intel's certificates are not available: {exc}") from exc
+        if isinstance(exc, ValueError):
+            raise
+        raise ValueError(f"Intel TDX DCAP quote verification failed: {exc}") from exc
 
     status = getattr(verified, "status", None)
     if status is None and isinstance(verified, Mapping):

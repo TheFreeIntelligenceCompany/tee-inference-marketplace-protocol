@@ -832,6 +832,7 @@ class MarketRegistry(ProviderRegistry):
         if not found:
             # Better than nothing: machines that worked before, or that Intel's service could not judge.
             resting = [url for url in every if seen[url][2] > now and (seen[url][0] > 0 or url in self._unknown)]
+            resting.sort(key=lambda url: seen[url][0] == 0)  # Anyone can send a quote that Intel does not know.
             for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
                 if entry is not None:
                     found.append(entry)
