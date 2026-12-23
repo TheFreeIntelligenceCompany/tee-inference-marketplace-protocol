@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import dataclasses
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import sys
+import threading
 import time
 from typing import Any
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from eth_account import Account
 from eth_account.messages import encode_defunct
@@ -32,7 +36,7 @@ from timp import provider as provider_module  # noqa: E402
 from timp.keeper import KeeperConfig, KeeperService  # noqa: E402
 from timp.market import MarketPolicy  # noqa: E402
 from timp.provider import AdmissionJournal, ProviderError  # noqa: E402
-from timp.wire import ChannelTerms, canonical_request_job_id, voucher_to_dict  # noqa: E402
+from timp.wire import ChannelTerms, canonical_request_job_id, envelope_to_dict, voucher_to_dict  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
 
@@ -89,11 +93,19 @@ def test_crash_does_not_block_a_deposit_until_the_authorization_ends(tmp_path: P
                     confirmed_spent=0, ceiling=100, valid_until=2**40)  # fmt: skip
     crashed.close()
     env = {"TIMP_JOURNAL_PATH": str(path), "TIMP_PROVIDER_ADDRESS": buyer}
-    with mock.patch.dict(os.environ, env):
-        journal = provider_module._build_service_from_env().journal
-    summary = journal.channel_summary(channel)
-    assert summary is not None and summary["reserved_ceiling"] == 0
-    journal.close()
+
+    def reserved() -> int:
+        with AdmissionJournal(path) as journal:
+            return journal.channel_summary(channel)["reserved_ceiling"]  # type: ignore[index]
+
+    with socket.create_server(("127.0.0.1", 0)) as busy:
+        env |= {"TIMP_HOST": "127.0.0.1", "TIMP_PORT": str(busy.getsockname()[1])}
+        with mock.patch.dict(os.environ, env), pytest.raises(OSError):
+            provider_module.main()
+        assert reserved() == 100, "the process that has the port still works on this job"
+    with mock.patch.dict(os.environ, env), mock.patch.object(provider_module.ProviderServer, "serve_forever"):
+        provider_module.main()
+    assert reserved() == 0
 
 
 @pytest.mark.parametrize("rule", [{"min_batch_size": 3}, {"max_gas_cost_wei": 1}, {"min_batch_value_micro_usdc": 10**9}])
@@ -232,6 +244,20 @@ def test_draining_machine_still_repeats_a_stored_answer() -> None:
         status = service.drain_status()
         assert (status["running_requests"], status["unsettled_jobs"], status["safe_to_stop"]) == (0, 2, False)
         assert status["unsettled_micro_usdc"] > 0 and service.get_outbox()["draining"] is True
+
+
+def test_job_admitted_during_a_status_request_is_not_missed(alone: LocalMarket) -> None:
+    service = alone.provider().service
+    count = service.journal.unfinished
+
+    def drained_after_counting(now: int | None) -> Any:
+        result = count(now)
+        service.draining = True
+        return result
+
+    service.journal.unfinished = drained_after_counting  # type: ignore[method-assign]
+    assert service.drain_status()["safe_to_stop"] is False
+    assert service.drain_status()["safe_to_stop"] is True
 
 
 def test_restart_without_drain_loses_the_unsettled_job(alone: LocalMarket) -> None:
@@ -394,3 +420,70 @@ def test_second_keeper_sends_nothing_for_a_paid_job(alone: LocalMarket, tmp_path
     assert first.settle_once().settled_count == 1
     late = second.settle_once()
     assert late.tx_hashes == [] and late.settled_count == 0 and not late.errors
+
+
+def test_changed_policy_applies_to_a_verified_machine(alone: LocalMarket, tmp_path: Path) -> None:
+    item = alone.provider()
+    policy, config = tmp_path / "policy.json", tmp_path / "keeper.json"
+    policy.write_text(json.dumps(alone.policy_data))
+    config.write_text(_by_policy(alone, item, market_policy="policy.json"))
+    keeper = _keeper(alone, config)
+    assert not keeper.settle_once().provider_errors
+    policy.write_text("{")
+    assert not keeper.settle_once().provider_errors, "an unreadable policy changes nothing"
+    model = alone.policy_data["models"][alone.model]
+    other = {**model, "compose": model["compose"].replace("TIMP_STRICT_SETTINGS", "TIMP_NEW_SETTING")}
+    policy.write_text(json.dumps({**alone.policy_data, "models": {alone.model: other}}))
+    assert "has not been verified" in keeper.settle_once().provider_errors[item.url]
+
+
+def _outbox(jobs: list[tuple[Any, int]]) -> Any:
+    """Serve jobs as (envelope, creation time) from a plain HTTP outbox, in the order of the provider."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            query = parse_qs(urlsplit(self.path).query)
+            limit, cursor = int(query["limit"][0]), query.get("cursor", [""])[0]
+            rows = sorted((f"{env.valid_until:020}:{env.receipt.job.hex()}", env, made) for env, made in jobs)
+            page = [row for row in rows if row[0] > cursor][:limit]
+            items = [{"cursor": key, "created_at": made, "envelope": envelope_to_dict(env)} for key, env, made in page]
+            body = json.dumps({"items": items, "next_cursor": page[-1][0] if len(page) == limit else None}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_backlog_is_not_held_page_by_page() -> None:
+    harness, now = _EconomicsHarness(), int(time.time())
+    jobs = [(harness.make_envelope(charge_micro_usdc=100, expires_in_sec=3_600 + n), now - 1_000) for n in range(6)]
+    server = _outbox(jobs)
+    keeper = harness.make_keeper(
+        config=KeeperConfig(max_gas_cost_wei=1), provider_urls=[f"http://127.0.0.1:{server.server_port}"],
+        outbox_page_limit=2, allow_any_origin_identity=True,
+    )  # fmt: skip
+    assert keeper.settle_once().settled_count == 6
+    server.shutdown()
+
+
+def test_held_job_does_not_hide_a_newer_one_that_ends_sooner() -> None:
+    harness, now = _EconomicsHarness(), int(time.time())
+    paid, held, short = (harness.make_envelope(charge_micro_usdc=100, expires_in_sec=s) for s in (5_000, 6_000, 200))
+    harness.paid_jobs.add((paid.channel, paid.receipt.job))
+    jobs = [(paid, now), (held, now)]
+    server = _outbox(jobs)
+    keeper = harness.make_keeper(
+        config=KeeperConfig(min_batch_size=3), provider_urls=[f"http://127.0.0.1:{server.server_port}"],
+        allow_any_origin_identity=True,
+    )  # fmt: skip
+    assert keeper.settle_once().deferred_count == 1
+    jobs.append((short, now))
+    assert (short.channel, short.receipt.job) in {(d.channel, d.job) for d in keeper.settle_once().delivered}
+    server.shutdown()

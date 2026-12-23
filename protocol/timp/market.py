@@ -1137,7 +1137,8 @@ def add_cli(subparsers: Any) -> None:
     for warns in (p, shown):
         warns.add_argument(
             "--warn-days", type=int, metavar="N",
-            help="Exit with code 1 if the fee ends within N days, or if there is no such listing any more.",
+            help="Exit with code 1 if the fee ends within N days, or if there is no such listing any more. "
+            "With several listings of one model, use `show ID` for each: `list` cannot miss a removed one.",
         )  # fmt: skip
     p = action("check", "Run every buyer check against a machine.", policy=True)
     p.add_argument("url")

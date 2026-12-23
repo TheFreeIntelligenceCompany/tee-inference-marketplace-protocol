@@ -196,10 +196,10 @@ Run the keeper all the time, with its own key that holds some ETH for gas:
     export TIMP_KEEPER_PRIVATE_KEY=...
     python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json
 
-It follows changes of `keeper.json` without a restart. While the file is invalid, it keeps the earlier settings.
+It follows changes of `keeper.json` and of the policy without a restart. While a file is invalid, it keeps the earlier settings.
 
 Rules such as `--min-batch-size` or `--max-gas-to-value-ratio` make the keeper wait for cheaper settlement. They
-never drop a job. A hold ends after `--max-batch-wait-seconds`, or after 15 minutes if that is 0. The gas rules
+never drop a job. A hold ends `--max-batch-wait-seconds` after the job, or after 15 minutes if that is 0. The gas rules
 hold for at least 15 minutes. A job that ends within 5 minutes is never held, and neither is any job of a provider
 that drains.
 
@@ -224,7 +224,8 @@ listing stays as it is.
 
 prints the days left on each fee, and exits with code 1 if one ends within 5 days or if you have no listing for
 this model. `timp market show ID --warn-days 5` does the same for one listing. Put one of them in a cron job, and pay with
-`timp market renew ID`. Anybody can pay a renewal, not only the owner.
+`timp market renew ID`. With several listings of one model use `show` for each, because `list` cannot miss one that
+was removed. Anybody can pay a renewal, not only the owner.
 
 ### Publishing a policy
 
@@ -273,6 +274,8 @@ recipient and all other values must be given. They cannot be changed later.
   loses the jobs that no keeper has settled. `timp market drain` helps only before a planned stop.
 - **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires only 90
   seconds. The keeper must then be quick.
+- **Refusals after the authorization.** A provider that fails then can still settle later, so the client counts the
+  full amount as spent for up to two hours. A few failures can use up a small budget for that time.
 - **Secrecy for ever.** Each settled answer is on the chain for ever, encrypted for the buyer's reader key. Whoever
   gets that key later can open all of them.
 - **Answer quality.** The checks prove which model and software ran, not that an answer is good.

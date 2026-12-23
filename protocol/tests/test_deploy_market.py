@@ -49,7 +49,8 @@ def chain(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Any, dict[
 def _run(root: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     clean = {name: value for name, value in os.environ.items() if name not in ("BASESCAN_API_KEY", "DEPLOYMENT_OUT")}
     script = str(root / "scripts/deploy_market.sh")
-    return subprocess.run([script, *args], env={**clean, **env}, capture_output=True, text=True, timeout=300)
+    return subprocess.run([script, *args], env={**clean, **env}, capture_output=True, text=True, timeout=300,
+                          start_new_session=True)  # fmt: skip
 
 
 def test_both_contracts_are_deployed_and_recorded(chain: Any) -> None:
@@ -107,3 +108,37 @@ def test_failed_deployment_leaves_no_record(chain: Any, tmp_path: Path) -> None:
     result = _run(root, {**env, "PRIVATE_KEY": Account.create().key.hex(), "DEPLOYMENT_OUT": str(out)})
     assert result.returncode == 1 and "nothing was deployed" in result.stderr
     assert not out.exists()
+
+
+def _shim(directory: Path, name: str, script: str) -> None:
+    real = shutil.which(name)
+    file = directory / name
+    file.write_text(f"#!/bin/bash\nREAL={real}\n{script}\n")
+    file.chmod(0o755)
+
+
+@pytest.mark.parametrize("node_answers", [True, False])
+@pytest.mark.parametrize("ending", ["exit 1", "kill -INT 0; sleep 1; exit 1"])
+def test_sent_contracts_are_recorded_when_the_deployment_breaks_off(
+    chain: Any, tmp_path: Path, node_answers: bool, ending: str
+) -> None:
+    w3, env, root = chain
+    run = root / "contracts/broadcast/DeployMarket.s.sol/31337/run-latest.json"
+    strip = f"""python3 -c 'import json; p="{run}"; d=json.load(open(p)); d["receipts"]=[]; json.dump(d, open(p, "w"))'"""
+    _shim(tmp_path, "forge", f'"$REAL" "$@"\n{strip}\n{ending}')
+    _shim(tmp_path, "cast", f'[ "$1" = receipt ] && {"false" if node_answers else "true"} && exit 1\nexec "$REAL" "$@"')
+    out = tmp_path / "record.json"
+    result = _run(root, {**env, "DEPLOYMENT_OUT": str(out), "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert result.returncode != 0
+    record = json.loads(out.read_text())
+    for key in ("provider_market", "market_channel"):
+        assert w3.eth.get_code(w3.to_checksum_address(record[key])) and record[f"{key}_confirmed"] is node_answers
+    assert "nothing was deployed" not in result.stderr
+
+
+@pytest.mark.parametrize("ending", ["\r", "\n", "zz"])
+def test_malformed_key_is_not_printed(chain: Any, ending: str) -> None:
+    _, env, root = chain
+    result = _run(root, {**env, "PRIVATE_KEY": KEY + ending})
+    assert result.returncode == 1 and "not a 32-byte hex key" in result.stderr
+    assert KEY[2:] not in result.stdout + result.stderr

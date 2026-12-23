@@ -3174,13 +3174,14 @@ class ProviderService:
         return self.drain_status()
 
     def drain_status(self) -> dict[str, Any]:
+        draining = self.draining  # Before counting: a job may still get in until it is set.
         running, jobs, amount = self.journal.unfinished(self._refresh_settlement_state())
         return {
-            "draining": self.draining,
+            "draining": draining,
             "running_requests": running,
             "unsettled_jobs": jobs,
             "unsettled_micro_usdc": amount,
-            "safe_to_stop": self.draining and not running and not jobs,
+            "safe_to_stop": draining and not running and not jobs,
         }
 
     def _parse_voucher(self, payload: Mapping[str, Any]) -> tuple[bytes, JobVoucher, bytes, bytes]:
@@ -6068,7 +6069,6 @@ def _build_service_from_env() -> ProviderService:
 
     journal_path = os.environ.get("TIMP_JOURNAL_PATH", "/data/provider.db")
     journal = AdmissionJournal(journal_path)
-    journal.release_abandoned()
 
     backend_kind = os.environ.get("TIMP_BACKEND", "dev").lower()
     require_cached_tokens: bool | None = None
@@ -6188,6 +6188,8 @@ def main() -> None:
         handshake_timeout_sec=handshake_timeout,
         request_total_timeout_sec=request_total_timeout,
     )
+    # Only now: the port proves that no other process is still working on these jobs.
+    service.journal.release_abandoned()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

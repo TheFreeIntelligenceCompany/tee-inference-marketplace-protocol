@@ -1110,7 +1110,7 @@ class ProvidersConfig:
     auth_headers: Mapping[str, Mapping[str, str]] = field(repr=False)
     tls_pins: Mapping[str, str | bytes]
     identities: Mapping[str, Iterable[tuple[str, str]]]
-    market: Mapping[str, tuple[Path, str]]  # Policy file and payee, instead of a pin and identities.
+    market: Mapping[str, tuple[Path, str, str]]  # Policy file, its hash, and payee, instead of a pin and identities.
 
 
 @dataclass
@@ -1119,6 +1119,7 @@ class _MarketOrigin:
 
     url: str
     policy: Path
+    policy_hash: str
     payee: str
     stale: bool = True
     checked_at: float = -math.inf
@@ -1127,8 +1128,8 @@ class _MarketOrigin:
     error: str = "the check has not finished"
 
     @property
-    def settings(self) -> tuple[str, Path, str]:
-        return self.url, self.policy, self.payee
+    def settings(self) -> tuple[str, Path, str, str]:
+        return self.url, self.policy, self.policy_hash, self.payee
 
 
 @dataclass
@@ -1217,7 +1218,7 @@ class KeeperService:
         max_gas_to_value_ratio: float | None = None,
         max_batch_bytes: int | None = None,
         l1_data_fee_per_byte_wei: int | None = None,
-        market_origins: Mapping[str, tuple[Path, str]] | None = None,
+        market_origins: Mapping[str, tuple[Path, str, str]] | None = None,
         providers_config_path: str | Path | None = None,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
@@ -1463,8 +1464,8 @@ class KeeperService:
             )
         pins = {_canonical_origin(url): _normalize_bytes32(pin) for url, pin in config.tls_pins.items()}
         market: dict[str, _MarketOrigin] = {}
-        for url, (policy, payee) in config.market.items():
-            origin, item = _canonical_origin(url), _MarketOrigin(url, policy, payee)
+        for url, (policy, policy_hash, payee) in config.market.items():
+            origin, item = _canonical_origin(url), _MarketOrigin(url, policy, policy_hash, payee)
             if origin in market or origin in pins or origin in identities:
                 raise ValueError(f"{url!r} is listed twice, with different ways to verify it")
             known = self._market_origins.get(origin)
@@ -1502,12 +1503,14 @@ class KeeperService:
                 del positions[base]
 
     def reload_providers(self) -> None:
-        """Follow changes of the configuration file. Keep the earlier configuration while it is invalid."""
+        """Follow changes of the configuration file and its policies. Keep the earlier configuration while it is invalid."""
         if self.providers_config_path is None:
             return
         try:
             text = self.providers_config_path.read_text(encoding="utf-8")
-            if text == self._providers_config_text:
+            if text == self._providers_config_text and all(
+                _file_hash(item.policy) == item.policy_hash for item in self._market_origins.values()
+            ):
                 return
             self.set_providers(_parse_providers_config(text, self.providers_config_path))
         except Exception as exc:
@@ -2210,6 +2213,11 @@ class KeeperService:
             try:
                 if isinstance(item, Mapping) and "envelope" in item and isinstance(item["envelope"], Mapping):
                     envelopes.append(envelope_from_dict(item["envelope"]))
+                    created = item.get("created_at")
+                    if isinstance(created, int):
+                        # A hold counts from the end of the job, so a backlog is not held page by page.
+                        key = (envelopes[-1].channel, envelopes[-1].receipt.job)
+                        self._record_claim_first_seen(key, self._monotonic_now() - max(0.0, time.time() - created))
                     raw_item_cursor = item.get("cursor")
                     item_cursors.append(
                         raw_item_cursor if isinstance(raw_item_cursor, str) and raw_item_cursor else None
@@ -3710,6 +3718,7 @@ class KeeperService:
                         base_offset = saved_offset
 
                     if page_envs:
+                        held_before = report.deferred_count
                         first_deferred_idx = self._settle_pass(
                             [(env, url) for env in page_envs],
                             report=report,
@@ -3722,7 +3731,12 @@ class KeeperService:
                             filter_expired=filter_expired,
                             use_single_claim=use_single_claim,
                         )
-                        if first_deferred_idx is not None:
+                        if report.deferred_count > held_before:
+                            # Read from the start again: a newer job that ends sooner comes before the held one.
+                            cursors.pop(base, None)
+                            deferred_offsets.pop(base, None)
+                            state["done"] = True
+                        elif first_deferred_idx is not None:
                             # R5-M1: Preserve the first deferred cursor/offset so the next
                             # settle_once() cycle resumes there instead of re-scanning the same
                             # capped channels forever and starving later payable claims.
@@ -5077,7 +5091,11 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
     return ProvidersConfig(provider_urls, origin_auth_headers, origin_tls_pins, allowed_identities_by_origin, market)
 
 
-def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> tuple[Path, str]:
+def _file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> tuple[Path, str, str]:
     from .market import MarketPolicy, clean_url
 
     policy, payee = entry.get("market_policy"), entry.get("payee")
@@ -5088,10 +5106,11 @@ def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> t
     clean_url(url)
     path = cfg_path.parent / Path(policy).expanduser()
     try:
+        policy_hash = _file_hash(path)  # First, so that a change in between is noticed later.
         MarketPolicy.load(path).require_tools()
     except OSError as exc:
         raise ValueError(f"failed to read the market policy for {url!r}: {exc}") from exc
-    return path, to_checksum_address(payee)
+    return path, policy_hash, to_checksum_address(payee)
 
 
 def _settlement_report_to_dict(
@@ -5465,7 +5484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None
     origin_tls_pins: Mapping[str, str | bytes] | None = None
     allowed_identities_by_origin: Mapping[str, Iterable[tuple[str, str]]] | None = None
-    market_origins: Mapping[str, tuple[Path, str]] | None = None
+    market_origins: Mapping[str, tuple[Path, str, str]] | None = None
 
     if args.providers_config:
         try:
