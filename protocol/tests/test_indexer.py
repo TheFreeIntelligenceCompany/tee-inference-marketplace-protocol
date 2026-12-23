@@ -211,6 +211,9 @@ def test_terms_of_a_payment_contract_without_a_fee(story: SimpleNamespace, tmp_p
     args[args.index("--contract") + 1] = "0x" + "11" * 20
     assert indexer.main(args) == 1
     assert not (tmp_path / "empty.json").exists()
+    args[args.index("--contract") + 1] = market.contract.address
+    with pytest.raises(SystemExit, match="does not belong to this market"):
+        indexer.main(args)
 
 
 def test_a_database_from_before_the_terms_gets_them(story: SimpleNamespace, tmp_path: Path) -> None:

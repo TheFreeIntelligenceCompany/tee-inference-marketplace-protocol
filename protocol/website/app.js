@@ -154,21 +154,25 @@ function showOffers() {
 
 function providerLink(address) {
   if (!ADDRESS.test(address)) return el("bdi", { class: "mono" }, address);
-  return el("a", { class: "mono", href: `#provider=${address}`, "aria-label": `Provider ${address}` }, `${address.slice(0, 8)}…${address.slice(-6)}`);
+  const again = () => { if (location.hash === `#provider=${address}`) openProvider(); }; // No hashchange then.
+  return el("a", { class: "mono", href: `#provider=${address}`, "aria-label": `Provider ${address}`, onclick: again }, `${address.slice(0, 8)}…${address.slice(-6)}`);
 }
 
 /* One provider. Its address is in the hash, so that the view can be bookmarked. */
 function showProvider() {
   const wanted = /^#provider=(.*)$/.exec(location.hash);
   if (!wanted) return;
-  const address = wanted[1].slice(0, 100);
+  let address = wanted[1].slice(0, 200);
+  try {
+    address = decodeURIComponent(address);
+  } catch { /* Shown as it is, and refused below. */ }
   $("address").value = address;
   $("one-list").replaceChildren();
   const valid = ADDRESS.test(address);
   $("address").setAttribute("aria-invalid", String(!valid));
   if (!valid) return nothing($("one"), "This is not an address. It must be 0x and 40 more characters.");
   const rows = data.listings.filter((x) => x.provider.toLowerCase() === address.toLowerCase());
-  if (!rows.length) return nothing($("one"), "This address has never listed a machine in this market.");
+  if (!rows.length) return nothing($("one"), `No listing of this address up to ${when(data.block_time)}. A new one takes about 20 minutes to appear.`);
   const { provider_jobs: jobs, provider_gross: gross, provider_fees: fees } = rows[0];
   const list = el("dl", { class: "facts" });
   facts(list, [
@@ -283,9 +287,9 @@ function showNumbers() {
 }
 
 /* States */
-function status(kind, text, retry) {
+function status(kind, text, failed) {
   $("status").className = `status ${kind}`;
-  $("status").replaceChildren(text, ...(retry ? [el("button", { type: "button", class: "btn", onclick: load }, "Try again")] : []));
+  $("status").replaceChildren(text, ...(failed ? [el("button", { type: "button", class: "btn", onclick: retry }, "Try again")] : []));
 }
 
 function noData(state, text) {
@@ -312,7 +316,11 @@ async function load() {
     try {
       data = JSON.parse(found);
       if (data.schema !== 1) throw new Error();
-      if (data.block !== null) show();
+      if (data.block !== null) {
+        show();
+        document.body.dataset.state = "ready";
+        openProvider();
+      }
     } catch {
       throw new Problem("The market data cannot be read. It may come from another version of the indexer.");
     }
@@ -324,15 +332,25 @@ async function load() {
   if (data.block === null) {
     data = null;
     status("warn", "There is no market data yet. The indexer has not read its first block.", true);
-    return noData("error", "No market data yet.");
+    noData("error", "No market data yet.");
   }
-  document.body.dataset.state = "ready";
-  openProvider();
+}
+
+/** The button that was pressed is gone afterwards, so give the focus a new place. */
+async function retry() {
+  await load();
+  if (document.activeElement === document.body) (document.querySelector("#status button") || $("main")).focus();
+}
+
+function check(listing) {
+  const texts = [listing.provider, listing.model, listing.url === null ? "" : listing.url];
+  const numbers = [listing.id, listing.bond, listing.paid_until, listing.provider_jobs, listing.provider_gross, listing.provider_fees, ...listing.rates];
+  if (listing.rates.length !== 4 || !texts.every((x) => typeof x === "string") || !numbers.every(Number.isFinite)) throw new Error();
 }
 
 function show() {
-  const age = Date.now() / 1000 - data.block_time;
-  old = age > OLD_SECONDS;
+  old = Date.now() / 1000 - data.block_time > OLD_SECONDS;
+  data.listings.forEach(check);
   for (const name of ["market", "contract"]) {
     if (!ADDRESS.test(data[name])) throw new Error();
     fill(name, data[name]);
@@ -342,11 +360,17 @@ function show() {
   showCost();
   showOffers();
   showNumbers();
-  const chain = CHAINS[data.chain_id] || `Chain ${data.chain_id}`;
+  showAge();
+  $("source").textContent = `${chainName()}, block ${count(data.block)}. Market ${data.market}. Payments ${data.contract}.`;
+}
+
+const chainName = () => CHAINS[data.chain_id] || `Chain ${data.chain_id}`;
+
+function showAge() {
+  const age = Date.now() / 1000 - data.block_time;
   const hours = Math.floor(age / 3600);
-  if (old) status("warn", `These numbers are old. They are from ${when(data.block_time)}, ${hours < 48 ? plural(hours, "hour") : plural(Math.floor(hours / 24), "day")} ago. Listings and prices may have changed.`);
-  else status("", `${chain}. ${data.listings.length ? "" : "Nobody has listed a machine yet. "}Numbers from ${when(data.block_time)}.`);
-  $("source").textContent = `${chain}, block ${count(data.block)}. Market ${data.market}. Payments ${data.contract}.`;
+  if (age > OLD_SECONDS) status("warn", `These numbers are old. They are from ${when(data.block_time)}, ${hours < 48 ? plural(hours, "hour") : plural(Math.floor(hours / 24), "day")} ago. Listings and prices may have changed.`);
+  else status("", `${chainName()}. ${data.listings.length ? "" : "Nobody has listed a machine yet. "}Numbers from ${when(data.block_time)}.`);
 }
 
 for (const block of document.querySelectorAll("pre")) {
@@ -373,4 +397,6 @@ $("lookup").addEventListener("submit", (event) => {
   else location.hash = hash;
 });
 window.addEventListener("hashchange", openProvider);
+// A page that stays open gets old, too.
+setInterval(() => { if (data && Date.now() / 1000 - data.block_time > OLD_SECONDS) showAge(); }, 10 * 60 * 1000);
 load();

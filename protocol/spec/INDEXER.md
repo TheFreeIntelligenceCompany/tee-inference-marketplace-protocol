@@ -68,7 +68,8 @@ Then open `http://127.0.0.1:8000`. For a real market, let the indexer write to `
 - **Hostile text.** Names and addresses only become text, never HTML or a link. A model name with characters
   that a shell could interpret does not get into the commands.
 - **Old file.** The page warns when `block_time` is more than two hours ago.
-- **Release.** The page says that no image and no policy are published. Change both sentences when they are.
+- **Before hosting.** The commands and links on the page need this code on `master`. The page says that no image and
+  no policy are published: change both sentences when they are.
 
 `tests/test_website.py` needs Chrome or Chromium.
 

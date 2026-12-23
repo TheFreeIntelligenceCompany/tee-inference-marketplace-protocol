@@ -38,17 +38,18 @@
 
       <section id="buy" aria-labelledby="buy-h">
         <h2 id="buy-h">Models and prices</h2>
-        <p class="quiet">Lowest advertised price of each kind, in USDC for a million tokens. They can come from different providers.</p>
+        <p class="quiet">Lowest advertised price of each kind, in USDC for a million tokens. They can come from different providers, and a very low one can be a fake that buyers' programs refuse. <a href="#offers-h">All listings, largest bond first</a></p>
         <p class="nodata quiet"></p>
         <div class="data"><div id="models"></div></div>
 
         <p class="note"><strong>A listing is an advertisement.</strong> Nobody approved it, and this page has not checked it. The buyer's program checks each machine itself, refuses one whose price differs from its listing, and uses the cheapest that passed.</p>
 
         <h3 id="start-h">Start buying</h3>
-        <p>You need a key that holds USDC and a little ETH for gas, the address of a blockchain node, and a policy file: the list of software and hardware that you accept. No policy has been published yet.</p>
+        <p>You need a key that holds USDC and a little ETH for gas, the address of a blockchain node, and a policy file: the list of software and hardware that you accept. If it lists GPUs, as it must on Base, you also need NVIDIA's <code>nvattest</code> program. No policy has been published yet.</p>
         <p class="data" id="pick-wrap"><label for="pick">Model in the commands</label> <select id="pick"></select></p>
         <ol class="steps">
           <li><h4>Install</h4>
+            <p class="quiet">With Python 3.12 or 3.13.</p>
             <pre><code>git clone https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
 cd tee-inference-marketplace-protocol/protocol
 pip install -e '.[dcap]'</code></pre></li>
@@ -61,7 +62,7 @@ export TIMP_MARKET_POLICY=policy.json</code></pre></li>
             <pre><code>timp chat --model <span data-fill="model">MODEL</span> --private-key-file key "hello"</code></pre></li>
           <li><h4>Or use any program with the OpenAI interface</h4>
             <pre><code>TIMP_PROXY_TOKEN=YOUR_TOKEN timp up --private-key-file key</code></pre>
-            <p class="quiet">Address: <code>http://127.0.0.1:8787/v1</code>. API key: the token that you chose. By default at most 1 USD is locked in deposits at one time. Unused deposits come back at most two hours after they were made.</p></li>
+            <p class="quiet">Address: <code>http://127.0.0.1:8787/v1</code>. API key: the token that you chose. By default at most 1 USD is locked in deposits at one time. While it runs, unused deposits come back by themselves about two hours after they were made. Otherwise use <code>timp reclaim --private-key-file key</code>.</p></li>
         </ol>
       </section>
 
@@ -84,7 +85,7 @@ export TIMP_MARKET_POLICY=policy.json</code></pre></li>
           <input id="bond" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bond-hint">
           <p id="bond-hint" class="quiet"></p>
           <dl class="facts" id="cost" aria-live="polite"></dl>
-          <p class="quiet">The bond comes back 7 days after you leave. A larger bond brings new buyers to you sooner. The fee already paid does not come back.</p>
+          <p class="quiet">You can take the whole bond back 7 days after you leave. A larger bond brings new buyers to you sooner. The fee already paid does not come back.</p>
         </div>
 
         <h3 id="offers-h">Prices of others</h3>
@@ -106,12 +107,22 @@ python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml &g
           <li><h4>Buy one answer from yourself</h4>
             <pre><code>timp chat --provider https://YOUR_HOST:8788 --model <span data-fill="model">MODEL</span> --private-key-file buyer-key "hello"</code></pre></li>
           <li><h4>Run a keeper all the time</h4>
-            <p class="quiet">It turns finished jobs into money. A job that is not settled within two hours is lost.</p>
+            <p class="quiet">It turns finished jobs into money. A job that is not settled within two hours is lost. <code>keeper.json</code> names your machine:</p>
+            <pre><code>{"https://YOUR_HOST:8788": {
+  "outbox_token": "THE_TOKEN_OF_YOUR_MACHINE",
+  "market_policy": "policy.json",
+  "payee": "YOUR_ADDRESS"}}</code></pre>
             <pre><code>export TIMP_KEEPER_PRIVATE_KEY=YOUR_KEEPER_KEY
 python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json</code></pre></li>
           <li><h4>Collect, and stay listed</h4>
             <pre><code>timp market collect --private-key-file key
 timp market renew LISTING_ID --private-key-file key</code></pre></li>
+          <li><h4>Leave</h4>
+            <p class="quiet">Let the last jobs settle and collect first. The last command works 7 days after <code>exit</code>.</p>
+            <pre><code>timp market drain https://YOUR_HOST:8788 --private-key-file key --wait
+timp market collect --private-key-file key
+timp market exit LISTING_ID --private-key-file key
+timp market withdraw LISTING_ID --private-key-file key</code></pre></li>
         </ol>
       </section>
 

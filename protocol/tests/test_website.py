@@ -207,7 +207,8 @@ def test_states(document: dict[str, Any], visit: Callable[..., Page]) -> None:
     missing = visit(None)
     assert missing.state() == "error" and "cannot be reached" in missing.texts["status"]
     assert "Try again" in missing.texts["status"] and "models" not in missing.texts
-    for broken in ("<html>", "{}", json.dumps({**document, "schema": 2}), json.dumps({**document, "terms": None})):
+    for broken in ("<html>", "{}", json.dumps({**document, "schema": 2}), json.dumps({**document, "terms": None}),
+                   json.dumps({**document, "listings": [{**document["listings"][0], "provider": None}]})):  # fmt: skip
         page = visit(broken)
         assert page.state() == "error" and "cannot be read" in page.texts["status"]
     before = visit({**document, "block": None})
@@ -215,6 +216,8 @@ def test_states(document: dict[str, Any], visit: Callable[..., Page]) -> None:
     old = visit({**document, "block_time": document["block_time"] - 3 * DAY})
     assert old.state() == "ready" and "These numbers are old" in old.texts["status"]
     assert "3 days ago" in old.texts["status"] and "left" not in old.texts["offers"]
+    unknown = visit(document, "#provider=0x" + "9" * 40)
+    assert "No listing of this address up to 20" in unknown.texts["one"]
     empty = {**document, "listings": [], "models": []}
     empty["creator"] = {"listing_fees": 0, "answer_fees": 0, "unswept": 0, "daily": []}
     page = visit(empty)

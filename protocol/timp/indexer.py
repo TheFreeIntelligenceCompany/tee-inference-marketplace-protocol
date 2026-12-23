@@ -19,7 +19,6 @@ from typing import Any
 
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
-from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
 from timp.market import clean_url, model_key
 from timp.recovery import get_logs_chunked
@@ -55,8 +54,8 @@ CHANNEL_EVENTS = [
 ]
 
 _GETTERS = [
-    {"type": "function", "name": name, "inputs": [], "outputs": [{"type": "uint256", "name": ""}], "stateMutability": "view"}
-    for name in ("minBond", "feeBps")
+    {"type": "function", "name": name, "inputs": [], "outputs": [{"type": kind, "name": ""}], "stateMutability": "view"}
+    for name, kind in (("minBond", "uint256"), ("feeBps", "uint256"), ("token", "address"))
 ]
 
 _SCHEMA = """
@@ -123,14 +122,16 @@ def apply(db: sqlite3.Connection, name: str, args: Mapping[str, Any], tx: str, l
 def _read_terms(w3: Any, market: str, contract: str) -> dict[str, int]:
     """The minimum bond and both fees. They are fixed at deployment."""
     listing = w3.eth.contract(address=market, abi=_GETTERS).functions
-    terms = {"min_bond": int(listing.minBond().call()), "listing_fee_bps": int(listing.feeBps().call())}
-    try:
-        terms["answer_fee_bps"] = int(w3.eth.contract(address=contract, abi=_GETTERS).functions.feeBps().call())
-    except (BadFunctionCallOutput, ContractLogicError):
-        if not w3.eth.get_code(contract):
-            raise
-        terms["answer_fee_bps"] = 0  # A payment contract without a creator fee has no such function.
-    return terms
+    payment = w3.eth.contract(address=contract, abi=_GETTERS).functions
+    if market == contract or payment.token().call() != listing.token().call():
+        raise SystemExit("the payment contract does not belong to this market; check --market and --contract")
+    # Nodes report a missing function in many ways, so look for it in the code.
+    has_fee = bytes(keccak(text="feeBps()")[:4]) in bytes(w3.eth.get_code(contract))
+    return {
+        "min_bond": int(listing.minBond().call()),
+        "listing_fee_bps": int(listing.feeBps().call()),
+        "answer_fee_bps": int(payment.feeBps().call()) if has_fee else 0,
+    }
 
 
 def index_once(
