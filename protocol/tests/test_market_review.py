@@ -671,7 +671,7 @@ def test_keeper_never_shows_the_address_of_its_node(
     monkeypatch.setattr(keeper_module.KeeperService, "run_forever", run_forever)
     command = [
         "--rpc-url", f"http://127.0.0.1:{server.server_port}/v2/SECRETKEY?key=SECRETKEY", "--contract", "0x" + "11" * 20,
-        "--provider-url", "http://127.0.0.1:1", "--allow-insecure-http", "--allow-unpinned-origins",
+        "--provider-url", "http://127.0.0.1:1", "--allow-insecure-http",
         "--tx-state-path", str(tmp_path / "tx.json"), "--close-expired" if once else "--poll-interval",
         "0x" + "22" * 32 if once else "1", *(["--once"] if once else []),
     ]  # fmt: skip
