@@ -147,7 +147,7 @@ def epoch_nonces(w3: Any) -> list[bytes]:
 # ---------------------------------------------------------------------------
 
 
-_HOST = re.compile(r"(?=.{1,190}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+_HOST = re.compile(r"(?=.{1,186}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
 _UNROUTABLE_V6 = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")]
 
 
@@ -883,7 +883,7 @@ def add_cli(subparsers: Any) -> None:
     for name, text in (
         ("renew", "Pay for 30 more days."),
         ("exit", "Leave the market now."),
-        ("prune", "Remove a listing that expired more than 3 days ago."),
+        ("prune", "Remove a listing that expired more than 14 days ago."),
     ):
         action(name, text, sends=True).add_argument("id", type=int)
     p = action("withdraw", "Take the bond back, 7 days after leaving.", sends=True)

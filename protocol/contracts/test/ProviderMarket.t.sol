@@ -6,6 +6,10 @@ import {ProviderMarket} from "../src/ProviderMarket.sol";
 import {MockUSDC} from "./MockUSDC.sol";
 import {Vm, USDTStyleToken, FeeOnTransferToken, FalseReturnToken, BlacklistableToken} from "./DeliveryChannel.t.sol";
 
+interface VmNonce {
+    function getNonce(address account) external view returns (uint64);
+}
+
 /// @dev Runs one armed call into the market from inside transfer/transferFrom. It is msg.sender of that call.
 contract HookToken is ChannelToken {
     mapping(address => uint256) public balanceOf;
@@ -128,6 +132,17 @@ contract ProviderMarketTest {
         market.register(A, _rates(), _url(200), MIN + 1);
         assert(market.accruedFees() == FEE + 1);
         assert(usdc.balanceOf(address(market)) == MIN + 1 + FEE + 1);
+    }
+
+    /// Fees sent to the market itself or to the token could never be swept.
+    function test_constructor_refusesUnsweepableFeeRecipient() public {
+        uint8 nonce = uint8(VmNonce(address(vm)).getNonce(address(this)));
+        // The address of the market created next.
+        address self = address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", address(this), nonce)))));
+        vm.expectRevert(ProviderMarket.InvalidConfig.selector);
+        new ProviderMarket(usdc, MIN, BPS, self);
+        vm.expectRevert(ProviderMarket.InvalidConfig.selector);
+        new ProviderMarket(usdc, MIN, BPS, address(usdc));
     }
 
     function test_register_rejectsBadInput() public {
@@ -279,16 +294,16 @@ contract ProviderMarketTest {
 
     function test_prune_afterExpiryByStrangerPaysOnlyProvider() public {
         uint256 id = _reg(ALICE, A);
-        vm.warp(T0 + 33 days);
+        vm.warp(T0 + 44 days);
         vm.expectRevert(ProviderMarket.NotExpired.selector);
         market.prune(id);
 
-        vm.warp(T0 + 33 days + 1);
+        vm.warp(T0 + 44 days + 1);
         vm.prank(BOB);
         market.prune(id);
-        assert(market.count(A) == 0 && market.get(id).unlockAt == T0 + 40 days + 1);
+        assert(market.count(A) == 0 && market.get(id).unlockAt == T0 + 51 days + 1);
 
-        vm.warp(T0 + 40 days + 1);
+        vm.warp(T0 + 51 days + 1);
         vm.prank(BOB);
         vm.expectRevert(ProviderMarket.NotProvider.selector);
         market.withdraw(id, BOB);
@@ -589,7 +604,7 @@ contract ProviderMarketHandler {
 
     function prune(uint256 seed) external {
         (uint256 id, ProviderMarket.Listing memory l) = _pick(seed);
-        if (!_active(l) || time <= l.paidUntil + 3 days) return;
+        if (!_active(l) || time <= l.paidUntil + 14 days) return;
         market.prune(id);
     }
 
