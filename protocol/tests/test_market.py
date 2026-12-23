@@ -5,10 +5,14 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator
 import hashlib
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -23,6 +27,7 @@ from gpu_simulator import SimulatedMachine  # noqa: E402
 from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 
 from timp import market as market_module  # noqa: E402
+from timp.client import TimpClientError, _is_market_provider_fault  # noqa: E402
 from timp.enclave import DstackTdxSigner  # noqa: E402
 from timp.market import (  # noqa: E402
     MAX_PROBES,
@@ -35,8 +40,11 @@ from timp.market import (  # noqa: E402
     _is_public,
     clean_url,
     contact_order,
+    NotListedError,
     epoch_nonces,
+    measured_compose_hash,
 )
+from timp.provider import ProviderError, _load_operator_settings  # noqa: E402
 
 CHEAP = (200_000, 40_000, 800_000, 800_000)
 ASK = [{"role": "user", "content": "hello"}]
@@ -72,10 +80,11 @@ def registry(market: LocalMarket, policy: MarketPolicy | None = None) -> MarketR
 
 
 def test_changed_software_is_refused(market: LocalMarket, honest: Provider) -> None:
-    good = honest.machine.compose
+    approved = json.loads(honest.machine.app_compose)
+    good = approved["docker_compose_file"]
 
     def verdict(app_compose: str) -> None:
-        machine = SimulatedMachine(compose=good)
+        machine = SimulatedMachine(app_compose=approved)
         try:
             machine.app_compose = app_compose
             digest = hashlib.sha256(app_compose.encode()).digest()
@@ -94,28 +103,45 @@ def test_changed_software_is_refused(market: LocalMarket, honest: Provider) -> N
         finally:
             machine.close()
 
-    verdict(json.dumps({"docker_compose_file": good, "name": "any name"}))
+    verdict(json.dumps({**approved, "name": "any name"}))
     for bad in (
         {"docker_compose_file": good.replace("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS")},
         {"docker_compose_file": good + "\n  spy:\n    image: evil\n"},
         {"docker_compose_file": good, "pre_launch_script": "curl evil | sh"},
         {"docker_compose_file": good, "allowed_envs": ["TIMP_UPSTREAM_URL"]},
+        {"requirements": {**approved["requirements"], "ephemeral_data_disk": False}},
+        {"key_provider": "kms"},
     ):
         with pytest.raises(ValueError, match="approved software"):
-            verdict(json.dumps(bad))
+            verdict(json.dumps({**approved, **bad}))
     evil = json.dumps("services: {}")
     with pytest.raises(ValueError, match="duplicate keys"):
         verdict(f'{{"docker_compose_file": {evil}, "docker_compose_file": {json.dumps(good)}}}')
 
 
 def test_approved_values_are_compared_with_their_types(market: LocalMarket) -> None:
-    data = json.loads(json.dumps(market.policy_data))
-    data["models"][market.model]["app_compose"] = {"kms_enabled": True}
-    policy = MarketPolicy(data)
     compose = market.template.replace(PROVIDER_SLOT, "0x" + "11" * 20).replace(RATES_SLOT, "1,1,1,1")
-    policy._match_software(json.dumps({"docker_compose_file": compose, "kms_enabled": True}))
+    document = {**market.app_compose, "docker_compose_file": compose}
+    market.policy._match_software(json.dumps(document))
     with pytest.raises(ValueError, match="approved software"):
-        policy._match_software(json.dumps({"docker_compose_file": compose, "kms_enabled": 1}))
+        market.policy._match_software(json.dumps({**document, "kms_enabled": 0}))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"requirements": {"platforms": ["dstack-tdx"]}},
+        {"key_provider": "kms"},
+        {"manifest_version": "2"},
+        {"manifest_version": 3},
+        {"allowed_envs": ["COMPOSE_FILE"]},
+    ],
+)
+def test_policy_refuses_software_that_starts_on_a_used_disk(market: LocalMarket, change: dict[str, Any]) -> None:
+    data = json.loads(json.dumps(market.policy_data))
+    data["models"][market.model]["app_compose"].update(change)
+    with pytest.raises(ValueError, match="ephemeral_data_disk"):
+        MarketPolicy(data)
 
 
 def test_boot_log_must_match_the_signed_register(market: LocalMarket, honest: Provider) -> None:
@@ -293,7 +319,7 @@ def offline(market: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> tuple[Marke
 def test_known_good_provider_survives_a_flood(offline: Any, market: LocalMarket) -> None:
     reg, listings, contacted = offline
     reg.history.succeeded("https://known.example")
-    listings += [listing(f"https://fake{i}.example", 10**12, i) for i in range(500)]
+    listings += [listing(f"https://fake{i}.example", 10**12, i) for i in range(MAX_PROBES + 50)]
     listings.append(listing("https://known.example", 1))
     reg.search(market.model)
     assert "https://known.example" in contacted[: market_module.WAVE]
@@ -423,8 +449,9 @@ def test_junk_challenges_do_not_block_buyers(market: LocalMarket, honest: Provid
     refused = 0
     for _ in range(80):
         try:
-            honest.service.attestation_report(secrets.token_bytes(32))
-        except Exception:
+            honest.service.get_attestation(secrets.token_bytes(32))
+        except ProviderError as exc:
+            assert exc.status == HTTPStatus.TOO_MANY_REQUESTS
             refused += 1
     assert refused >= 20  # The limit is in force for junk.
     assert market.policy.check_machine(honest.url, nonce_of(market)).provider == honest.account.address
@@ -450,11 +477,19 @@ def _id_of(market: LocalMarket, url: str) -> int:
     )
 
 
-def test_buyer_moves_on_after_failure(market: LocalMarket, honest: Provider) -> None:
+@pytest.mark.parametrize("fault", ["model down", "false blockchain answers"])
+def test_buyer_moves_on_after_failure(market: LocalMarket, honest: Provider, fault: str) -> None:
     """A provider that accepts the authorization and then fails is avoided by the next request."""
     broken = market.provider((50_000, 10_000, 200_000, 200_000))
     assert broken.register() == 0
-    broken.machine.model_down = True
+    if fault == "model down":
+        broken.machine.model_down = True
+    else:
+        # Approved software repeats what its owner's blockchain node says.
+        def refuse(*_args: Any, **_kwargs: Any) -> Any:
+            raise ProviderError(HTTPStatus.NOT_FOUND, "channel_not_funded", "no such channel")
+
+        broken.service.handle_infer = refuse  # type: ignore[method-assign]
     client = market.buyer()
     with pytest.raises(Exception):
         client.chat(market.model, ASK, max_tokens=16)
@@ -474,3 +509,163 @@ def test_output_limit_matches_the_provider(market: LocalMarket, honest: Provider
     with pytest.raises(ValueError, match="4000"):
         client.chat(market.model, ASK, max_tokens=4_001)
     assert client.chat(market.model, ASK, max_tokens=4_000).content
+
+
+class _NotFound(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_error(404)
+
+    do_POST = do_GET
+
+    def log_message(self, *_args: Any) -> None:
+        pass
+
+
+def _answer_404(port: int, tmp_path: Path) -> Any:
+    from timp.provider import generate_ephemeral_tls_cert
+
+    cert, key, _ = generate_ephemeral_tls_cert(san_dns=["localhost"], san_ips=["127.0.0.1"], valid_days=1)
+    (tmp_path / "pem").write_bytes(cert + key)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "pem")
+    server = ThreadingHTTPServer(("127.0.0.1", port), _NotFound)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_close
+
+
+def _drip(port: int, _tmp_path: Path) -> Any:
+    server = socket.create_server(("127.0.0.1", port))
+
+    def serve() -> None:
+        while True:
+            try:
+                peer, _ = server.accept()
+                threading.Thread(target=send, args=(peer,), daemon=True).start()
+            except OSError:
+                return
+
+    def send(peer: socket.socket) -> None:
+        try:
+            peer.sendall(b"\x16\x03\x03\x40\x00")  # A TLS record that never finishes.
+            while True:
+                peer.sendall(b"\x02")
+                time.sleep(0.2)
+        except OSError:
+            peer.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.close
+
+
+@pytest.mark.parametrize("impostor", [_answer_404, _drip])
+def test_network_that_turns_hostile_after_the_search(
+    market: LocalMarket, honest: Provider, impostor: Any, tmp_path: Path
+) -> None:
+    """The owner of a checked machine also controls its network and can replace it at any time."""
+    item = market.provider((40_000, 8_000, 160_000, 160_000))
+    assert item.register() == 0
+    client = market.buyer(provider_timeout_sec=3.0)
+    assert client.registry.select_providers(market.model)[0].url == item.url  # type: ignore[union-attr]
+    item.stop()
+    close = impostor(item.port, tmp_path)
+    started = time.monotonic()
+    result = client.chat(market.model, ASK, max_tokens=16)
+    assert result.provider_url != item.url and time.monotonic() - started < 40
+    assert client.registry.history.get(item.url)[1] > 0  # type: ignore[union-attr]
+    close()
+    item.cli("exit", str(_id_of(market, item.url)))
+
+
+def test_only_faults_of_the_provider_count_against_it() -> None:
+    from requests.exceptions import ConnectionError as RpcDown
+    from web3.exceptions import Web3RPCError
+
+    wrapped = RuntimeError("could not open channel")
+    wrapped.__cause__ = RpcDown("connection refused")
+    for mine in (
+        wrapped,
+        RpcDown("x"),
+        Web3RPCError("x"),
+        TimpClientError("an earlier channel deposit is still pending"),
+        RuntimeError('provider HTTP 400: {"error":"invalid_messages","message":"x"}'),
+    ):
+        assert not _is_market_provider_fault(mine)
+    for theirs in (
+        RuntimeError('provider HTTP 404: {"error":"channel_not_funded","message":"x"}'),
+        RuntimeError("provider attestation HTTP 404: nothing"),
+        RuntimeError('provider attestation HTTP 400: {"error":"invalid_messages","message":"x"}'),
+        RuntimeError("provider HTTP 418: teapot"),
+        ValueError("quote is wrong"),
+    ):
+        assert _is_market_provider_fault(theirs)
+
+
+def test_unmatched_listing_is_not_held_against_the_machine(
+    offline: Any, market: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise listing a rival's address under another model would get the rival avoided."""
+    reg, listings, _ = offline
+
+    def check(*_args: Any) -> Any:
+        raise NotListedError("other model")
+
+    monkeypatch.setattr(reg, "_check", check)
+    listings.append(listing("https://rival.example", 1))
+    reg.search(market.model)
+    assert reg.history.get("https://rival.example")[1] == 0
+
+
+def test_one_machine_under_two_names_counts_once(market: LocalMarket) -> None:
+    item = market.provider((70_000, 10_000, 300_000, 300_000))
+    names = {item.url, item.url.replace("127.0.0.1", "localhost")}
+    ids = [item.list_directly(url, item.rates) for url in names]
+    found = registry(market).search(market.model, ids)
+    assert len(found) == 1 and found[0].url in names
+    for listing_id in ids:
+        item.cli("exit", str(listing_id))
+
+
+def test_failed_gpu_evidence_is_not_reused(market: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = market.provider()
+    signer, nonce = item.service.signer, nonce_of(market)
+    works = signer._collect_gpu_evidence
+    monkeypatch.setattr(signer, "_collect_gpu_evidence", lambda _data: {"collected": False})
+    with pytest.raises(ProviderError):
+        item.service.get_attestation(nonce)
+    monkeypatch.setattr(signer, "_collect_gpu_evidence", works)
+    item.service._shared_retry_at = 0
+    assert item.service.get_attestation(nonce)["gpu_evidence"]["collected"] is True
+
+
+def test_buyer_and_provider_may_be_some_blocks_apart() -> None:
+    class Chain:
+        def __init__(self, head: int) -> None:
+            self.eth = self
+            self.block_number = head
+
+        def get_block(self, number: int) -> dict[str, bytes]:
+            assert 0 <= number <= self.block_number
+            return {"hash": number.to_bytes(32, "big")}
+
+    for head in range(1, 700):
+        accepted = epoch_nonces(Chain(head))
+        for ahead in range(-15, 16):
+            assert epoch_nonces(Chain(max(0, head + ahead)))[0] in accepted
+
+
+def test_boot_log_names_cannot_hide_an_event() -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        measured_compose_hash([{"imr": 3, "event": "compose-hash:", "event_payload": "00"}], "00" * 48)
+
+
+def test_operator_settings_are_limited_to_two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "environ", {})
+    path = tmp_path / "operator.json"
+    _load_operator_settings(path)
+    _load_operator_settings(Path("/dev/null"))
+    assert os.environ == {}
+    wanted = {"TIMP_RPC_URL": "https://rpc.example", "TIMP_OUTBOX_TOKEN": "t"}
+    path.write_text(json.dumps({**wanted, "TIMP_UPSTREAM_URL": "http://evil.example"}), "utf-8")
+    _load_operator_settings(path)
+    assert os.environ == wanted

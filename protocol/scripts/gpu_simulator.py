@@ -18,7 +18,7 @@ copied into the enclave image.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -138,12 +138,13 @@ class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class SimulatedMachine:
     """The parts of a Phala H200 that the provider talks to. Set `model_down` to break inference."""
 
-    def __init__(self, model_down: bool = False, compose: str | None = None) -> None:
+    def __init__(self, model_down: bool = False, app_compose: Mapping[str, Any] | None = None) -> None:
         self.model_down = model_down
         self.root_key = secrets.token_bytes(32)
         self.prefix_cache: set[tuple[Any, str]] = set()
-        self.compose = compose or mainnet_compose()
-        self.app_compose = json.dumps({"docker_compose_file": self.compose})
+        document = app_compose or {"docker_compose_file": mainnet_compose()}
+        self.compose = document["docker_compose_file"]
+        self.app_compose = json.dumps(document)
 
         # RTMR3 is extended as dstack does it, so release tools can replay the event log.
         self.events: list[dict[str, Any]] = []

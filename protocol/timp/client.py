@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import secrets
 import ssl
 import threading
@@ -34,7 +35,9 @@ import uuid
 
 from eth_utils import to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
+from requests.exceptions import RequestException
 from web3 import Web3
+from web3.exceptions import Web3Exception
 
 from timp.buyer import (
     AttestationVerifier,
@@ -56,6 +59,7 @@ from timp.buyer import (
     compute_request_fingerprint,
     compute_worst_case_ceiling,
     default_provider_infer,
+    guard_connection,
     extract_cert_spki_sha256,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
@@ -429,9 +433,33 @@ def _is_failover_error(exc: BaseException) -> bool:
 _MAX_OUTPUT_TOKENS = 4_000
 
 
+# Answers from `/v1/infer` that depend only on the buyer's request. Everything else a provider can
+# answer may depend on its own blockchain connection, model server or network.
+_REQUEST_ERROR_CODES = frozenset(
+    {
+        "ceiling_insufficient_for_output",
+        "ceiling_insufficient_for_prompt",
+        "execution_profile_stream_unsupported",
+        "idempotency_conflict",
+        "invalid_cache_salt",
+        "invalid_ceiling",
+        "invalid_max_tokens",
+        "invalid_messages",
+        "invalid_parallel_tool_calls",
+        "invalid_temperature",
+        "invalid_tool_choice",
+        "invalid_tools",
+        "payload_too_large",
+        "strict_settings_invalid",
+        "strict_settings_mismatch",
+        "strict_settings_unavailable",
+    }
+)
+
+
 def _is_market_provider_fault(exc: BaseException) -> bool:
-    """Return False only when the buyer's own request, budget or wallet caused `exc`."""
-    if isinstance(
+    """Return False only when the buyer's own request, wallet or blockchain connection caused `exc`."""
+    if type(exc) is TimpClientError or isinstance(
         exc,
         (
             SettingsValidationError,
@@ -442,8 +470,15 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
         ),
     ):
         return False
-    # A checked machine runs approved software, so its 4xx answers are about the request.
-    return re.search(r"\bHTTP 4(?!08|29)\d\d\b", str(exc)) is None
+    cur: BaseException | None = exc
+    while cur is not None:
+        # Provider connections use `http.client`, so `requests` errors come from the buyer's RPC.
+        if isinstance(cur, (RequestException, Web3Exception, sqlite3.Error)):
+            return False
+        cur = cur.__cause__
+    # Only the connection that carries the prompt says "provider HTTP", and its TLS key is pinned.
+    match = re.search(r'provider HTTP 4\d\d: \{"error": ?"(\w+)"', str(exc))
+    return match is None or match[1] not in _REQUEST_ERROR_CODES
 
 
 def _has_new_keys(exc: BaseException | None) -> bool:
@@ -959,6 +994,7 @@ class TimpClient:
 
         if hasattr(base_verifier, "shared_nonce"):
             _entry_verifier.shared_nonce = base_verifier.shared_nonce  # type: ignore[attr-defined]
+            _entry_verifier.dial = base_verifier.dial  # type: ignore[attr-defined]
         if entry.require_gpu_attestation:
             _entry_verifier._timp_require_fresh_gpu_attestation = True  # type: ignore[attr-defined]
             if model is not None and channel is not None:
@@ -1218,6 +1254,7 @@ class TimpClient:
                 timeout=timeout,
                 context=ctx,
             )
+            dial = guard_connection(conn, self.config.attestation_verifier, timeout)
             try:
                 conn.connect()
                 if conn.sock is None:
@@ -1242,6 +1279,7 @@ class TimpClient:
                 raise RuntimeError(f"provider quote connection error: {exc}") from exc
             finally:
                 conn.close()
+                dial.close()
         else:
             raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
@@ -2583,10 +2621,10 @@ class TimpClient:
                 voucher_persisted = (
                     self._wallet.get_idempotency_record(attempt_idem) is not None
                 )
-                provider_fault = _is_failover_error(exc) or (
-                    self._registry is not None
-                    and self._registry.open_market
-                    and _is_market_provider_fault(exc)
+                provider_fault = (
+                    _is_market_provider_fault(exc)
+                    if self._registry is not None and self._registry.open_market
+                    else _is_failover_error(exc)
                 )
                 if (
                     voucher_persisted

@@ -177,6 +177,8 @@ services:
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
       - provider_data:/data
+      # Open market only: the operator's RPC URL and outbox token (timp/provider.py).
+      - ${TIMP_OPERATOR_CONFIG:-/dev/null}:/run/timp-operator.json:ro
       # If using the stock slim provider image without `nvattest` baked in,
       # uncomment the bind-mount below to expose the CVM's `nvattest` binary:
       # - /usr/local/bin/nvattest:/usr/local/bin/nvattest:ro

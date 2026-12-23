@@ -27,7 +27,6 @@ import re
 from pathlib import Path
 import secrets
 import signal
-import socket
 import sqlite3
 import ssl
 import struct
@@ -515,6 +514,24 @@ def make_dcap_tdx_attestation_verifier(
     return _verifier
 
 
+class _NoGuard:
+    def close(self) -> None:
+        pass
+
+
+def guard_connection(conn: http.client.HTTPSConnection, verifier: Any, seconds: float) -> Any:
+    """Apply the open market's address check and total time limit, if `verifier` asks for them.
+
+    The caller must close the result when it has read the whole response.
+    """
+    dial = getattr(verifier, "dial", None)
+    if dial is None:
+        return _NoGuard()
+    guard = dial(seconds)
+    conn._create_connection = guard  # type: ignore[attr-defined]
+    return guard
+
+
 def verify_provider_tls_attestation(
     provider_url: str,
     *,
@@ -524,7 +541,6 @@ def verify_provider_tls_attestation(
     cafile: str | None = None,
     attestation_verifier: AttestationVerifier | None = None,
     allow_unverified_dev_attestation: bool = False,
-    connect: Callable[..., socket.socket] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Fetch `/v1/attestation?nonce=...` over HTTPS, appraise attestation, and pin peer SPKI SHA-256.
 
@@ -540,8 +556,6 @@ def verify_provider_tls_attestation(
     5. `meter_address` is present and matches `expected_meter_addr` when supplied.
     6. `report_data` is present and equals
        `sha256(b"timp.attest.v1\\x00" + meter_bytes + peer_spki_sha256 + nonce)`.
-
-    `connect` replaces `socket.create_connection`, so a caller can vet the address it reached.
 
     Returns `(peer_spki_sha256, attestation_report)`.
     """
@@ -576,8 +590,7 @@ def verify_provider_tls_attestation(
         timeout=timeout,
         context=ctx,
     )
-    if connect is not None:
-        conn._create_connection = connect  # type: ignore[attr-defined]
+    dial = guard_connection(conn, attestation_verifier, timeout)
     try:
         conn.connect()
         if conn.sock is None:
@@ -599,6 +612,7 @@ def verify_provider_tls_attestation(
         raise RuntimeError(f"provider TLS attestation connection error: {exc}") from exc
     finally:
         conn.close()
+        dial.close()
 
     try:
         report = json.loads(raw.decode("utf-8"))
@@ -4713,6 +4727,7 @@ def default_provider_infer(
             timeout=timeout,
             context=ctx,
         )
+        dial = guard_connection(conn, attestation_verifier, timeout)
         try:
             conn.connect()
             if conn.sock is None:
@@ -4745,6 +4760,7 @@ def default_provider_infer(
             raise RuntimeError(f"provider connection error: {exc}") from exc
         finally:
             conn.close()
+            dial.close()
     else:
         raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 

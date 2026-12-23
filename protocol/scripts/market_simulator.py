@@ -33,7 +33,7 @@ sys.path[:0] = [str(PROTOCOL), str(PROTOCOL / "enclave"), str(PROTOCOL / "script
 
 from eth_account import Account  # noqa: E402
 from gpu_simulator import SimulatedMachine, provider_settings  # noqa: E402
-from render_compose import render  # noqa: E402
+from render_compose import market_app_compose  # noqa: E402
 from web3 import Web3  # noqa: E402
 
 from timp import cli, devnet, provider  # noqa: E402
@@ -89,7 +89,7 @@ class Provider:
         if compose_edit is not None:
             assert compose_edit[0] in compose
             compose = compose.replace(*compose_edit)
-        self.machine = SimulatedMachine(compose=compose)
+        self.machine = SimulatedMachine(app_compose={**market.app_compose, "docker_compose_file": compose})
         if genuine:
             unsigned = self.machine.quote
             self.machine.quote = lambda data: market.intel.sign(unsigned(data))  # type: ignore[method-assign]
@@ -159,17 +159,20 @@ class LocalMarket:
             "TIMP_CONTRACT_ADDRESS": self.channel.address,
             "TIMP_PROVIDER_ADDRESS": PROVIDER_SLOT,
             "TIMP_RATES": RATES_SLOT,
-            "TIMP_EPHEMERAL_KEYS": "1",
         }
-        self.template = render((PROTOCOL / "enclave/docker-compose.gpu-tdx.yml").read_text("utf-8"), env)
+        self.app_compose = market_app_compose(
+            (PROTOCOL / "enclave/docker-compose.gpu-tdx.yml").read_text("utf-8"), env
+        )
+        self.template = self.app_compose["docker_compose_file"]
         self.model = provider_settings(self.template)["TIMP_MODEL_ID"]
-        sample = SimulatedMachine(compose=self.template)
+        sample = SimulatedMachine(app_compose=self.app_compose)
+        approved = {k: v for k, v in self.app_compose.items() if k not in ("docker_compose_file", "name")}
         platform = {r: sample.registers[r].hex() for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2")}
         sample.close()
         self.policy_data = {
             "chain_id": self.w3.eth.chain_id,
             "contract": self.channel.address,
-            "models": {self.model: {"compose": self.template, "app_compose": {}}},
+            "models": {self.model: {"compose": self.template, "app_compose": approved}},
             "platforms": [platform],
             "allow_private_hosts": True,
         }

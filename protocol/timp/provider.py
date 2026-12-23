@@ -2987,6 +2987,9 @@ class ProviderService:
                     raise RuntimeError("attestation is temporarily unavailable")
                 self._shared_retry_at = now + 5.0
                 report = self.signer.attestation_report(nonce, tls_pubkey_sha256=self._tls_pubkey_sha256)
+                gpu = report.get("gpu_evidence")
+                if gpu is not None and gpu.get("collected") is not True:
+                    raise RuntimeError("GPU evidence is temporarily unavailable")
                 self._shared_reports = {
                     n: r for n, r in self._shared_reports.items() if n in self._shared_nonces[1]
                 } | {nonce: report}
@@ -5801,7 +5804,23 @@ def _parse_confirmations_env(raw: str | None) -> int | None:
     return value
 
 
+def _load_operator_settings(path: Path = Path("/run/timp-operator.json")) -> None:
+    """Read the two settings that an open-market operator supplies outside the measured compose file.
+
+    Market machines have no key service, so dstack cannot give them encrypted variables. Nothing
+    here may affect what the provider does with prompts: a dishonest RPC can only deny service.
+    """
+    if not path.is_file():  # /dev/null unless this is a market deployment
+        return
+    settings = json.loads(path.read_text("utf-8"))
+    for name in ("TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN"):
+        if not isinstance(settings.get(name), str) or not settings[name]:
+            raise ValueError(f"operator settings need {name}")
+        os.environ[name] = settings[name]
+
+
 def _build_service_from_env() -> ProviderService:
+    _load_operator_settings()
     model_id = os.environ.get("TIMP_MODEL_ID", "dev-deterministic-v1")
     signer_mode = os.environ.get("TIMP_SIGNER_MODE", "dev").lower()
     require_gpu_attestation = os.environ.get("TIMP_REQUIRE_GPU_ATTESTATION", "0") == "1"

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -18,6 +18,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import shutil
@@ -58,9 +59,10 @@ _EPOCH_LAG = 20
 
 PAGE_SIZE = 100
 MAX_LISTINGS = 20_000
-WAVE = 16
-MAX_PROBES = 200
-SEARCH_SECONDS = 60.0
+WAVE = 16  # Doubles while too few machines pass, so that slow fakes delay a search less.
+MAX_WAVE = 64
+MAX_PROBES = 1_000
+SEARCH_SECONDS = 120.0
 KNOWN_GOOD_SLOTS = 5
 WANT_QUALIFIED = 3
 PROBE_SECONDS = 10.0
@@ -130,10 +132,13 @@ def model_key(name: str) -> bytes:
 
 
 def epoch_nonces(w3: Any) -> list[bytes]:
-    """Return the current shared challenge, then the previous one."""
+    """Return the current shared challenge, then its neighbours.
+
+    A provider accepts all of them, because its node may be some blocks ahead of or behind the buyer's.
+    """
     head = int(w3.eth.block_number)
     current = max(0, (head - _EPOCH_LAG) // EPOCH_BLOCKS * EPOCH_BLOCKS)
-    numbers = [current] if current == 0 else [current, current - EPOCH_BLOCKS]
+    numbers = [n for n in (current, current - EPOCH_BLOCKS, current + EPOCH_BLOCKS) if 0 <= n <= head]
     return [bytes(w3.eth.get_block(n)["hash"]) for n in numbers]
 
 
@@ -174,8 +179,8 @@ def _is_public(address: str) -> bool:
 class _GuardedDial:
     """Open one connection to a public address and cut it off after a fixed total time.
 
-    The address is checked on the connected socket, before any byte is sent, so a DNS answer that
-    changes between check and use does not matter. Ordinary socket timeouts restart on every byte.
+    It connects to the exact address that it checked, so a DNS answer that changes later does not
+    matter. Ordinary socket timeouts restart on every byte, and DNS lookups have no timeout.
     """
 
     def __init__(self, seconds: float, allow_private: bool) -> None:
@@ -184,17 +189,48 @@ class _GuardedDial:
         self._timers: list[threading.Timer] = []
         self._handles: list[socket.socket] = []
 
-    def __call__(self, address: tuple[str, int], *_args: Any, **_kwargs: Any) -> socket.socket:
+    def _remaining(self) -> float:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("provider check timed out")
-        sock = socket.create_connection(address, remaining)
+        return remaining
+
+    def _resolve(self, host: str, port: int) -> list[str]:
+        answers: queue.Queue[Any] = queue.Queue()
+
+        def lookup() -> None:
+            try:
+                answers.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+            except OSError as exc:
+                answers.put(exc)
+
+        threading.Thread(target=lookup, daemon=True).start()
         try:
-            if not self._allow_private and not _is_public(sock.getpeername()[0]):
-                raise OSError("provider address is not public")
+            answer = answers.get(timeout=self._remaining())
+        except queue.Empty:
+            raise TimeoutError("provider name lookup timed out") from None
+        if isinstance(answer, OSError):
+            raise answer
+        return list(dict.fromkeys(str(item[4][0]) for item in answer))[:3]
+
+    def __call__(self, address: tuple[str, int], *_args: Any, **_kwargs: Any) -> socket.socket:
+        host, port = address
+        error = OSError("provider name has no address")
+        for ip in self._resolve(host, port):
+            if not self._allow_private and not _is_public(ip):
+                error = OSError("provider address is not public")
+                continue
+            try:
+                return self._watch(socket.create_connection((ip, port), self._remaining()))
+            except OSError as exc:
+                error = exc
+        raise error
+
+    def _watch(self, sock: socket.socket) -> socket.socket:
+        try:
             # TLS takes over `sock`, so the timer needs its own handle on the connection.
             handle = sock.dup()
-        except BaseException:
+        except OSError:
             sock.close()
             raise
         self._handles.append(handle)
@@ -256,6 +292,8 @@ def measured_compose_hash(raw_events: Any, rtmr3: str) -> str:
         if event.get("imr") != 3:
             continue
         name, payload = str(event["event"]), bytes.fromhex(event["event_payload"])
+        if ":" in name:
+            raise ValueError("event log has an ambiguous event name")
         preimage = (0x08000001).to_bytes(4, "little") + b":" + name.encode() + b":" + payload
         register = hashlib.sha384(register + hashlib.sha384(preimage).digest()).digest()
         booted = booted or name == "system-ready"
@@ -268,6 +306,32 @@ def measured_compose_hash(raw_events: Any, rtmr3: str) -> str:
     if compose_hash is None:
         raise ValueError("the event log has no compose-hash event")
     return compose_hash
+
+
+def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
+    """Refuse to approve a configuration in which something from an earlier boot could survive.
+
+    dstack measures the configuration, not the data disk, and Docker restarts containers found on
+    that disk. Its owner could otherwise plant one, then start the approved software next to it.
+    """
+    needed = {
+        # A string "3" makes dstack versions that ignore `requirements` refuse to start.
+        "manifest_version": "3",
+        # A random disk key. With a key service, whoever runs that service could open the disk.
+        "key_provider": "none",
+        # Some names, such as COMPOSE_FILE, change what dstack runs.
+        "allowed_envs": [],
+    }
+    requirements = app_compose.get("requirements") or {}
+    if any(app_compose.get(k) != v for k, v in needed.items()) or requirements.get("ephemeral_data_disk") is not True:
+        raise ValueError(
+            f"approved app_compose for {model!r} must set manifest_version \"3\", key_provider \"none\", "
+            "an empty allowed_envs and requirements.ephemeral_data_disk"
+        )
+
+
+class NotListedError(ValueError):
+    """The machine is genuine, but no listing matches it. That is the lister's fault, not the machine's."""
 
 
 class MarketPolicy:
@@ -307,6 +371,7 @@ class MarketPolicy:
         self.models: dict[str, tuple[re.Pattern[str], str]] = {}
         for name, model in data["models"].items():
             text = model["compose"].strip("\n")
+            _require_empty_start(name, model["app_compose"])
             if text.count(PROVIDER_SLOT) != 1 or text.count(RATES_SLOT) != 1:
                 raise ValueError(f"approved compose for {name!r} needs one {PROVIDER_SLOT} and one {RATES_SLOT}")
             if 'TIMP_EPHEMERAL_KEYS: "1"' not in text:
@@ -393,22 +458,23 @@ class MarketPolicy:
 
         verify.pinned_registers = frozenset(TDX_REGISTERS)  # type: ignore[attr-defined]
         verify.shared_nonce = lambda: epoch_nonces(w3)[0]  # type: ignore[attr-defined]
+        verify.dial = self.dial  # type: ignore[attr-defined]
         return verify
+
+    def dial(self, seconds: float) -> _GuardedDial:
+        return _GuardedDial(seconds, self.allow_private_hosts)
 
     def check_machine(self, url: str, nonce: bytes) -> AttestedTerms:
         """Contact `url` and appraise the machine that answers."""
         found: list[AttestedTerms] = []
-        dial = _GuardedDial(PROBE_SECONDS, self.allow_private_hosts)
-        try:
-            verify_provider_tls_attestation(
-                clean_url(url),
-                timeout=PROBE_SECONDS,
-                nonce=nonce,
-                attestation_verifier=lambda *args: found.append(self.appraise(*args)),
-                connect=dial,
-            )
-        finally:
-            dial.close()
+
+        def verify(report: dict[str, Any], challenge: bytes, meter: str, tls_spki: str) -> None:
+            found.append(self.appraise(report, challenge, meter, tls_spki))
+
+        verify.dial = self.dial  # type: ignore[attr-defined]
+        verify_provider_tls_attestation(
+            clean_url(url), timeout=PROBE_SECONDS, nonce=nonce, attestation_verifier=verify
+        )
         return found[0]
 
 
@@ -626,27 +692,58 @@ class MarketRegistry(ProviderRegistry):
         order = (first + [url for url in order if url not in first])[:MAX_PROBES]
 
         nonce = epoch_nonces(self.w3)[0]
-        patience = PROBE_SECONDS + (90.0 if self.policy.gpus else 5.0)
+        patience = PROBE_SECONDS + (50.0 if self.policy.gpus else 5.0)
         found: list[ProviderEntry] = []
         give_up = time.monotonic() + SEARCH_SECONDS
-        for start in range(0, len(order), WAVE):
-            wave = order[start : start + WAVE]
-            # One pool for each wave: a stuck machine must not use up the time of the next wave.
-            pool = ThreadPoolExecutor(len(wave), thread_name_prefix="timp-market")
-            jobs = {pool.submit(self._check, url, groups[url], nonce, model): url for url in wave}
-            done, late = wait(jobs, timeout=patience)
-            pool.shutdown(wait=False)
-            for job in done:
-                try:
-                    found.append(job.result())
-                except Exception as exc:
-                    _LOG.info("market provider %s refused: %s", jobs[job], exc)
-                    self._refused(jobs[job])
-            for job in late:
-                self._refused(jobs[job])
+        size = WAVE
+        while order:
+            wave, order = order[:size], order[size:]
+            size = min(MAX_WAVE, size * 2)
+            for url, entry in self._check_all(wave, groups, nonce, model, patience):
+                if entry is None:
+                    self._refused(url)
+                # One machine under several names counts once, so failover reaches another machine.
+                elif all(e.expected_meter_address != entry.expected_meter_address for e in found):
+                    found.append(entry)
             if len(found) >= WANT_QUALIFIED or time.monotonic() > give_up:
                 break
         return found
+
+    def _check_all(
+        self, urls: Sequence[str], groups: Mapping[str, Sequence[Listing]], nonce: bytes, model: str, patience: float
+    ) -> list[tuple[str, ProviderEntry | None]]:
+        """Check `urls` at the same time. None means refused. Stops soon after enough machines pass."""
+        results: queue.Queue[tuple[str, ProviderEntry | Exception]] = queue.Queue()
+
+        def work(url: str) -> None:
+            try:
+                results.put((url, self._check(url, groups[url], nonce, model)))
+            except Exception as exc:
+                results.put((url, exc))
+
+        for url in urls:
+            # Daemon threads, so that a stuck check cannot keep the program from exiting.
+            threading.Thread(target=work, args=(url,), daemon=True, name="timp-market").start()
+        out: list[tuple[str, ProviderEntry | None]] = []
+        waiting, passed, until = set(urls), 0, time.monotonic() + patience
+        while waiting:
+            try:
+                url, result = results.get(timeout=max(0.0, until - time.monotonic()))
+            except queue.Empty:
+                break
+            waiting.discard(url)
+            if isinstance(result, ProviderEntry):
+                out.append((url, result))
+                passed += 1
+                if passed == WANT_QUALIFIED:
+                    until = min(until, time.monotonic() + 2.0)
+                continue
+            _LOG.info("market provider %s refused: %s", url, result)
+            if not isinstance(result, NotListedError):
+                out.append((url, None))
+        if passed < WANT_QUALIFIED:
+            out += [(url, None) for url in waiting]
+        return out
 
     def _refused(self, url: str) -> None:
         # This buyer's own network trouble looks the same, so do not drop a proven provider for long.
@@ -659,7 +756,7 @@ class MarketRegistry(ProviderRegistry):
         # count against the machine it was copied from.
         listing = next((i for i in listings if i.provider == terms.provider and i.rates == terms.rates), None)
         if listing is None or terms.model != model:
-            raise ValueError("no listing for this address matches the machine's own payee, price and model")
+            raise NotListedError("no listing for this address matches the machine's own payee, price and model")
         self.history.passed(url, listing.id)
         return ProviderEntry(
             provider_id=f"market:{listing.id}",

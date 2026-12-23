@@ -406,6 +406,8 @@ class OpenAI:
         registry_url: str | None = None,
         registry_signer: str | None = None,
         require_gpu_attestation: bool = False,
+        market_address: str | None = None,
+        market_policy: Any = None,
     ) -> None:
         if not isinstance(require_gpu_attestation, bool):
             raise ValueError("require_gpu_attestation must be a boolean")
@@ -423,8 +425,11 @@ class OpenAI:
                 raise ValueError("rpc_url is required when client is not provided")
             if not contract:
                 raise ValueError("contract is required when client is not provided")
+            market_address = market_address or os.environ.get("TIMP_MARKET_ADDRESS", "").strip() or None
+            market_policy = market_policy or os.environ.get("TIMP_MARKET_POLICY", "").strip() or None
             has_registry = (
                 registry is not None
+                or market_address is not None
                 or registry_path is not None
                 or registry_url is not None
                 or bool(os.environ.get("TIMP_REGISTRY_PATH", "").strip())
@@ -480,6 +485,8 @@ class OpenAI:
                 "registry_path": str(registry_path) if registry_path is not None else None,
                 "registry_url": registry_url,
                 "registry_signer": registry_signer,
+                "market_address": market_address,
+                "market_policy": market_policy,
             }
             if db_path is not None:
                 config_kwargs["db_path"] = db_path

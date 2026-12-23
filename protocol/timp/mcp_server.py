@@ -491,7 +491,8 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         missing.append("TIMP_RPC_URL")
     if not contract_address:
         missing.append("TIMP_CONTRACT_ADDRESS")
-    if not providers_raw and not registry_path and not registry_url:
+    market_address = source.get("TIMP_MARKET_ADDRESS", "").strip() or None
+    if not providers_raw and not registry_path and not registry_url and not market_address:
         missing.append("TIMP_PROVIDERS")
     if not private_key:
         missing.append("TIMP_BUYER_PRIVATE_KEY")
@@ -501,7 +502,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
     provider_urls = tuple(
         u.strip().rstrip("/") for u in providers_raw.split(",") if u.strip()
     )
-    if not provider_urls and not registry_path and not registry_url:
+    if not provider_urls and not registry_path and not registry_url and not market_address:
         raise ValueError("TIMP_PROVIDERS must contain at least one provider URL")
 
     kwargs: dict[str, Any] = {
@@ -526,6 +527,8 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         "registry_path": registry_path,
         "registry_url": registry_url,
         "registry_signer": registry_signer,
+        "market_address": market_address,
+        "market_policy": source.get("TIMP_MARKET_POLICY", "").strip() or None,
     }
 
     max_price = source.get("TIMP_MAX_PRICE_PER_1M_USD", "").strip()

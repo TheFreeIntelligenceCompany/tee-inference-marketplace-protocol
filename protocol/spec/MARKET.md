@@ -46,17 +46,31 @@ someone else's. A provider that runs published software needs nobody's permissio
 
 ## How a buyer picks a provider
 
-1. Read listings for the model from the chain, at one block.
+1. Read every listing for the model from the chain, at one block. Above 20,000 it reads a random sample.
 2. Drop listings that are expired, over the price cap, under the minimum bond, or have an unsafe URL.
-3. Order the rest: providers that worked before first, then **random order weighted by bond**.
-4. Contact at most 24 machines, 8 at a time, each with a hard time limit. Stop once 3 pass.
+3. Order the rest: up to 5 providers that worked before, then alternate **the largest bonds** with a
+   **random order weighted by bond**.
+4. Contact 16 machines at once, each with a hard time limit. If fewer than 3 pass, contact 32, then 64
+   at a time, for up to 2 minutes or 1,000 machines.
 5. For each machine check: genuine Intel signature, approved platform, boot log matches the signed
    register, boot log measures this exact configuration, configuration equals approved software with
    only the payee and price changed, genuine approved GPU, and payee and price equal the listing.
 6. Use the cheapest machine that passed. On failure move to the next.
-7. Repeat the checks every 5 minutes.
+7. Check known providers again every 5 minutes, and search the whole market again every hour.
 
-Splitting one bond across many listings gives the same total weight, so fake identities gain nothing.
+## What a flood costs and does
+
+Measured with one honest provider among 2,000 fakes at the 25 USDC minimum bond, half of them slow on
+purpose. That ties up $50,000 in bonds and costs $500 in fees each month.
+
+| Buyer | Honest provider's bond | Result |
+| --- | --- | --- |
+| Used this provider before | any | reconnects in under 0.1 s |
+| New | 26 USDC | contacted first in 100 of 100 orderings |
+| New | 25 USDC, equal to the fakes | found on the third search, after 216 s |
+
+A provider is therefore visible to new buyers when it bonds more than the fakes do. To push it out of
+the first 16 contacts, an attacker needs about 8 listings that each bond more than it does.
 
 ## Attacks
 
@@ -67,11 +81,14 @@ Splitting one bond across many listings gives the same total weight, so fake ide
 | # | Attack | Defence | Test |
 | --- | --- | --- | --- |
 | P1 | Run changed software that logs prompts or inflates token counts | The signed boot log must measure approved software exactly | `test_changed_software_is_refused` |
+| P1b | Start own software once, leave a container on the disk, then start approved software next to it | Approved configurations must wipe the disk at every start and lock it with a random key. A policy without this is refused | `test_policy_refuses_software_that_starts_on_a_used_disk` |
 | P2 | Fake the hardware | Intel's signature is required, and there is no option to skip it | `test_quote_without_intel_signature_is_refused` |
 | P3 | Send a genuine report from another machine | The report covers this connection's TLS key and signing key | `test_replayed_report_is_refused` |
 | P4 | Run own software under the same app, copy the keys, then switch to approved software | Market software makes new random keys at each start, inside the machine | `test_keys_are_not_recoverable_from_the_app` |
 | P5 | List a low price and charge a high one | The price is part of the measured configuration and must equal the listing | `test_listed_price_must_match_machine` |
 | P6 | Take the deposit and go offline | The client opens small channels, avoids the provider next time, and unused money returns at the deadline | `test_buyer_moves_on_after_failure` |
+| P6b | Pass the check, then have the network answer with errors or one byte at a time | Every later connection has the same address check and total time limit. Only errors about the request itself, from the checked machine, count as the buyer's fault | `test_network_that_turns_hostile_after_the_search`, `test_only_faults_of_the_provider_count_against_it` |
+| P6c | Give approved software a dishonest blockchain connection, so that it refuses paid work | Such refusals count against the provider | `test_buyer_moves_on_after_failure` |
 | P7 | Pass the GPU check with an unprotected GPU | NVIDIA evidence is verified by the buyer. Required on Base mainnet | `test_mainnet_policy_requires_gpu_check` |
 | P8 | Hide something in the configuration document, such as duplicate JSON keys or an extra start-up script | Duplicate keys are refused and every field must equal the approved value | `test_changed_software_is_refused` |
 
@@ -80,18 +97,19 @@ Splitting one bond across many listings gives the same total weight, so fake ide
 | # | Attack | Defence | Test |
 | --- | --- | --- | --- |
 | R1 | List a rival's URL under my name to collect its earnings | The machine's own payee must equal the listing owner | `test_copied_listing_neither_wins_nor_blocks_the_owner` |
-| R2 | Copy a rival's URL so buyers mark that machine as bad | Each machine is contacted once and compared with every listing for it. Only the copy fails | same test |
-| R3 | Fill the list with fakes so rivals are never contacted | Bond-weighted choice, a running fee, bounded work, and providers that worked before go first | `test_splitting_a_bond_gains_nothing`, `test_known_good_provider_survives_a_flood` |
-| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit | `test_junk_challenges_do_not_block_buyers` |
-| R5 | Point listings at a victim's website to flood it | At most one contact per address per search, and failed addresses are left alone for a while | `test_one_probe_per_address` |
+| R2 | Copy a rival's URL so buyers mark that machine as bad | Each machine is contacted once and compared with every listing for it. Only the copy fails, also when it names another model | same test, `test_unmatched_listing_is_not_held_against_the_machine` |
+| R3 | Fill the list with fakes so rivals are never contacted | Largest bonds first, a random share for others, a running fee, and providers that worked before go first. See the measurements above | `test_many_small_fakes_cannot_hide_a_larger_bond`, `test_newcomers_are_reached_in_proportion_to_their_bond`, `test_known_good_provider_survives_a_flood` |
+| R4 | Send junk check requests until a rival refuses new buyers | Buyers all use the same recent block hash as their challenge, so one report serves everyone and does not count against the limit | `test_junk_challenges_do_not_block_buyers`, `test_buyer_and_provider_may_be_some_blocks_apart` |
+| R5 | Point listings at a victim's website to flood it | One short contact per name and port, then failed ones are left alone. Someone who lists many names for one victim causes up to 1,000 small requests per new buyer | `test_one_probe_per_address` |
 
 ### Attacks on buyers' clients
 
 | # | Attack | Defence | Test |
 | --- | --- | --- | --- |
-| B1 | List a URL inside the buyer's own network | The connected address must be public. It is checked on the open socket, so changing DNS midway does not help | `test_private_addresses_are_refused` |
-| B2 | Answer one byte at a time, or never | A hard limit on the whole exchange, not on each read | `test_slow_machine_cannot_stall_search` |
+| B1 | List a URL inside the buyer's own network | The connected address must be public. The client connects to the exact address it checked, so changing DNS does not help | `test_private_addresses_are_refused` |
+| B2 | Answer one byte at a time, or never | A hard limit on the whole exchange, name lookup included. A stuck check never delays the next group | `test_slow_machine_cannot_stall_search`, `test_stuck_machines_do_not_harm_later_ones` |
 | B3 | Send a huge or malformed answer | Size limits, and any error rejects only that machine | `test_malformed_reports_are_refused` |
+| B3b | List a URL with invalid bytes, so that reading the page fails for everyone | URLs are raw bytes and are decoded one by one | `test_one_invalid_listing_does_not_hide_the_others` |
 | B4 | Put terminal control characters in a URL | Only plain `https://host[:port]` is accepted | `test_unsafe_urls_are_refused` |
 
 ### Attacks on the contract
@@ -101,7 +119,8 @@ Splitting one bond across many listings gives the same total weight, so fake ide
 | C1 | Take another provider's bond, or withdraw twice | Only the owner can withdraw, state changes before transfer | Foundry unit tests and invariant |
 | C2 | Borrow a large bond briefly to dominate selection | The fee is charged at once and the bond is locked for 7 days after leaving | `test_exit_locks_bond` |
 | C3 | Block listings by making the fee transfer fail | Fees stay in the contract and are swept separately | `test_blocked_fee_recipient_does_not_stop_market` |
-| C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone once a listing expires | Foundry unit tests |
+| C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone 3 days after a listing expires | Foundry unit tests |
+| C5 | Remove a rival in the same second that its fee runs out | The 3 days are reserved for a late renewal | `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
 
 ### Attacks by buyers
 
@@ -113,13 +132,39 @@ Splitting one bond across many listings gives the same total weight, so fake ide
 
 ## Changes inside the machine
 
-Both ship in the provider image, so a market launch needs a new image build.
+These ship in the provider image, so a market launch needs a new image build.
 
 - **New keys at each start** (`TIMP_EPHEMERAL_KEYS=1`). The current keys come from the *app*, which
   its owner can later point at different software. A restart therefore changes the machine's
   identity: buyers re-check it and open a new channel, and old deposits return at their deadline.
 - **Shared challenge.** The report for the current block-hash challenge is made once and reused.
 - The report includes the configuration document, so that buyers can compare it with the signed log.
+- **Two settings come from a file** (`/run/timp-operator.json`): the RPC URL and the outbox token.
+
+A market machine must start empty. dstack measures the configuration but not the data disk, and Docker
+restarts containers that it finds on that disk. The approved configuration therefore sets
+`requirements.ephemeral_data_disk` and `key_provider: "none"`, and needs dstack 0.6.3 or later. It has
+three costs: every start downloads the images and the model again, there are no encrypted variables,
+and there is no dstack gateway, so the operator publishes port 8788 directly.
+
+## Running a provider
+
+Set the image digests, contract, payee (`TIMP_PROVIDER_ADDRESS`) and prices (`TIMP_RATES`) as in
+`enclave/base-mainnet.env`, then write the machine's configuration:
+
+    python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml > app-compose.json
+
+Start the machine with that file and with a dstack user config that holds
+`{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "..."}`. Then:
+
+    timp market check https://host:8788 --policy policy.json
+    timp market register https://host:8788 --bond 100000000 --policy policy.json --private-key-file key
+
+The policy author runs the same render command with `TIMP_PROVIDER_ADDRESS=@PROVIDER@` and
+`TIMP_RATES=@RATES@`. `docker_compose_file` from the result becomes `compose`, and every other field
+except `name` becomes `app_compose`. `MarketPolicy` in `timp/market.py` lists the remaining fields.
+
+To run the whole market on one computer, with hostile providers: `python scripts/market_simulator.py`.
 
 ## What this does not solve
 
@@ -129,8 +174,12 @@ Both ship in the provider image, so a market launch needs a new image build.
   buyer trusts that the operator has not tampered with the hardware.
 - **Bonds are not insurance.** There is no slashing, because the contract cannot tell who caused a
   failure, and a wrong rule would let attackers destroy honest bonds. A bond only makes flooding costly.
-- **A flood that outbonds everyone** delays a first-time buyer's search. It cannot make a fake machine
-  pass, and it does not affect buyers who already have a working provider.
+- **A flood that outbonds everyone** can delay a new buyer's search by minutes or more. It cannot make a
+  fake machine pass, and it does not affect buyers who already have a working provider.
+- **GPU to workload.** The checks prove that a genuine approved GPU answered inside this machine. They
+  do not prove that this GPU produced a given answer.
+- **Real hardware.** Intel's and NVIDIA's signatures are simulated in the local tests. The empty-disk
+  settings were checked against dstack 0.6.7 source code, not on a running machine.
 - **Network floods** against one provider are absorbed by moving buyers to others, not by the protocol.
 - **A dishonest blockchain connection** can hide listings or freeze them in time. Buyers should use
   their own.
