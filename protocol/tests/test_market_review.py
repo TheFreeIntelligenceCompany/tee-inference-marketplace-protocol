@@ -14,10 +14,12 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from requests.exceptions import RequestException
 from web3.eth import Eth
 
 PROTOCOL = Path(__file__).resolve().parents[1]
@@ -677,12 +679,15 @@ def test_keeper_never_shows_the_address_of_its_node(
     ]  # fmt: skip
     try:
         keeper_module.main(command)
+        end = ""
+    except RequestException:  # With --once, Python prints this at the end.
+        end = traceback.format_exc()
     finally:
         if node == "refuses":
             server.shutdown()
             server.server_close()
     shown = capsys.readouterr()
-    text = shown.out + shown.err + caplog.text
+    text = shown.out + shown.err + caplog.text + end
     assert "the blockchain node failed" in text
     assert "SECRETKEY" not in text
 
