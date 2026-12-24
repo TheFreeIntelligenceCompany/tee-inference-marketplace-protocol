@@ -36,6 +36,7 @@ from web3 import Web3
 from timp.alerts import Alerts
 from timp.buyer import DELIVERY_CHANNEL_ABI
 from timp.keeper import (
+    CYCLE_STALL_SEC,
     _clean_token,
     DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
     KeeperConfig,
@@ -44,6 +45,8 @@ from timp.keeper import (
     ProvidersConfig,
     _gwei_to_wei,
     _NodeConnection,
+    _parse_confirmations,
+    _parse_private_key,
     _parse_providers_config,
 )
 
@@ -266,7 +269,8 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
                 metrics = snap["metrics"]
                 # `low_gas` is reported but is not a failure: a keeper below the warning level can
                 # still settle, and a 503 would make Railway reject the deployment.
-                unhealthy = metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3
+                stalled = time.time() - (metrics["last_cycle_at"] or snap["started_at"]) > CYCLE_STALL_SEC
+                unhealthy = stalled or (metrics["last_error"] is not None and metrics["consecutive_errors"] >= 3)
                 status_code = 503 if unhealthy else 200
                 self._send_json(
                     status_code,
@@ -325,13 +329,24 @@ def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
         default=os.environ.get("TIMP_PROVIDERS_CONFIG", "").strip() or None,
         help="File with all providers, as for `python -m timp.keeper` (or TIMP_PROVIDERS_CONFIG).",
     )
-    config_file = parser.parse_args(list(argv)).providers_config
+    parser.add_argument(
+        "--private-key-file",
+        default=os.environ.get("TIMP_KEEPER_PRIVATE_KEY_FILE", "").strip() or None,
+        help="File with the private key of the keeper (or TIMP_KEEPER_PRIVATE_KEY_FILE).",
+    )
+    args = parser.parse_args(list(argv))
+    config_file = args.providers_config
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     allow_unsafe = _env_flag("TIMP_ALLOW_UNSAFE_DEFAULTS")
 
     rpc_url = os.environ.get("TIMP_RPC_URL", "").strip()
     contract_address = os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
     keeper_private_key = os.environ.get("TIMP_KEEPER_PRIVATE_KEY", "").strip()
+    if args.private_key_file:
+        try:
+            keeper_private_key = Path(args.private_key_file).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError) as exc:
+            return _fatal(f"cannot read the private key file: {type(exc).__name__}")
     provider_url = (
         os.environ.get("TIMP_PROVIDER_URL", "").strip()
         or os.environ.get("TIMP_PROVIDERS", "").split(",")[0].strip()
@@ -378,6 +393,8 @@ def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
         return 2
 
     try:
+        _parse_private_key(keeper_private_key)  # Its error does not show the key.
+        confirmations = _parse_confirmations(os.environ.get("TIMP_CONFIRMATIONS", "").strip() or "15")
         outbox_token = _clean_token(outbox_token, "TIMP_OUTBOX_TOKEN")
     except ValueError as exc:
         print(f"[timp-keeper] fatal: {exc}", file=sys.stderr, flush=True)
@@ -517,6 +534,8 @@ def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
         tx_state_path=Path(state_dir) / "tx_state.json",
         expected_chain_id=expected_chain_id,
         config=config,
+        confirmations=confirmations,
+        max_gas_per_provider_per_day=_env_opt_int("TIMP_MAX_GAS_PER_PROVIDER_PER_DAY"),
         **fee_limits,
     )
 
