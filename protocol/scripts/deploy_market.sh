@@ -17,8 +17,13 @@ Required environment variables. None has a default, because no value can be chan
   ANSWER_FEE_BPS       Creator's share of each answer, in basis points (0 to 500)
   FEE_RECIPIENT        Address that receives both fees, with checksum capitals. It must be a wallet that can call
                        withdraw on MarketChannel, so not a deposit address of an exchange.
-  BLOCKLIST_OWNER      Address that can block approved software, with checksum capitals. On Base mainnet it must be a
-                       Safe that already exists on that chain.
+  BLOCKLIST_OWNER      Address that can block approved software, with checksum capitals.
+
+On Base mainnet (8453):
+  FEE_RECIPIENT and BLOCKLIST_OWNER must each be a Safe that already exists on that chain.
+  EXPECTED_SAFE_OWNER  One owner that both Safes must have, with checksum capitals. Required.
+
+On Base mainnet and Base Sepolia, TOKEN_ADDRESS must be Circle's native USDC of that chain.
 
 Optional environment variables:
   DEPLOYMENT_OUT       New file for the record (default: deployments/market-<chain id>-<UTC time>.json)
@@ -51,6 +56,10 @@ for name in RPC_URL EXPECTED_CHAIN_ID PRIVATE_KEY TOKEN_ADDRESS MIN_BOND_MICRO_U
     missing=1
   fi
 done
+if [[ "${EXPECTED_CHAIN_ID:-}" == "8453" && -z "${EXPECTED_SAFE_OWNER:-}" ]]; then
+  echo "Error: EXPECTED_SAFE_OWNER is not set. It is required on Base mainnet." >&2
+  missing=1
+fi
 if [[ "${missing}" -ne 0 ]]; then
   echo "" >&2
   usage >&2
@@ -66,7 +75,7 @@ done
 [[ "${MIN_BOND_MICRO_USDC}" -gt 0 ]] || fail "MIN_BOND_MICRO_USDC must be above 0."
 [[ "${LISTING_FEE_BPS}" -le 1000 ]] || fail "LISTING_FEE_BPS must be at most 1000."
 [[ "${ANSWER_FEE_BPS}" -le 500 ]] || fail "ANSWER_FEE_BPS must be at most 500."
-for name in TOKEN_ADDRESS FEE_RECIPIENT BLOCKLIST_OWNER; do
+for name in TOKEN_ADDRESS FEE_RECIPIENT BLOCKLIST_OWNER ${EXPECTED_SAFE_OWNER:+EXPECTED_SAFE_OWNER}; do
   # The checksum shows a typing error, which would send every fee to nobody, or let nobody block software.
   [[ "$(cast to-check-sum-address "${!name}" 2>/dev/null)" == "${!name}" ]] \
     || fail "${name} is not a checksummed address: '${!name}'."
@@ -84,15 +93,36 @@ echo "[deploy-market] Checking RPC chain ID..."
 CHAIN_ID="$(cast chain-id --rpc-url "${RPC_URL}" | tr -d '[:space:]')"
 [[ "${CHAIN_ID}" == "${EXPECTED_CHAIN_ID}" ]] \
   || fail "RPC_URL is chain '${CHAIN_ID}', but EXPECTED_CHAIN_ID is ${EXPECTED_CHAIN_ID}."
+# The token is fixed for ever, and bridged USDC and other tokens have 6 decimals too.
+usdc=""
+[[ "${CHAIN_ID}" == "8453" ]] && usdc="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+[[ "${CHAIN_ID}" == "84532" ]] && usdc="0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+[[ -z "${usdc}" || "${TOKEN_ADDRESS}" == "${usdc}" ]] \
+  || fail "TOKEN_ADDRESS on chain ${CHAIN_ID} must be ${usdc}, Circle's native USDC."
 [[ "$(cast code "${TOKEN_ADDRESS}" --rpc-url "${RPC_URL}")" != "0x" ]] \
   || fail "there is no contract at TOKEN_ADDRESS ${TOKEN_ADDRESS} on chain ${CHAIN_ID}."
 
 [[ "$(cast call "${TOKEN_ADDRESS}" "decimals()(uint8)" --rpc-url "${RPC_URL}" 2>/dev/null)" == "6" ]] \
   || fail "TOKEN_ADDRESS ${TOKEN_ADDRESS} is not a token with 6 decimals, as USDC is."
+
+# A Safe has owners and a threshold. A wallet, another contract, a failing node and Safe's shared master copy,
+# which has a threshold but no owners, do not pass.
+require_safe() {
+  local name="$1" address="${!1}" threshold owners count
+  [[ "$(cast code "${address}" --rpc-url "${RPC_URL}" 2>/dev/null)" =~ ^0x[0-9a-fA-F]{2} ]] \
+    || fail "there is no Safe at ${name} ${address} on chain ${CHAIN_ID}."
+  threshold="$(cast call "${address}" "getThreshold()(uint256)" --rpc-url "${RPC_URL}" 2>/dev/null)" || threshold=""
+  owners="$(cast call "${address}" "getOwners()(address[])" --rpc-url "${RPC_URL}" 2>/dev/null)" || owners=""
+  count="$(grep -oE '0x[0-9a-fA-F]{40}' <<<"${owners}" | wc -l | tr -d ' ')" || count=0
+  [[ "${threshold}" =~ ^[1-9][0-9]{0,3}$ && "${count}" -ge "${threshold}" ]] \
+    || fail "there is no Safe at ${name} ${address} on chain ${CHAIN_ID}."
+  grep -qF -- "${EXPECTED_SAFE_OWNER}" <<<"${owners}" \
+    || fail "EXPECTED_SAFE_OWNER ${EXPECTED_SAFE_OWNER} is not an owner of the Safe at ${name} ${address}."
+  echo "[deploy-market] ${name} ${address} is a Safe: ${threshold} of ${count} owners, ${owners}"
+}
 if [[ "${CHAIN_ID}" == "8453" ]]; then
-  # A Safe answers this. A wallet, another contract or a failing node does not.
-  [[ "$(cast call "${BLOCKLIST_OWNER}" "getThreshold()(uint256)" --rpc-url "${RPC_URL}" 2>/dev/null)" =~ ^[1-9] ]] \
-    || fail "there is no Safe at BLOCKLIST_OWNER ${BLOCKLIST_OWNER} on chain ${CHAIN_ID}."
+  require_safe FEE_RECIPIENT
+  require_safe BLOCKLIST_OWNER
 fi
 
 # Decide on the record before anything is sent, so that a finished deployment is always recorded.

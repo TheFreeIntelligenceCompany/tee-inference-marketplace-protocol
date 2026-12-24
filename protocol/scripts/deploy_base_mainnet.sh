@@ -16,6 +16,9 @@ set -euo pipefail
 #   --dry-run          Simulate via forge script without --broadcast
 #   --allow-any-chain  Bypass the chain ID == 8453 safety check (e.g. local Anvil)
 #   -h, --help         Show this help message
+#
+# The record is deployments/base-mainnet.json, or deployments/delivery-<chain id>.json on another chain.
+# An existing record is never overwritten.
 
 EXPECTED_CHAIN_ID=8453
 DEFAULT_BASE_MAINNET_USDC="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
@@ -68,7 +71,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROTOCOL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CONTRACTS_DIR="${PROTOCOL_DIR}/contracts"
 DEPLOYMENTS_DIR="${PROTOCOL_DIR}/deployments"
-DEPLOYMENT_OUT="${DEPLOYMENTS_DIR}/base-mainnet.json"
 
 missing_env=0
 if [[ -z "${BASE_MAINNET_RPC:-}" ]]; then
@@ -134,9 +136,20 @@ if [[ ! "${CHAIN_ID}" =~ ^[0-9]+$ ]]; then
 fi
 
 echo "[deploy-mainnet] RPC chain ID: ${CHAIN_ID}"
+NETWORK="base-mainnet"
+DEPLOYMENT_OUT="${DEPLOYMENTS_DIR}/base-mainnet.json"
+if [[ "${CHAIN_ID}" != "${EXPECTED_CHAIN_ID}" ]]; then
+  NETWORK="chain-${CHAIN_ID}"
+  DEPLOYMENT_OUT="${DEPLOYMENTS_DIR}/delivery-${CHAIN_ID}.json"
+fi
 if [[ "${ALLOW_ANY_CHAIN}" -ne 1 && "${CHAIN_ID}" -ne "${EXPECTED_CHAIN_ID}" ]]; then
   echo "Error: RPC returned chain ID ${CHAIN_ID}, expected Base Mainnet (${EXPECTED_CHAIN_ID})." >&2
   echo "  Pass --allow-any-chain if you intentionally want to deploy to chain ${CHAIN_ID}." >&2
+  exit 1
+fi
+
+if [[ "${DRY_RUN}" -ne 1 && -e "${DEPLOYMENT_OUT}" ]]; then
+  echo "Error: ${DEPLOYMENT_OUT} exists. A record is never overwritten; move it away first." >&2
   exit 1
 fi
 
@@ -191,7 +204,7 @@ fi
 
 mkdir -p "${DEPLOYMENTS_DIR}"
 
-python3 - "${BROADCAST_FILE}" "${DEPLOYMENT_OUT}" "${CHAIN_ID}" "${TOKEN_ADDRESS}" <<'PY'
+python3 - "${BROADCAST_FILE}" "${DEPLOYMENT_OUT}" "${CHAIN_ID}" "${TOKEN_ADDRESS}" "${NETWORK}" <<'PY'
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -220,7 +233,7 @@ if not delivery_channel:
 
 record = {
     "chain_id": chain_id,
-    "network": "base-mainnet",
+    "network": sys.argv[5],
     "token": token_address,
     "delivery_channel": delivery_channel,
     "tx_hash": delivery_tx_hash,

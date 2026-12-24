@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterator
 import json
 import os
@@ -12,8 +13,10 @@ from typing import Any
 
 from eth_account import Account
 import pytest
+from web3 import Web3
 
-from timp import devnet
+from timp import devnet, market
+from timp.client import ClientConfig
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 DEPLOYER = Account.create()
@@ -97,7 +100,7 @@ def test_all_contracts_are_deployed_and_recorded(chain: Any) -> None:
         ({"BLOCKLIST_OWNER": SAFE.lower()}, "BLOCKLIST_OWNER is not a checksummed address"),
         ({"ANSWER_FEE_BPS": "501"}, "at most 500"),
         ({"LISTING_FEE_BPS": "1%"}, "whole number"),
-        ({"EXPECTED_CHAIN_ID": "8453"}, "EXPECTED_CHAIN_ID is 8453"),
+        ({"EXPECTED_CHAIN_ID": "8453", "EXPECTED_SAFE_OWNER": SAFE}, "EXPECTED_CHAIN_ID is 8453"),
         ({"TOKEN_ADDRESS": RECIPIENT}, "no contract at TOKEN_ADDRESS"),
         ({"TOKEN_ADDRESS": "a contract that is no token"}, "not a token with 6 decimals"),
     ],
@@ -113,13 +116,102 @@ def test_deployment_stops_before_it_sends_anything(chain: Any, change: dict[str,
     assert w3.eth.block_number == block
 
 
-def test_mainnet_blocklist_needs_an_existing_safe(chain: Any, tmp_path: Path) -> None:
+def test_mainnet_needs_native_usdc_and_two_safes_of_the_expected_owner(chain: Any) -> None:
     w3, env, root = chain
-    _shim(tmp_path, "cast", '[ "$1" = chain-id ] && echo 8453 && exit 0\nexec "$REAL" "$@"')
-    block = w3.eth.block_number
-    result = _run(root, {**env, "EXPECTED_CHAIN_ID": "8453", "PATH": f"{tmp_path}:{os.environ['PATH']}"})
-    assert result.returncode == 1 and "there is no Safe at BLOCKLIST_OWNER" in result.stderr
-    assert w3.eth.block_number == block
+    subprocess.run(["forge", "build"], cwd=root / "contracts", check=True, capture_output=True)
+    artifact = json.loads((root / "contracts/out/MockSafe.sol/MockSafe.json").read_text())
+    factory = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"]["object"])
+    owner, other = SAFE, RECIPIENT
+
+    def safe(owners: list[str], threshold: int) -> str:
+        sent = factory.constructor(owners, threshold).transact({"from": w3.eth.accounts[0]})
+        return w3.eth.wait_for_transaction_receipt(sent)["contractAddress"]
+
+    good, master_copy = safe([other, owner], 2), safe([], 1)
+    native = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+    w3.provider.make_request("anvil_setCode", [native, Web3.to_hex(w3.eth.get_code(env["TOKEN_ADDRESS"]))])
+    base = {**env, "EXPECTED_CHAIN_ID": "8453", "TOKEN_ADDRESS": native, "EXPECTED_SAFE_OWNER": owner,
+            "FEE_RECIPIENT": good, "BLOCKLIST_OWNER": good}  # fmt: skip
+    w3.provider.make_request("anvil_setChainId", [8453])
+    try:
+        block = w3.eth.block_number
+        refused = [
+            ({"EXPECTED_SAFE_OWNER": ""}, "EXPECTED_SAFE_OWNER is not set"),
+            ({"EXPECTED_SAFE_OWNER": owner.lower()}, "EXPECTED_SAFE_OWNER is not a checksummed address"),
+            ({"TOKEN_ADDRESS": env["TOKEN_ADDRESS"]}, "must be 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        ]
+        stranger, too_high = safe([other], 1), safe([owner], 2)
+        block = w3.eth.block_number
+        for name in ("FEE_RECIPIENT", "BLOCKLIST_OWNER"):
+            refused += [
+                ({name: Account.create().address}, f"there is no Safe at {name}"),
+                ({name: env["TOKEN_ADDRESS"]}, f"there is no Safe at {name}"),
+                ({name: master_copy}, f"there is no Safe at {name}"),
+                ({name: too_high}, f"there is no Safe at {name}"),
+                ({name: stranger}, f"is not an owner of the Safe at {name}"),
+            ]
+        for change, message in refused:
+            result = _run(root, {**base, **change})
+            assert result.returncode == 1 and message in result.stderr, (change, result.stderr)
+        passed = _run(root, base, "--dry-run")
+        assert passed.returncode == 0, passed.stdout + passed.stderr
+        for name in ("FEE_RECIPIENT", "BLOCKLIST_OWNER"):
+            assert f"{name} {good} is a Safe: 2 of 2 owners, [{other}, {owner}]" in passed.stdout
+        assert w3.eth.block_number == block
+        w3.provider.make_request("anvil_setChainId", [84532])
+        result = _run(root, {**env, "EXPECTED_CHAIN_ID": "84532"})
+        assert "must be 0x036CbD53842c5426634e7929541eC2318f3dCF7e" in result.stderr
+    finally:
+        w3.provider.make_request("anvil_setChainId", [31337])
+
+
+def test_older_script_never_overwrites_a_record(chain: Any) -> None:
+    _, env, root = chain
+    shutil.copy2(PROTOCOL / "scripts/deploy_base_mainnet.sh", root / "scripts")
+    (root / "deployments").mkdir(exist_ok=True)
+    mainnet = root / "deployments/base-mainnet.json"
+    mainnet.write_text("keep")
+    script = str(root / "scripts/deploy_base_mainnet.sh")
+    run_env = {**os.environ, "BASE_MAINNET_RPC": env["RPC_URL"], "PRIVATE_KEY": KEY, "TOKEN_ADDRESS": env["TOKEN_ADDRESS"],
+               "BASESCAN_API_KEY": ""}  # fmt: skip
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([script, "--allow-any-chain"], env=run_env, capture_output=True, text=True, timeout=300)
+
+    done = run()
+    assert done.returncode == 0, done.stdout + done.stderr
+    record = root / "deployments/delivery-31337.json"
+    assert json.loads(record.read_text())["network"] == "chain-31337" and mainnet.read_text() == "keep"
+    first = record.read_text()
+    again = run()
+    assert again.returncode == 1 and "never overwritten" in again.stderr and record.read_text() == first
+
+
+def test_collect_refuses_the_payment_contract_as_recipient(
+    chain: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w3, env, _ = chain
+    channels, _abi = devnet._deploy_contract(w3, w3.eth.accounts[0], "DeliveryChannel", env["TOKEN_ADDRESS"])
+    key = tmp_path / "key"
+    key.write_text(KEY)
+    key.chmod(0o600)
+    parser = argparse.ArgumentParser()
+    market.add_cli(parser.add_subparsers())
+    args = parser.parse_args(
+        ["market", "collect", "--rpc-url", env["RPC_URL"], "--market", env["TOKEN_ADDRESS"],
+         "--contract", channels.address, "--private-key-file", str(key), "--to", channels.address]
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="payment contract itself"):
+        market.run_cli(args)
+
+
+@pytest.mark.parametrize("seconds", [29 * 86_400 + 1, 1_900_000_000])
+def test_client_refuses_a_deposit_longer_than_the_contract_allows(seconds: int) -> None:
+    with pytest.raises(ValueError, match="at most 29 days"):
+        ClientConfig(
+            contract_address=RECIPIENT, rpc_url="http://127.0.0.1:1", expected_chain_id=31337,
+            budget_micro_usdc=1, channel_deadline_sec=seconds,
+        )  # fmt: skip
 
 
 def test_failed_deployment_leaves_no_record(chain: Any, tmp_path: Path) -> None:

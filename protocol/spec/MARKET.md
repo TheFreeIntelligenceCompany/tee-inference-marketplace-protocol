@@ -454,15 +454,21 @@ To run the whole market on one computer, with hostile providers: `python scripts
 
 It deploys `ProviderMarket`, `MarketChannel` and `SoftwareBlocklist` together and writes a new file in `deployments/`. The fees, their
 recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
-`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. The owner of the blocklist must be a Safe
-that already exists on Base mainnet. Write the address of the blocklist into the policy. If the script stops early, it
+`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. On Base mainnet the fee recipient and
+the owner of the blocklist must each be a Safe that already exists there, `EXPECTED_SAFE_OWNER` must be one owner of both,
+and the token must be Circle's native USDC. Write the address of the blocklist into the policy. If the script stops early, it
 records what is on the chain.
 
 Anybody can send the collected listing fees to the recipient:
 
     cast send MARKET_ADDRESS "sweepFees()" --rpc-url URL --private-key KEY
 
-The recipient collects its share of the answers with `timp market collect`, as a provider does.
+The recipient collects its share of the answers by sending `withdraw()` or `withdrawTo(address)` to `MarketChannel`
+from its own address. A Safe does this with one of its own transactions; `timp market collect` needs a private key file
+and is for providers.
+
+A deposit's deadline can be at most 30 days ahead; `open` refuses a later one. A buyer is an ordinary key, also one
+with an EIP-7702 delegation. Other contracts can only open a channel in the EIP-1271 mode, which providers refuse.
 
 ## What this does not solve
 
