@@ -122,6 +122,10 @@ class CollateralError(ValueError):
     """Intel's certificates could not be downloaded, so nothing is known about the machine."""
 
 
+class BlockedSoftwareError(ValueError):
+    """The machine runs what the policy approved, but the publisher of the policy has blocked it since."""
+
+
 def _read_bounded(stream: Any, max_bytes: int, label: str = "response") -> bytes:
     data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:

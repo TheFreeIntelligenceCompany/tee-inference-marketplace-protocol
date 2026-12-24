@@ -18,7 +18,7 @@ Required environment variables. None has a default, because no value can be chan
   FEE_RECIPIENT        Address that receives both fees, with checksum capitals. It must be a wallet that can call
                        withdraw on MarketChannel, so not a deposit address of an exchange.
   BLOCKLIST_OWNER      Address that can block approved software, with checksum capitals. On Base mainnet it must be a
-                       contract, such as a Safe that already exists on that chain.
+                       Safe that already exists on that chain.
 
 Optional environment variables:
   DEPLOYMENT_OUT       New file for the record (default: deployments/market-<chain id>-<UTC time>.json)
@@ -89,8 +89,10 @@ CHAIN_ID="$(cast chain-id --rpc-url "${RPC_URL}" | tr -d '[:space:]')"
 
 [[ "$(cast call "${TOKEN_ADDRESS}" "decimals()(uint8)" --rpc-url "${RPC_URL}" 2>/dev/null)" == "6" ]] \
   || fail "TOKEN_ADDRESS ${TOKEN_ADDRESS} is not a token with 6 decimals, as USDC is."
-if [[ "${CHAIN_ID}" == "8453" && "$(cast code "${BLOCKLIST_OWNER}" --rpc-url "${RPC_URL}")" == "0x" ]]; then
-  fail "there is no Safe at BLOCKLIST_OWNER ${BLOCKLIST_OWNER} on chain ${CHAIN_ID}."
+if [[ "${CHAIN_ID}" == "8453" ]]; then
+  # A Safe answers this. A wallet, another contract or a failing node does not.
+  [[ "$(cast call "${BLOCKLIST_OWNER}" "getThreshold()(uint256)" --rpc-url "${RPC_URL}" 2>/dev/null)" =~ ^[1-9] ]] \
+    || fail "there is no Safe at BLOCKLIST_OWNER ${BLOCKLIST_OWNER} on chain ${CHAIN_ID}."
 fi
 
 # Decide on the record before anything is sent, so that a finished deployment is always recorded.

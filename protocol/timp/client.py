@@ -44,6 +44,7 @@ from timp.buyer import (
     BuyerWallet,
     ChannelFundingError,
     ChannelRecord,
+    BlockedSoftwareError,
     CollateralError,
     DailyLimitError,
     IdempotencyConflictError,
@@ -498,9 +499,9 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
 
 
 def _is_unjudged(exc: BaseException | None) -> bool:
-    """Whether Intel's certificates were missing, so that this says nothing about the provider."""
+    """Whether this says nothing about the provider: Intel's certificates were missing, or its software was blocked."""
     while exc is not None:
-        if isinstance(exc, CollateralError):
+        if isinstance(exc, (CollateralError, BlockedSoftwareError)):
             return True
         exc = exc.__cause__
     return False
@@ -1885,6 +1886,7 @@ class TimpClient:
                 )
             deposit = min(target_deposit, usdc_balance)
             self._check_daily_limit(min_capacity)  # Others may have spent while this waited for the lock.
+            self._refuse_blocked(quote.provider_url, quote.meter_address)
             deadline = int(time.time()) + self.config.channel_deadline_sec
 
             ch_id = self._wallet.open_channel(
@@ -1908,6 +1910,10 @@ class TimpClient:
     # ------------------------------------------------------------------
     # Transport Pinning & On-Chain Auto-Recovery
     # ------------------------------------------------------------------
+
+    def _refuse_blocked(self, provider_url: str, meter: str) -> None:
+        if self._registry is not None and self._registry.open_market:
+            self._registry.require_not_blocked(provider_url, meter)
 
     def _ensure_provider_transport_pinned(
         self,
@@ -2429,6 +2435,8 @@ class TimpClient:
                 ).job_id
             else:
                 bound_job_id = req_job_id
+            # Now another provider can still take the request. After the authorization, none can.
+            self._refuse_blocked(channel.provider_url, channel.meter_addr)
             idem_rec, created = self._wallet.authorize_or_resume_job(
                 idempotency_key=idem_key,
                 request_fingerprint=self._fingerprint_for_entry(
@@ -2512,8 +2520,7 @@ class TimpClient:
             infer_payload["parallel_tool_calls"] = parallel_tool_calls
 
         try:
-            if self._registry is not None and self._registry.open_market:
-                self._registry.require_not_blocked(channel.provider_url, channel.meter_addr)
+            self._refuse_blocked(channel.provider_url, channel.meter_addr)
             try:
                 provider_resp = default_provider_infer(
                     channel.provider_url,

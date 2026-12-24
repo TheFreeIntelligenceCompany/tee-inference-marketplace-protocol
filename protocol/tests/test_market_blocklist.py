@@ -98,24 +98,50 @@ def test_new_client_pays_nothing_to_blocked_software(alone: LocalMarket, part: s
     assert client.registry.history.get(item.url)[1] == 0, "blocked software is not a failure of the machine"
 
 
-def test_software_blocked_during_the_deposit_gets_no_prompt(
-    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("moment", ["before the deposit", "after the deposit"])
+def test_software_blocked_during_a_request_moves_it_to_another_provider(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
-    item = alone.provider()
+    approve_two_versions(alone)
+    broken = alone.provider((200_000, 40_000, 800_000, 800_000))
+    good = alone.provider(compose_edit=NEW)
+    assert broken.register() == 0 and good.register() == 0
+    software, client, reached = software_of(alone, broken), alone.buyer(), prompts_to(broken, monkeypatch)
+    late: list[int] = []
+
+    def block_once() -> None:
+        if not late:
+            late.append(1)
+            block(alone, software)
+            a_minute_later(client)
+
+    if moment == "before the deposit":
+        real_limit = client._check_daily_limit  # The last step before the deposit.
+        monkeypatch.setattr(client, "_check_daily_limit", lambda amount: (block_once(), real_limit(amount))[1])
+    else:
+        real = client.ensure_channel
+        monkeypatch.setattr(client, "ensure_channel", lambda *a, **k: (real(*a, **k), block_once())[0])
+    assert client.chat(alone.model, ASK, max_tokens=16).provider_url == good.url
+    paid = [c.provider_url for c in client._wallet.list_channels(active_only=False)]
+    assert late and reached == [] and paid.count(broken.url) == (moment == "after the deposit")
+    for name in (broken.url, f"payee:{broken.account.address}"):
+        assert client.registry.history.get(name)[1] == 0, "the provider is not at fault"
+
+
+def test_channel_is_not_opened_directly_with_blocked_software(alone: LocalMarket) -> None:
+    item, client = alone.provider(), alone.buyer()
     assert item.register() == 0
-    software, client, reached = software_of(alone, item), alone.buyer(), prompts_to(item, monkeypatch)
-    real = client.ensure_channel
+    assert client.registry.select_providers(alone.model)
+    block(alone, software_of(alone, item))
+    a_minute_later(client)
+    with pytest.raises(ValueError, match="has blocked what this machine runs"):
+        client.ensure_channel(alone.model, 1_000, provider_url=item.url)
+    assert client._wallet.list_channels(active_only=False) == []
 
-    def slow(*args: Any, **kwargs: Any) -> Any:
-        channel = real(*args, **kwargs)
-        block(alone, software)
-        a_minute_later(client)
-        return channel
 
-    monkeypatch.setattr(client, "ensure_channel", slow)
-    with pytest.raises(Exception, match="has blocked what this machine runs"):
-        client.chat(alone.model, ASK, max_tokens=16)
-    assert reached == []
+def test_hanging_node_delays_a_request_only_briefly(alone: LocalMarket) -> None:
+    provider = alone.buyer().registry._impatient.provider
+    assert provider.get_request_kwargs()["timeout"] == 5.0 and provider.exception_retry_configuration is None
 
 
 @pytest.mark.parametrize("blocked", [False, True])

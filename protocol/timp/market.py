@@ -37,7 +37,9 @@ from web3 import Web3
 from web3.exceptions import Web3Exception
 
 from timp.buyer import (
+    BlockedSoftwareError,
     CollateralError,
+    ProviderRestartedError,
     TLSPinMismatchError,
     _build_pinned_ssl_context,
     _decode_quote_bytes,
@@ -84,6 +86,7 @@ KNOWN_COOLDOWN = 60.0
 MISMATCH_SECONDS = 600.0
 DRAIN_POLL_SECONDS = 3.0
 BLOCKLIST_SECONDS = 60.0
+BLOCKLIST_TIMEOUT = 5.0
 MAX_BLOCKLIST_AGE = 600.0  # While the blockchain node fails, an earlier answer is good for this long.
 DEFAULT_MAX_PRICE = 100_000_000  # Also the default in `TimpConfig`.
 
@@ -376,10 +379,6 @@ def _difference(text: str, compose: str, approved: Mapping[str, Any], doc: Mappi
 
 class NotListedError(ValueError):
     """The machine is genuine, but no listing matches it. That is the lister's fault, not the machine's."""
-
-
-class BlockedSoftwareError(ValueError):
-    """The machine runs what the policy approved, but the publisher of the policy has blocked it since."""
 
 
 def approval_id(item: Mapping[str, Any]) -> bytes:
@@ -777,6 +776,13 @@ class MarketRegistry(ProviderRegistry):
         self._approvals: dict[str, frozenset[bytes]] = {}  # What each of them relies on.
         self._blocked: frozenset[bytes] = frozenset()
         self._blocklist_lock = threading.Lock()
+        # Every request may wait for this read, so a hanging node must not hold it for minutes.
+        self._impatient = w3
+        if isinstance(w3.provider, Web3.HTTPProvider):
+            options = {**w3.provider.get_request_kwargs(), "timeout": BLOCKLIST_TIMEOUT}
+            self._impatient = Web3(
+                Web3.HTTPProvider(w3.provider.endpoint_uri, request_kwargs=options, exception_retry_configuration=None)
+            )
         self._blocklist_read = self._blocklist_next = -math.inf
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
         self._named: set[str] = set()  # Checked only because a request named them. Others do not use them.
@@ -789,21 +795,23 @@ class MarketRegistry(ProviderRegistry):
         if self.policy.blocklist is None:
             return self._blocked
         with self._blocklist_lock:
-            now = time.monotonic()
-            if now >= self._blocklist_next or now - self._blocklist_read > MAX_BLOCKLIST_AGE:
+            # The time of day, because the other clock stops while a laptop sleeps.
+            now = time.time()
+            too_old = not 0 <= now - self._blocklist_read <= MAX_BLOCKLIST_AGE
+            if too_old or now >= self._blocklist_next:
                 try:
                     # Nothing is ever unblocked, so a node that is behind cannot take a name back.
-                    self._blocked |= read_blocked(self.w3, self.policy.blocklist, list(self.policy.approvals))
+                    self._blocked |= read_blocked(self._impatient, self.policy.blocklist, list(self.policy.approvals))
                     self._blocklist_read = now
                 except Exception as exc:
-                    if now - self._blocklist_read > MAX_BLOCKLIST_AGE:
+                    if too_old:
                         # This type says that no provider is at fault. The cause can hold the node's API key.
                         raise Web3Exception(
                             f"cannot read the software blocklist {self.policy.blocklist} ({type(exc).__name__}); "
                             "nothing was sent to a provider"
                         ) from None
                     _LOG.warning("could not read the software blocklist: %s", type(exc).__name__)
-                self._blocklist_next = now + BLOCKLIST_SECONDS
+                self._blocklist_next = time.time() + BLOCKLIST_SECONDS
             return self._blocked
 
     def drop_blocked(self) -> None:
@@ -817,14 +825,18 @@ class MarketRegistry(ProviderRegistry):
                 self._searched.clear()
 
     def require_not_blocked(self, url: str, meter: str) -> None:
-        """The last check before a prompt leaves."""
+        """Call this directly before a deposit, a payment authorization or a prompt."""
         if self.policy.blocklist is None:
             return
         blocked, meter = self.read_blocklist(), to_checksum_address(meter)
         if meter not in self._approvals:  # An earlier program chose this machine.
-            terms = self.policy.check_machine(url, epoch_nonces(self.w3)[0])
+            try:
+                nonce = epoch_nonces(self.w3)[0]
+            except Exception as exc:  # Its text can hold the node's API key.
+                raise Web3Exception(f"cannot read the current block ({type(exc).__name__})") from None
+            terms = self.policy.check_machine(url, nonce)
             if terms.meter != meter:
-                raise ValueError("the machine has restarted since this request was authorized")
+                raise ProviderRestartedError("the machine has restarted since this request was authorized")
             self._approvals[meter] = terms.approvals
         self._refuse_blocked(self._approvals[meter] & blocked)
 

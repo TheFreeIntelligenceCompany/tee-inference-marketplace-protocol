@@ -302,7 +302,8 @@ providers have moved. `timp market check` says which version a machine runs.
 A policy file stays on each buyer's computer, so a mistake in approved software needs another way to reach them.
 The field `blocklist` names a `SoftwareBlocklist` contract. On Base mainnet the client refuses a policy without it.
 
-The client reads it at most once a minute: before it chooses a provider or pays a deposit, and again just before a prompt leaves. A
+The client reads it at most once a minute: before it chooses a provider, directly before a deposit and a payment
+authorization, and again just before a prompt leaves. A
 machine that relies on a blocked entry gets no new deposit and no prompt, also if a channel with it is open. If the
 blockchain node fails, the last answer is good for 10 minutes. Then the client stops, because it cannot know.
 
