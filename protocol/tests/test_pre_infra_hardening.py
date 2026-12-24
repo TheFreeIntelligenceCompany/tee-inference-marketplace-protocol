@@ -368,6 +368,7 @@ class PreInfraHardeningTests(unittest.TestCase):
         )
 
         fake_w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=lambda *_: {"result": hex(1_000_000_000)}),
             eth=SimpleNamespace(
                 chain_id=CHAIN_ID,
                 max_priority_fee=1_000_000_000,
@@ -392,6 +393,8 @@ class PreInfraHardeningTests(unittest.TestCase):
             fake_w3,
             fake_contract,
             sender=KEEPER_ADDR,
+            max_fee_per_gas_wei=50_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
             private_key=KEEPER_PRIVKEY,
             max_fee_bumps=2,
             tx_receipt_timeout_sec=0.1,
@@ -961,6 +964,7 @@ class PreInfraHardeningTests(unittest.TestCase):
 
         fake_contract = SimpleNamespace(address=CONTRACT_ADDR)
         fake_w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=lambda *_: {"result": hex(1_000_000_000)}),
             eth=SimpleNamespace(
                 chain_id=CHAIN_ID,
                 max_priority_fee=1_000_000_000,
@@ -986,6 +990,8 @@ class PreInfraHardeningTests(unittest.TestCase):
             fake_w3,
             fake_contract,
             sender=KEEPER_ADDR,
+            max_fee_per_gas_wei=50_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
             private_key=KEEPER_PRIVKEY,
             max_fee_bumps=0,
             tx_receipt_timeout_sec=0.05,

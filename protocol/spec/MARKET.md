@@ -215,8 +215,22 @@ It follows changes of `keeper.json` and of the policy without a restart. While a
 
 Rules such as `--min-batch-size` or `--max-gas-to-value-ratio` (with `--eth-usd-price`) make the keeper wait for cheaper settlement. They
 never drop a job. A hold ends `--max-batch-wait-seconds` after the job, or after 15 minutes if that is 0. The gas rules
-hold for at least 15 minutes. A job that ends within 5 minutes is never held, and neither is any job of a provider
-that drains.
+hold for at least 15 minutes. A job that ends within 5 minutes is never held. A provider that says it drains is not held
+either, for 30 minutes, at most once in 6 hours.
+
+A provider decides how many jobs it shows and how small they are. `--max-gas-per-provider-per-day` limits the gas that
+the jobs of one provider may use in a UTC day, whatever their deadlines. There is no limit without it. The count is
+kept beside the transaction state file.
+
+The keeper settles only channels whose buyer is an ordinary account, the only kind that providers admit. A job whose
+transaction reverts is tried again after a minute, then after 5 and 25 minutes, then hourly, until its time ends.
+
+A job stays unacknowledged until its payment is `--confirmations` blocks deep, 15 by default. If the node cannot read
+that block, the keeper settles all the same and acknowledges later.
+
+Per gas the keeper pays at most `--max-fee-gwei` (10) with a tip of at most `--max-priority-fee-gwei` (0.5). The tip is
+the one that the node suggests, or the last one it suggested, or 0.01 gwei. If a saved transaction can no longer be
+mined, because its number is above the next free one of the wallet, the keeper sends at the free number after 5 minutes.
 
 #### In Docker
 
@@ -232,17 +246,21 @@ that drains.
        TIMP_EXPECTED_CHAIN_ID=8453
        TIMP_KEEPER_PRIVATE_KEY=...
 
+   Instead of the last line, `TIMP_KEEPER_PRIVATE_KEY_FILE=/config/keeper.key` reads the key from a file that you put
+   into `keeper/config/`.
+
 3. Start it with `docker compose -f keeper/docker-compose.yml up -d --build`.
 
 The image holds `dcap-qvl` and NVIDIA's `nvattest` for the check of a machine, and runs only on amd64. By default the
 container settles up to 8 jobs together and holds a job for up to 5 minutes. `TIMP_MIN_BATCH_SIZE`,
-`TIMP_MAX_BATCH_WAIT_SECONDS`, `TIMP_MAX_FEE_GWEI` and `TIMP_MAX_PRIORITY_FEE_GWEI` change its limits. A keeper that
+`TIMP_MAX_BATCH_WAIT_SECONDS`, `TIMP_MAX_FEE_GWEI`, `TIMP_MAX_PRIORITY_FEE_GWEI`, `TIMP_CONFIRMATIONS` (15, or
+`finalized`) and `TIMP_MAX_GAS_PER_PROVIDER_PER_DAY` (none) change its limits. A keeper that
 has one fixed provider in `TIMP_PROVIDER_URL` and the variables that belong to it goes on without a change. To move
 it to a file, remove those variables and keep its data volume.
 
 `http://127.0.0.1:8080/healthz` and `/api/status` show for each provider whether it is reached and verified, its jobs
 that are close to their end or were lost, and the end of its listing. Everybody who reaches this port can read them.
-`/healthz` answers 503 only when cycles fail or no provider can be reached.
+`/healthz` answers 503 only when cycles fail, no provider can be reached, or no cycle has ended for 15 minutes.
 
 Never run two keepers with one wallet: they would use the same transaction numbers. Give each its own key.
 
@@ -260,7 +278,8 @@ for 5 minutes. If the webhook refuses a message or is down, the program tries ag
 | `TIMP_ALERT_LISTING_DAYS` | 5 | Keeper: the paid time of a listing ends within these days. Needs `TIMP_MARKET_ADDRESS`, and `market_policy` in `keeper.json` |
 | `TIMP_ALERT_LOW_USDC` | 1 | `timp up`: less USDC than this is left, open deposits included |
 
-The keeper also reports jobs that ended without payment, and a fee limit that stops settlement. `timp up` looks for a
+The keeper also reports jobs that ended without payment, a fee limit that stops settlement, and, at once, a cycle that
+has not ended after 15 minutes. `timp up` looks for a
 missing provider only after a request has failed.
 
 An alert names wallets, providers and models. It never contains a key, a token, the address of the blockchain node, a

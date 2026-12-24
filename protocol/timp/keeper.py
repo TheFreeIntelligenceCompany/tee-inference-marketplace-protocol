@@ -43,7 +43,6 @@ from web3.logs import DISCARD
 from .alerts import REPEAT_SECONDS, Alerts, setting
 from .recovery import DELIVERY_CHANNEL_ABI
 from .wire import (
-    AUTH_EIP1271,
     AUTH_EOA_ONLY,
     MAX_PACKAGE,
     MIN_PACKAGE,
@@ -72,9 +71,9 @@ DEFAULT_TX_RECEIPT_TIMEOUT_SEC = 120.0
 DEFAULT_UNCONFIRMED_INTENT_GRACE_SEC = 15.0
 # Voucher lifetime: once a stuck tx is this old its batch can no longer be rebuilt or paid.
 DEFAULT_STUCK_TX_REPLACE_SEC = 300.0
-DEFAULT_FALLBACK_PRIORITY_FEE_WEI = 1_000_000_000  # 1 gwei
-DEFAULT_MAX_FEE_PER_GAS_WEI = 50_000_000_000  # 50 gwei
-DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI = 5_000_000_000  # 5 gwei
+DEFAULT_FALLBACK_PRIORITY_FEE_WEI = 10_000_000  # 0.01 gwei
+DEFAULT_MAX_FEE_PER_GAS_WEI = 10_000_000_000  # 10 gwei
+DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI = 500_000_000  # 0.5 gwei
 MAX_RPC_RETRY_AFTER_SEC = 30.0
 MAX_OUTBOX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_OUTBOX_PAGES = 50
@@ -92,6 +91,14 @@ _ADAPTIVE_PAGE_RECOVERY_CLEAN_PAGES = 3
 _ADAPTIVE_PAGE_STEP_UP = 2
 _MAX_SETTLED_COORDS_CACHE = 4096
 _MAX_FIRST_SEEN_CACHE = 4096
+# A job whose transaction reverted waits this long, five times longer after each further revert, at most an hour.
+REVERT_BACKOFF_SEC = 60.0
+MAX_REVERT_BACKOFF_SEC = 3_600.0
+# A provider that says it drains gets its jobs settled at any price for this long, once in each period.
+DRAINING_HONOUR_SEC = 1_800.0
+DRAINING_PERIOD_SEC = 21_600.0
+# A cycle that has not ended after this time hangs. A stuck transaction can hold a normal cycle for over 8 minutes.
+CYCLE_STALL_SEC = 900.0
 MARKET_CHECK_INTERVAL_SEC = 60.0
 MARKET_FIRST_CHECK_SEC = 60.0
 PROBLEM_LOG_INTERVAL_SEC = 60.0
@@ -343,6 +350,19 @@ class _DeadlineHTTPResponse(http.client.HTTPResponse):
                     pass
 
 
+def _connect_within(conn: http.client.HTTPConnection, connect: Any, deadline: float) -> None:
+    """Run `connect` with one time limit over the name lookup, at most 3 addresses, and the TLS handshake."""
+    from .market import _GuardedDial
+
+    # The owner names the providers, so private and loopback addresses stay allowed.
+    dial = _GuardedDial(_remaining_timeout(deadline, None), allow_private=True)
+    conn._create_connection = dial
+    try:
+        connect()
+    finally:
+        dial.close()
+
+
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection enforcing a hard monotonic wall-clock deadline across connect, send, and response."""
 
@@ -361,9 +381,10 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
         return _DeadlineHTTPResponse(sock, *args, deadline=self._deadline, **kwargs)
 
     def connect(self) -> None:
-        if self._deadline is not None:
-            self.timeout = _remaining_timeout(self._deadline, self.timeout)
-        super().connect()
+        if self._deadline is None:
+            super().connect()
+        else:
+            _connect_within(self, super().connect, self._deadline)
         if self._deadline is not None and self.sock is not None:
             self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
 
@@ -413,9 +434,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         return _DeadlineHTTPResponse(sock, *args, deadline=self._deadline, **kwargs)
 
     def connect(self) -> None:
-        if self._deadline is not None:
-            self.timeout = _remaining_timeout(self._deadline, self.timeout)
-        super().connect()
+        if self._deadline is None:
+            super().connect()
+        else:
+            _connect_within(self, super().connect, self._deadline)
         if self._deadline is not None and self.sock is not None:
             self.sock.settimeout(_remaining_timeout(self._deadline, self.timeout))
         if self._expected_spki_sha256 is not None:
@@ -893,10 +915,42 @@ class _ChannelSnapshot:
     closed: bool
 
 
+class _DailyGas:
+    """Gas used for each provider on the present UTC day, on disk so that a restart does not reset the limit."""
+
+    def __init__(self, limit: int, path: Path | None) -> None:
+        self.limit, self.path = limit, path
+        self.day, self.used = 0, {}
+        if path is not None and path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.day, self.used = int(data["day"]), {str(k): int(v) for k, v in data["used"].items()}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                logger.warning("Starting the daily gas count anew: %s", type(exc).__name__)
+
+    def spent(self, key: str) -> int:
+        today = int(time.time() // 86_400)
+        if self.day != today:
+            self.day, self.used = today, {}
+        return self.used.get(key, 0)
+
+    def add(self, key: str, gas: int) -> None:
+        self.used[key] = self.spent(key) + gas
+        if self.path is None:
+            return
+        try:
+            temporary = self.path.with_name(self.path.name + ".new")
+            temporary.write_text(json.dumps({"day": self.day, "used": self.used}), encoding="utf-8")
+            temporary.replace(self.path)
+        except OSError as exc:  # The transaction is already mined, so go on.
+            logger.warning("Could not save the daily gas count: %s", type(exc).__name__)
+
+
 class _CycleGasBudget:
     """Per-cycle and per-provider gas budget accounting."""
 
-    def __init__(self, max_cycle_gas: int | None, max_provider_gas: int | None) -> None:
+    def __init__(self, max_cycle_gas: int | None, max_provider_gas: int | None, daily: _DailyGas | None = None) -> None:
+        self.daily = daily
         self.max_cycle_gas = max_cycle_gas
         self.max_provider_gas = max_provider_gas
         self.cycle_gas_used = 0
@@ -917,9 +971,11 @@ class _CycleGasBudget:
         return self.cycle_gas_used + gas <= self.max_cycle_gas
 
     def can_afford_provider(self, url: str | None, gas: int) -> bool:
+        key = self.provider_key(url)
+        if self.daily is not None and self.daily.spent(key) + gas > self.daily.limit:
+            return False
         if self.max_provider_gas is None:
             return True
-        key = self.provider_key(url)
         return self.provider_gas_used.get(key, 0) + gas <= self.max_provider_gas
 
     def filter_affordable_providers(
@@ -928,7 +984,7 @@ class _CycleGasBudget:
         gas: int,
     ) -> tuple[list[tuple[ClaimEnvelope, str | None]], list[tuple[ClaimEnvelope, str | None]]]:
         """Split `batch` into entries whose providers can afford their gas share vs over-budget entries."""
-        if self.max_provider_gas is None or not batch:
+        if (self.max_provider_gas is None and self.daily is None) or not batch:
             return list(batch), []
         counts: dict[str, int] = {}
         for _, url in batch:
@@ -938,7 +994,7 @@ class _CycleGasBudget:
         over_budget: set[str] = set()
         for k, cnt in counts.items():
             share = max(1, (gas * cnt + total - 1) // total)
-            if self.provider_gas_used.get(k, 0) + share > self.max_provider_gas:
+            if not self.can_afford_provider(k or None, share):
                 over_budget.add(k)
         if not over_budget:
             return list(batch), []
@@ -963,6 +1019,8 @@ class _CycleGasBudget:
         for k, cnt in counts.items():
             share = (gas_used * cnt + total - 1) // total
             self.provider_gas_used[k] = self.provider_gas_used.get(k, 0) + share
+            if self.daily is not None:
+                self.daily.add(k, share)
 
 
 @dataclass
@@ -1147,6 +1205,7 @@ class SettlementReport:
     delivered: list[SettledJob] = field(default_factory=list)
     skipped: list[SkippedJob] = field(default_factory=list)
     already_paid: list[tuple[bytes, bytes]] = field(default_factory=list)
+    node_errors: int = 0  # Jobs that were left out because the node did not answer for them.
     expired_filtered: list[tuple[bytes, bytes]] = field(default_factory=list)
     acknowledged: list[tuple[bytes, bytes]] = field(default_factory=list)
     provider_errors: dict[str, str] = field(default_factory=dict)
@@ -1194,6 +1253,7 @@ class KeeperService:
         gas_limit: int = DEFAULT_GAS_LIMIT,
         max_gas_per_cycle: int | None = DEFAULT_MAX_GAS_PER_CYCLE,
         max_gas_per_provider_per_cycle: int | None = DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE,
+        max_gas_per_provider_per_day: int | None = None,
         origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
         auth_headers: Mapping[str, str] | None = None,
         allowed_identities_by_origin: Mapping[str, Iterable[tuple[str, str]]] | None = None,
@@ -1266,6 +1326,8 @@ class KeeperService:
             isinstance(max_gas_per_provider_per_cycle, bool) or max_gas_per_provider_per_cycle <= 0
         ):
             raise ValueError("max_gas_per_provider_per_cycle must be None or a positive integer")
+        if max_gas_per_provider_per_day is not None and max_gas_per_provider_per_day <= 0:
+            raise ValueError("max_gas_per_provider_per_day must be None or a positive integer")
         if outbox_page_limit < 1 or outbox_page_limit > 1000:
             raise ValueError("outbox_page_limit must be in [1, 1000]")
         if max_pages_per_origin < 1 or max_pages_per_origin > MAX_OUTBOX_PAGES:
@@ -1386,6 +1448,12 @@ class KeeperService:
             )
         else:
             self._tx_state_path = None
+        self._daily_gas: _DailyGas | None = None
+        if max_gas_per_provider_per_day is not None:
+            state = self._tx_state_path
+            self._daily_gas = _DailyGas(
+                int(max_gas_per_provider_per_day), None if state is None else state.with_name(state.name + ".gas.json")
+            )
         self._quarantine: dict[str, Any] = {}
         self._memory_quarantine: dict[str, dict[str, float]] = {}
         self._transient_cooldown: dict[str, dict[str, float]] = {}
@@ -1757,6 +1825,10 @@ class KeeperService:
         ttl = self._quarantine_ttl()
         origin_k = self._origin_key(origin)
 
+        reverted = self.__dict__.get("_reverted", {}).get((origin_k, env.channel, env.receipt.job))
+        if reverted is not None and self._monotonic_now() < reverted[1]:
+            return True
+
         # Check bounded in-memory pre-auth / local-validation quarantine first.
         mem = getattr(self, "_memory_quarantine", None)
         if isinstance(mem, dict):
@@ -1814,6 +1886,25 @@ class KeeperService:
             oldest_key = next(iter(bucket))
             bucket.pop(oldest_key, None)
         bucket[key] = now
+
+    def _record_revert(self, env: ClaimEnvelope, *, origin: str | None = None) -> None:
+        """Set a job aside whose mined transaction reverted, so that it cannot burn gas in every cycle.
+
+        The cause can pass (a reorganization, or another settlement that got there first), so the job is tried
+        again later and never dropped.
+        """
+        try:
+            if self.contract.functions.paidJob(env.channel, env.receipt.job).call():
+                return
+        except Exception:
+            pass
+        reverted: dict[tuple[str, bytes, bytes], tuple[int, float]] = self.__dict__.setdefault("_reverted", {})
+        key = (self._origin_key(origin), env.channel, env.receipt.job)
+        count = reverted.pop(key, (0, 0.0))[0] + 1
+        while len(reverted) >= _MAX_FIRST_SEEN_CACHE:
+            reverted.pop(next(iter(reverted)))
+        delay = min(MAX_REVERT_BACKOFF_SEC, REVERT_BACKOFF_SEC * 5 ** min(count - 1, 8))
+        reverted[key] = (count, self._monotonic_now() + delay)
 
     def _record_local_invalid(self, env: ClaimEnvelope, *, origin: str | None = None) -> None:
         """Record a pre-auth / local-validation invalid envelope in bounded memory only (never disk)."""
@@ -1970,6 +2061,17 @@ class KeeperService:
         assert last_exc is not None
         raise last_exc
 
+    def _paid_at_anchor(self, env: ClaimEnvelope, anchor_num: int | None = None) -> bool:
+        """Whether the payment is final. A node that cannot read that block has no final payment to show."""
+        try:
+            if anchor_num is None:
+                anchor_num = int(self._anchor_block()["number"])
+            call = self.contract.functions.paidJob(env.channel, env.receipt.job)
+            return bool(call.call(block_identifier=anchor_num))
+        except Exception as exc:
+            logger.debug("Could not read the final payment state: %s", type(exc).__name__)
+            return False
+
     def reconcile_pending(self) -> list[tuple[bytes, bytes]]:
         """Finalize acks for confirmed settlements and drop reorged/orphaned ones, isolated per origin."""
         if not self._pending_acks:
@@ -2060,6 +2162,8 @@ class KeeperService:
         if market_origin is not None and origin not in self._origin_tls_pin_bytes:
             # Never fall back to an ordinary certificate: the request carries the outbox token.
             raise RuntimeError(f"this provider has not been verified: {market_origin.error}")
+        if deadline is None:  # An acknowledgement has no budget of its own. It still must end.
+            deadline = time.monotonic() + timeout
         open_timeout = _remaining_timeout(deadline, timeout)
         pin_bytes = getattr(self, "_origin_tls_pin_bytes", None)
         if pin_bytes is None:
@@ -2516,13 +2620,13 @@ class KeeperService:
             return "local_invalid:channel_inactive"
         if env.valid_until > ch.deadline:
             return "local_invalid:valid_until_after_deadline"
-        if ch.auth_mode not in (AUTH_EOA_ONLY, AUTH_EIP1271):
-            return "local_invalid:invalid_auth_mode"
+        # Providers admit no other kind, and a contract wallet can make a claim that simulates and then reverts.
+        if ch.auth_mode != AUTH_EOA_ONLY:
+            return "local_invalid:unsupported_auth_mode"
 
         sep = self._domain_separator()
-        if ch.auth_mode == AUTH_EOA_ONLY:
-            if not verify_voucher(sep, env.voucher, env.voucher_sig, ch.buyer):
-                return "local_invalid:invalid_voucher_sig"
+        if not verify_voucher(sep, env.voucher, env.voucher_sig, ch.buyer):
+            return "local_invalid:invalid_voucher_sig"
         if not verify_receipt(sep, env.channel, env.receipt, env.witness_sig, ch.meter):
             return "local_invalid:invalid_receipt_sig"
 
@@ -2680,6 +2784,21 @@ class KeeperService:
         except Exception:
             return None
 
+    def _priority_fee(self) -> int:
+        """The tip that the node suggests, never above the limit of the owner.
+
+        Asked directly: when the node refuses, web3's `max_priority_fee` makes up a tip of at least 1 gwei.
+        """
+        try:
+            answer = self.w3.provider.make_request("eth_maxPriorityFeePerGas", [])
+            self._last_priority_fee = int(answer["result"], 16)
+        except Exception:
+            pass
+        return min(
+            getattr(self, "_last_priority_fee", DEFAULT_FALLBACK_PRIORITY_FEE_WEI),
+            getattr(self, "max_priority_fee_per_gas_wei", DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI),
+        )
+
     def _build_fee_params(
         self,
         *,
@@ -2701,12 +2820,12 @@ class KeeperService:
             base_fee = None
 
         if base_fee is not None:
-            try:
-                priority_fee = int(self.w3.eth.max_priority_fee)
-            except Exception:
-                priority_fee = DEFAULT_FALLBACK_PRIORITY_FEE_WEI
-            priority_fee = max(priority_fee, min_priority_fee)
+            priority_fee = max(self._priority_fee(), min_priority_fee)
             max_fee = max(2 * base_fee + priority_fee, min_max_fee, priority_fee)
+            # The doubled base fee is headroom. It must not stop a payment that the limit still allows.
+            cap = getattr(self, "max_fee_per_gas_wei", DEFAULT_MAX_FEE_PER_GAS_WEI)
+            if max(min_max_fee, base_fee + priority_fee) <= cap:
+                max_fee = min(max_fee, cap)
             return {
                 "maxFeePerGas": max_fee,
                 "maxPriorityFeePerGas": priority_fee,
@@ -3051,6 +3170,32 @@ class KeeperService:
                     if confirmed_nonce is not None and confirmed_nonce > inflight.nonce:
                         self._set_inflight_tx(None)
                         inflight = None
+
+                # A reorganization, or a dropped transaction of another sender, can leave the saved nonce above
+                # the next free one. Then it can never be mined, so send at the free nonce instead.
+                gap = (
+                    inflight is not None
+                    and confirmed_nonce is not None
+                    and confirmed_nonce < inflight.nonce
+                    and inflight.chain_id == chain_id
+                    and inflight.sender.lower() == self.sender.lower()
+                )
+                if not gap:
+                    self._nonce_gap_since = None
+                elif getattr(self, "_nonce_gap_since", None) is None:
+                    self._nonce_gap_since = self._monotonic_now()
+                if gap and self._monotonic_now() - self._nonce_gap_since >= self.stuck_tx_replace_sec:
+                    logger.warning(
+                        "The saved transaction at nonce=%d cannot be mined; sending at nonce=%d",
+                        inflight.nonce,
+                        confirmed_nonce,
+                    )
+                    reuse_nonce = confirmed_nonce
+                    if self._try_get_nonce("pending") != confirmed_nonce:  # Something holds this nonce.
+                        min_max_fee = self._bump_fee(inflight.max_fee)
+                        min_priority_fee = self._bump_fee(inflight.max_priority_fee)
+                    self._nonce_gap_since = None
+                    inflight = None  # The write-ahead below replaces the saved transaction.
 
                 if (
                     inflight is not None
@@ -3423,11 +3568,7 @@ class KeeperService:
             base_fee = None
 
         if base_fee is not None:
-            try:
-                priority_fee = int(self.w3.eth.max_priority_fee)
-            except Exception:
-                priority_fee = DEFAULT_FALLBACK_PRIORITY_FEE_WEI
-            return max(0, base_fee) + max(0, priority_fee)
+            return max(0, base_fee) + max(0, self._priority_fee())
 
         try:
             return max(0, int(self.w3.eth.gas_price))
@@ -3486,6 +3627,25 @@ class KeeperService:
             l1_data_cost_wei = calldata_bytes * DEFAULT_L1_CALLDATA_GAS_PER_BYTE * gas_price_wei
         return gas_units * gas_price_wei + l1_data_cost_wei
 
+    def _honours_draining(self, origin: str) -> bool:
+        """A provider chooses what it says, so its word lifts the gas rules only for a limited time.
+
+        Not kept over a restart: a provider cannot restart the keeper, and each restart allows one more window.
+        """
+        now = self._monotonic_now()
+        started: dict[str, float] = self.__dict__.setdefault("_drain_since", {})
+        since = started.get(origin)
+        if since is None or now - since >= DRAINING_PERIOD_SEC:
+            since = started[origin] = now
+        return now - since < DRAINING_HONOUR_SEC
+
+    def _new_gas_budget(self) -> _CycleGasBudget:
+        return _CycleGasBudget(
+            getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
+            getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
+            getattr(self, "_daily_gas", None),
+        )
+
     def _evaluate_batch_economics(
         self,
         live_batch: Sequence[tuple[ClaimEnvelope, str | None]],
@@ -3507,7 +3667,10 @@ class KeeperService:
 
         # The owner waits for these jobs before it stops the machine.
         draining = getattr(self, "_draining_origins", ())
-        if draining and any(self._origin_key(url) in draining for _env, url in live_batch):
+        if draining and any(
+            origin in draining and self._honours_draining(origin)
+            for origin in {self._origin_key(url) for _env, url in live_batch}
+        ):
             return None
 
         # SAFETY INVARIANT: if ANY ready claim's deadline is within `deadline_urgency_seconds`
@@ -3676,10 +3839,7 @@ class KeeperService:
             seen_paid_by_origin: set[tuple[str, bytes, bytes]] = set()
             channel_cache: dict[bytes, _ChannelSnapshot] = {}
             channel_lookups_by_origin: dict[str, int] = {}
-            gas_budget = _CycleGasBudget(
-                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
-                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
-            )
+            gas_budget = self._new_gas_budget()
             # R4-M1: Fetch the current chain head ONCE at the start of this cycle; never reuse
             # a cached timestamp across cycles or across chain reorgs.
             cycle_chain_time: int | None = None
@@ -3754,18 +3914,24 @@ class KeeperService:
 
                     if page_envs:
                         held_before = report.deferred_count
-                        first_deferred_idx = self._settle_pass(
-                            [(env, url) for env in page_envs],
-                            report=report,
-                            seen=seen,
-                            seen_paid_by_origin=seen_paid_by_origin,
-                            channel_cache=channel_cache,
-                            channel_lookups_by_origin=channel_lookups_by_origin,
-                            cycle_chain_time=cycle_chain_time,
-                            gas_budget=gas_budget,
-                            filter_expired=filter_expired,
-                            use_single_claim=use_single_claim,
-                        )
+                        try:
+                            first_deferred_idx = self._settle_pass(
+                                [(env, url) for env in page_envs],
+                                report=report,
+                                seen=seen,
+                                seen_paid_by_origin=seen_paid_by_origin,
+                                channel_cache=channel_cache,
+                                channel_lookups_by_origin=channel_lookups_by_origin,
+                                cycle_chain_time=cycle_chain_time,
+                                gas_budget=gas_budget,
+                                filter_expired=filter_expired,
+                                use_single_claim=use_single_claim,
+                            )
+                        except Exception as exc:  # The other providers must still be served.
+                            logger.error("Could not settle the jobs of %s: %s", url, type(exc).__name__)
+                            report.errors.append(f"a provider's jobs failed: {type(exc).__name__}")
+                            state["done"] = True
+                            continue
                         if report.deferred_count > held_before:
                             # Read from the start again: a newer job that ends sooner comes before the held one.
                             cursors.pop(base, None)
@@ -3853,10 +4019,7 @@ class KeeperService:
             seen_paid_by_origin: set[tuple[str, bytes, bytes]] = set()
             channel_cache: dict[bytes, _ChannelSnapshot] = {}
             channel_lookups_by_origin: dict[str, int] = {}
-            gas_budget = _CycleGasBudget(
-                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
-                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
-            )
+            gas_budget = self._new_gas_budget()
             # R4-M1: Fetch the current chain head ONCE for this settlement cycle.
             cycle_chain_time: int | None = None
             if filter_expired:
@@ -3882,6 +4045,15 @@ class KeeperService:
             if not prev_defer:
                 self._flush_quarantine()
 
+    def _skip_unread(self, env: ClaimEnvelope, url: str | None, exc: Exception, report: SettlementReport) -> None:
+        """Leave out one job that the node did not answer for, for a short time."""
+        logger.debug("Node error for job 0x%s: %s", env.receipt.job.hex(), type(exc).__name__)
+        self._record_transient_cooldown(env, origin=url)
+        report.node_errors += 1
+        report.skipped.append(
+            SkippedJob(channel=env.channel, job=env.receipt.job, reason="node_error", provider_url=url)
+        )
+
     def _settle_pass(
         self,
         sourced: Sequence[tuple[ClaimEnvelope, str | None]],
@@ -3904,11 +4076,13 @@ class KeeperService:
         anchor_num: int | None = None
         now: int | None = None
 
-        def _ensure_chain_head() -> tuple[int, int]:
+        def _ensure_chain_head() -> tuple[int | None, int]:
             nonlocal anchor_num, now
-            if anchor_num is None or now is None:
-                anchor = self._anchor_block()
-                anchor_num = int(anchor["number"])
+            if now is None:
+                try:
+                    anchor_num = int(self._anchor_block()["number"])
+                except Exception:
+                    anchor_num = None  # Nothing counts as final in this pass.
                 now = int(self.w3.eth.get_block("latest")["timestamp"])
             return anchor_num, now
 
@@ -4028,7 +4202,11 @@ class KeeperService:
 
             # H-3, M-13 & M-17 Step 6: Fetch channel terms (cached per cycle) and verify
             # origin-to-(provider, meter) binding + EIP-712 signatures BEFORE any `paidJob` RPC.
-            ch_snap = self._get_channel_state(env.channel, channel_cache)
+            try:
+                ch_snap = self._get_channel_state(env.channel, channel_cache)
+            except Exception as exc:
+                self._skip_unread(env, url, exc, report)
+                continue
             if ch_snap.buyer == ZERO_ADDRESS:
                 # M-13: An absent channel (e.g., unconfirmed or reorged) has zeroed terms;
                 # apply the short 5s cooldown instead of long identity-mismatch quarantine.
@@ -4074,28 +4252,17 @@ class KeeperService:
 
             # R3-M3 Step 7: ONLY after all offline, origin-binding, and signature checks pass,
             # read chain head and check `paidJob` on-chain.
-            cur_anchor_num, cur_now = _ensure_chain_head()
+            try:
+                cur_anchor_num, cur_now = _ensure_chain_head()
+                paid_final = cur_anchor_num is not None and self._paid_at_anchor(env, cur_anchor_num)
+                paid_latest = not (paid_final or expiring_soon) and bool(
+                    self.contract.functions.paidJob(env.channel, env.receipt.job).call()
+                )
+            except Exception as exc:
+                self._skip_unread(env, url, exc, report)
+                continue
 
-            if self.contract.functions.paidJob(env.channel, env.receipt.job).call(
-                block_identifier=cur_anchor_num
-            ):
-                # M-17: Never ACK or mark seen for an already-paid AUTH_EIP1271 row from an origin
-                # unless the origin is explicitly authorized for `(provider, meter)` AND the meter
-                # receipt signature verifies offline against `terms.meter`.
-                if ch_snap.auth_mode == AUTH_EIP1271 and url is not None:
-                    if not (
-                        self._is_origin_explicitly_authorized(url, ch_snap)
-                        and verify_receipt(sep, env.channel, env.receipt, env.witness_sig, ch_snap.meter)
-                    ):
-                        report.skipped.append(
-                            SkippedJob(
-                                channel=env.channel,
-                                job=env.receipt.job,
-                                reason="local_invalid:untrusted_origin_identity",
-                                provider_url=url,
-                            )
-                        )
-                        continue
+            if paid_final:
                 seen_paid_by_origin.add((origin_k, key[0], key[1]))
                 self._clear_claim_first_seen(key)
                 report.already_paid.append(key)
@@ -4128,21 +4295,7 @@ class KeeperService:
                 continue
 
             # If paid at latest but not yet at anchor, avoid duplicate submission without premature ack.
-            if self.contract.functions.paidJob(env.channel, env.receipt.job).call():
-                if ch_snap.auth_mode == AUTH_EIP1271 and url is not None:
-                    if not (
-                        self._is_origin_explicitly_authorized(url, ch_snap)
-                        and verify_receipt(sep, env.channel, env.receipt, env.witness_sig, ch_snap.meter)
-                    ):
-                        report.skipped.append(
-                            SkippedJob(
-                                channel=env.channel,
-                                job=env.receipt.job,
-                                reason="local_invalid:untrusted_origin_identity",
-                                provider_url=url,
-                            )
-                        )
-                        continue
+            if paid_latest:
                 seen_paid_by_origin.add((origin_k, key[0], key[1]))
                 self._clear_claim_first_seen(key)
                 report.already_paid.append(key)
@@ -4184,28 +4337,6 @@ class KeeperService:
                 )
                 continue
 
-            # M-17: For AUTH_EIP1271 rows where voucher_sig cannot be verified offline,
-            # require `eth_call` simulation to succeed BEFORE marking `(channel, job)` as seen.
-            if ch_snap.auth_mode == AUTH_EIP1271:
-                try:
-                    self.contract.functions.claim(*env.as_claim_args()).call(
-                        {"from": self.sender, "gas": self.gas_limit}
-                    )
-                except (ContractLogicError, Web3Exception, ValueError, OSError, TimeoutError) as exc:
-                    if _is_deterministic_error(exc):
-                        self._record_failure(env, deterministic=True, origin=url, persist=True)
-                    elif _is_reorg_sensitive_error(exc):
-                        self._record_transient_cooldown(env, origin=url)
-                    report.skipped.append(
-                        SkippedJob(
-                            channel=env.channel,
-                            job=env.receipt.job,
-                            reason="simulation_failed",
-                            provider_url=url,
-                        )
-                    )
-                    continue
-
             # M-17: Deduplicate `(channel, job)` ONLY after all validation checks pass.
             seen.add(key)
             idx_by_key[key] = idx
@@ -4225,56 +4356,60 @@ class KeeperService:
             if self._tx_halted_in_report(report):
                 self._skip_halted_batch(batch, report)
                 continue
-            # Re-check chain timestamp immediately before every batch submission.
-            batch_now = int(self.w3.eth.get_block("latest")["timestamp"])
-            live_batch: list[tuple[ClaimEnvelope, str | None]] = []
-            for env, url in batch:
-                ch_snap = channel_cache.get(env.channel)
-                eff_deadline = (
-                    min(env.valid_until, ch_snap.deadline)
-                    if ch_snap is not None
-                    else env.valid_until
-                )
-                if filter_expired and eff_deadline <= batch_now + self.deadline_margin_sec:
-                    self._clear_claim_first_seen((env.channel, env.receipt.job))
-                    report.expired_filtered.append((env.channel, env.receipt.job))
-                    report.skipped.append(
-                        SkippedJob(
-                            channel=env.channel,
-                            job=env.receipt.job,
-                            reason="expiring_soon",
-                            provider_url=url,
+            try:
+                # Re-check chain timestamp immediately before every batch submission.
+                batch_now = int(self.w3.eth.get_block("latest")["timestamp"])
+                live_batch: list[tuple[ClaimEnvelope, str | None]] = []
+                for env, url in batch:
+                    ch_snap = channel_cache.get(env.channel)
+                    eff_deadline = (
+                        min(env.valid_until, ch_snap.deadline)
+                        if ch_snap is not None
+                        else env.valid_until
+                    )
+                    if filter_expired and eff_deadline <= batch_now + self.deadline_margin_sec:
+                        self._clear_claim_first_seen((env.channel, env.receipt.job))
+                        report.expired_filtered.append((env.channel, env.receipt.job))
+                        report.skipped.append(
+                            SkippedJob(
+                                channel=env.channel,
+                                job=env.receipt.job,
+                                reason="expiring_soon",
+                                provider_url=url,
+                            )
                         )
+                        continue
+                    live_batch.append((env, url))
+                if live_batch:
+                    defer_reason = self._evaluate_batch_economics(
+                        live_batch,
+                        channel_cache=channel_cache,
+                        batch_now=batch_now,
+                        use_single_claim=use_single_claim,
                     )
-                    continue
-                live_batch.append((env, url))
-            if live_batch:
-                defer_reason = self._evaluate_batch_economics(
-                    live_batch,
-                    channel_cache=channel_cache,
-                    batch_now=batch_now,
-                    use_single_claim=use_single_claim,
-                )
-                if defer_reason is not None:
-                    report.deferred_count += len(live_batch)
-                    report.deferred_reasons[defer_reason] = (
-                        report.deferred_reasons.get(defer_reason, 0) + len(live_batch)
+                    if defer_reason is not None:
+                        report.deferred_count += len(live_batch)
+                        report.deferred_reasons[defer_reason] = (
+                            report.deferred_reasons.get(defer_reason, 0) + len(live_batch)
+                        )
+                        report.held.update((env.channel, env.receipt.job) for env, _url in live_batch)
+                        for env, _url in live_batch:
+                            src_idx = idx_by_key.get((env.channel, env.receipt.job))
+                            if src_idx is not None and (
+                                first_deferred_idx is None or src_idx < first_deferred_idx
+                            ):
+                                first_deferred_idx = src_idx
+                        continue
+                    self._submit_batch(
+                        live_batch,
+                        report,
+                        to_ack,
+                        use_single_claim=use_single_claim,
+                        gas_budget=gas_budget,
                     )
-                    report.held.update((env.channel, env.receipt.job) for env, _url in live_batch)
-                    for env, _url in live_batch:
-                        src_idx = idx_by_key.get((env.channel, env.receipt.job))
-                        if src_idx is not None and (
-                            first_deferred_idx is None or src_idx < first_deferred_idx
-                        ):
-                            first_deferred_idx = src_idx
-                    continue
-                self._submit_batch(
-                    live_batch,
-                    report,
-                    to_ack,
-                    use_single_claim=use_single_claim,
-                    gas_budget=gas_budget,
-                )
+            except Exception as exc:  # The other batches must still be submitted.
+                for env, url in batch:
+                    self._skip_unread(env, url, exc, report)
 
         for url, ack_items in to_ack.items():
             try:
@@ -4299,12 +4434,8 @@ class KeeperService:
         fallback_revert_data: bytes = b"",
     ) -> bool:
         """Simulate and submit a direct `claim(...)`, returning True if settled or already paid."""
-        anchor = self._anchor_block()
-        anchor_num = int(anchor["number"])
         key = (env.channel, env.receipt.job)
-        if self.contract.functions.paidJob(env.channel, env.receipt.job).call(
-            block_identifier=anchor_num
-        ):
+        if self._paid_at_anchor(env):
             report.already_paid.append(key)
             report.skipped.append(
                 SkippedJob(
@@ -4490,6 +4621,7 @@ class KeeperService:
         if receipt["status"] != 1:
             # M-13: Do not permanently quarantine on unknown receipt reverts; next cycle will
             # check paidJob or confirm any deterministic revert via direct simulation.
+            self._record_revert(env, origin=url)
             report.skipped.append(
                 SkippedJob(
                     channel=env.channel,
@@ -4528,10 +4660,7 @@ class KeeperService:
                 return
 
             if gas_budget is None:
-                gas_budget = _CycleGasBudget(
-                    getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
-                    getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
-                )
+                gas_budget = self._new_gas_budget()
 
             if len(batch) == 1 and use_single_claim:
                 env, url = batch[0]
@@ -4755,6 +4884,7 @@ class KeeperService:
                     return
                 for idx, (env, url) in enumerate(batch):
                     # M-13: Never permanently quarantine on unknown receipt reverts.
+                    self._record_revert(env, origin=url)
                     report.skipped.append(
                         SkippedJob(
                             channel=env.channel,
@@ -4789,14 +4919,13 @@ class KeeperService:
         gas_budget: _CycleGasBudget | None = None,
     ) -> None:
         if gas_budget is None:
-            gas_budget = _CycleGasBudget(
-                getattr(self, "max_gas_per_cycle", DEFAULT_MAX_GAS_PER_CYCLE),
-                getattr(self, "max_gas_per_provider_per_cycle", DEFAULT_MAX_GAS_PER_PROVIDER_PER_CYCLE),
-            )
+            gas_budget = self._new_gas_budget()
         block_number = int(receipt["blockNumber"])
         block_hash = bytes(receipt["blockHash"])
-        anchor = self._anchor_block()
-        anchor_num = int(anchor["number"])
+        try:
+            anchor_num = int(self._anchor_block()["number"])
+        except Exception:
+            anchor_num = -1  # Not final yet.
         is_confirmed = block_number <= anchor_num
 
         delivered_logs = self.contract.events.Delivered().process_receipt(receipt, errors=DISCARD)
@@ -5075,9 +5204,30 @@ class KeeperWatch:
         self._listings_read: set[str] = set()
         self._listings_at = -math.inf
         self._listings_thread: threading.Thread | None = None
+        self.cycle_ended = time.monotonic()
+        self._stall_told = False
+        if alerts is not None:  # The other alerts are only checked between cycles.
+            threading.Thread(target=self._watch_stall, daemon=True, name="timp-stall").start()
+
+    def _watch_stall(self) -> None:
+        while True:
+            threading.Event().wait(30.0)
+            self.check_stall()
+
+    def check_stall(self) -> None:
+        """Say once that a cycle hangs."""
+        if self.alerts is None or self._stall_told or time.monotonic() - self.cycle_ended < CYCLE_STALL_SEC:
+            return
+        self._stall_told = True
+        text = (
+            f"The keeper cannot do its work. A cycle has not ended for {CYCLE_STALL_SEC / 60:g} minutes. "
+            "The log of the keeper says why."
+        )
+        self.alerts.update({"failing": text}, self.alerts.open())
 
     def after_cycle(self, report: SettlementReport | None) -> None:
         """Take note of one cycle, or of None if it failed. Never raises, and never waits for the webhook."""
+        self.cycle_ended, self._stall_told = time.monotonic(), False
         try:
             self._observe(report)
             if self.alerts is not None:
@@ -5112,7 +5262,8 @@ class KeeperWatch:
         halted = getattr(report, "_tx_halted_reason", None)
         if report is not None:
             self._fee_limit = halted == "tx_paused"
-        if node and report is not None and (self._fee_limit or not (halted or report.errors)):
+        broken = bool(halted or report is None or report.errors or (report.node_errors and not report.delivered))
+        if node and report is not None and (self._fee_limit or not broken):
             self._failing_since = None
         elif self._failing_since is None:
             self._failing_since = now
@@ -5655,14 +5806,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-fee-gwei",
         type=float,
-        default=50.0,
-        help="Absolute EIP-1559 maxFeePerGas ceiling in gwei (default: 50.0).",
+        default=DEFAULT_MAX_FEE_PER_GAS_WEI / 1e9,
+        help="Absolute EIP-1559 maxFeePerGas ceiling in gwei (default: %(default)s).",
     )
     parser.add_argument(
         "--max-priority-fee-gwei",
         type=float,
-        default=5.0,
-        help="Absolute EIP-1559 maxPriorityFeePerGas ceiling in gwei (default: 5.0).",
+        default=None,
+        help=(
+            "Absolute EIP-1559 maxPriorityFeePerGas ceiling in gwei "
+            f"(default: {DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI / 1e9}, or --max-fee-gwei if that is lower)."
+        ),
+    )
+    parser.add_argument(
+        "--max-gas-per-provider-per-day",
+        type=int,
+        default=None,
+        help="Gas that the jobs of one provider may use in one UTC day. Without it there is no daily limit.",
     )
     parser.add_argument(
         "--once",
@@ -5776,7 +5936,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         max_fee_wei = _gwei_to_wei(args.max_fee_gwei, "--max-fee-gwei")
-        max_priority_fee_wei = _gwei_to_wei(args.max_priority_fee_gwei, "--max-priority-fee-gwei")
+        max_priority_fee_wei = (
+            min(DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI, max_fee_wei)
+            if args.max_priority_fee_gwei is None
+            else _gwei_to_wei(args.max_priority_fee_gwei, "--max-priority-fee-gwei")
+        )
     except ValueError as exc:
         parser.error(str(exc))
     if max_priority_fee_wei > max_fee_wei:
@@ -5906,6 +6070,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         market_origins=market_origins,
         providers_config_path=args.providers_config,
         confirmations=confirmations,
+        max_gas_per_provider_per_day=args.max_gas_per_provider_per_day,
         quarantine_path=args.quarantine_path,
         tx_state_path=args.tx_state_path,
         max_fee_per_gas_wei=max_fee_wei,
