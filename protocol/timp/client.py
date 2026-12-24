@@ -678,6 +678,10 @@ class TimpClient:
                 f"rpc_chain_id_mismatch: expected {int(config.expected_chain_id)}, got {self.chain_id}"
             )
 
+        if str(config.db_path) != ":memory:":
+            # Before anything is created in it. An existing folder is left as the user made it.
+            Path(config.db_path).expanduser().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
         if config.market_address is not None:
             from timp.market import MarketPolicy, MarketRegistry
 
@@ -686,6 +690,10 @@ class TimpClient:
                 policy = MarketPolicy.load(policy)
             if policy.chain_id != self.chain_id or policy.contract != config.contract_address:
                 raise ValueError("the market policy is for a different chain or payment contract")
+            if str(config.db_path) != ":memory:":
+                history = f"{Path(config.db_path).expanduser()}.market"
+                os.close(os.open(history, os.O_CREAT, 0o600))  # SQLite gives its side files the same mode.
+                os.chmod(history, 0o600)
             market = MarketRegistry(
                 self._w3,
                 config.market_address,
@@ -717,7 +725,6 @@ class TimpClient:
         db_path_str = str(config.db_path)
         if db_path_str != ":memory:":
             expanded_db = Path(config.db_path).expanduser()
-            expanded_db.parent.mkdir(parents=True, exist_ok=True)
             db_arg: str | Path = expanded_db
         else:
             db_arg = ":memory:"
@@ -1668,32 +1675,16 @@ class TimpClient:
     ) -> ChannelRecord | None:
         now = int(time.time())
         cutoff = now + (self._reuse_margin_sec() if min_margin_sec is None else min_margin_sec)
-        if provider_url is not None:
-            normalized = provider_url.rstrip("/")
-            candidates = [
-                ch
-                for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
-                if ch.provider_url.rstrip("/") == normalized
-                and not self._is_stale_channel(ch)
-                and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
-            ]
-            if not candidates:
-                return None
-            candidates.sort(key=lambda c: -self._wallet.channel_capacity(c.channel_id))
-            return candidates[0]
-
-        if self._registry is not None:
-            candidates = [
-                ch
-                for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
-                if self._registry.is_healthy(ch.provider_url)
-                and not self._is_stale_channel(ch)
-                and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
-            ]
-            if candidates:
-                candidates.sort(key=lambda c: -self._wallet.channel_capacity(c.channel_id))
-                return candidates[0]
+        candidates = [
+            ch
+            for ch in self._usable_channels(model, cutoff, provider_url)
+            if (provider_url is not None or self._registry is None or self._registry.is_healthy(ch.provider_url))
+            and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
+        ]
+        if not candidates:
             return None
+        # Exact model matches before wildcard channels.
+        return min(candidates, key=lambda c: (c.model != model, -self._wallet.channel_capacity(c.channel_id)))
 
     def _is_configured(self, channel: ChannelRecord, named_url: str | None) -> bool:
         """Whether a prompt and a voucher may go to this deposit's provider now.
@@ -2349,29 +2340,26 @@ class TimpClient:
         cand_url: str | None,
         cand_entry: ProviderEntry | None,
     ) -> tuple[int, int, int, int]:
-        now = int(time.time())
-        active_for_model = self._wallet.list_channels(
-            model=model,
-            active_only=True,
-            now=now + self._reuse_margin_sec(),
-        )
+        usable = self._usable_channels(model, int(time.time()) + self._reuse_margin_sec(), cand_url)
+        if usable:
+            return usable[0].rates
         if cand_url is not None:
-            normalized = cand_url.rstrip("/")
-            matching = [
-                ch
-                for ch in active_for_model
-                if ch.provider_url.rstrip("/") == normalized and not self._is_stale_channel(ch)
-            ]
-            if matching:
-                return matching[0].rates
             return self._fetch_provider_quote(cand_url, entry=cand_entry).rates
-
-        if active_for_model:
-            return active_for_model[0].rates
         return self._find_provider_quote(model).rates
 
     def _chat_single(self, *args: Any, **options: Any) -> ChatResult:
         return _drain(self._attempt(*args, **options))
+
+    def _require_configured(self, channel: ChannelRecord, named_url: str | None, job: bytes) -> None:
+        if self._is_configured(channel, None) or (named_url is not None and self._is_configured(channel, named_url)):
+            return
+        raise ProviderInferenceError(
+            f"job 0x{job.hex()} of this Idempotency-Key was sent to {channel.provider_url!r} on chain "
+            f"{channel.chain_id}, which is not configured now; configure it again to finish the job",
+            job_id_hex="0x" + job.hex(),
+            channel_id_hex="0x" + channel.channel_id.hex(),
+            ambiguous_commitment=True,
+        )
 
     def _attempt(
         self,
@@ -2389,6 +2377,7 @@ class TimpClient:
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
         live: bool = False,
+        named_url: str | None = None,
     ) -> Generator[dict[str, Any], None, ChatResult]:
         """Ask one provider. With `live`, yield the text as chunks while the provider writes it."""
         shown = ShownText()
@@ -2499,6 +2488,7 @@ class TimpClient:
                     actual_charge_micro_usdc=res.charge_micro_usdc,
                 )
                 return res
+            self._require_configured(channel, named_url, existing.job_id)
             request_salt = existing.request_salt
             voucher = existing.voucher
             voucher_sig = existing.voucher_sig
@@ -2957,6 +2947,8 @@ class TimpClient:
             parallel_tool_calls=parallel_tool_calls,
         )
 
+        if caller_idem is not None:
+            self._release_lapsed_key(caller_idem, request_fingerprint, model)
         existing_caller_idem = (
             self._wallet.get_idempotency_record(caller_idem)
             if caller_idem is not None
@@ -3002,6 +2994,7 @@ class TimpClient:
                     tools=normalized_tools,
                     tool_choice=tool_choice,
                     parallel_tool_calls=parallel_tool_calls,
+                    named_url=provider_url,
                 )
                 result = (yield from self._attempt(**request, live=True)) if live else self._chat_single(**request)
             except Exception as exc:
@@ -3059,6 +3052,38 @@ class TimpClient:
             return result
 
         raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
+
+    def _release_lapsed_key(self, key: str, request_fingerprint: str, model: str) -> None:
+        """Free a key whose voucher expired unpaid, so that the same request can be authorized again.
+
+        The contract pays only before `valid_until`. So once a finalized block is past it and `paidJob`
+        is false there, the old voucher can never be paid. The local clock has to agree too.
+        """
+        record = self._wallet.get_idempotency_record(key)
+        if record is None or record.status != "pending" or record.voucher.valid_until > int(time.time()):
+            return
+        channel = self._wallet.get_channel(record.channel_id)
+        if not (channel.chain_id == self.chain_id and channel.contract == self.config.contract_address):
+            return
+        entry = (
+            self._entry_for_url(channel.provider_url, model=model, channel=channel)
+            if self._registry is not None
+            else None
+        )
+        if record.request_fingerprint != self._fingerprint_for_entry(request_fingerprint, entry, model, channel):
+            return  # Another request: the normal path refuses the key.
+        try:
+            block = self._w3.eth.get_block("finalized")
+            if int(block["timestamp"]) < record.voucher.valid_until:
+                return
+            paid = self._contract.functions.paidJob(channel.channel_id, record.job_id).call(
+                block_identifier=int(block["number"])
+            )
+        except Exception as exc:
+            _LOG.warning("Could not check whether job 0x%s was paid: %s", record.job_id.hex(), exc)
+            return
+        if not paid:
+            self._wallet.release_lapsed_job(key, record.job_id)
 
     def _live_answer(self, **request: Any) -> Iterator[dict[str, Any]]:
         """Stream from the open market. The last chunk comes only after the whole answer was verified.
@@ -3154,6 +3179,21 @@ class TimpClient:
             if isinstance(idempotency_key, str) and idempotency_key.strip()
             else None
         )
+        if caller_idem is not None:
+            self._release_lapsed_key(
+                caller_idem,
+                compute_request_fingerprint(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=float(temperature),
+                    cache_salt=cache_salt,
+                    tools=normalized_tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                ),
+                model,
+            )
         existing_caller_idem = (
             self._wallet.get_idempotency_record(caller_idem)
             if caller_idem is not None
@@ -3217,6 +3257,8 @@ class TimpClient:
                 self._require_gpu_candidate(cand_entry, cand_url, model)
                 if existing_caller_idem is not None:
                     channel = self._wallet.get_channel(existing_caller_idem.channel_id)
+                    if existing_caller_idem.status != "delivered":
+                        self._require_configured(channel, provider_url, existing_caller_idem.job_id)
                     ceiling = int(existing_caller_idem.voucher.ceiling)
                     resolved_entry = (
                         self._entry_for_url(
@@ -3278,7 +3320,7 @@ class TimpClient:
                     idempotency_key=attempt_idem,
                     ceiling=ceiling,
                     voucher_ttl=self.config.voucher_ttl_sec,
-                    timeout=self.config.provider_timeout_sec,
+                    timeout=self.config.provider_timeout_sec + _LIVE_EXTRA_SEC,
                     allow_insecure_http=self.config.allow_insecure_http,
                     attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,

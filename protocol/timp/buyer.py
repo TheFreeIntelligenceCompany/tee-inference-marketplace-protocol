@@ -621,7 +621,11 @@ def guard_connection(conn: http.client.HTTPConnection, verifier: Any, seconds: f
     """
     dial = getattr(verifier, "dial", None)
     if dial is None:
-        return _NoGuard()
+        from timp.market import _GuardedDial
+
+        def dial(limit: float) -> Any:
+            return _GuardedDial(limit, True)
+
     guard = dial(seconds)
     conn._create_connection = guard  # type: ignore[attr-defined]
     return guard
@@ -3856,6 +3860,27 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def release_lapsed_job(self, idempotency_key: str, job_id: bytes) -> None:
+        """Mark an expired unpaid job and forget its key. Check the chain first."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                # Matching the job too: another thread may have reissued the key already.
+                removed = self._db.execute(
+                    "DELETE FROM idempotency_records WHERE idempotency_key = ? AND job_id = ? AND status = 'pending'",
+                    (idempotency_key, job_id),
+                )
+                if removed.rowcount:
+                    self._db.execute(
+                        "UPDATE vouchers SET status = 'expired' WHERE job_id = ? "
+                        "AND status IN ('pending', 'delivered', 'settled_pending_amount')",
+                        (job_id,),
+                    )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
     def record_idempotent_delivery(
         self,
         idempotency_key: str,
@@ -4363,7 +4388,7 @@ class BuyerWallet:
              verifies, stages `'settled'` with the signed charge and marks `amount_verified = 1`.
              Otherwise (RPC error, log range miss, forged data) stages `'settled_pending_amount'` so
              full ceiling remains reserved and the row is NOT excluded from future reconciliation passes.
-           - Otherwise, if `valid_until <= anchor.timestamp`, stages `'expired'` (releasing
+           - Otherwise, if `valid_until` is past both on the anchor and on the local clock, stages `'expired'` (releasing
              unused reservation for unpaid expired vouchers, including reorged `settled_pending_amount` rows).
         4. Rechecks that the anchor block hash is still canonical BEFORE committing any updates.
         """
@@ -5094,6 +5119,7 @@ def default_provider_infer_stream(
             parsed_url.port or 80,
             timeout=timeout,
         )
+        dial = guard_connection(conn, attestation_verifier, timeout)
         try:
             conn.request("POST", infer_path, body=body, headers=headers)
             resp = conn.getresponse()
