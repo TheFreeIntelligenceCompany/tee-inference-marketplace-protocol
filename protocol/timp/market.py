@@ -1486,6 +1486,9 @@ def run_cli(args: argparse.Namespace) -> int:
         channels = w3.eth.contract(address=_address(args.contract), abi=DELIVERY_CHANNEL_ABI)
         if not w3.eth.get_code(channels.address):
             raise ValueError(f"there is no payment contract at {channels.address} on chain {chain}")
+        to = _payout_address(args.to) if args.to else me
+        if to == channels.address:
+            raise ValueError(f"{to} is the payment contract itself; money sent there is lost. Give your wallet's address")
         earned = int(channels.functions.credit(me).call())
         if not earned:
             print(
@@ -1493,7 +1496,6 @@ def run_cli(args: argparse.Namespace) -> int:
                 "Only the key of the payee can collect."
             )
             return 0
-        to = _payout_address(args.to) if args.to else me
         _send(w3, key, channels.functions.withdrawTo(to))
         print(f"Done on chain {chain}: moved {earned} micro-USDC to {to}")
         return 0

@@ -236,9 +236,10 @@ class TimpConfig:
         if (
             isinstance(self.channel_deadline_sec, bool)
             or not isinstance(self.channel_deadline_sec, int)
-            or self.channel_deadline_sec <= 0
+            # The payment contract allows 30 days from its own clock, which can be behind this one.
+            or not 0 < self.channel_deadline_sec <= 29 * 86_400
         ):
-            raise ValueError("channel_deadline_sec must be a positive integer")
+            raise ValueError("channel_deadline_sec must be a positive integer of at most 29 days (2505600)")
         if (
             isinstance(self.confirmations, bool)
             or not isinstance(self.confirmations, int)
