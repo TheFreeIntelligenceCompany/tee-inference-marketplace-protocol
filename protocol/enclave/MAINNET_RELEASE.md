@@ -78,6 +78,16 @@ The installers download `timp-protocol-v0.2.0.tar.gz` and refuse to install unti
 
 `dump_enclave_pins.py` prints the machine's `keeper.json` entry. Run the keeper with that file (`spec/MARKET.md`, "Getting paid"). Its environment needs `TIMP_RPC_URL`, `TIMP_CONTRACT_ADDRESS`, `TIMP_EXPECTED_CHAIN_ID=8453` and `TIMP_KEEPER_PRIVATE_KEY`.
 
-The meter key and the TLS key are new at each start of the machine, so no client and no release file holds them. A keeper can follow restarts by itself only with `market_policy` and `payee`, and a market policy approves only a machine that starts empty: app-compose with `key_provider: "none"`, no `allowed_envs` and an ephemeral data disk (`render_compose.py --market`). The deployment in section 3 has a key service and encrypted variables, so no market policy can approve it. For it the entry holds the present TLS key and meter address: after each restart, run `dump_enclave_pins.py` again with the same arguments, replace `tls_spki_sha256`, and add the new pair to `allowed_identities`. Keep the old pair until its jobs are settled. Until then the keeper settles nothing from the restarted machine, and a job must be settled before its payment authorization ends, at most two hours after it was bought.
+The meter key and the TLS key are new at each start of the machine, so no client, release file or `keeper.json` holds them. The keeper follows restarts by itself. The deployment in section 3 has a key service and encrypted variables, so no market policy can approve it (a policy approves only a machine that starts empty). Its entry therefore holds `payee` and the five `measurements` from step 4:
+
+```json
+{"https://<app-id>-8788s.<gateway>": {
+  "outbox_token": "<TIMP_OUTBOX_TOKEN>",
+  "payee": "0xYourProviderAddress",
+  "measurements": {"mrtd": "…", "rtmr0": "…", "rtmr1": "…", "rtmr2": "…", "rtmr3": "…"}
+}}
+```
+
+At its start, and when the machine shows another TLS key (at most once a minute), the keeper has Intel verify the machine against these values, takes the meter and TLS key from the verified report, and sends the outbox token only to that machine. Jobs that the meter of an earlier start signed are still settled, if the machine kept its disk. Run step 4 again and replace `measurements` only when you deploy another image, compose file or instance type. A list of values per register accepts the old and the new machine during such a change. The keeper needs the extra `dcap`.
 
 Fund the keeper address with Base ETH first. It refuses to start with none and reports `low_gas` below 0.001 ETH. Run one paid request and confirm its settlement before publishing `demo/` to GitHub Pages.

@@ -225,7 +225,12 @@ The keeper then checks the machine itself, at its own start and when the machine
 once a minute. It sends the token only to a machine that passed the policy and names this payee. The path of the
 policy is relative to `keeper.json`. The keeper needs the extra `dcap`, and `nvattest` if the policy has GPUs.
 
-Instead of `market_policy` and `payee`, an entry can hold fixed values from `timp market check`:
+A machine that no market policy can approve, for example one with a key service or encrypted variables, is followed by
+its own measurements. Give `measurements` (`mrtd`, `rtmr0`, `rtmr1`, `rtmr2`, `rtmr3`, each one value or a list) in
+place of `market_policy`, next to `payee`. The keeper then has Intel verify the machine against them, at the same
+times as above. Such a machine cannot be listed.
+
+Or an entry can hold fixed values from `timp market check`:
 `"tls_spki_sha256": "TLS key", "allowed_identities": [["0xYourPayee", "0xMeter"]]`. They change at every restart.
 
 Run the keeper all the time, with its own key that holds some ETH for gas:
@@ -321,7 +326,7 @@ the keeper runs:
 
     timp market drain https://host:8788 --private-key-file key --wait
 
-If only the provider process crashes, the disk stays, and a keeper with `market_policy` still settles its jobs. The
+If only the provider process crashes, the disk stays, and a keeper with `payee` in its entry still settles its jobs. The
 process then has new keys and takes work again, even if it was draining before.
 
 The command returns with code 0 when the last job is settled or can no longer be paid. Without `--wait` it returns at once,

@@ -10,7 +10,7 @@ release manifest for `protocol/scripts/apply_mainnet_pins.py`. It also replays R
 the machine runs exactly the compose file that was rendered for this release.
 
 The meter key and the TLS key change at each start, so the manifest holds neither. It prints the
-`keeper.json` entry for the machine.
+`keeper.json` entry for the machine, with which the keeper takes both from the machine itself.
 
 Usage:
   cd protocol && uv run python scripts/dump_enclave_pins.py \
@@ -98,17 +98,17 @@ def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -
         raise SystemExit("FAIL: app-compose turns off the GPU check at boot (gpu_policy.attest_gpu is false)")
 
 
-def keeper_json(url: str, provider: str, meter: str, spki: str, model: str, app_compose: str) -> str:
-    """Say what to put into keeper.json, and whether it stays right after a restart of the machine."""
+def keeper_json(url: str, provider: str, measurements: dict[str, str], model: str, app_compose: str) -> str:
+    """Say what to put into keeper.json. The entry stays right after a restart of the machine."""
     entry: dict[str, Any] = {"outbox_token": "<TIMP_OUTBOX_TOKEN of the machine>"}
     try:
         _require_empty_start(model, json.loads(app_compose))
     except ValueError:
-        entry |= {"tls_spki_sha256": spki, "allowed_identities": [[provider, meter]]}
+        entry |= {"measurements": measurements, "payee": provider}
         note = (
-            "No market policy can approve this app-compose, so a keeper cannot follow restarts: the entry is\n"
-            "for this start only. After a restart run this script again, put the new tls_spki_sha256 in, and add\n"
-            "the new [payee, meter] pair to allowed_identities. Keep the old pair until its jobs are settled."
+            "No market policy can approve this app-compose, so the entry pins the measurements of this machine.\n"
+            "The keeper checks the machine against them again after each restart. Run this script again only\n"
+            "after you deploy another image, compose file or instance type."
         )
     else:
         entry |= {"market_policy": "policy.json", "payee": provider}
@@ -256,7 +256,7 @@ def main() -> int:
     print(f"[dump-pins] Verified & wrote release manifest to {args.out}\n")
     print(json.dumps(release, indent=2))
     print()
-    print(keeper_json(enclave_url, live_provider, live_meter, spki_hex, args.model_id.strip(), tcb_info["app_compose"]))
+    print(keeper_json(enclave_url, live_provider, observed, args.model_id.strip(), tcb_info["app_compose"]))
     return 0
 
 
