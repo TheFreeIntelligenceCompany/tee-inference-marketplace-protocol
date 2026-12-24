@@ -753,11 +753,8 @@ contract DeliveryChannelTest {
 
     function testOnlyAnExactDelegationCountsAsAKey() public {
         BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
-        bytes[3] memory codes = [
-            abi.encodePacked(hex"ef0100", address(this), hex"00"),
-            abi.encodePacked(hex"ef0101", address(this)),
-            abi.encodePacked(hex"600100", address(this))
-        ];
+        // As long as a delegation, and one byte of ordinary code. EIP-3541 and Foundry refuse other 0xef code.
+        bytes[2] memory codes = [abi.encodePacked(hex"600100", address(this)), bytes(hex"00")];
         for (uint256 i; i < codes.length; ++i) {
             vm.etch(buyer, codes[i]);
             vm.prank(buyer);
