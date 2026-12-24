@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import http.client
 import json
@@ -1750,6 +1750,7 @@ class TimpClient:
             for intent in self._unfinished_opens()
             if intent.status != "needs_rebroadcast"
         )
+        total += self._given_up_but_possibly_locked(now)
         for ch in self._wallet.list_channels(active_only=False):
             if (
                 ch.chain_id != self.chain_id
@@ -1774,6 +1775,23 @@ class TimpClient:
                     continue
             total += held
         return total
+
+    def _given_up_but_possibly_locked(self, now: int) -> int:
+        """Deposits that were sent and then given up on the node's word. They count until their deadline."""
+        intents = [
+            i
+            for i in self._wallet.list_open_intents()
+            if i.chain_id == self.chain_id
+            and to_checksum_address(i.contract) == self.config.contract_address
+            and (i.open_tx_hash or i.open_tx_hashes)
+        ]
+        # Only one transaction of a nonce can be mined, so a confirmed open covers one that it replaced.
+        mined = {i.open_nonce: i.deposit for i in intents if i.status == "confirmed"}
+        by_nonce: dict[int | None, int] = {}
+        for i in intents:
+            if i.status in ("abandoned", "failed") and i.terms.deadline > now and i.deposit > mined.get(i.open_nonce, 0):
+                by_nonce[i.open_nonce] = max(by_nonce.get(i.open_nonce, 0), int(i.deposit))
+        return sum(by_nonce.values())
 
     def _has_expired_deposit(self) -> bool:
         now = int(time.time())
@@ -2060,12 +2078,17 @@ class TimpClient:
             if not is_paid:
                 return None
             from_block = max(0, channel.opened_block) if channel.opened_block is not None else 0
-            return reader.recover(
+            recovered = reader.recover(
                 channel.channel_id,
                 job_id,
                 self._wallet.reader_sk,
                 from_block=from_block,
             )
+            # Logs prove nothing: take the answer and its price only with the meter's signature.
+            amount = self._wallet.signed_charge(
+                self._w3, channel.channel_id, job_id, recovered.tx_hash, package_hash=recovered.package_hash
+            )
+            return replace(recovered, amount=amount)
         except Exception as exc:
             _LOG.debug(
                 "On-chain recovery probe for channel=0x%s job=0x%s returned no delivery: %s",
@@ -2400,7 +2423,6 @@ class TimpClient:
                 return res
             recovered = self._try_recover_once(channel, existing.job_id)
             if recovered is not None:
-                self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
                 completion = _normalize_completion_payload(
                     _open_execution_package(
                         recovered.plaintext,
@@ -2412,6 +2434,7 @@ class TimpClient:
                     model=model,
                     job_id=existing.job_id,
                 )
+                self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
                     completion,
@@ -2631,7 +2654,6 @@ class TimpClient:
             # of the answer learns at once that it is not complete.
             recovered = None if shown else self._poll_onchain_recovery(channel, voucher.job)
             if recovered is not None:
-                self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 completion = _normalize_completion_payload(
                     _open_execution_package(
                         recovered.plaintext,
@@ -2643,6 +2665,7 @@ class TimpClient:
                     model=model,
                     job_id=voucher.job,
                 )
+                self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
                     completion,

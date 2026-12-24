@@ -48,6 +48,7 @@ from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound
 
+from timp.execution_recovery import _settlement_entry
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -2931,7 +2932,7 @@ class BuyerWallet:
                 anchor_num = head - effective_confs
                 anchor = w3.eth.get_block(anchor_num)
                 anchor_hash = bytes(anchor["hash"])
-                confirmed_timestamp = int(anchor["timestamp"])
+                confirmed_timestamp = min(int(anchor["timestamp"]), int(time.time()))  # Never the node's alone.
                 confirmed_nonce = int(w3.eth.get_transaction_count(self.buyer_address, anchor_num))
                 latest_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
 
@@ -4184,10 +4185,49 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def signed_charge(
+        self,
+        w3: Web3,
+        channel_id: bytes,
+        job_id: bytes,
+        tx_hash: bytes,
+        *,
+        package_hash: bytes | None = None,
+    ) -> int:
+        """Return what the settlement transaction charged, proven by the meter's signature in its calldata.
+
+        A node can invent logs and `paidJob`, but not this signature. With `package_hash`, also require
+        that the signed receipt commits to that package.
+        """
+        channel = self.get_channel(channel_id)
+        voucher = self.get_voucher(channel_id, job_id)
+        if voucher is None:
+            raise ValueError("voucher was not issued by this wallet")
+        contract = w3.eth.contract(address=channel.contract, abi=DELIVERY_CHANNEL_ABI)
+        *_, witness, receipt, encrypted, release, _ = _settlement_entry(
+            contract, w3.eth.get_transaction(tx_hash), channel.channel_id, voucher.job_id
+        )
+        if not verify_receipt(channel.separator, channel.channel_id, receipt, witness, channel.meter_addr):
+            raise ValueError("invalid meter receipt signature")
+        if keccak(encrypted) != receipt.package_hash or keccak(release) != receipt.release_hash:
+            raise ValueError("settlement package differs from the signed receipt")
+        if package_hash is not None and package_hash != receipt.package_hash:
+            raise ValueError("recovered package differs from the signed receipt")
+        charge = compute_charge(receipt.counters, channel.rates)
+        if not 0 < charge <= voucher.ceiling:
+            raise ValueError(f"computed charge {charge} outside (0, {voucher.ceiling}]")
+        return charge
+
     def mark_settled(self, channel_id: bytes | str, job_id: bytes | str, actual_charge: int) -> None:
-        """Record canonical on-chain settlement of a job (even if previously marked expired or unverified legacy settled)."""
+        """Record canonical on-chain settlement of a job (even if previously marked expired or unverified legacy settled).
+
+        Only pass an amount taken from evidence that the meter signed (`signed_charge`, `verify_and_decrypt`).
+        """
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         jb_id = _normalize_bytes32(job_id, "job_id")
+        voucher = self.get_voucher(ch_id, jb_id)
+        if voucher is not None and not 0 < int(actual_charge) <= voucher.ceiling:
+            raise ValueError(f"settled amount {actual_charge} outside (0, {voucher.ceiling}]")
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -4209,7 +4249,7 @@ class BuyerWallet:
                 raise
 
     def mark_settled_pending_amount(self, channel_id: bytes | str, job_id: bytes | str) -> None:
-        """Mark a job as paid on-chain while exact Delivered event amount is not yet confirmed.
+        """Mark a job as paid on-chain while its exact amount is not yet verified.
 
         Keeps the full voucher ceiling reserved and retains the row in future reconciliation
         passes until the canonical `Delivered` event amount is fetched.
@@ -4222,7 +4262,8 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     UPDATE vouchers
-                    SET status = 'settled_pending_amount', amount_verified = 0
+                    SET status = 'settled_pending_amount', amount_verified = 0,
+                        actual_charge = CASE WHEN status = 'settled' THEN NULL ELSE actual_charge END
                     WHERE channel_id = ? AND job_id = ?
                       AND (
                           status IN ('pending', 'delivered', 'expired')
@@ -4255,9 +4296,9 @@ class BuyerWallet:
         3. For each selected voucher:
            - If `paidJob(channel, job)` is True at the anchor, queries `Delivered` event logs
              (widening from `opened_block` to `anchor_num`, and falling back to `0..anchor_num`
-             if not found). If the `Delivered` event is fetched, stages `'settled'` with the
-             exact paid `amount` and marks `amount_verified = 1`. If the event cannot be fetched
-             (e.g., transient RPC error or log range miss), stages `'settled_pending_amount'` so
+             if not found) and reads the meter-signed receipt from that transaction. If the signature
+             verifies, stages `'settled'` with the signed charge and marks `amount_verified = 1`.
+             Otherwise (RPC error, log range miss, forged data) stages `'settled_pending_amount'` so
              full ceiling remains reserved and the row is NOT excluded from future reconciliation passes.
            - Otherwise, if `valid_until <= anchor.timestamp`, stages `'expired'` (releasing
              unused reservation for unpaid expired vouchers, including reorged `settled_pending_amount` rows).
@@ -4283,7 +4324,8 @@ class BuyerWallet:
             anchor = w3.eth.get_block(head - confirmations)
         anchor_num = int(anchor["number"])
         anchor_hash = bytes(anchor["hash"])
-        anchor_ts = int(anchor["timestamp"])
+        # The node's clock alone must not free money: the local clock has to agree that a voucher expired.
+        expiry_ts = min(int(anchor["timestamp"]), int(time.time()))
 
         with self._lock:
             rows = self._db.execute(
@@ -4344,10 +4386,10 @@ class BuyerWallet:
                                 chunk_size=chunk_size,
                             )
                     if logs:
-                        delivered_amount = int(logs[0]["args"]["amount"])
+                        delivered_amount = self.signed_charge(w3, ch_id, jb_id, logs[0]["transactionHash"])
                 except Exception as exc:
                     _LOG.warning(
-                        "Failed to fetch Delivered log for channel=0x%s job=0x%s after adaptive chunking: %s",
+                        "Failed to verify the Delivered amount of channel=0x%s job=0x%s: %s",
                         ch_id.hex(),
                         jb_id.hex(),
                         exc,
@@ -4358,7 +4400,7 @@ class BuyerWallet:
                     pending_updates.append(("settled", ch_id, jb_id, delivered_amount))
                 else:
                     pending_updates.append(("settled_pending_amount", ch_id, jb_id, None))
-            elif valid_until <= anchor_ts:
+            elif valid_until <= expiry_ts:
                 pending_updates.append(("expired", ch_id, jb_id, None))
 
         if not pending_updates:
@@ -4383,7 +4425,7 @@ class BuyerWallet:
                 self.mark_settled_pending_amount(ch_id, jb_id)
                 pending_amount_count += 1
             else:
-                self.mark_expired(ch_id, jb_id, now=anchor_ts, paid_onchain=False)
+                self.mark_expired(ch_id, jb_id, now=expiry_ts, paid_onchain=False)
                 expired_count += 1
 
         return {
@@ -5786,11 +5828,14 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 self.server.wallet.reader_sk,
                 from_block=from_block,
             )
-            self.server.wallet.mark_settled(channel.channel_id, job_id, recovered.amount)
+            amount = self.server.wallet.signed_charge(
+                rpc, channel.channel_id, job_id, recovered.tx_hash, package_hash=recovered.package_hash
+            )
             completion = _normalize_completion_payload(
                 recovered.plaintext, model=model, job_id=job_id
             )
-            return completion, recovered.amount
+            self.server.wallet.mark_settled(channel.channel_id, job_id, amount)
+            return completion, amount
         except Exception:
             return None
 
