@@ -541,6 +541,10 @@ def make_dcap_tdx_attestation_verifier(
         if isinstance(expected_measurements, Mapping)
         else None
     )
+    _verifier._timp_policy = (  # type: ignore[attr-defined]
+        _verifier.expected_measurements or sorted(map(str, expected_measurements)),
+        allow_sw_hardening,
+    )
     return _verifier
 
 
@@ -948,6 +952,15 @@ class IdempotencyConflictError(ValueError):
 # ---------------------------------------------------------------------------
 # BuyerWallet (SQLite WAL Persistent Ledger)
 # ---------------------------------------------------------------------------
+
+
+PIN_MAX_AGE_SEC = 86_400  # Then a verified provider is verified again, so that new TCB findings reach it.
+
+
+def attestation_policy_hash(verifier: Any) -> str:
+    """Name the policy that `verifier` enforces. A verifier that does not say is re-checked only by age."""
+    policy = getattr(verifier, "_timp_policy", None)
+    return hashlib.sha256(json.dumps(policy, sort_keys=True, default=str).encode()).hexdigest()
 
 
 class BuyerWallet:
@@ -1428,6 +1441,12 @@ class BuyerWallet:
             finally:
                 self._db.execute("PRAGMA foreign_keys=ON")
 
+        # Added after the rebuilds above. Older rows have neither, so those providers are verified again.
+        pin_cols = {str(r["name"]) for r in self._db.execute("PRAGMA table_info(provider_tls_pins)")}
+        for column in ("policy_hash TEXT", "verified_at INTEGER"):
+            if column.split()[0] not in pin_cols:
+                self._db.execute(f"ALTER TABLE provider_tls_pins ADD COLUMN {column}")
+
         # Warm in-memory pin cache from persisted provider_tls_pins table.
         pin_rows = self._db.execute(
             "SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode FROM provider_tls_pins"
@@ -1576,6 +1595,38 @@ class BuyerWallet:
             open_tx_hashes=open_tx_hashes,
         )
 
+    def usable_tls_pin(
+        self, channel: ChannelRecord, verifier: AttestationVerifier | None, allow_dev: bool
+    ) -> bytes | None:
+        """Return the TLS key to hold this channel's provider to, or None if it must be verified first.
+
+        A verified key counts only under the same policy and for PIN_MAX_AGE_SEC. Unverified dev mode
+        trusts a key on first use and keeps it.
+        """
+        if not allow_dev:
+            return self.verified_tls_pin(channel.provider_url, channel.meter_addr, verifier)
+        record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
+        return record[0] if record is not None else channel.tls_spki_sha256
+
+    def verified_tls_pin(
+        self, provider_url: str, meter_addr: str, verifier: AttestationVerifier | None
+    ) -> bytes | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT tls_spki_sha256, appraisal_mode, policy_hash, verified_at FROM provider_tls_pins "
+                "WHERE provider_url = ? AND meter_addr = ?",
+                (provider_url.rstrip("/"), to_checksum_address(meter_addr)),
+            ).fetchone()
+        if (
+            row is None
+            or row["appraisal_mode"] != "verified_dcap_v4"
+            or row["policy_hash"] != attestation_policy_hash(verifier)
+            or row["verified_at"] is None
+            or not 0 <= int(time.time()) - int(row["verified_at"]) <= PIN_MAX_AGE_SEC  # Future: verify again.
+        ):
+            return None
+        return bytes(row["tls_spki_sha256"])
+
     def enroll_provider_tls_pin(
         self,
         provider_url: str,
@@ -1678,14 +1729,25 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     INSERT INTO provider_tls_pins (
-                        provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
+                        provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at,
+                        policy_hash, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(provider_url, meter_addr) DO UPDATE SET
                         tls_spki_sha256 = excluded.tls_spki_sha256,
                         appraisal_mode = excluded.appraisal_mode,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        policy_hash = COALESCE(excluded.policy_hash, policy_hash),
+                        verified_at = COALESCE(excluded.verified_at, verified_at)
                     """,
-                    (normalized_url, meter_key, spki, effective_mode, now),
+                    (
+                        normalized_url,
+                        meter_key,
+                        spki,
+                        effective_mode,
+                        now,
+                        attestation_policy_hash(verifier) if is_verified_dcap else None,
+                        now if is_verified_dcap else None,
+                    ),
                 )
                 self._db.execute(
                     """
@@ -1775,9 +1837,9 @@ class BuyerWallet:
         with self._lock:
             rows = self._db.execute(
                 """
-                SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at, verified_at
                 FROM provider_tls_pins
-                ORDER BY provider_url ASC, meter_addr ASC
+                ORDER BY provider_url ASC, verified_at DESC, meter_addr ASC
                 """
             ).fetchall()
             result: list[dict[str, Any]] = []
@@ -1795,6 +1857,7 @@ class BuyerWallet:
                         "tls_spki_sha256": "0x" + bytes(row["tls_spki_sha256"]).hex(),
                         "appraisal_mode": str(row["appraisal_mode"]),
                         "updated_at": int(row["updated_at"]),
+                        "verified_at": None if row["verified_at"] is None else int(row["verified_at"]),
                     }
                 )
             for (url, meter), spki in self._pinned_spki.items():
@@ -4483,20 +4546,8 @@ class BuyerWallet:
             )
             if force_fresh_gpu_attestation:
                 allow_dev = False
-            pin_record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
-            pin: bytes | None = None
-            appraisal_mode: str | None = None
-            if pin_record is not None:
-                pin, appraisal_mode = pin_record
-            elif channel.tls_spki_sha256 is not None:
-                pin = channel.tls_spki_sha256
-                appraisal_mode = "legacy_unverified"
-
-            if (
-                pin is None
-                or force_fresh_gpu_attestation
-                or (not allow_dev and appraisal_mode != "verified_dcap_v4")
-            ):
+            pin = None if force_fresh_gpu_attestation else self.usable_tls_pin(channel, eff_verifier, allow_dev)
+            if pin is None:
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -5855,9 +5906,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
     def _ensure_provider_transport_pinned(self, channel: ChannelRecord) -> bytes | None:
         """Enforce HTTPS + SPKI attestation pinning before forwarding prompts.
 
-        When `allow_unverified_dev_attestation=False` (default), refuses to trust or reuse
-        any pin whose persisted `appraisal_mode != "verified_dcap_v4"` and forces fresh full
-        cryptographic appraisal via `attestation_verifier` before sending any prompt.
+        When `allow_unverified_dev_attestation=False` (default), a pin is reused only if it was
+        verified under the same policy within `PIN_MAX_AGE_SEC`; otherwise the provider is
+        appraised again before any prompt is sent.
         """
         scheme = urlsplit(channel.provider_url).scheme.lower()
         allow_http = self.server.allow_insecure_http or self.server.wallet.allow_insecure_http
@@ -5870,18 +5921,8 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             return None
         if scheme == "https":
             allow_dev = self._effective_allow_dev_attestation()
-            pin_record = self.server.wallet.get_pinned_spki_record(
-                channel.provider_url, channel.meter_addr
-            )
-            pin: bytes | None = None
-            appraisal_mode: str | None = None
-            if pin_record is not None:
-                pin, appraisal_mode = pin_record
-            elif channel.tls_spki_sha256 is not None:
-                pin = channel.tls_spki_sha256
-                appraisal_mode = "legacy_unverified"
-
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
+            pin = self.server.wallet.usable_tls_pin(channel, self._effective_attestation_verifier(), allow_dev)
+            if pin is None:
                 pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,

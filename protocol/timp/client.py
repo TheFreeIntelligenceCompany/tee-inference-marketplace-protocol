@@ -831,6 +831,15 @@ class TimpClient:
     # Provider Discovery & Model Listing
     # ------------------------------------------------------------------
 
+    @property
+    def _appraises(self) -> bool:
+        """Whether fixed providers are verified against a measurement policy (not the open market or dev mode)."""
+        return (
+            self.config.attestation_verifier is not None
+            and not self.config.allow_unverified_dev_attestation
+            and not (self._registry is not None and self._registry.open_market)
+        )
+
     def _current_identity(self, provider_url: str) -> tuple[str, bytes] | None:
         """Return the (meter, TLS key) that an open-market check just proved for this address."""
         if self._registry is None or not self._registry.open_market:
@@ -845,7 +854,12 @@ class TimpClient:
     def _is_stale_channel(self, channel: ChannelRecord) -> bool:
         """A market provider gets new keys at each start and refuses channels made with the old ones."""
         current = self._current_identity(channel.provider_url)
-        return current is not None and channel.meter_addr != current[0]
+        if current is not None:
+            return channel.meter_addr != current[0]
+        if not self._appraises:
+            return False
+        url = channel.provider_url.rstrip("/")
+        return any(q.provider_url == url and q.meter_address != channel.meter_addr for q in self._quote_cache)
 
     def _find_pinned_spki_for_url(self, provider_url: str) -> bytes | None:
         normalized = provider_url.rstrip("/")
@@ -1099,6 +1113,10 @@ class TimpClient:
             else:
                 verify_measurement_allowlist(entry, report)
 
+        _entry_verifier._timp_policy = (  # type: ignore[attr-defined]
+            getattr(base_verifier, "_timp_policy", None),
+            self._entry_cache_key(entry),
+        )
         if hasattr(base_verifier, "shared_nonce"):
             _entry_verifier.shared_nonce = base_verifier.shared_nonce  # type: ignore[attr-defined]
             _entry_verifier.dial = base_verifier.dial  # type: ignore[attr-defined]
@@ -1327,6 +1345,7 @@ class TimpClient:
         scheme = parsed.scheme.lower()
         timeout = min(self.config.provider_timeout_sec, 15.0)
         peer_spki: bytes | None = None
+        appraise = scheme == "https" and self._appraises
 
         if scheme == "http":
             if not self.config.allow_insecure_http:
@@ -1352,7 +1371,8 @@ class TimpClient:
         elif scheme == "https":
             if not parsed.hostname:
                 raise ValueError(f"invalid provider URL: {provider_url!r}")
-            pinned_spki = self._find_pinned_spki_for_url(base)
+            # A verified provider gets a new TLS key at a restart. It is checked below, not refused here.
+            pinned_spki = None if appraise else self._find_pinned_spki_for_url(base)
             quote_path = parsed.path.rstrip("/") + "/v1/quote"
             ctx = _build_pinned_ssl_context()
             conn = http.client.HTTPSConnection(
@@ -1428,6 +1448,9 @@ class TimpClient:
         else:
             tls_spki_hex = None
 
+        if appraise:
+            self._appraise_quoted(base, to_checksum_address(str(data["meter"])), peer_spki, entry)
+
         model = str(data.get("model_id") or data.get("model") or "")
         if not model:
             raise ValueError("provider quote missing 'model_id'")
@@ -1466,6 +1489,24 @@ class TimpClient:
                     )
 
         return quote
+
+    def _appraise_quoted(self, url: str, meter: str, peer_spki: bytes, entry: ProviderEntry | None) -> None:
+        """Verify the machine behind a quote before anything is paid to it, unless that was done recently."""
+        if entry is None and self._registry is not None:
+            listed = [e for e in self._registry.entries if e.url.rstrip("/") == url]
+            if any(e.require_gpu_attestation for e in listed):
+                return  # Verified afresh on every request, before the prompt is sent.
+            entry = self._entry_for_url(url)
+        if entry is not None and entry.require_gpu_attestation:
+            return
+        verifier = self._attestation_verifier_for_entry(entry)
+        pin = self._wallet.verified_tls_pin(url, meter, verifier)
+        if pin != peer_spki:
+            pin, _ = self._enroll_pin_for_entry(
+                url, expected_meter_addr=meter, timeout=self.config.provider_timeout_sec, entry=entry
+            )
+        if pin != peer_spki:
+            raise TLSPinMismatchError(f"provider {url!r} showed another TLS key for its quote than the verified one")
 
     def discover_providers(self, force_refresh: bool = False) -> list[ProviderQuote]:
         """Query `GET /v1/quote` across `config.provider_urls` (cached for `quote_cache_ttl_sec`)."""
@@ -1654,14 +1695,29 @@ class TimpClient:
                 return candidates[0]
             return None
 
-        try:
-            return self._wallet.select_channel(
-                model,
-                min_capacity,
-                now=cutoff,
-            )
-        except InsufficientChannelCapacityError:
-            return None
+    def _is_configured(self, channel: ChannelRecord, named_url: str | None) -> bool:
+        """Whether a prompt and a voucher may go to this deposit's provider now.
+
+        One wallet file serves all chains and keeps deposits of providers that the user has removed.
+        `named_url` is a provider that this request names; without it, `provider_urls` decides.
+        """
+        urls = {named_url.rstrip("/")} if named_url is not None else set(self.config.provider_urls)
+        return (
+            channel.chain_id == self.chain_id
+            and to_checksum_address(channel.contract) == self.config.contract_address
+            and (not urls or channel.provider_url.rstrip("/") in urls)
+        )
+
+    def _usable_channels(self, model: str, cutoff: int, provider_url: str | None) -> list[ChannelRecord]:
+        if self._appraises:
+            self.discover_providers()  # Cached briefly. Shows which deposits a restarted provider left behind.
+        return [
+            ch
+            for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
+            if self._is_configured(ch, provider_url)
+            and max(ch.rates) <= self.config.max_price_per_1m_micro_usdc
+            and not self._is_stale_channel(ch)
+        ]
 
     def _find_provider_quote(self, model: str) -> ProviderQuote:
         quotes = self.discover_providers(force_refresh=False)
@@ -2029,18 +2085,10 @@ class TimpClient:
             return None
         if scheme == "https":
             allow_dev = self.config.allow_unverified_dev_attestation
-            pin_record = self._wallet.get_pinned_spki_record(
-                channel.provider_url, channel.meter_addr
+            pin = self._wallet.usable_tls_pin(
+                channel, self._attestation_verifier_for_entry(resolved_entry), allow_dev
             )
-            pin: bytes | None = None
-            appraisal_mode: str | None = None
-            if pin_record is not None:
-                pin, appraisal_mode = pin_record
-            elif channel.tls_spki_sha256 is not None:
-                pin = channel.tls_spki_sha256
-                appraisal_mode = "legacy_unverified"
-
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
+            if pin is None:
                 pin, _ = self._enroll_pin_for_entry(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -2642,6 +2690,7 @@ class TimpClient:
                 except TLSPinMismatchError:
                     raise
                 except Exception as exc:
+                    self._quote_cache_at = 0.0  # Read the provider's keys again before the next request.
                     # Keep the cause: a restarted market machine has new keys and is not at fault.
                     raise RuntimeError(str(exc)) from pin_error
                 provider_resp = send(rotated_pin, rot_verifier, False)
@@ -3496,11 +3545,22 @@ class TimpClient:
             pin_url = str(pin["provider_url"]).rstrip("/")
             seen_urls.add(pin_url)
             reg_entry = registry_by_url.get(pin_url)
+            trust_level = pin.get("appraisal_mode")
+            policy_current = (
+                self._wallet.verified_tls_pin(
+                    pin_url, pin["meter_addr"], self._attestation_verifier_for_entry(reg_entry)
+                )
+                is not None
+            )
+            if trust_level == "verified_dcap_v4" and not policy_current:
+                trust_level = "verification_stale"
             pinned_out.append(
                 {
                     "url": pin_url,
                     "tls_pubkey_sha256": pin.get("tls_spki_sha256"),
-                    "trust_level": pin.get("appraisal_mode"),
+                    "trust_level": trust_level,
+                    "verified_at": pin.get("verified_at"),
+                    "policy_current": policy_current,
                     "provider_id": reg_entry.provider_id if reg_entry is not None else None,
                     "expected_mrtd": reg_entry.expected_mrtd if reg_entry is not None else None,
                     "expected_rtmr3": reg_entry.expected_rtmr3 if reg_entry is not None else None,
@@ -3520,6 +3580,8 @@ class TimpClient:
                     "url": reg_url,
                     "tls_pubkey_sha256": reg_entry.expected_tls_pubkey_sha256,
                     "trust_level": "registry_allowlist",
+                    "verified_at": None,
+                    "policy_current": False,
                     "provider_id": reg_entry.provider_id,
                     "expected_mrtd": reg_entry.expected_mrtd,
                     "expected_rtmr3": reg_entry.expected_rtmr3,

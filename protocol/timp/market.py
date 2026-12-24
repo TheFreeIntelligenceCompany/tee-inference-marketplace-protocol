@@ -559,6 +559,10 @@ class MarketPolicy:
             self.appraise(report, nonce, meter, tls_spki)
 
         verify.pinned_registers = frozenset(TDX_REGISTERS)  # type: ignore[attr-defined]
+        verify._timp_policy = (  # type: ignore[attr-defined]
+            sorted(a.hex() for a in self.approvals),
+            None if self.ppids is None else sorted(self.ppids),
+        )
         verify.shared_nonce = lambda: epoch_nonces(w3)[0]  # type: ignore[attr-defined]
         verify.dial = self.dial  # type: ignore[attr-defined]
         return verify
