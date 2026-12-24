@@ -130,10 +130,10 @@ settle → send an invoice.
 | O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Decided: a new client version brings the new addresses and policy. Nothing announces it on the chain |
 | O6 | I release provider images, and anyone can rebuild them and compare. | Partly: images exist for the fixed provider. None with the market code is released |
 | O7 | I publish a signed policy. A new image is accepted next to the old one until providers have moved. | Partly: a policy can hold several versions of a model, `test_policy_can_accept_an_old_and_a_new_image`. It comes with the client. None is published |
-| O8 | If software that I approved is broken, I can withdraw approval quickly. | Partly: a new client version without that software. Users of an older client keep trusting it until they update |
-| O9 | I deploy the market with one checked command, first on a test network. | Works on a local chain: `scripts/deploy_market.sh`, `test_both_contracts_are_deployed_and_recorded`, `test_deployment_stops_before_it_sends_anything` |
-| O10 | The key that signs releases and policies cannot be misused by one person, and survives loss and theft. | Decided: there is no such key. Whoever can publish the client package decides which software buyers trust |
-| O11 | I can stop the market in an emergency. | Not possible, by design: neither contract has an owner or a pause. I can only withdraw approval of software (O8) |
+| O8 | If software that I approved is broken, I can withdraw approval quickly. | Works on a local chain: a Safe adds the software to `SoftwareBlocklist`, and running clients stop using it within about a minute, `test_running_client_leaves_blocked_software_and_uses_the_other_version`, `test_software_blocked_during_the_deposit_gets_no_prompt`. It cannot approve software or move money |
+| O9 | I deploy the market with one checked command, first on a test network. | Works on a local chain: `scripts/deploy_market.sh`, `test_all_contracts_are_deployed_and_recorded`, `test_deployment_stops_before_it_sends_anything` |
+| O10 | The key that signs releases and policies cannot be misused by one person, and survives loss and theft. | Decided: there is no such key. Whoever can publish the client package decides which software buyers trust. The Safe can only block software (O8) |
+| O11 | I can stop the market in an emergency. | Not possible, by design: neither contract has an owner or a pause. I can only block approved software (O8), which stops new work on it. If every approved entry is blocked, clients buy nothing |
 
 ### Income from use (O3)
 
@@ -147,7 +147,7 @@ the releases and the list of providers.
 
 ### New versions (O4, O5)
 
-There is no upgrade system. No contract is upgradeable: buyers and providers trust the contracts because nobody can
+There is no upgrade system. The one thing that can change remotely is that approved software gets blocked (O8). No contract is upgradeable: buyers and providers trust the contracts because nobody can
 change them, and an upgrade key could take every deposit. A new version is a new set of contracts, new servers and
 a new client version that knows their addresses and policy.
 

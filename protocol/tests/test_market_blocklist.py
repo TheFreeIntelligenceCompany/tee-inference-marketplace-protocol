@@ -1,0 +1,227 @@
+"""Story O8: approval of broken provider software ends without a new client."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+PROTOCOL = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(PROTOCOL / "scripts"), str(PROTOCOL / "tests")]
+
+from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
+from test_keeper_stories import _by_policy, _keeper  # noqa: E402
+
+from timp.client import TimpClient  # noqa: E402
+from timp.market import MAX_BLOCKLIST_AGE, MarketPolicy, epoch_nonces  # noqa: E402
+
+ASK = [{"role": "user", "content": "hello"}]
+NEW = ("services:", "# version 2\nservices:")
+
+
+@pytest.fixture
+def alone() -> Iterator[LocalMarket]:
+    with local_market() as running:
+        yield running
+
+
+def approve_two_versions(market: LocalMarket) -> None:
+    old = market.policy_data["models"][market.model]
+    new = {**old, "compose": old["compose"].replace(*NEW)}
+    market.policy_data["models"] = {market.model: [new, old]}
+    market.policy = MarketPolicy(market.policy_data)
+    market.policy_file.write_text(json.dumps(market.policy_data), "utf-8")
+
+
+def software_of(market: LocalMarket, item: Provider) -> bytes:
+    terms = market.policy.check_machine(item.url, epoch_nonces(market.w3)[0])
+    (found,) = [i for i in terms.approvals if market.policy.approvals[i].startswith(market.model)]
+    return found
+
+
+def block(market: LocalMarket, *ids: bytes) -> None:
+    sent = market.blocklist.functions.blockSoftware(list(ids)).transact({"from": market.owner})
+    assert market.w3.eth.wait_for_transaction_receipt(sent)["status"] == 1
+
+
+def a_minute_later(client: TimpClient) -> None:
+    client.registry._blocklist_next = 0.0
+
+
+def prompts_to(item: Provider, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    reached: list[Any] = []
+    real = item.service.handle_infer
+    monkeypatch.setattr(item.service, "handle_infer", lambda *a, **k: (reached.append(a), real(*a, **k))[1])
+    return reached
+
+
+def money(market: LocalMarket, client: TimpClient) -> int:
+    return int(market.usdc.functions.balanceOf(client.buyer_address).call())
+
+
+def test_running_client_leaves_blocked_software_and_uses_the_other_version(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approve_two_versions(alone)
+    broken = alone.provider((200_000, 40_000, 800_000, 800_000))
+    good = alone.provider(compose_edit=NEW)
+    assert broken.register() == 0 and good.register() == 0
+    client = alone.buyer()
+    assert client.chat(alone.model, ASK, max_tokens=16).provider_url == broken.url
+    block(alone, software_of(alone, broken))
+    a_minute_later(client)
+    reached = prompts_to(broken, monkeypatch)
+    # The channel with the blocked machine is open, funded and cheaper.
+    assert client.chat(alone.model, ASK, max_tokens=16).provider_url == good.url
+    before = money(alone, client)
+    with pytest.raises(ValueError, match="has blocked what this machine runs"):
+        client.chat(alone.model, ASK, max_tokens=16, provider_url=broken.url)
+    assert reached == [] and money(alone, client) == before
+
+
+@pytest.mark.parametrize("part", ["software", "platform"])
+def test_new_client_pays_nothing_to_blocked_software(alone: LocalMarket, part: str) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    software = software_of(alone, item)
+    (platform,) = [i for i in alone.policy.approvals if i != software]
+    block(alone, software if part == "software" else platform)
+    client = alone.buyer()
+    before = money(alone, client)
+    with pytest.raises(Exception, match="has blocked what this machine runs"):
+        client.chat(alone.model, ASK, max_tokens=16)
+    assert money(alone, client) == before
+    assert client.registry.history.get(item.url)[1] == 0, "blocked software is not a failure of the machine"
+
+
+def test_software_blocked_during_the_deposit_gets_no_prompt(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    software, client, reached = software_of(alone, item), alone.buyer(), prompts_to(item, monkeypatch)
+    real = client.ensure_channel
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        channel = real(*args, **kwargs)
+        block(alone, software)
+        a_minute_later(client)
+        return channel
+
+    monkeypatch.setattr(client, "ensure_channel", slow)
+    with pytest.raises(Exception, match="has blocked what this machine runs"):
+        client.chat(alone.model, ASK, max_tokens=16)
+    assert reached == []
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_retry_by_a_new_program_checks_the_machine_again(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch, blocked: bool
+) -> None:
+    """The wallet file names the machine of an unfinished request, but not the software that it runs."""
+    item = alone.provider()
+    assert item.register() == 0
+    software, first = software_of(alone, item), alone.buyer()
+    with monkeypatch.context() as patch:
+        patch.setattr("timp.client.default_provider_infer", lambda *a, **k: (_ for _ in ()).throw(OSError("lost")))
+        with pytest.raises(Exception, match="lost"):
+            first.chat(alone.model, ASK, max_tokens=16, idempotency_key="same")
+    first.close()
+    if blocked:
+        block(alone, software)
+    reached = prompts_to(item, monkeypatch)
+    second = TimpClient(first.config)
+    alone.clients.append(second)
+    if blocked:
+        with pytest.raises(Exception, match="has blocked what this machine runs"):
+            second.chat(alone.model, ASK, max_tokens=16, idempotency_key="same")
+    else:
+        assert second.chat(alone.model, ASK, max_tokens=16, idempotency_key="same").provider_url == item.url
+    assert len(reached) == (0 if blocked else 1)
+
+
+def test_unreadable_blocklist_stops_requests_only_after_some_minutes(
+    alone: LocalMarket, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    client = alone.buyer()
+    client.chat(alone.model, ASK, max_tokens=16)
+    registry, asked = client.registry, []
+
+    def down(*_args: Any) -> None:
+        asked.append(1)
+        raise OSError("https://node.example/v2/SECRET")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("timp.market.read_blocked", down)
+        a_minute_later(client)
+        for _ in range(2):
+            client.chat(alone.model, ASK, max_tokens=16)
+        assert len(asked) == 1, "a failing node is asked once a minute"
+        registry._blocklist_read -= MAX_BLOCKLIST_AGE + 1
+        reached = prompts_to(item, monkeypatch)
+        with pytest.raises(Exception, match="cannot read the software blocklist") as caught:
+            client.chat(alone.model, ASK, max_tokens=16)
+    assert reached == [] and "SECRET" not in caplog.text + str(caught.value)
+    assert registry.history.get(item.url)[1] == 0, "the provider is not at fault"
+    assert client.chat(alone.model, ASK, max_tokens=16).provider_url == item.url, "works again with the node"
+
+
+def test_policy_with_a_wrong_blocklist_address_pays_nothing(alone: LocalMarket) -> None:
+    item = alone.provider()
+    assert item.register() == 0
+    alone.policy_file.write_text(json.dumps({**alone.policy_data, "blocklist": "0x" + "11" * 20}), "utf-8")
+    client = alone.buyer()
+    before = money(alone, client)
+    with pytest.raises(Exception, match="cannot read the software blocklist"):
+        client.chat(alone.model, ASK, max_tokens=16)
+    assert money(alone, client) == before
+
+
+def test_provider_with_blocked_software_is_told_and_still_paid(
+    alone: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    item, client = alone.provider(), alone.buyer()
+    assert item.register() == 0
+    charge = client.chat(alone.model, ASK, max_tokens=16).charge_micro_usdc
+    policy = ("--policy", str(alone.policy_file))
+    software = "0x" + software_of(alone, item).hex()
+    capsys.readouterr()
+
+    assert alone.cli("software", *policy) == 0
+    assert f"{software}\tapproved\t{alone.model}, version 1" in capsys.readouterr().out
+    assert alone.cli("software", *policy, "--block", "0x" + "00" * 32) == 1
+    assert "approves nothing with the ID" in capsys.readouterr().err
+    assert alone.cli("software", *policy, "--block", software) == 0
+    lines = dict(line.split(": ", 1) for line in capsys.readouterr().out.splitlines() if ": " in line)
+    alone.w3.eth.wait_for_transaction_receipt(
+        alone.w3.eth.send_transaction({"from": alone.owner, "to": lines["To"], "data": lines["Data"]})
+    )
+    assert alone.cli("software", *policy) == 0
+    assert f"{software}\tBLOCKED" in capsys.readouterr().out
+
+    assert alone.cli("check", item.url, *policy) == 1
+    assert "buyers no longer use this machine" in capsys.readouterr().err
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item))
+    keeper, settled = _keeper(alone, config), 0
+    for _ in range(40):
+        settled += keeper.settle_once().total_amount
+        if settled:
+            break
+    assert settled == charge
+    assert item.cli("drain", item.url, "--wait", *policy) == 0
+
+
+def test_mainnet_policy_needs_a_blocklist(alone: LocalMarket) -> None:
+    gpu = {"hwmodel": "a", "driver_version": "b", "vbios_version": "c"}
+    data = {**alone.policy_data, "chain_id": 8453, "allow_private_hosts": False, "gpus": [gpu]}
+    MarketPolicy(data)
+    del data["blocklist"]
+    with pytest.raises(ValueError, match="must name a blocklist"):
+        MarketPolicy(data)

@@ -2161,6 +2161,8 @@ class TimpClient:
         *,
         provider_url: str | None = None,
     ) -> list[tuple[str | None, ProviderEntry | None]]:
+        if self._registry is not None and self._registry.open_market:
+            self._registry.drop_blocked()
         if provider_url is not None:
             cleaned = provider_url.strip().rstrip("/")
             if not cleaned:
@@ -2510,6 +2512,8 @@ class TimpClient:
             infer_payload["parallel_tool_calls"] = parallel_tool_calls
 
         try:
+            if self._registry is not None and self._registry.open_market:
+                self._registry.require_not_blocked(channel.provider_url, channel.meter_addr)
             try:
                 provider_resp = default_provider_infer(
                     channel.provider_url,
