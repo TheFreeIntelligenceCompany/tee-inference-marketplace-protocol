@@ -775,6 +775,9 @@ class BuyerAuditRegressionTests(unittest.TestCase):
         stream_buf = io.BytesIO(sse_line + b"data: [DONE]\n\n")
 
         class _FakeResp:
+            def close(self) -> None:
+                pass
+
             status = 200
 
             def readline(self, limit: int = -1) -> bytes:

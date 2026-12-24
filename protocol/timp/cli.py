@@ -28,8 +28,10 @@ from typing import Any
 from web3 import Web3
 from web3.exceptions import Web3Exception
 
+from timp.alerts import Alerts, setting
 from timp.buyer import (
     BuyerWallet,
+    CollateralError,
     _completion_to_sse_chunks,
     _normalize_bytes32,
     _read_secret_file,
@@ -49,6 +51,7 @@ from timp.client import (
     _load_or_create_reader_key,
     error_text,
 )
+from timp.e2ee import is_e2ee_messages
 
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _DEFAULT_READER_KEY_PATH = Path.home() / ".timp" / "reader.key"
@@ -403,7 +406,17 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
     ) -> None:
         self._send_json(status, {"error": {"message": message, "type": err_type}}, extra_headers=extra_headers)
 
-    def _send_client_error(self, exc: Exception) -> None:
+    def _note_failure(self, exc: Exception, model: str) -> None:
+        """Let the watcher look whether this model still has a provider."""
+        if isinstance(exc, (RuntimeError, CollateralError)) and not isinstance(
+            exc, (InsufficientBudgetError, InsufficientBalanceError)
+        ):
+            # Only a name from the policy goes into an alert, never text of a request.
+            known = self._open_market() and model in self.server.client.registry.policy.models
+            self.server.failed_models.add(model if known else "")
+
+    def _send_client_error(self, exc: Exception, model: str = "") -> None:
+        self._note_failure(exc, model)
         text = error_text(exc)
         if isinstance(exc, IdempotencyConflictError):
             self._send_error_json(409, text, "idempotency_conflict")
@@ -649,19 +662,21 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                     parallel_tool_calls=raw_parallel_tool_calls,
                     **provider_choice,
                 )
-                if self._open_market() or self._is_delivered(idempotency_key):
+                if self._is_delivered(idempotency_key) or (self._open_market() and is_e2ee_messages(messages)):
                     # The whole answer exists before its first byte, so its cost is known too.
                     chunks = list(stream_iter)
                     result_meta = chunks[-1].get("timp") or {}
                     stream_iter = iter(chunks)
                 first_chunk = next(stream_iter, None)
+                if not result_meta and first_chunk is not None:
+                    result_meta = first_chunk.get("timp") or {}
             except BaseException as exc:
                 close_fn = getattr(stream_iter, "close", None)
                 if callable(close_fn):
                     close_fn()
                 if not isinstance(exc, Exception):
                     raise
-                self._send_client_error(exc)
+                self._send_client_error(exc, model.strip())
                 return
 
             self.close_connection = True
@@ -669,10 +684,10 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
-            if result_meta:
-                self.send_header("x-timp-channel", str(result_meta["channel_id"]))
-                self.send_header("x-timp-job", str(result_meta["job_id"]))
-                self.send_header("x-timp-charge", str(result_meta["actual_charge"]))
+            # A live answer has no price yet. Its last event names it.
+            for name, key in (("channel", "channel_id"), ("job", "job_id"), ("charge", "actual_charge")):
+                if key in result_meta:
+                    self.send_header(f"x-timp-{name}", str(result_meta[key]))
             self.end_headers()
 
             try:
@@ -689,8 +704,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
+                self._note_failure(exc, model.strip())
                 err_frame = (
-                    f"data: {json.dumps({'error': {'message': str(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'message': error_text(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 try:
                     self.wfile.write(err_frame)
@@ -717,7 +733,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                 **provider_choice,
             )
         except Exception as exc:
-            self._send_client_error(exc)
+            self._send_client_error(exc, model.strip())
             return
 
         self._send_completion(
@@ -830,7 +846,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                 **self._provider_choice(),
             )
         except Exception as exc:
-            self._send_client_error(exc)
+            self._send_client_error(exc, model_id)
             return
 
         resp_id = f"resp_{result.job_id_hex[2:18]}"
@@ -978,6 +994,7 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         self.api_key = api_key
         self.default_max_tokens = default_max_tokens
         self.allow_origins = _parse_origins(allow_origins)
+        self.failed_models: set[str] = set()  # "" stands for a model that no policy names.
         self._thread: threading.Thread | None = None
         super().__init__(server_address, _AutoPilotProxyHandler)
 
@@ -1039,6 +1056,71 @@ def _auto_reclaim(client: TimpClient, stop: threading.Event, interval: float = 6
         stop.wait(interval)
 
 
+def _finds_provider(client: TimpClient, model: str) -> bool:
+    """Look for a provider now, without the memory of earlier searches."""
+    registry = client.registry
+    if model and registry is not None and registry.open_market:
+        known = registry.history.known_listings()
+        return bool((known and registry.search(model, known)) or registry.search(model))
+    try:
+        return not client.config.provider_urls or bool(client.discover_providers(force_refresh=True))
+    except TLSPinMismatchError:
+        return False
+
+
+def _watch_wallet(
+    client: TimpClient, alerts: Alerts, failed_models: set[str], stop: threading.Event, *,
+    low_usdc: float, low_eth_wei: float, down_seconds: float, interval: float = 60.0,
+) -> None:  # fmt: skip
+    """Tell the owner about low money and missing providers until `stop` is set. Never raises."""
+    low: dict[str, str] = {}
+    missing: dict[str, float] = {}
+    node_down: float | None = None
+    judged = False
+    for key in alerts.open():  # From before a restart. Look again whether the provider is still missing.
+        kind, _, model = key.partition(" ")
+        if kind == "no_provider" and (not model or model in getattr(getattr(client.registry, "policy", None), "models", ())):
+            failed_models.add(model)
+    while not stop.is_set():
+        now = time.monotonic()
+        try:
+            status = client.status()
+            usdc = (status.usdc_balance_micro + status.total_remaining_micro_usdc) / 1_000_000
+            low, node_down, judged = {}, None, True
+            if usdc < low_usdc:
+                low["low_usdc"] = (
+                    f"The wallet {status.buyer_address} has only {usdc:.2f} USDC left for answers, open deposits included."
+                )
+            if status.eth_balance_wei < low_eth_wei:
+                low["low_eth"] = (
+                    f"The wallet {status.buyer_address} holds only {status.eth_balance_wei / 1e18:.6f} ETH for gas. "
+                    "Without gas it can neither make deposits nor take them back."
+                )
+        except Exception:
+            node_down = now if node_down is None else node_down
+        for model in list(failed_models):
+            try:
+                if _finds_provider(client, model):
+                    failed_models.discard(model)
+                    missing.pop(model, None)
+                else:
+                    missing.setdefault(model, now)
+            except Exception:  # Such as a blockchain node that is down. This says nothing about providers.
+                continue
+        problems = dict(low)
+        now = time.monotonic()
+        for model, since in missing.items():
+            if now - since >= down_seconds:
+                problems[f"no_provider {model}"] = f"No provider was found{f' for model {model}' if model else ''}."
+        if node_down is not None and now - node_down >= down_seconds:
+            problems["node"] = "The blockchain node does not answer, so there are no new deposits and no answers."
+        unknown = [f"no_provider {model}" for model in list(failed_models)]
+        unknown += ["node"] if node_down is not None else []
+        unknown += [] if judged else ["low_usdc", "low_eth"]
+        alerts.update(problems, [key for key in unknown if key not in problems])
+        stop.wait(interval)
+
+
 def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     host = str(args.host)
     port = int(args.port)
@@ -1053,6 +1135,12 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
         allow_ephemeral=True,
     )
 
+    limits = {
+        "low_usdc": setting("TIMP_ALERT_LOW_USDC", 1.0),
+        "low_eth_wei": setting("TIMP_LOW_GAS_THRESHOLD_WEI", 1e15),  # 0.001 ETH
+        "down_seconds": setting("TIMP_ALERT_PROVIDER_DOWN_SECONDS", 300.0),
+    }
+    alerts = Alerts.from_env("timp up", Path(f"{client.config.db_path}.alerts.json").expanduser())
     server = AutoPilotProxyServer(
         (host, port),
         client,
@@ -1076,6 +1164,10 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     reclaimer = threading.Thread(target=_auto_reclaim, args=(client, stop_event), daemon=True)
     if not args.no_auto_reclaim:
         reclaimer.start()
+    if alerts is not None:
+        threading.Thread(
+            target=_watch_wallet, args=(client, alerts, server.failed_models, stop_event), kwargs=limits, daemon=True
+        ).start()
     api_key_hint = token if is_ephemeral else "<your TIMP_PROXY_TOKEN>"
     print(
         f"TIMP Auto-Pilot Proxy ready ({client.buyer_address}, chain {client.chain_id})\n"
@@ -1096,6 +1188,8 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
         server.stop()
         if reclaimer.is_alive():
             reclaimer.join(timeout=5.0)
+        if alerts is not None:
+            alerts.close()
 
     return 0
 

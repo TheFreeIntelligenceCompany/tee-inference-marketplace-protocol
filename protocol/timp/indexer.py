@@ -41,6 +41,8 @@ MARKET_EVENTS = [
     _event("Listed", "*uint256 id, *address provider, *bytes32 model, uint128 bond"),
     _event("Updated", "*uint256 id, uint32[4] rates, bytes url"),
     _event("Renewed", "*uint256 id, uint64 paidUntil, uint256 fee"),
+    _event("BondRaised", "*uint256 id, uint128 bond, uint256 fee"),
+    _event("DailyKeySet", "*address owner, *address key"),
     _event("Removed", "*uint256 id, uint64 unlockAt"),
     _event("BondWithdrawn", "*uint256 id, *address to, uint256 amount"),
     _event("FeesSwept", "uint256 amount"),
@@ -51,6 +53,11 @@ CHANNEL_EVENTS = [
     _event("Closed", "*bytes32 channel, uint128 returned"),
     # Only a payment contract with a creator fee emits this.
     _event("Fee", "*bytes32 channel, *bytes32 job, uint128 amount"),
+]
+
+_GETTERS = [
+    {"type": "function", "name": name, "inputs": [], "outputs": [{"type": kind, "name": ""}], "stateMutability": "view"}
+    for name, kind in (("minBond", "uint256"), ("feeBps", "uint256"), ("token", "address"))
 ]
 
 _SCHEMA = """
@@ -65,6 +72,7 @@ CREATE TABLE IF NOT EXISTS job(channel TEXT, job TEXT, gross INTEGER DEFAULT 0, 
     PRIMARY KEY(channel, job));
 CREATE TABLE IF NOT EXISTS listing_fee(tx TEXT, log_index INTEGER, id INTEGER, amount INTEGER, ts INTEGER,
     PRIMARY KEY(tx, log_index));
+CREATE TABLE IF NOT EXISTS daily_key(owner TEXT PRIMARY KEY, key TEXT);
 CREATE TABLE IF NOT EXISTS sweep(tx TEXT, log_index INTEGER, amount INTEGER, ts INTEGER, PRIMARY KEY(tx, log_index));
 """
 
@@ -92,6 +100,11 @@ def apply(db: sqlite3.Connection, name: str, args: Mapping[str, Any], tx: str, l
     elif name == "Renewed":
         db.execute("UPDATE listing SET paid_until = MAX(paid_until, ?) WHERE id = ?", (a["paidUntil"], a["id"]))
         db.execute("INSERT OR IGNORE INTO listing_fee VALUES(?,?,?,?,?)", (tx, log_index, a["id"], a["fee"], ts))
+    elif name == "BondRaised":
+        db.execute("UPDATE listing SET bond = MAX(bond, ?) WHERE id = ?", (a["bond"], a["id"]))
+        db.execute("INSERT OR IGNORE INTO listing_fee VALUES(?,?,?,?,?)", (tx, log_index, a["id"], a["fee"], ts))
+    elif name == "DailyKeySet":
+        db.execute("INSERT OR REPLACE INTO daily_key VALUES(?,?)", (a["owner"], a["key"]))
     elif name == "Removed":
         db.execute("UPDATE listing SET unlock_at = ? WHERE id = ?", (a["unlockAt"], a["id"]))
     elif name == "BondWithdrawn":
@@ -114,6 +127,21 @@ def apply(db: sqlite3.Connection, name: str, args: Mapping[str, Any], tx: str, l
         )
 
 
+def _read_terms(w3: Any, market: str, contract: str) -> dict[str, int]:
+    """The minimum bond and both fees. They are fixed at deployment."""
+    listing = w3.eth.contract(address=market, abi=_GETTERS).functions
+    payment = w3.eth.contract(address=contract, abi=_GETTERS).functions
+    if market == contract or payment.token().call() != listing.token().call():
+        raise SystemExit("the payment contract does not belong to this market; check --market and --contract")
+    # Nodes report a missing function in many ways, so look for it in the code.
+    has_fee = bytes(keccak(text="feeBps()")[:4]) in bytes(w3.eth.get_code(contract))
+    return {
+        "min_bond": int(listing.minBond().call()),
+        "listing_fee_bps": int(listing.feeBps().call()),
+        "answer_fee_bps": int(payment.feeBps().call()) if has_fee else 0,
+    }
+
+
 def index_once(
     w3: Any,
     db: sqlite3.Connection,
@@ -131,6 +159,10 @@ def index_once(
     if any(k in meta and meta[k] != v for k, v in identity.items()):
         # Not an `Exception`, so that the loop stops instead of retrying.
         raise SystemExit("this database belongs to another chain, market or contract; use another --db")
+    if "answer_fee_bps" not in meta:
+        terms = _read_terms(w3, market, contract)
+        with db:
+            db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", (identity | terms).items())
 
     decoders = {}
     for address, abi in ((market, MARKET_EVENTS), (contract, CHANNEL_EVENTS)):
@@ -192,10 +224,12 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
     ).fetchall()
     earned: dict[str, list[int]] = {}
     for j in jobs:
-        total = earned.setdefault(j["provider"], [0, 0])
+        total = earned.setdefault(j["provider"], [0, 0, 0])
         total[0] += 1
         total[1] += j["gross"]
+        total[2] += j["fee"]
 
+    daily_keys = {r["owner"]: r["key"] for r in db.execute("SELECT * FROM daily_key") if int(r["key"], 16)}
     listings, offers = [], {}
     for x in db.execute("SELECT * FROM listing ORDER BY id"):
         if x["withdrawn"]:
@@ -205,10 +239,11 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
         else:
             state = "expired" if x["paid_until"] < now else "active"
         price = prices[x["id"]]
-        count, gross = earned.get(x["provider"], (0, 0))
+        count, gross, fees = earned.get(x["provider"], (0, 0, 0))
         item = {
             "id": x["id"],
             "provider": x["provider"],
+            "daily_key": daily_keys.get(x["provider"]),
             "model": names.get(x["model_hash"], x["model_hash"]),
             "url": _public_url(price["url"]),
             "rates": json.loads(price["rates"]),
@@ -218,6 +253,7 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
             "paid_until": x["paid_until"],
             "provider_jobs": count,
             "provider_gross": gross,
+            "provider_fees": fees,
         }
         listings.append(item)
         if state == "active" and item["url"]:
@@ -260,6 +296,9 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
         "chain_id": meta.get("chain_id"),
         "block": meta.get("block"),
         "block_time": now,
+        "market": meta.get("market"),
+        "contract": meta.get("contract"),
+        "terms": {k: meta.get(k) for k in ("min_bond", "listing_fee_bps", "answer_fee_bps")},
         "listings": listings,
         "models": [
             {

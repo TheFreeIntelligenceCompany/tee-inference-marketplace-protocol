@@ -628,13 +628,14 @@ def test_streamed_answer_names_its_cost(market: LocalMarket, honest: Provider) -
     client = market.buyer()
     body = {"model": market.model, "messages": ASK, "max_tokens": 16, "stream": True}
     with proxy_for(client) as server:
-        for _ in range(2):  # The second one is a replay.
+        for replay in (False, True):
             status, headers, answer = call(server, "POST", "/v1/chat/completions", body, Idempotency_Key="k")
             details = events(answer)[-1]["timp"]
             assert status == 200 and answer.endswith(b"data: [DONE]\n\n")
             assert headers["x-timp-channel"] == details["channel_id"]
             assert headers["x-timp-job"] == details["job_id"]
-            assert headers["x-timp-charge"] == str(details["actual_charge"]) != "0"
+            assert details["actual_charge"] > 0
+            assert headers.get("x-timp-charge") == (str(details["actual_charge"]) if replay else None)
 
 
 def test_replayed_stream_names_its_cost_without_the_market_too() -> None:
