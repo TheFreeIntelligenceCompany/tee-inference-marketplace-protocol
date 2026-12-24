@@ -2803,6 +2803,15 @@ def _sealed_failure(exc: Exception) -> ProviderError:
     return ProviderError(status, code, "the model server could not answer this sealed request")
 
 
+def _sealed_invalid() -> ProviderError:
+    return ProviderError(HTTPStatus.BAD_REQUEST, "invalid_e2ee_envelope", "could not open the TIMP-E2EE-v2 request")
+
+
+def _payer_finish_reason(reason: str, sealed: UnsealedE2EERequest | None) -> str:
+    """What the payer reads. "tool_calls" would say that the sealed part has tools."""
+    return "stop" if sealed is not None and reason == "tool_calls" else reason
+
+
 def _encode_cut_to_fit(result: InferenceResult, encode: Callable[[InferenceResult], bytes]) -> bytes:
     """Encode an answer for delivery. One that is too long is cut and says so with finish_reason "length".
 
@@ -3383,7 +3392,8 @@ class ProviderService:
         """Open a sealed request, or return None for a plain one.
 
         Tools come only from the sealed part. Whoever pays for the request must not be able to add
-        any to a user's sealed prompt, so an outer value that differs is refused.
+        any to a user's sealed prompt, so an outer value that differs is refused. No error says
+        what is inside: the payer must not learn which tools there are.
         """
         content = messages[0].get("content") if len(messages) == 1 else None
         if not isinstance(content, str) or not content.startswith("TIMP-E2EE"):
@@ -3392,9 +3402,7 @@ class ProviderService:
             sealed = open_e2ee_request(enclave_privkey=self._e2ee_privkey, messages=messages)
         except Exception as exc:
             # The text of the error can quote the sealed prompt, which the payer must not see.
-            raise ProviderError(
-                HTTPStatus.BAD_REQUEST, "invalid_e2ee_envelope", "could not open the TIMP-E2EE-v2 request"
-            ) from exc
+            raise _sealed_invalid() from exc
         inner = (
             list(sealed.tools) if sealed.tools is not None else None,
             sealed.tool_choice,
@@ -3409,7 +3417,10 @@ class ProviderService:
                     "sealed_settings_mismatch",
                     f"{name} of a sealed request must be inside the sealed part",
                 )
-        self._parse_tool_params(dict(zip(("tools", "tool_choice", "parallel_tool_calls"), inner)))
+        try:
+            self._parse_tool_params(dict(zip(("tools", "tool_choice", "parallel_tool_calls"), inner)))
+        except ProviderError as exc:
+            raise _sealed_invalid() from exc
         _require_text_only(sealed.messages)
         return sealed
 
@@ -3453,6 +3464,23 @@ class ProviderService:
                 "strict_settings_mismatch",
                 str(exc),
             ) from exc
+
+    def _sealed_settings(
+        self, sealed: UnsealedE2EERequest, max_tokens: int, temperature: float | None
+    ) -> NormalizedSettings:
+        """Strict settings for what the model gets from a sealed request.
+
+        The payer's settings, without the sealed tools, stay the ones in the job ID and the evidence.
+        """
+        request: dict[str, Any] = {"max_tokens": max_tokens, "temperature": temperature}
+        if sealed.tool_choice is not None:
+            request["tool_choice"] = sealed.tool_choice
+        if sealed.parallel_tool_calls is not None:
+            request["parallel_tool_calls"] = sealed.parallel_tool_calls
+        try:
+            return normalize_settings(request, max_token_limit=STRICT_PROFILE_MAX_TOKENS, tools=sealed.tools)
+        except SettingsValidationError as exc:
+            raise _sealed_invalid() from exc
 
     def _estimate_prompt_tokens_safe(
         self,
@@ -3757,8 +3785,6 @@ class ProviderService:
             if e2ee_req is not None:
                 eff_messages = e2ee_req.messages
                 eff_tools = e2ee_req.tools
-                # Where the sealed part says nothing, the default of the strict settings stays. _open_sealed
-                # refused any value of the payer's that differs.
                 if e2ee_req.tool_choice is not None:
                     eff_tool_choice = e2ee_req.tool_choice
                 if e2ee_req.parallel_tool_calls is not None:
@@ -3768,6 +3794,11 @@ class ProviderService:
                 if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
                     effective_max_tokens = min(effective_max_tokens, e2ee_req.max_tokens)
                 eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
+            authorized = normalized_settings
+            if e2ee_req is not None and authorized is not None:
+                authorized = self._sealed_settings(e2ee_req, effective_max_tokens, eff_temperature)
+                eff_tool_choice = authorized.tool_choice
+                eff_parallel_tool_calls = authorized.parallel_tool_calls
             effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
             inf_req = InferenceRequest(
                 model=model,
@@ -3781,8 +3812,8 @@ class ProviderService:
                 tool_choice=eff_tool_choice,
                 parallel_tool_calls=eff_parallel_tool_calls,
             )
-            if normalized_settings is not None:
-                self._assert_backend_settings(normalized_settings, inf_req)
+            if authorized is not None:
+                self._assert_backend_settings(authorized, inf_req)
             try:
                 result = self._generate_within_limit(inf_req, voucher)
             except Exception as exc:
@@ -3850,7 +3881,7 @@ class ProviderService:
                     delivery_payload: dict[str, Any] = {
                         "model": result.model,
                         "content": wire_content,
-                        "finish_reason": result.finish_reason,
+                        "finish_reason": _payer_finish_reason(result.finish_reason, e2ee_req),
                         "usage": {
                             "uncached": result.counts.uncached,
                             "cached": result.counts.cached,
@@ -4428,8 +4459,6 @@ class ProviderService:
             if e2ee_req is not None:
                 eff_messages = e2ee_req.messages
                 eff_tools = e2ee_req.tools
-                # Where the sealed part says nothing, the default of the strict settings stays. _open_sealed
-                # refused any value of the payer's that differs.
                 if e2ee_req.tool_choice is not None:
                     eff_tool_choice = e2ee_req.tool_choice
                 if e2ee_req.parallel_tool_calls is not None:
@@ -4439,6 +4468,11 @@ class ProviderService:
                 if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
                     effective_max_tokens = min(effective_max_tokens, e2ee_req.max_tokens)
                 eff_cache_salt_input = f"e2ee:{e2ee_req.client_pubkey_hex}:{e2ee_req.cache_salt or ''}"
+            authorized = normalized_settings
+            if e2ee_req is not None and authorized is not None:
+                authorized = self._sealed_settings(e2ee_req, effective_max_tokens, eff_temperature)
+                eff_tool_choice = authorized.tool_choice
+                eff_parallel_tool_calls = authorized.parallel_tool_calls
             effective_cache_salt = self._derive_effective_cache_salt(state.buyer, model, eff_cache_salt_input)
             inf_req = InferenceRequest(
                 model=model,
@@ -4452,8 +4486,8 @@ class ProviderService:
                 tool_choice=eff_tool_choice,
                 parallel_tool_calls=eff_parallel_tool_calls,
             )
-            if normalized_settings is not None:
-                self._assert_backend_settings(normalized_settings, inf_req)
+            if authorized is not None:
+                self._assert_backend_settings(authorized, inf_req)
         except BaseException:  # Such as a cache_salt that cannot be encoded.
             _give_back()
             self._finished(channel, est_prompt_tokens)
@@ -4534,7 +4568,7 @@ class ProviderService:
                             payload=sealed_inner,
                             chunk=False,
                         ),
-                        "finish_reason": d_finish_reason,
+                        "finish_reason": _payer_finish_reason(d_finish_reason, e2ee_req),
                         "usage": usage_obj,
                     }
                 out: dict[str, Any] = {
@@ -4728,7 +4762,7 @@ class ProviderService:
                         else {
                             "idempotency_key": idem_key,
                             "model": partial_model,
-                            "finish_reason": partial_finish_reason,
+                            "finish_reason": _payer_finish_reason(partial_finish_reason, e2ee_req),
                             "usage": openai_usage,
                         },
                     )
@@ -4742,7 +4776,7 @@ class ProviderService:
                             {
                                 "index": 0,
                                 "delta": _final_delta(partial_finish_reason),
-                                "finish_reason": partial_finish_reason,
+                                "finish_reason": _payer_finish_reason(partial_finish_reason, e2ee_req),
                             }
                         ],
                         "usage": openai_usage,
@@ -4981,7 +5015,7 @@ class ProviderService:
                     idem_stream_meta = {
                         "idempotency_key": idem_key,
                         "model": result.model,
-                        "finish_reason": result.finish_reason,
+                        "finish_reason": _payer_finish_reason(result.finish_reason, e2ee_req),
                         "usage": openai_usage,
                     }
 
@@ -5032,7 +5066,7 @@ class ProviderService:
                         {
                             "index": 0,
                             "delta": _final_delta(result.finish_reason),
-                            "finish_reason": result.finish_reason,
+                            "finish_reason": _payer_finish_reason(result.finish_reason, e2ee_req),
                         }
                     ],
                     "usage": openai_usage,

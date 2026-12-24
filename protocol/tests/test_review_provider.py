@@ -185,6 +185,52 @@ def _submit_unbound(fx, payload, stream):
     return fx["service"].handle_infer(payload)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_sealed_tools_work_with_strict_settings(fx, stream):
+    fx["service"].strict_settings = True
+    user = X25519PrivateKey.generate()
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    payload, job = _build_aggregator_payload(fx, sealed(fx, user, tools=[tool], temperature=0.5))
+    if stream:
+        payload["idempotency_key"] = "k"
+        for _attempt in ("first", "replay"):
+            decryptor, deltas = stream_chunks(fx, user, payload)
+            for delta in deltas:
+                decryptor.open_chunk(delta)
+            assert decryptor.finish() == "tool_calls"
+        outer = list(fx["service"].handle_infer_stream(payload))[-1]["choices"][0]["finish_reason"]
+    else:
+        response = fx["service"].handle_infer(payload)
+        delivery = _decrypt_aggregator_delivery(fx, job, response["encrypted"], response["release_key"])
+        outer = delivery["finish_reason"]
+    assert outer == "stop"
+    seen = fx["backend"].last_request
+    assert (seen.tools, seen.tool_choice, seen.parallel_tool_calls, seen.temperature) == ((tool,), "auto", True, 0.5)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "inside",
+    [
+        {"tools": [{"type": "web_search"}]},
+        {"tool_choice": 5},
+        {"tool_choice": "required"},
+        {"temperature": 7.0},
+    ],
+)
+def test_the_payer_does_not_learn_what_is_wrong_inside_the_box(fx, inside, stream):
+    fx["service"].strict_settings = True
+    user = X25519PrivateKey.generate()
+    payload, _ = _build_aggregator_payload(fx, sealed(fx, user, **inside))
+    with pytest.raises(ProviderError) as refused:
+        _submit_unbound(fx, payload, stream)
+    assert (refused.value.code, str(refused.value)) == (
+        "invalid_e2ee_envelope",
+        "could not open the TIMP-E2EE-v2 request",
+    )
+    assert fx["backend"].last_request is None
+
+
 def test_version_1_is_refused(fx):
     user = X25519PrivateKey.generate()
     content = sealed(fx, user)[0]["content"].replace("TIMP-E2EE-v2:", "TIMP-E2EE-v1:")
