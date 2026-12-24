@@ -365,6 +365,8 @@ You need a key with USDC and a little ETH, the two contract addresses, and a pol
 | `--budget-usd`, `TIMP_BUDGET_USD` | Most money locked in deposits at one time. Default 1 USD |
 | `--daily-usd`, `TIMP_DAILY_USD` | Most money spent in any 24 hours. Default: same as the budget. Above it, requests get 402 |
 | `TIMP_MAX_PRICE_PER_1M_USD` | Highest accepted price for a million tokens. Default 100 USD |
+| `TIMP_MAX_FEE_PER_GAS_GWEI` | Highest gas price that any `timp` command signs for. Default 5 gwei |
+| `TIMP_MAX_TX_FEE_ETH` | Most gas money for one transaction. Default 0.002 ETH |
 | `--allow-origin URL` | Lets web pages of this exact origin use the proxy. By default none can |
 | `TIMP_ALERT_WEBHOOK_URL` | Send alerts about low money and missing providers, see [Alerts](#alerts) |
 | `--no-auto-reclaim` | Do not take expired deposits back every 10 minutes |
@@ -372,6 +374,10 @@ You need a key with USDC and a little ETH, the two contract addresses, and a pol
 Unused deposits come back at most two hours after they were made. `timp reclaim` does it by hand. If the wallet file
 is lost, `timp reclaim --from-block N` finds the deposits of the key on the chain, and names those that have not
 expired. N is a block before the first deposit. `timp status` shows balances, and `timp export` prints every job as CSV.
+
+The blockchain node is not trusted on its own. A voucher or a deposit attempt counts as expired only when the node's
+clock and your own clock both say so, and a job counts as cheaper than its authorized amount only with the meter's
+signature.
 
 ### Reading an answer while it is written
 
@@ -405,6 +411,7 @@ sealed, because the payer cannot compare their sealed pieces with the signed ans
 - Answers carry `x-timp-charge`, `x-timp-job` and `x-timp-channel`. Live answers name the cost in their last event.
 - Send an `Idempotency-Key` with every request, with a prefix for each user. A retry with the same key is not paid
   twice. Without a key, do not repeat a request that failed with `x-should-retry: false`: it may be paid already.
+  If a job was never paid and its voucher has expired, the same key and request are authorized again.
 - `x-timp-provider` chooses the provider. Do not pass this header on from users, because the wallet pays the price of
   the provider that they choose.
 - Use one wallet file for all processes with one key. Limits then hold for all of them together.

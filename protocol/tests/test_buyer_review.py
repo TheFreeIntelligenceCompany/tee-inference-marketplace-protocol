@@ -1,0 +1,392 @@
+"""A buyer against a node that lies, a provider that restarts, and settings that changed."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+from eth_account import Account
+import pytest
+
+PROTOCOL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROTOCOL / "scripts"))
+
+from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
+
+from timp import buyer as buyer_module  # noqa: E402
+from timp.buyer import BuyerWallet, default_provider_infer_stream, make_dcap_tdx_attestation_verifier  # noqa: E402
+from timp.client import TimpClient, TimpConfig  # noqa: E402
+
+ASK = [{"role": "user", "content": "hello"}]
+CHAIN, CONTRACT, CHANNEL = 31337, "0x" + "42" * 20, b"\x07" * 32
+
+
+# --- A node that lies ----------------------------------------------------------------------------
+
+
+def wallet_with_voucher(path: Path) -> tuple[BuyerWallet, bytes]:
+    wallet = BuyerWallet(path, "0x" + "11" * 32, reader_private_key=b"\x02" * 32)
+    wallet.daily_micro_usdc = 100_000
+    wallet.register_channel(
+        chain_id=CHAIN, contract=CONTRACT, channel_id=CHANNEL, provider_url="https://a.example",
+        provider_addr="0x" + "aa" * 20, meter_addr="0x" + "bb" * 20, rates=(1, 1, 1, 1),
+        deposit=100_000, deadline=int(time.time()) + 7200,
+    )  # fmt: skip
+    voucher, _ = wallet.authorize_job(CHANNEL, 66, int(time.time()) + 600)
+    return wallet, voucher.job
+
+
+def lying_node(paid: bool, ahead: int = 0) -> Any:
+    call = lambda value: SimpleNamespace(call=lambda **_: value)  # noqa: E731
+    contract = SimpleNamespace(
+        functions=SimpleNamespace(paidJob=lambda *_: call(paid)), events=SimpleNamespace(Delivered=None)
+    )
+
+    def missing(_hash: Any) -> Any:
+        raise ValueError("no such transaction")
+
+    eth = SimpleNamespace(
+        chain_id=CHAIN,
+        block_number=10,
+        get_block=lambda _n: {"number": 10, "hash": b"\x01" * 32, "timestamp": int(time.time()) + ahead},
+        contract=lambda **_: contract,
+        get_transaction=missing,
+    )
+    return SimpleNamespace(eth=eth)
+
+
+def test_a_node_clock_alone_does_not_expire_a_voucher(tmp_path: Path) -> None:
+    wallet, job = wallet_with_voucher(tmp_path / "w.db")
+    result = wallet.reconcile_expired(lying_node(paid=False, ahead=100_000), confirmations=0)
+    assert result["expired"] == 0 and wallet.get_voucher(CHANNEL, job).status == "pending"
+
+
+@pytest.mark.parametrize("amount", [0, 10**12, 40])
+def test_a_settled_amount_without_the_meter_signature_is_not_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, amount: int
+) -> None:
+    wallet, job = wallet_with_voucher(tmp_path / "w.db")
+    log = {"args": {"amount": amount}, "transactionHash": b"\x05" * 32}
+    monkeypatch.setattr(buyer_module, "get_logs_chunked", lambda *_a, **_k: [log])
+    wallet.reconcile_expired(lying_node(paid=True), confirmations=0)
+    row = wallet.get_voucher(CHANNEL, job)
+    assert (row.status, row.actual_charge, row.amount_verified) == ("settled_pending_amount", None, False)
+
+
+@pytest.mark.parametrize("amount", [0, 67])
+def test_mark_settled_stays_within_the_signed_ceiling(tmp_path: Path, amount: int) -> None:
+    wallet, job = wallet_with_voucher(tmp_path / "w.db")
+    with pytest.raises(ValueError):
+        wallet.mark_settled(CHANNEL, job, amount)
+    assert wallet.get_voucher(CHANNEL, job).status == "pending"
+
+
+# --- The open market on a local chain ------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def market() -> Iterator[LocalMarket]:
+    with local_market() as running:
+        yield running
+
+
+@pytest.fixture(scope="module")
+def honest(market: LocalMarket) -> Provider:
+    item = market.provider()
+    assert item.register() == 0
+    return item
+
+
+def nonce(market: LocalMarket, address: str) -> int:
+    return int(market.w3.eth.get_transaction_count(address))
+
+
+def test_no_transaction_is_signed_above_the_gas_limits(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+    with monkeypatch.context() as patch:
+        patch.setattr(type(client.w3.eth), "max_priority_fee", property(lambda _: 2_000 * 10**9))
+        with pytest.raises(Exception, match="gwei per gas, above the limit"):
+            client.chat(market.model, ASK, max_tokens=16)
+    assert nonce(market, client.buyer_address) == 0
+    monkeypatch.setenv("TIMP_MAX_TX_FEE_ETH", "0.000000001")
+    with pytest.raises(Exception, match="ETH in gas, above the limit"):
+        market.buyer().chat(market.model, ASK, max_tokens=16)
+    # The provider's own commands.
+    operator, key_file = market.wallet()
+    assert market.cli("daily-key", operator.address, "--private-key-file", str(key_file)) != 0
+    assert nonce(market, operator.address) == 0
+
+
+def test_the_amount_of_an_honest_settlement_is_verified_from_the_transaction(
+    market: LocalMarket, honest: Provider
+) -> None:
+    client = market.buyer()
+    answer = client.chat(market.model, ASK, max_tokens=16)
+    market.settle(honest)
+    client.wallet.reconcile_expired(client.w3, confirmations=0)
+    row = client.wallet.get_voucher(answer.channel_id_hex, answer.job_id_hex)
+    assert (row.status, row.actual_charge, row.amount_verified) == ("settled", answer.charge_micro_usdc, True)
+
+
+def test_a_recovered_delivery_needs_the_meter_signature(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+    answer = client.chat(market.model, ASK, max_tokens=16)
+    channel = client.wallet.get_channel(answer.channel_id_hex)
+    job = bytes.fromhex(answer.job_id_hex[2:])
+    forged = SimpleNamespace(amount=10**12, tx_hash=b"\x05" * 32, package_hash=b"\x06" * 32, plaintext=b"invented")
+    paid = SimpleNamespace(call=lambda **_: True)
+    reader = SimpleNamespace(
+        anchor_block=lambda: {"number": 1},
+        contract=SimpleNamespace(functions=SimpleNamespace(paidJob=lambda *_: paid)),
+        recover=lambda *_a, **_k: forged,
+    )
+    monkeypatch.setattr(client, "_get_recovery_reader", lambda: reader)
+    assert client._try_recover_once(channel, job) is None
+
+
+def deposit(client: TimpClient, item: Provider) -> Any:
+    entry = client.registry.check_url(item.market.model, item.url)
+    return client.ensure_channel(item.market.model, 1_000, provider_url=entry.url, entry=entry)
+
+
+def test_a_deposit_given_up_on_the_nodes_word_still_counts(market: LocalMarket, honest: Provider) -> None:
+    client = market.buyer()
+    deposit(client, honest)
+    locked = client._committed_budget()
+    db = client.wallet._db
+    db.execute("DELETE FROM channels")
+    db.execute("UPDATE channel_open_intents SET status = 'abandoned'")
+    assert client._committed_budget() == locked
+    # A confirmed open with the same nonce replaced it, so only one of them can exist.
+    db.execute("CREATE TEMP TABLE replaced AS SELECT * FROM channel_open_intents")
+    db.execute("UPDATE replaced SET intent_id = 'replacement', status = 'confirmed', expected_channel_id = randomblob(32)")
+    db.execute("INSERT INTO channel_open_intents SELECT * FROM replaced")
+    assert client._committed_budget() == 0
+
+
+def test_a_node_clock_alone_does_not_abandon_a_deposit(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+    deposit(client, honest)
+    wallet = client.wallet
+    wallet._db.execute("UPDATE channel_open_intents SET status = 'open_sent', open_nonce = 1000000")
+    monkeypatch.setattr(wallet, "_check_onchain_channel_at_anchor", lambda *_a, **_k: "empty")
+    monkeypatch.setattr(wallet, "_find_candidate_receipt", lambda *_a: (None, None))
+    real = client.w3.eth.get_block
+    monkeypatch.setattr(
+        client.w3.eth, "get_block", lambda n: {**real(n), "timestamp": int(time.time()) + 100_000}
+    )
+    assert wallet.resume_open_intents(client.w3, track_only=True)["abandoned"] == 0
+
+
+def test_wallet_folder_and_market_history_are_private(market: LocalMarket, tmp_path: Path) -> None:
+    before = os.umask(0o022)
+    try:
+        folder = tmp_path / "new"
+        client = TimpClient(
+            TimpConfig(
+                rpc_url=market.rpc_url, contract_address=market.channel.address, provider_urls=(),
+                private_key=Account.create().key.hex(), db_path=folder / "wallet.db",
+                market_address=market.contract.address, market_policy=market.policy_file,
+            )  # fmt: skip
+        )
+        client.close()
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert stat.S_IMODE((folder / "wallet.db.market").stat().st_mode) == 0o600
+
+
+# --- Fixed providers on a local chain ------------------------------------------------------------
+
+
+def verifier(item: Provider, **changed: str) -> Any:
+    pins = {r: item.machine.registers[r].hex() for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")}
+    return make_dcap_tdx_attestation_verifier(expected_measurements=pins | changed)
+
+
+def fixed(market: LocalMarket, *providers: Provider, key: str | None = None, **options: Any) -> TimpClient:
+    if key is None:
+        account = Account.create()
+        market.fund(account.address)
+        key = account.key.hex()
+    name = Account.from_key(key).address
+    settings: dict[str, Any] = {
+        "attestation_verifier": verifier(providers[0]), "auto_recover_timeout_sec": 0.5, **options
+    }  # fmt: skip
+    client = TimpClient(
+        TimpConfig(
+            rpc_url=market.rpc_url, contract_address=market.channel.address,
+            provider_urls=tuple(p.url for p in providers), private_key=key,
+            db_path=market.dir / f"{name}.fixed.db", reader_key_path=market.dir / f"{name}.fixed.reader",
+            confirmations=1, **settings,
+        )  # fmt: skip
+    )
+    market.clients.append(client)
+    return client
+
+
+@pytest.fixture
+def pair() -> Iterator[tuple[LocalMarket, Provider, Provider]]:
+    with local_market() as running:
+        yield running, running.provider(), running.provider()
+
+
+def asked(item: Provider) -> list[Any]:
+    """Count the prompts that reach `item`'s model server."""
+    seen: list[Any] = []
+    real = item.service.backend.generate
+    item.service.backend.generate = lambda request: seen.append(request) or real(request)  # type: ignore[method-assign]
+    return seen
+
+
+@pytest.mark.parametrize("cache_sec", [0.0, 30.0])
+def test_a_restarted_fixed_provider_is_verified_again_and_gets_a_new_deposit(
+    pair: tuple[LocalMarket, Provider, Provider], cache_sec: float
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item, quote_cache_ttl_sec=cache_sec)
+    first = client.chat(market.model, ASK, max_tokens=16)
+    item.stop()
+    item.start()  # New meter and TLS keys.
+    if cache_sec:  # The kept quote is old: this one request may fail, before the prompt leaves.
+        try:
+            client.chat(market.model, ASK, max_tokens=16)
+        except Exception:
+            pass
+    second = client.chat(market.model, ASK, max_tokens=16)
+    assert second.channel_id_hex != first.channel_id_hex
+    # A second wallet start with the old pins on disk works too.
+    again = fixed(market, item, key=client.config.private_key)
+    assert again.chat(market.model, ASK, max_tokens=16).content
+
+
+def test_a_changed_policy_or_an_old_verification_is_checked_again(
+    pair: tuple[LocalMarket, Provider, Provider]
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item)
+    client.chat(market.model, ASK, max_tokens=16)
+    pin = client.proof_snapshot()["pinned_providers"][0]
+    assert (pin["trust_level"], pin["policy_current"]) == ("verified_dcap_v4", True) and pin["verified_at"]
+
+    checked = market.intel.calls
+    client.chat(market.model, ASK, max_tokens=16)
+    assert market.intel.calls == checked  # Fresh: not verified again.
+    for when in (int(time.time()) - 90_000, int(time.time()) + 90_000):
+        client.wallet._db.execute("UPDATE provider_tls_pins SET verified_at = ?", (when,))
+        stale = client.proof_snapshot()["pinned_providers"][0]
+        assert stale["trust_level"] != "verified_dcap_v4" and not stale["policy_current"]
+        checked = market.intel.calls
+        client.chat(market.model, ASK, max_tokens=16)
+        assert market.intel.calls > checked
+
+    strict = fixed(market, item, key=client.config.private_key, attestation_verifier=verifier(item, mrtd="00" * 48))
+    pin = strict.proof_snapshot()["pinned_providers"][0]
+    assert pin["trust_level"] != "verified_dcap_v4" and not pin["policy_current"]
+    seen = asked(item)
+    with pytest.raises(Exception, match="expected_measurements"):
+        strict.chat(market.model, ASK, max_tokens=16)
+    assert not seen
+
+
+def test_a_deposit_of_a_removed_provider_gets_no_prompt(pair: tuple[LocalMarket, Provider, Provider]) -> None:
+    market, old, new = pair
+    client = fixed(market, old, attestation_verifier=None, allow_unverified_dev_attestation=True)
+    client.chat(market.model, ASK, max_tokens=16)
+    seen = asked(old)
+    moved = fixed(
+        market, new, key=client.config.private_key, attestation_verifier=None, allow_unverified_dev_attestation=True
+    )
+    assert moved.chat(market.model, ASK, max_tokens=16).provider_url == new.url
+    assert not seen
+    # A deposit recorded for another chain is never used either.
+    moved.wallet._db.execute("UPDATE channels SET chain_id = 84532")
+    assert moved._find_usable_channel(market.model, 1) is None
+
+
+def test_a_lowered_price_cap_applies_to_a_deposit_with_a_named_provider(
+    pair: tuple[LocalMarket, Provider, Provider]
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item)
+    client.chat(market.model, ASK, max_tokens=16)
+    capped = fixed(market, item, key=client.config.private_key, max_price_per_1m_micro_usdc=500_000)
+    seen = asked(item)
+    with pytest.raises(Exception, match="above the allowed"):
+        capped.chat(market.model, ASK, max_tokens=16, provider_url=item.url)
+    assert not seen
+
+
+def test_a_key_whose_voucher_expired_unpaid_can_be_used_again(
+    pair: tuple[LocalMarket, Provider, Provider], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item, voucher_ttl_sec=900, budget_micro_usdc=3_000_000)
+    real_generate = item.service.backend.generate
+
+    def broken(_request: Any) -> Any:
+        raise RuntimeError("model crashed")
+
+    item.service.backend.generate = broken  # type: ignore[method-assign]
+    with pytest.raises(Exception):
+        client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-1")
+    item.service.backend.generate = real_generate  # type: ignore[method-assign]
+    old = client.wallet.get_idempotency_record("job-1")
+    assert old is not None
+
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 1_000)
+    # Only the local clock is past the voucher: the old one stays.
+    with pytest.raises(Exception):
+        client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-1")
+    assert client.wallet.get_idempotency_record("job-1").job_id == old.job_id
+
+    market.w3.provider.make_request("evm_increaseTime", [1_000])
+    market.w3.provider.make_request("anvil_mine", ["0x80"])  # Past finality.
+    answer = client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-1")
+    assert answer.job_id_hex != "0x" + old.job_id.hex()
+    assert client.wallet.get_voucher(old.channel_id, old.job_id).status == "expired"
+
+
+# --- A slow provider -----------------------------------------------------------------------------
+
+
+def test_a_fixed_provider_that_trickles_is_cut_off() -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def trickle() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65_536)
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                for _ in range(100):
+                    conn.sendall(b":")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+    threading.Thread(target=trickle, daemon=True).start()
+    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    started = time.monotonic()
+    try:
+        list(default_provider_infer_stream(url, {}, timeout=1.0, allow_insecure_http=True))
+    except (OSError, RuntimeError):
+        pass
+    finally:
+        listener.close()
+    assert time.monotonic() - started < 5

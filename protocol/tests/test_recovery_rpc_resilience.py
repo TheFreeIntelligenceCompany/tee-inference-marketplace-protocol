@@ -686,7 +686,9 @@ class OpenedBlockMigrationAndRecoveryTests(unittest.TestCase):
 
                 # Without explicit from_block, reconcile_expired defaults to channel.opened_block.
                 res = wallet.reconcile_expired(fake_w3, expected_chain_id=CHAIN_ID, confirmations=0)  # type: ignore[arg-type]
-                self.assertEqual(res["settled"], 1)
+                # The log carries no meter signature, so its amount is not taken.
+                self.assertEqual(res["settled"], 0)
+                self.assertEqual(wallet.get_voucher(ch_id, b"\x99" * 32).status, "settled_pending_amount")
                 self.assertEqual(seen_log_ranges, [(opened_block_num, anchor_block_num)])
 
             # Reloading from disk preserves opened_block.
