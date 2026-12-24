@@ -48,6 +48,7 @@ from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound
 
+from timp.enclave import REPORT_DATA_SCHEME, compute_report_data
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -293,6 +294,14 @@ def _normalize_measurement_hex(value: str) -> str:
     return cleaned[2:] if cleaned.startswith("0x") else cleaned
 
 
+def _expected_report_data(report: Mapping[str, Any], meter: str, spki: bytes, nonce: bytes) -> bytes:
+    """Recompute the `timp.attest.v2` binding. The quote body must carry it, or no key is trusted."""
+    if report.get("report_data_scheme") != REPORT_DATA_SCHEME:
+        raise ValueError(f"attestation report does not use {REPORT_DATA_SCHEME}")
+    e2ee = _parse_hex_bytes(report.get("e2ee_x25519_pubkey"), name="attestation.e2ee_x25519_pubkey")
+    return compute_report_data(meter, nonce, tls_pubkey_sha256=spki, e2ee_pubkey=e2ee)
+
+
 def verify_dcap_tdx_attestation(
     report: dict[str, Any],
     nonce: bytes,
@@ -320,10 +329,10 @@ def verify_dcap_tdx_attestation(
        measurement checks are never skipped and unauthenticated JSON fields
        such as `compose_hash` are never accepted.
     2. Report is hardware-mode (`mode != "dev-software"`) and carries non-empty quote bytes.
-    3. `meter_address`, `tls_pubkey_sha256`, and `report_data` bind
-       `sha256(b"timp.attest.v1\\x00" || meter_bytes || peer_spki_sha256 || nonce)`.
-    4. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, embeds the exact expected
-       64-byte `report_data` (`report_data_32 || 0x00*32`), and matches the mandatory
+    3. `meter_address` and `tls_pubkey_sha256` match the values the caller expects.
+    4. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, carries the `timp.attest.v2`
+       binding of the meter, TLS key, `e2ee_x25519_pubkey` and nonce, which is recomputed
+       here (`report_data_32 || 0x00*32`), and matches the mandatory
        `expected_measurements` policy against the quote's attested measurement registers.
     5. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral
        with an acceptable TCB status (`OK` / `UpToDate`, plus `SW_HARDENING_NEEDED` only
@@ -392,16 +401,10 @@ def verify_dcap_tdx_attestation(
         raise ValueError("attestation report missing valid TDX quote bytes")
 
     meter_cs = to_checksum_address(expected_meter_address)
-    meter_bytes = bytes.fromhex(meter_cs[2:])
     spki_bytes = _normalize_bytes32(peer_tls_pubkey_sha256, "peer_tls_pubkey_sha256")
     nonce_b = bytes(nonce)
     if not (1 <= len(nonce_b) <= 64):
         raise ValueError("attestation nonce must be between 1 and 64 bytes")
-
-    expected_rd_32 = hashlib.sha256(
-        b"timp.attest.v1\x00" + meter_bytes + spki_bytes + nonce_b
-    ).digest()
-    expected_rd_64 = expected_rd_32 + (b"\x00" * 32)
 
     raw_meter = report.get("meter_address")
     if raw_meter is None or to_checksum_address(str(raw_meter)) != meter_cs:
@@ -411,19 +414,10 @@ def verify_dcap_tdx_attestation(
         _normalize_bytes32(raw_spki, "attestation.tls_pubkey_sha256"), spki_bytes
     ):
         raise ValueError("attestation report tls_pubkey_sha256 mismatch")
-    raw_rd = report.get("report_data")
-    if raw_rd is None:
-        raise ValueError("attestation report missing report_data")
-    rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
-    if len(rd_bytes) not in (32, 64) or not secrets.compare_digest(rd_bytes[:32], expected_rd_32):
-        raise ValueError("attestation report report_data does not match timp.attest.v1 binding")
-
     parsed_quote = _parse_tdx_quote_body(quote_bytes)
-    quote_rd = parsed_quote["report_data"]
-    if not secrets.compare_digest(quote_rd, expected_rd_64):
-        raise ValueError(
-            "TDX quote report_data does not match expected timp.attest.v1 binding"
-        )
+    expected_rd_64 = _expected_report_data(report, meter_cs, spki_bytes, nonce_b) + bytes(32)
+    if not secrets.compare_digest(parsed_quote["report_data"], expected_rd_64):
+        raise ValueError("TDX quote report_data does not match expected timp.attest.v2 binding")
 
     if normalized_mapping is not None:
         for key, normalized_allowed in normalized_mapping.items():
@@ -601,8 +595,9 @@ def verify_provider_tls_attestation(
        in the attestation report returned over that exact TLS connection.
     4. Echoed `nonce` matches the freshly generated request nonce.
     5. `meter_address` is present and matches `expected_meter_addr` when supplied.
-    6. `report_data` is present and equals
-       `sha256(b"timp.attest.v1\\x00" + meter_bytes + peer_spki_sha256 + nonce)`.
+    6. The quote body carries the `timp.attest.v2` binding of the meter, the peer TLS key,
+       the E2EE key and the nonce. A dev-software report has no quote; its own
+       `report_data` field is checked instead, which proves nothing.
 
     Returns `(peer_spki_sha256, attestation_report)`.
     """
@@ -698,28 +693,18 @@ def verify_provider_tls_attestation(
             "provider TLS certificate SPKI SHA-256 does not match attested tls_pubkey_sha256"
         )
 
-    # 4. Require report_data binding under timp.attest.v1:
-    #    sha256(b"timp.attest.v1\x00" || meter_bytes || peer_spki_sha256 || nonce).
-    raw_rd = report.get("report_data")
-    if raw_rd is None:
-        raise RuntimeError("provider attestation missing 'report_data'")
-    rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
-    if len(rd_bytes) not in (32, 64):
-        raise RuntimeError(f"provider attestation report_data has invalid length {len(rd_bytes)}")
-    rd_32 = rd_bytes[:32]
-    addr_bytes = bytes.fromhex(meter_checksum[2:])
-    expected_rd_v1 = hashlib.sha256(
-        b"timp.attest.v1\x00" + addr_bytes + peer_spki_sha256 + nonce_b
-    ).digest()
-    if not secrets.compare_digest(rd_32, expected_rd_v1):
+    # 4. Recompute the binding and compare it with the quote body, not with a field of the report.
+    expected_rd = _expected_report_data(report, meter_checksum, peer_spki_sha256, nonce_b)
+    quote_bytes = _decode_quote_bytes(report.get("tdx_quote") or report.get("quote"))
+    if quote_bytes is not None and str(report.get("mode", "")).strip() != "dev-software":
+        bound = _parse_tdx_quote_body(quote_bytes)["report_data"]
+        expected_rd += bytes(32)
+    else:
+        bound = _parse_hex_bytes(report.get("report_data"), name="attestation.report_data")
+    if not secrets.compare_digest(bound, expected_rd):
         raise RuntimeError(
-            "provider attestation report_data does not bind (meter_address, tls_pubkey_sha256, nonce) under timp.attest.v1"
+            "provider attestation does not bind the meter, TLS key, E2EE key and nonce under timp.attest.v2"
         )
-    raw_rd64 = report.get("report_data_64")
-    if raw_rd64 is not None:
-        rd64_bytes = _parse_hex_bytes(raw_rd64, name="attestation.report_data_64")
-        if len(rd64_bytes) != 64 or not secrets.compare_digest(rd64_bytes[:32], rd_32):
-            raise RuntimeError("provider attestation report_data_64 mismatch")
 
     # 5. Cryptographic attestation appraisal BEFORE trusting or pinning the peer TLS key.
     peer_spki_hex = "0x" + peer_spki_sha256.hex()

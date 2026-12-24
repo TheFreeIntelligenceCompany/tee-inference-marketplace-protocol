@@ -1,20 +1,23 @@
-"""TIMP-E2EE-v1: Blind-Proxy End-to-End Encryption over Standard OpenAI /v1/chat/completions.
+"""TIMP-E2EE-v2: Blind-Proxy End-to-End Encryption over Standard OpenAI /v1/chat/completions.
 
 Allows any standard OpenAI-compatible aggregator or proxy (OpenRouter, LiteLLM,
 Cloudflare AI Gateway, corporate proxies) to route, meter, and bill confidential
 TIMP inference without ever seeing plaintext prompts, tool calls, or completions.
 
 Wire format (100% valid OpenAI JSON / SSE):
-- Request:  messages = [{"role": "user", "content": "TIMP-E2EE-v1:<b64url>"}]
-- Response: choices[0].message.content = "TIMP-E2EE-v1:<b64url>"
-- Stream:   choices[0].delta.content   = "TIMP-E2EE-CHUNK-v1:<b64url>\n"
+- Request:  messages = [{"role": "user", "content": "TIMP-E2EE-v2:<b64url>"}]
+- Response: choices[0].message.content = "TIMP-E2EE-v2:<b64url>"
+- Stream:   choices[0].delta.content   = "TIMP-E2EE-CHUNK-v2:<b64url>\n"
 
 Cryptography:
 - Authenticated public-key encryption via NaCl Box (X25519 ECDH + XSalsa20-Poly1305)
   using a fresh 24-byte random nonce per envelope/chunk.
-- The enclave X25519 public key changes on every restart and is not in the TDX quote. Trust it only
-  over TLS pinned to the attested SPKI, or after checking that the `/v1/quote` `quote_sig`, which
-  covers it, recovers to the attested meter address.
+- The enclave X25519 public key changes on every restart and is bound into the TDX quote
+  (`timp.attest.v2`). Trust it only after recomputing that binding.
+- NaCl Box uses one key for both directions, so every sealed object names its `type`: `request`,
+  `response` or `chunk`. The opener refuses any other type.
+- Every answer repeats the request's `rid`. A stream ends with a sealed chunk that says
+  `"final": true`, the finish reason and the number of chunks, so a cut stream is detected.
 - Each end-user's X25519 public key also namespaces `cache_salt` inside the enclave,
   preserving per-user KV prefix-cache isolation even behind a shared aggregator channel.
 """
@@ -30,9 +33,9 @@ from typing import Any, Mapping, Sequence
 from nacl.public import Box, PrivateKey as X25519PrivateKey, PublicKey as X25519PublicKey
 from nacl.utils import random as nacl_random
 
-E2EE_PREFIX = "TIMP-E2EE-v1:"
-E2EE_CHUNK_PREFIX = "TIMP-E2EE-CHUNK-v1:"
-E2EE_VERSION = 1
+E2EE_PREFIX = "TIMP-E2EE-v2:"
+E2EE_CHUNK_PREFIX = "TIMP-E2EE-CHUNK-v2:"
+E2EE_VERSION = 2
 
 
 def _b64u_encode(raw: bytes) -> str:
@@ -65,7 +68,7 @@ def format_x25519_pubkey(pubkey: X25519PublicKey | bytes) -> str:
 class UnsealedE2EERequest:
     client_pubkey_hex: str
     messages: tuple[dict[str, Any], ...]
-    request_id: str | None = None
+    request_id: str
     tools: tuple[dict[str, Any], ...] | None = None
     tool_choice: Any = None
     parallel_tool_calls: bool | None = None
@@ -103,6 +106,7 @@ def seal_e2ee_request(
     rid = str(request_id) if request_id is not None else secrets.token_hex(16)
     inner: dict[str, Any] = {
         "v": E2EE_VERSION,
+        "type": "request",
         "rid": rid,
         "messages": [dict(m) for m in messages],
     }
@@ -136,9 +140,9 @@ def open_e2ee_request(
     enclave_privkey: X25519PrivateKey,
     messages: Sequence[Mapping[str, Any]],
 ) -> UnsealedE2EERequest:
-    """Decrypt a TIMP-E2EE-v1 request envelope inside the enclave."""
+    """Decrypt a TIMP-E2EE-v2 request envelope inside the enclave."""
     if not is_e2ee_messages(messages):
-        raise ValueError("messages do not contain a TIMP-E2EE-v1 envelope")
+        raise ValueError("messages do not contain a TIMP-E2EE-v2 envelope")
     raw_content = str(messages[0]["content"])
     encoded = raw_content[len(E2EE_PREFIX):].strip()
     envelope = json.loads(_b64u_decode(encoded).decode("utf-8"))
@@ -149,16 +153,21 @@ def open_e2ee_request(
     box = Box(enclave_privkey, client_pub)
     plaintext = box.decrypt(sealed)
     inner = json.loads(plaintext.decode("utf-8"))
+    if not isinstance(inner, dict) or inner.get("type") != "request":
+        raise ValueError("TIMP-E2EE message is not a request")
     inner_msgs = inner.get("messages")
     if not isinstance(inner_msgs, list) or not inner_msgs:
         raise ValueError("decrypted TIMP-E2EE payload missing messages")
-    if len(str(inner.get("rid"))) > MAX_REQUEST_ID_CHARS:
+    rid = inner.get("rid")
+    if not isinstance(rid, str) or not rid:
+        raise ValueError("TIMP-E2EE request has no request id")
+    if len(rid) > MAX_REQUEST_ID_CHARS:
         raise ValueError(f"TIMP-E2EE request id is longer than {MAX_REQUEST_ID_CHARS} characters")
     tools = inner.get("tools")
     return UnsealedE2EERequest(
         client_pubkey_hex=format_x25519_pubkey(client_pub),
         messages=tuple(dict(m) for m in inner_msgs),
-        request_id=str(inner["rid"]) if inner.get("rid") is not None else None,
+        request_id=rid,
         tools=tuple(dict(t) for t in tools) if isinstance(tools, list) else None,
         tool_choice=inner.get("tool_choice"),
         parallel_tool_calls=inner.get("parallel_tool_calls"),
@@ -176,8 +185,9 @@ def seal_e2ee_payload(
     chunk: bool = False,
 ) -> str:
     """Seal a completion payload (or streaming delta) from the enclave to the end user."""
+    payload = {**payload, "type": "chunk" if chunk else "response"}
     cli_pub = client_pubkey if isinstance(client_pubkey, X25519PublicKey) else parse_x25519_pubkey(client_pubkey)
-    plaintext = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True).encode("utf-8")
+    plaintext = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     box = Box(enclave_privkey, cli_pub)
     sealed = bytes(box.encrypt(plaintext, nonce=nacl_random(Box.NONCE_SIZE)))
     envelope = {
@@ -195,10 +205,14 @@ def open_e2ee_payload(
     client_privkey: X25519PrivateKey,
     expected_enclave_pubkey: str | bytes | X25519PublicKey,
     wire_text: str,
-    expected_request_id: str | None = None,
+    expected_request_id: str,
+    expected_type: str = "response",
     expected_seq: int | None = None,
 ) -> dict[str, Any]:
-    """Decrypt a TIMP-E2EE-v1 response or chunk on the end-user client, pinning enclave_pubkey."""
+    """Decrypt a TIMP-E2EE-v2 response or chunk on the end-user client, pinning enclave_pubkey.
+
+    `expected_type` is `"response"` or `"chunk"`. The prefix of `wire_text` is not authenticated.
+    """
     expected_pub = (
         expected_enclave_pubkey
         if isinstance(expected_enclave_pubkey, X25519PublicKey)
@@ -210,7 +224,7 @@ def open_e2ee_payload(
     elif trimmed.startswith(E2EE_PREFIX):
         encoded = trimmed[len(E2EE_PREFIX):]
     else:
-        raise ValueError("wire_text is not a TIMP-E2EE-v1 envelope")
+        raise ValueError("wire_text is not a TIMP-E2EE-v2 envelope")
     envelope = json.loads(_b64u_decode(encoded).decode("utf-8"))
     if envelope.get("v") != E2EE_VERSION:
         raise ValueError(f"unsupported TIMP-E2EE version: {envelope.get('v')}")
@@ -221,7 +235,9 @@ def open_e2ee_payload(
     box = Box(client_privkey, expected_pub)
     plaintext = box.decrypt(sealed)
     opened = json.loads(plaintext.decode("utf-8"))
-    if expected_request_id is not None and opened.get("rid") != expected_request_id:
+    if not isinstance(opened, dict) or opened.get("type") != expected_type:
+        raise ValueError(f"TIMP-E2EE message is not a {expected_type}")
+    if opened.get("rid") != expected_request_id:
         raise ValueError(
             f"TIMP-E2EE request_id mismatch: expected {expected_request_id!r}, got {opened.get('rid')!r}"
         )
@@ -233,14 +249,18 @@ def open_e2ee_payload(
 
 
 class E2EEStreamDecryptor:
-    """Stateful verifier for TIMP-E2EE-v1 SSE chunks (detects drop/reorder/replay/splice)."""
+    """Stateful verifier for TIMP-E2EE-v2 SSE chunks (detects cut/drop/reorder/replay/splice).
+
+    Call `finish()` after the last chunk. Until it returns, the answer may be incomplete, and a
+    `finish_reason` from outside the sealed chunks must not be believed.
+    """
 
     def __init__(
         self,
         *,
         client_privkey: X25519PrivateKey,
         expected_enclave_pubkey: str | bytes | X25519PublicKey,
-        expected_request_id: str | None = None,
+        expected_request_id: str,
     ) -> None:
         self._client_privkey = client_privkey
         self._expected_pub = (
@@ -250,14 +270,29 @@ class E2EEStreamDecryptor:
         )
         self._expected_rid = expected_request_id
         self._next_seq = 0
+        self._finish_reason: str | None = None
 
     def open_chunk(self, wire_text: str) -> dict[str, Any]:
+        if self._finish_reason is not None:
+            raise ValueError("TIMP-E2EE chunk after the final chunk")
         opened = open_e2ee_payload(
             client_privkey=self._client_privkey,
             expected_enclave_pubkey=self._expected_pub,
             wire_text=wire_text,
             expected_request_id=self._expected_rid,
+            expected_type="chunk",
             expected_seq=self._next_seq,
         )
+        if opened.get("final") is True:
+            reason = opened.get("finish_reason")
+            if opened.get("chunks") != self._next_seq + 1 or not isinstance(reason, str):
+                raise ValueError("TIMP-E2EE final chunk is invalid")
+            self._finish_reason = reason
         self._next_seq += 1
         return opened
+
+    def finish(self) -> str:
+        """Return the sealed finish reason. Raise if the stream ended before its final chunk."""
+        if self._finish_reason is None:
+            raise ValueError("TIMP-E2EE stream was cut: the final chunk is missing")
+        return self._finish_reason

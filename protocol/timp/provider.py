@@ -62,8 +62,8 @@ from nacl.public import PublicKey as X25519PublicKey
 from nacl.public import SealedBox
 
 from timp.e2ee import (
+    UnsealedE2EERequest,
     format_x25519_pubkey,
-    is_e2ee_messages,
     open_e2ee_request,
     seal_e2ee_payload,
 )
@@ -3015,7 +3015,8 @@ class ProviderService:
         self._drain_lock = threading.Lock()
         self._stream_replay_lock = threading.Lock()
         self._stream_replay_cache: OrderedDict[
-            tuple[bytes, str], tuple[str, str | None, list[dict[str, Any]] | None]
+            tuple[bytes, str],
+            tuple[str, str | None, list[dict[str, Any]] | None, dict[str, str]],
         ] = OrderedDict()
         if verify_domain_on_init:
             self.verify_chain_and_domain()
@@ -3034,6 +3035,14 @@ class ProviderService:
             raise ValueError("tls_pubkey_sha256 must be exactly 32 bytes")
         self._tls_pubkey_sha256 = bytes(tls_pubkey_sha256)
 
+    def _attest(self, nonce: bytes) -> dict[str, Any]:
+        """Ask the hardware for a quote that binds the meter, TLS key, E2EE key and `nonce`."""
+        return self.signer.attestation_report(
+            nonce,
+            tls_pubkey_sha256=self._tls_pubkey_sha256,
+            e2ee_pubkey=bytes(self._e2ee_privkey.public_key),
+        )
+
     def verify_chain_and_domain(self) -> None:
         """Fail fast if configured RPC chain_id or contract domainSeparator() mismatches."""
         self.verifier.verify_domain(
@@ -3048,10 +3057,7 @@ class ProviderService:
             raise RuntimeError(
                 "TIMP_REQUIRE_GPU_ATTESTATION=1 requires DstackTdxSigner(enable_gpu_attestation=True)"
             )
-        report = self.signer.attestation_report(
-            secrets.token_bytes(32),
-            tls_pubkey_sha256=self._tls_pubkey_sha256,
-        )
+        report = self._attest(secrets.token_bytes(32))
         gpu_ev = report.get("gpu_evidence") if isinstance(report, Mapping) else None
         if (
             not isinstance(gpu_ev, Mapping)
@@ -3143,7 +3149,7 @@ class ProviderService:
                 if now < self._shared_retry_at:
                     raise RuntimeError("attestation is temporarily unavailable")
                 self._shared_retry_at = now + 5.0
-                report = self.signer.attestation_report(nonce, tls_pubkey_sha256=self._tls_pubkey_sha256)
+                report = self._attest(nonce)
                 gpu = report.get("gpu_evidence")
                 if gpu is not None and gpu.get("collected") is not True:
                     raise RuntimeError("GPU evidence is temporarily unavailable")
@@ -3184,10 +3190,7 @@ class ProviderService:
                 "too many concurrent attestation requests",
             )
         try:
-            return self.signer.attestation_report(
-                nonce,
-                tls_pubkey_sha256=self._tls_pubkey_sha256,
-            )
+            return self._attest(nonce)
         except ValueError as exc:
             raise ProviderError(HTTPStatus.BAD_REQUEST, "invalid_nonce", str(exc)) from exc
         except RuntimeError as exc:
@@ -3246,9 +3249,7 @@ class ProviderService:
 
     def get_attestation(self, nonce: bytes) -> dict[str, Any]:
         """Return a fresh attestation report bound to `nonce` (and TLS SPKI when enabled)."""
-        report = dict(self._run_bounded_attestation(nonce))
-        report["e2ee_x25519_pubkey"] = self.e2ee_pubkey_hex
-        return report
+        return dict(self._run_bounded_attestation(nonce))
 
     def _reserve(self, **claim: Any) -> None:
         """Admit a job, unless draining. The lock lets `drain_status` count every job that got in before."""
@@ -3394,6 +3395,45 @@ class ProviderService:
             )
 
         return tools, tool_choice, parallel_tool_calls
+
+    def _open_sealed(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any,
+        parallel_tool_calls: bool | None,
+    ) -> UnsealedE2EERequest | None:
+        """Open a sealed request, or return None for a plain one.
+
+        Tools come only from the sealed part. Whoever pays for the request must not be able to add
+        any to a user's sealed prompt, so an outer value that differs is refused.
+        """
+        content = messages[0].get("content") if len(messages) == 1 else None
+        if not isinstance(content, str) or not content.startswith("TIMP-E2EE"):
+            return None
+        try:
+            sealed = open_e2ee_request(enclave_privkey=self._e2ee_privkey, messages=messages)
+        except Exception as exc:
+            # The text of the error can quote the sealed prompt, which the payer must not see.
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST, "invalid_e2ee_envelope", "could not open the TIMP-E2EE-v2 request"
+            ) from exc
+        inner = (
+            list(sealed.tools) if sealed.tools is not None else None,
+            sealed.tool_choice,
+            sealed.parallel_tool_calls,
+        )
+        for name, outer, value in zip(
+            ("tools", "tool_choice", "parallel_tool_calls"), (tools, tool_choice, parallel_tool_calls), inner
+        ):
+            if outer is not None and json.dumps(outer, sort_keys=True) != json.dumps(value, sort_keys=True):
+                raise ProviderError(
+                    HTTPStatus.BAD_REQUEST,
+                    "sealed_settings_mismatch",
+                    f"{name} of a sealed request must be inside the sealed part",
+                )
+        self._parse_tool_params(dict(zip(("tools", "tool_choice", "parallel_tool_calls"), inner)))
+        return sealed
 
     def _normalize_strict_settings(
         self,
@@ -3638,6 +3678,10 @@ class ProviderService:
                 "maximum possible charge for request floors to zero",
             )
 
+        e2ee_req = self._open_sealed(
+            messages, payload.get("tools"), payload.get("tool_choice"), payload.get("parallel_tool_calls")
+        )
+
         # 1-3. Verify confirmed on-chain channel state, auth_mode, signature, window, and
         # atomically reserve ceiling with H-1 reservation-generation / anchor-block checking.
         state: ChannelState | None = None
@@ -3723,32 +3767,17 @@ class ProviderService:
 
         # 4. Run inference backend; release reservation on any pre-receipt failure
         try:
-            e2ee_req = None
             eff_messages = tuple(dict(m) for m in messages)
             eff_tools = tuple(tools) if tools is not None else None
             eff_tool_choice = tool_choice
             eff_parallel_tool_calls = parallel_tool_calls
             eff_temperature = float(temperature) if temperature is not None else None
             eff_cache_salt_input = cache_salt
-            if is_e2ee_messages(messages):
-                try:
-                    e2ee_req = open_e2ee_request(
-                        enclave_privkey=self._e2ee_privkey,
-                        messages=messages,
-                    )
-                except Exception as exc:
-                    raise ProviderError(
-                        HTTPStatus.BAD_REQUEST,
-                        "invalid_e2ee_envelope",
-                        f"failed to decrypt TIMP-E2EE-v1 request: {exc}",
-                    ) from exc
+            if e2ee_req is not None:
                 eff_messages = e2ee_req.messages
-                if e2ee_req.tools is not None:
-                    eff_tools = e2ee_req.tools
-                if e2ee_req.tool_choice is not None:
-                    eff_tool_choice = e2ee_req.tool_choice
-                if e2ee_req.parallel_tool_calls is not None:
-                    eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+                eff_tools = e2ee_req.tools
+                eff_tool_choice = e2ee_req.tool_choice
+                eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
                 if e2ee_req.temperature is not None:
                     eff_temperature = e2ee_req.temperature
                 if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
@@ -3816,9 +3845,8 @@ class ProviderService:
                     sealed_inner: dict[str, Any] = {
                         "content": result.content,
                         "finish_reason": result.finish_reason,
+                        "rid": e2ee_req.request_id,
                     }
-                    if e2ee_req.request_id is not None:
-                        sealed_inner["rid"] = e2ee_req.request_id
                     if result.reasoning_content is not None:
                         sealed_inner["reasoning_content"] = result.reasoning_content
                     if result.tool_calls is not None:
@@ -4194,6 +4222,11 @@ class ProviderService:
                     "job has already been settled on-chain",
                 )
 
+            # Not before the replay check: after a restart the old sealed request cannot be opened.
+            e2ee_req = self._open_sealed(
+                messages, payload.get("tools"), payload.get("tool_choice"), payload.get("parallel_tool_calls")
+            )
+
             now = max(self.clock(), state.chain_timestamp)
             if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(
@@ -4232,7 +4265,7 @@ class ProviderService:
         comp_id = f"chatcmpl-{voucher.job.hex()}"
 
         if replay_record is not None:
-            cached_text: tuple[str, str | None, list[dict[str, Any]] | None] | None = None
+            cached_text: tuple[str, str | None, list[dict[str, Any]] | None, dict[str, str]] | None = None
             if idem_key is not None:
                 with self._stream_replay_lock:
                     cached_text = self._stream_replay_cache.get((channel, idem_key))
@@ -4241,6 +4274,7 @@ class ProviderService:
             replay_content = cached_text[0] if cached_text is not None else ""
             replay_reasoning = cached_text[1] if cached_text is not None else None
             replay_tool_calls = cached_text[2] if cached_text is not None else None
+            replay_final = cached_text[3] if cached_text is not None else {}
 
             def _replay_generator() -> Iterator[dict[str, Any]]:
                 created = int(replay_record["created_at"])
@@ -4307,7 +4341,7 @@ class ProviderService:
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {},
+                            "delta": replay_final,
                             "finish_reason": replay_record["finish_reason"],
                         }
                     ],
@@ -4324,33 +4358,17 @@ class ProviderService:
 
             return _replay_generator()
 
-        e2ee_req = None
         eff_messages = tuple(dict(m) for m in messages)
         eff_tools = tuple(tools) if tools is not None else None
         eff_tool_choice = tool_choice
         eff_parallel_tool_calls = parallel_tool_calls
         eff_temperature = float(temperature) if temperature is not None else None
         eff_cache_salt_input = cache_salt
-        if is_e2ee_messages(messages):
-            try:
-                e2ee_req = open_e2ee_request(
-                    enclave_privkey=self._e2ee_privkey,
-                    messages=messages,
-                )
-            except Exception as exc:
-                self.journal.release_reservation(channel, voucher.job, now=self.clock())
-                raise ProviderError(
-                    HTTPStatus.BAD_REQUEST,
-                    "invalid_e2ee_envelope",
-                    f"failed to decrypt TIMP-E2EE-v1 request: {exc}",
-                ) from exc
+        if e2ee_req is not None:
             eff_messages = e2ee_req.messages
-            if e2ee_req.tools is not None:
-                eff_tools = e2ee_req.tools
-            if e2ee_req.tool_choice is not None:
-                eff_tool_choice = e2ee_req.tool_choice
-            if e2ee_req.parallel_tool_calls is not None:
-                eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+            eff_tools = e2ee_req.tools
+            eff_tool_choice = e2ee_req.tool_choice
+            eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
             if e2ee_req.temperature is not None:
                 eff_temperature = e2ee_req.temperature
             if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
@@ -4402,8 +4420,7 @@ class ProviderService:
                 assert e2ee_req is not None
                 inner_chunk = dict(chunk_fields)
                 inner_chunk["seq"] = e2ee_chunk_seq
-                if e2ee_req.request_id is not None:
-                    inner_chunk["rid"] = e2ee_req.request_id
+                inner_chunk["rid"] = e2ee_req.request_id
                 e2ee_chunk_seq += 1
                 return seal_e2ee_payload(
                     enclave_privkey=self._e2ee_privkey,
@@ -4411,6 +4428,13 @@ class ProviderService:
                     payload=inner_chunk,
                     chunk=True,
                 )
+
+            def _final_delta(finish_reason: str) -> dict[str, str]:
+                """The last delta of a sealed stream says, inside the box, that the answer is whole."""
+                if e2ee_req is None:
+                    return {}
+                final = {"final": True, "finish_reason": finish_reason, "chunks": e2ee_chunk_seq + 1}
+                return {"content": _seal_stream_chunk(final)}
 
             def _build_stream_delivery_payload(
                 *,
@@ -4431,9 +4455,8 @@ class ProviderService:
                     sealed_inner: dict[str, Any] = {
                         "content": d_content,
                         "finish_reason": d_finish_reason,
+                        "rid": e2ee_req.request_id,
                     }
-                    if e2ee_req.request_id is not None:
-                        sealed_inner["rid"] = e2ee_req.request_id
                     if d_reasoning is not None:
                         sealed_inner["reasoning_content"] = d_reasoning
                     if d_tool_calls is not None:
@@ -4681,7 +4704,7 @@ class ProviderService:
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {},
+                                "delta": _final_delta(partial_finish_reason),
                                 "finish_reason": partial_finish_reason,
                             }
                         ],
@@ -4930,16 +4953,26 @@ class ProviderService:
                 if idem_key is not None:
                     with self._stream_replay_lock:
                         if e2ee_req is not None:
+                            # Sealed now, to the key that asked. A retry gets exactly these two chunks.
+                            live_seq, e2ee_chunk_seq = e2ee_chunk_seq, 0
+                            body: dict[str, Any] = {"content": result.content}
+                            if result.reasoning_content is not None:
+                                body["reasoning_content"] = result.reasoning_content
+                            if result.tool_calls is not None:
+                                body["tool_calls"] = result.tool_calls
                             self._stream_replay_cache[(channel, idem_key)] = (
-                                str(delivery_payload["content"]),
+                                _seal_stream_chunk(body),
                                 None,
                                 None,
+                                _final_delta(result.finish_reason),
                             )
+                            e2ee_chunk_seq = live_seq
                         else:
                             self._stream_replay_cache[(channel, idem_key)] = (
                                 result.content,
                                 result.reasoning_content,
                                 result.tool_calls,
+                                {},
                             )
                         self._stream_replay_cache.move_to_end((channel, idem_key))
                         while len(self._stream_replay_cache) > 512:
@@ -4955,7 +4988,7 @@ class ProviderService:
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {},
+                            "delta": _final_delta(result.finish_reason),
                             "finish_reason": result.finish_reason,
                         }
                     ],

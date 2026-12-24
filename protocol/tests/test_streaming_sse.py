@@ -1043,8 +1043,9 @@ class TestStreamingSSE(unittest.TestCase):
                     nonce: bytes,
                     *,
                     tls_pubkey_sha256: bytes | None = None,
+                    e2ee_pubkey: bytes | None = None,
                 ) -> dict[str, Any]:
-                    report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                    report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                     report["gpu_evidence"] = dict(self._gpu_evidence)
                     return report
 

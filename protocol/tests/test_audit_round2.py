@@ -45,7 +45,7 @@ from timp.buyer import (
     default_provider_infer,
     verify_provider_tls_attestation,
 )
-from timp.enclave import DstackTdxSigner, LocalDevSigner, REPORT_DATA_SCHEME_V1
+from timp.enclave import DstackTdxSigner, LocalDevSigner, REPORT_DATA_SCHEME
 from timp.keeper import KeeperService, _CycleGasBudget
 from timp.provider import (
     AdmissionJournal,
@@ -419,7 +419,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                     allow_unverified_dev_attestation=True,
                 )
                 self.assertEqual(spki, server.tls_pubkey_sha256)
-                self.assertEqual(report["report_data_scheme"], REPORT_DATA_SCHEME_V1)
+                self.assertEqual(report["report_data_scheme"], REPORT_DATA_SCHEME)
                 self.assertEqual(report["tls_pubkey_sha256"], "0x" + spki.hex())
 
                 # 2. Real HTTPS inference succeeds when expected_spki_sha256 matches

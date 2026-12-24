@@ -37,9 +37,8 @@ from timp.wire import HALF_ORDER, address_from_privkey, sign_digest
 DEFAULT_DSTACK_SOCKET = "/var/run/dstack.sock"
 DEFAULT_ATTESTATION_TTL_SECONDS = 300
 DEFAULT_DSTACK_TLS_KEY_PATH = "timp/v1/tls-key"
-REPORT_DATA_SCHEME_V0 = "timp.attest.v0"
-REPORT_DATA_SCHEME_V1 = "timp.attest.v1"
-_REPORT_DATA_PREFIX_V1 = b"timp.attest.v1\x00"
+REPORT_DATA_SCHEME = "timp.attest.v2"
+_REPORT_DATA_PREFIX = b"timp.attest.v2\x00"
 _SECP256R1_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 _GPU_POLICY_FIELDS = ("ueid", "hwmodel", "driver_version", "vbios_version")
 
@@ -68,12 +67,13 @@ def _require_nonce(nonce: bytes) -> bytes:
     return bytes(nonce)
 
 
-def _require_tls_pubkey_sha256(tls_pubkey_sha256: bytes | None) -> bytes | None:
-    if tls_pubkey_sha256 is None:
-        return None
-    if not isinstance(tls_pubkey_sha256, (bytes, bytearray)) or len(tls_pubkey_sha256) != 32:
-        raise ValueError("tls_pubkey_sha256 must be exactly 32 bytes")
-    return bytes(tls_pubkey_sha256)
+def _key_32(value: bytes | None, name: str) -> bytes:
+    """A 32-byte key or key hash. `None` is 32 zero bytes, which only local development uses."""
+    if value is None:
+        return bytes(32)
+    if not isinstance(value, (bytes, bytearray)) or len(value) != 32:
+        raise ValueError(f"{name} must be exactly 32 bytes")
+    return bytes(value)
 
 
 def _address_bytes(address: str) -> bytes:
@@ -86,19 +86,19 @@ def compute_report_data(
     nonce: bytes,
     *,
     tls_pubkey_sha256: bytes | None = None,
+    e2ee_pubkey: bytes | None = None,
 ) -> bytes:
-    """Compute the 32-byte attestation binding.
+    """Compute the 32-byte `timp.attest.v2` binding that the hardware quote carries.
 
-    - Without `tls_pubkey_sha256` (`timp.attest.v0`): `sha256(address_bytes || nonce)`.
-    - With `tls_pubkey_sha256` (`timp.attest.v1`):
-      `sha256(b"timp.attest.v1\\x00" || address_bytes || tls_pubkey_sha256 || nonce)`.
+    `sha256(b"timp.attest.v2\\x00" || meter || tls_spki_sha256 || e2ee_x25519_pubkey || nonce)`.
     """
-    addr_b = _address_bytes(address)
-    nonce_b = _require_nonce(nonce)
-    tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
-    if tls_fp is not None:
-        return hashlib.sha256(_REPORT_DATA_PREFIX_V1 + addr_b + tls_fp + nonce_b).digest()
-    return hashlib.sha256(addr_b + nonce_b).digest()
+    return hashlib.sha256(
+        _REPORT_DATA_PREFIX
+        + _address_bytes(address)
+        + _key_32(tls_pubkey_sha256, "tls_pubkey_sha256")
+        + _key_32(e2ee_pubkey, "e2ee_pubkey")
+        + _require_nonce(nonce)
+    ).digest()
 
 
 def _parse_quote_payload(raw_quote: Any) -> bytes | None:
@@ -166,8 +166,9 @@ class MeterSigner(ABC):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
-        """Produce an attestation report binding `self.address`, optional TLS key, and `nonce`."""
+        """Produce an attestation report binding `self.address`, the TLS and E2EE keys, and `nonce`."""
 
 
 class LocalDevSigner(MeterSigner):
@@ -213,11 +214,12 @@ class LocalDevSigner(MeterSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
         nonce_b = _require_nonce(nonce)
-        tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
-        scheme = REPORT_DATA_SCHEME_V1 if tls_fp is not None else REPORT_DATA_SCHEME_V0
-        report_data = compute_report_data(self._address, nonce_b, tls_pubkey_sha256=tls_fp)
+        report_data = compute_report_data(
+            self._address, nonce_b, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey
+        )
         now = int(time.time())
         body = {
             "mode": "dev-software",
@@ -229,8 +231,9 @@ class LocalDevSigner(MeterSigner):
             "model_id": self.model_id,
             "measurement": self.measurement,
             "nonce": "0x" + nonce_b.hex(),
-            "report_data_scheme": scheme,
-            "tls_pubkey_sha256": ("0x" + tls_fp.hex()) if tls_fp is not None else None,
+            "report_data_scheme": REPORT_DATA_SCHEME,
+            "tls_pubkey_sha256": ("0x" + bytes(tls_pubkey_sha256).hex()) if tls_pubkey_sha256 is not None else None,
+            "e2ee_x25519_pubkey": "0x" + _key_32(e2ee_pubkey, "e2ee_pubkey").hex(),
             "report_data": "0x" + report_data.hex(),
             "issued_at": now,
             "expires_at": now + self.ttl_seconds,
@@ -614,13 +617,14 @@ class DstackTdxSigner(MeterSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
         self._ensure_key()
         assert self._address is not None
         nonce_b = _require_nonce(nonce)
-        tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
-        scheme = REPORT_DATA_SCHEME_V1 if tls_fp is not None else REPORT_DATA_SCHEME_V0
-        report_data_32 = compute_report_data(self._address, nonce_b, tls_pubkey_sha256=tls_fp)
+        report_data_32 = compute_report_data(
+            self._address, nonce_b, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey
+        )
         # Intel TDX report_data is 64 bytes: place SHA-256 binding in the first 32 bytes.
         report_data_64 = report_data_32 + b"\x00" * 32
         quote_resp = self._dstack_post(
@@ -647,8 +651,9 @@ class DstackTdxSigner(MeterSigner):
             "model_id": self.model_id,
             "key_path": self.key_path,
             "nonce": "0x" + nonce_b.hex(),
-            "report_data_scheme": scheme,
-            "tls_pubkey_sha256": ("0x" + tls_fp.hex()) if tls_fp is not None else None,
+            "report_data_scheme": REPORT_DATA_SCHEME,
+            "tls_pubkey_sha256": ("0x" + bytes(tls_pubkey_sha256).hex()) if tls_pubkey_sha256 is not None else None,
+            "e2ee_x25519_pubkey": "0x" + _key_32(e2ee_pubkey, "e2ee_pubkey").hex(),
             "report_data": "0x" + report_data_32.hex(),
             "report_data_64": "0x" + report_data_64.hex(),
             "issued_at": int(time.time()),
@@ -668,7 +673,6 @@ __all__ = [
     "DstackTdxSigner",
     "LocalDevSigner",
     "MeterSigner",
-    "REPORT_DATA_SCHEME_V0",
-    "REPORT_DATA_SCHEME_V1",
+    "REPORT_DATA_SCHEME",
     "compute_report_data",
 ]
