@@ -1,6 +1,6 @@
 ---
 name: timp
-description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-agent harness — install the local verifying proxy (`scripts/setup.sh`), cryptographically verify the live Intel TDX + NVIDIA H200 enclave (`timp-demo verify`), inspect Base Mainnet wallet & channel balances, verify cryptographic TEE + EIP-712 receipts (`/timp/proof`), and reclaim/withdraw USDC.
+description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-agent harness — install the local verifying proxy (`scripts/setup.sh`), cryptographically verify the Intel TDX quote of the live H200 enclave (`timp-demo verify`), inspect Base Mainnet wallet & channel balances, verify cryptographic TEE + EIP-712 receipts (`/timp/proof`), and reclaim/withdraw USDC.
 ---
 
 # TIMP (TEE Inference Marketplace Protocol) Skill

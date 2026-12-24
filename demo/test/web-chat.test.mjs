@@ -348,3 +348,15 @@ test("channels are merged across tabs and rebuilt from Funded events", async () 
   assert.deepEqual((await stored(a.page)).map((c) => c.id).sort(), [hex32("c1"), hex32("c2")]);
   await context.close();
 });
+
+// The same digest is asserted in the Python tests, so both sides hash the same bytes.
+test("report_data matches the shared timp.attest.v2 test vector", async () => {
+  const { page, ctx } = await openPage();
+  const digest = await page.evaluate(async () => {
+    const { computeReportData } = await import("./timp-web3-chat.js");
+    const fill = (byte, n) => byte.repeat(n);
+    return computeReportData("0x" + fill("11", 20), "0x" + fill("22", 32), "0x" + fill("33", 32), new Uint8Array(32).fill(0x44));
+  });
+  assert.equal(digest.replace(/^0x/, ""), "43abf030d0efd5f4a9a929461eb7852c9ea4d9feb85275ce6692f5b4b5f13f14");
+  await ctx.close();
+});

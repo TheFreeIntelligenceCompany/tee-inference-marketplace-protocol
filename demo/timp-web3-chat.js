@@ -522,7 +522,7 @@ function checkQuote(quote, verified) {
 }
 
 /** `timp.attest.v2`: the hash that binds the meter, TLS key and E2EE key into the hardware quote. */
-async function computeReportData(meter, tlsHex, e2eeHex, nonceBytes) {
+export async function computeReportData(meter, tlsHex, e2eeHex, nonceBytes) {
   const parts = [getBytes(getAddress(meter)), hexToBytes(tlsHex), hexToBytes(e2eeHex), nonceBytes];
   if (parts[1].length !== 32 || parts[2].length !== 32) throw new Error("TLS and E2EE keys must be 32 bytes");
   return bytesToHex(await sha256Bytes(concatBytes(toUtf8Bytes("timp.attest.v2\x00"), ...parts)), false);
