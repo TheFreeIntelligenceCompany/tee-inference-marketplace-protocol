@@ -68,7 +68,8 @@ fetch_checked "$PROTOCOL_TAR_URL" "$PROTOCOL_SHA256" "$TMP_DIR/timp-protocol.tar
 install_uv
 tar -xzf "$TMP_DIR/timp-protocol.tar.gz" -C "$INSTALL_DIR"
 
-(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap) \
+# This release has no lock file, so take no Python package that is newer than this script.
+(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap --exclude-newer 2026-12-24) \
   || die "the Python environment in $INSTALL_DIR/protocol could not be built (see the uv error above)."
 
 # --- 2. Optional nanocode terminal harness (nc-timp) -----------------------
