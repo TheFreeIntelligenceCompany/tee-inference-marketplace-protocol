@@ -185,6 +185,52 @@ def _submit_unbound(fx, payload, stream):
     return fx["service"].handle_infer(payload)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_sealed_tools_work_with_strict_settings(fx, stream):
+    fx["service"].strict_settings = True
+    user = X25519PrivateKey.generate()
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    payload, job = _build_aggregator_payload(fx, sealed(fx, user, tools=[tool], temperature=0.5))
+    if stream:
+        payload["idempotency_key"] = "k"
+        for _attempt in ("first", "replay"):
+            decryptor, deltas = stream_chunks(fx, user, payload)
+            for delta in deltas:
+                decryptor.open_chunk(delta)
+            assert decryptor.finish() == "tool_calls"
+        outer = list(fx["service"].handle_infer_stream(payload))[-1]["choices"][0]["finish_reason"]
+    else:
+        response = fx["service"].handle_infer(payload)
+        delivery = _decrypt_aggregator_delivery(fx, job, response["encrypted"], response["release_key"])
+        outer = delivery["finish_reason"]
+    assert outer == "stop"
+    seen = fx["backend"].last_request
+    assert (seen.tools, seen.tool_choice, seen.parallel_tool_calls, seen.temperature) == ((tool,), "auto", True, 0.5)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "inside",
+    [
+        {"tools": [{"type": "web_search"}]},
+        {"tool_choice": 5},
+        {"tool_choice": "required"},
+        {"temperature": 7.0},
+    ],
+)
+def test_the_payer_does_not_learn_what_is_wrong_inside_the_box(fx, inside, stream):
+    fx["service"].strict_settings = True
+    user = X25519PrivateKey.generate()
+    payload, _ = _build_aggregator_payload(fx, sealed(fx, user, **inside))
+    with pytest.raises(ProviderError) as refused:
+        _submit_unbound(fx, payload, stream)
+    assert (refused.value.code, str(refused.value)) == (
+        "invalid_e2ee_envelope",
+        "could not open the TIMP-E2EE-v2 request",
+    )
+    assert fx["backend"].last_request is None
+
+
 def test_version_1_is_refused(fx):
     user = X25519PrivateKey.generate()
     content = sealed(fx, user)[0]["content"].replace("TIMP-E2EE-v2:", "TIMP-E2EE-v1:")
@@ -230,6 +276,11 @@ class _Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream" if request.get("stream") else "application/json")
         self.end_headers()
         try:
+            if self.server.cached and request.get("stream"):
+                # As vLLM does it: the cached part is named on the first and the last chunk only.
+                usage_end = {"prompt_tokens_details": {"cached_tokens": self.server.cached}}
+                first = {"model": MODEL, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}
+                self.wfile.write(f"data: {json.dumps(first | {'usage': usage | usage_end})}\n\n".encode())
             for n in range(1, 21):
                 if request.get("stream"):
                     chunk = {"model": MODEL, "choices": [{"index": 0, "delta": {"content": "word "}}]}
@@ -251,7 +302,7 @@ class _Upstream(BaseHTTPRequestHandler):
 @pytest.fixture
 def upstream(fx):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    server.requests, server.pause = [], 0.0
+    server.requests, server.pause, server.cached = [], 0.0, 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     fx["service"].backend = OpenAICompatBackend(url, upstream_model=MODEL, timeout=0.5)
@@ -278,6 +329,15 @@ def test_a_slow_non_streaming_answer_is_signed_and_charged(fx, upstream):
     delivery = _decrypt_aggregator_delivery(fx, job, result["encrypted"], result["release_key"])
     assert delivery["finish_reason"] == "length"
     assert 0 < len(delivery["content"]) < len("word " * 20)
+
+
+def test_a_cut_answer_keeps_the_cached_price_of_the_prompt(fx, upstream):
+    upstream.pause, upstream.cached = 0.1, 8
+    payload, job = _build_aggregator_payload(fx, [{"role": "user", "content": "hi"}])
+    result = fx["service"].handle_infer(payload)
+    delivery = _decrypt_aggregator_delivery(fx, job, result["encrypted"], result["release_key"])
+    assert delivery["finish_reason"] == "length"
+    assert (delivery["usage"]["cached"], delivery["usage"]["uncached"]) == (8, 1)
 
 
 def test_a_channel_cannot_run_many_long_prompts_at_once(fx):

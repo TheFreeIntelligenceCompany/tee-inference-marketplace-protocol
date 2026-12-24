@@ -16,10 +16,12 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from coincurve import PrivateKey as SigningKey
+from nacl.public import PrivateKey as X25519PrivateKey
 import pytest
 
 from timp import client as timp_client, devnet
 from timp.buyer import make_dcap_tdx_attestation_verifier
+from timp.e2ee import open_e2ee_payload, seal_e2ee_request
 from timp.execution_evidence import (
     create_job_commitment,
     encode_execution_package,
@@ -104,6 +106,31 @@ def test_streams_and_calls_tools(running: Any) -> None:
     status, text = _chat(stack, tools=[tool])
     assert status == 200
     assert json.loads(text)["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "lookup"
+
+
+def test_tools_inside_a_sealed_request_work_with_mainnet_settings(running: Any) -> None:
+    """The payer sends only the box, so its settings ID is the one of a request without tools."""
+    _machine, stack = running
+    service, user = stack.provider_server.service, X25519PrivateKey.generate()
+    tool = {"type": "function", "function": {"name": "secret_lookup", "parameters": {"type": "object"}}}
+    messages = seal_e2ee_request(
+        enclave_pubkey=service.e2ee_pubkey_hex,
+        client_privkey=user,
+        messages=[{"role": "user", "content": "look it up"}],
+        request_id="rid-1",
+        tools=[tool],
+    )
+    # The client checks the execution evidence against the settings of the request that it sent.
+    result = stack.buyer_proxy.client.chat(stack.model_id, messages, max_tokens=32)
+    opened = open_e2ee_payload(
+        client_privkey=user,
+        expected_enclave_pubkey=service.e2ee_pubkey_hex,
+        wire_text=result.content,
+        expected_request_id="rid-1",
+    )
+    assert opened["tool_calls"][0]["function"]["name"] == "secret_lookup"
+    assert opened["finish_reason"] == "tool_calls"
+    assert result.finish_reason == "stop"  # "tool_calls" would tell the payer that the box has tools.
 
 
 def test_a_model_failure_is_an_error_and_is_not_charged(running: Any) -> None:

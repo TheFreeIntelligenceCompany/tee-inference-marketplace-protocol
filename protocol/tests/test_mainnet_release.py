@@ -112,7 +112,7 @@ def test_verifier_reports_the_policy_it_enforces() -> None:
 
 
 def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     spec = importlib.util.spec_from_file_location(
         "dump_enclave_pins", ROOT / "protocol/scripts/dump_enclave_pins.py"
@@ -165,7 +165,22 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     argv += ["--compose", str(tmp_path / "compose.yml"), "--attestation-json", str(tmp_path / "att.json")]
     monkeypatch.setattr(sys, "argv", argv)
     assert dump.main() == 0
-    assert json.loads(out.read_text("utf-8"))["pinned_rtmr3"] == rtmr3.hex()
+    release = json.loads(out.read_text("utf-8"))
+    assert release["pinned_rtmr3"] == rtmr3.hex()
+    # Both keys are new at each start, so no client and no keeper setting may hold them for good.
+    assert not {"meter_address", "pinned_tls_spki_sha256"} & set(release)
+    printed = capsys.readouterr().out
+    assert "TIMP_PROVIDER_TLS_SPKI" not in printed and "TIMP_ALLOWED_METER_ADDRESS" not in printed
+    assert "for this start only" in printed and '"allowed_identities"' in printed
+
+    market = {"manifest_version": "3", "key_provider": "none", "allowed_envs": []}
+    market["requirements"] = {"ephemeral_data_disk": True}
+    entry = dump.keeper_json("https://e.example", provider, meter, "0x05", "m", json.dumps(market))
+    assert json.loads(entry[entry.index("{") :])["https://e.example"] == {
+        "outbox_token": "<TIMP_OUTBOX_TOKEN of the machine>",
+        "market_policy": "policy.json",
+        "payee": provider,
+    }
 
     (tmp_path / "compose.yml").write_text(compose.replace("00", "11"), "utf-8")
     with pytest.raises(SystemExit, match="different compose file"):

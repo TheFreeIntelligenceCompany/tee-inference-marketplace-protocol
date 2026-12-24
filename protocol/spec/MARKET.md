@@ -159,7 +159,11 @@ These ship in the provider image, so a market launch needs a new image build.
 - **Sealed messages** (`TIMP-E2EE-v2:`). Every sealed object names its `type` (`request`, `response` or
   `chunk`) and every answer repeats the request's `rid`. A sealed stream ends with a chunk that says
   `"final": true`, the finish reason and the number of chunks. Tools of a sealed request come only from the
-  sealed part, and the payer is told no more than that the model server could not answer.
+  sealed part, and the payer is told no more than that the model server could not answer. The payer is not
+  told which tools they are: the job ID and the execution evidence carry the settings of the payer's own
+  request, the finish reason outside the box is `stop` where the one inside is `tool_calls`, and an invalid
+  setting inside the box gets the same error as a box that cannot be opened. With strict settings the model
+  server gets the settings of the sealed part.
 - **Text only.** Images, video, audio and files are refused before any money is held. Of each message only
   `role`, `content`, `name`, `tool_calls`, `tool_call_id` and the reasoning fields reach the model server.
 - **Time limit.** A request that takes longer than the time limit of the model server ends there, and what

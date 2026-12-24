@@ -9,7 +9,6 @@ import unittest
 from hypothesis import given, settings, strategies as st
 
 from timp.wire import (
-    IMAGE_URL_CEILING_TOKENS,
     OUTPUT_CEILING_SAFETY_MARGIN,
     PROMPT_CEILING_SAFETY_MARGIN,
     PROMPT_CONVERSATION_OVERHEAD_TOKENS,
@@ -193,39 +192,6 @@ class TestEstimatePromptTokensAndCeiling(unittest.TestCase):
         est_text = estimate_prompt_tokens(text_only)
         est_img = estimate_prompt_tokens(with_image)
         self.assertGreater(est_img, est_text + 256)
-
-    def test_short_image_url_adds_conservative_vision_token_floor(self) -> None:
-        self.assertEqual(IMAGE_URL_CEILING_TOKENS, 1600)
-        text_only = [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": "Hi"}],
-            }
-        ]
-        one_image = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Hi"},
-                    {"type": "image_url", "image_url": {"url": "https://a.co/1.png", "detail": "high"}},
-                ],
-            }
-        ]
-        two_images = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Hi"},
-                    {"type": "image_url", "image_url": {"url": "https://a.co/1.png", "detail": "high"}},
-                    {"type": "image_url", "image_url": {"url": "https://a.co/2.png", "detail": "high"}},
-                ],
-            }
-        ]
-        est_text = estimate_prompt_tokens(text_only)
-        est_one = estimate_prompt_tokens(one_image)
-        est_two = estimate_prompt_tokens(two_images)
-        self.assertGreaterEqual(est_one - est_text, IMAGE_URL_CEILING_TOKENS)
-        self.assertGreaterEqual(est_two - est_text, 2 * IMAGE_URL_CEILING_TOKENS)
 
     def test_all_message_fields_included(self) -> None:
         base_msg: dict[str, Any] = {"role": "assistant", "content": None}

@@ -147,9 +147,8 @@ services:
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"
       TIMP_ALLOWED_MODEL_ALIASES: "${TIMP_ALLOWED_MODEL_ALIASES:-}"
       TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
-      # With --enable-prompt-tokens-details (set by the loader) vLLM names cached_tokens on a
-      # prefix-cache hit and leaves prompt_tokens_details out when there is none. The provider
-      # checks at start that a repeated prompt is reported as cached.
+      # With --enable-prompt-tokens-details (set by the loader) the pinned vLLM names cached_tokens,
+      # also when it is 0. The provider checks at start that a repeated prompt is reported as cached.
       TIMP_REQUIRE_CACHED_TOKENS: "${TIMP_REQUIRE_CACHED_TOKENS:-0}"
       TIMP_STRICT_SETTINGS: "1"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"

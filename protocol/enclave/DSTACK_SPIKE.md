@@ -93,5 +93,6 @@ Pass `compose.rendered.yml` to `phala deploy`. Then pin all five registers from 
 - Registry entries take `expected_mrtd` and `expected_rtmr0` to `expected_rtmr3`.
 - `TIMP_EXPECTED_MEASUREMENTS` takes the keys `mrtd` and `rtmr0` to `rtmr3`.
 - On Base mainnet (chain 8453), clients refuse a policy that is missing any of the five.
+- Do not pin the meter key or the TLS key. Both are new at each start; clients take them from the verified quote. `MAINNET_RELEASE.md` section 6 says how the keeper follows.
 
 Changing the instance size changes `RTMR0`; changing the dstack OS image changes `RTMR1` and `RTMR2`. Update the registry entry in both cases.
