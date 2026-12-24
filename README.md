@@ -66,7 +66,7 @@ Spins up local Anvil, deploys `MockUSDC` + `DeliveryChannel`, boots a TLS provid
 
 # Point any OpenAI SDK, curl, Cursor, or coding agent at it:
 export OPENAI_BASE_URL=http://127.0.0.1:18799/v1
-export OPENAI_API_KEY=timp-local
+export OPENAI_API_KEY="$(cat ~/.typo/timp/proxy.token)"  # made by the script
 ```
 
 **Option B — Drop-In Python SDK (`from timp import OpenAI`):**

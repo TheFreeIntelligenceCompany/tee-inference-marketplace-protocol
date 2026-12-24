@@ -46,7 +46,7 @@ class Box:
 
     def env(self, install: str, **extra: str) -> dict[str, str]:
         uv = self.home / install / "uv-0.14.0/uv"
-        _script(uv, "exit 0\n")
+        _script(uv, f'echo "$*" >>"{self.home.parent}/uv.log"\n')
         _script(self.bin / "uv", "exit 0\n")
         return {
             "HOME": str(self.home),
@@ -176,3 +176,40 @@ def test_every_workflow_action_is_pinned_to_a_commit() -> None:
     ]
     assert uses
     assert [u for u in uses if not re.search(r"@[0-9a-f]{40} # v\d", u)] == []
+
+
+def test_setup_installs_the_locked_python_dependencies(box: Box) -> None:
+    assert (ROOT / "protocol/uv.lock").is_file()
+    result = _run(["bash", str(SETUP)], box.env(".timp-demo", TIMP_PROTOCOL_SHA256=box.sha))
+    assert result.returncode == 0, result.stderr
+    assert "sync --quiet --locked --extra dcap" in (box.home.parent / "uv.log").read_text()
+
+
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="needs the repository")
+def test_no_well_known_proxy_token_outside_tests() -> None:
+    found = _run(["git", "-C", str(ROOT), "grep", "-l", "timp-local", "--", ".", ":!protocol/tests"], dict(os.environ))
+    assert found.stdout.split() == []
+
+
+def test_the_helper_uses_the_users_token_or_stops(box: Box) -> None:
+    helper = str(ROOT / "protocol/integrations/timp-helper.sh")
+    _script(box.bin / "curl", 'cat >>"$HOME/curl.stdin"\n')
+    env = {"HOME": str(box.home), "PATH": f"{box.bin}:{os.environ['PATH']}"}
+    result = _run(["bash", helper, "proof"], env)
+    assert result.returncode != 0 and "no proxy token" in result.stderr
+    assert not (box.home / "curl.stdin").exists()
+    (box.home / ".typo/timp").mkdir(parents=True)
+    (box.home / ".typo/timp/proxy.token").write_text("a" * 64)
+    assert _run(["bash", helper, "proof"], env).returncode == 0
+    assert "Bearer " + "a" * 64 in (box.home / "curl.stdin").read_text()
+
+
+def test_the_sepolia_script_makes_a_private_random_token(box: Box) -> None:
+    _script(box.bin / "uv", 'printf %s "$TIMP_PROXY_TOKEN"\n')
+    env = {"HOME": str(box.home), "PATH": f"{box.bin}:{os.environ['PATH']}"}
+    script = ["bash", str(ROOT / "protocol/scripts/timp-up-sepolia.sh")]
+    token = _run(script, env).stdout
+    token_file = box.home / ".typo/timp/proxy.token"
+    assert len(token) == 64 and token == token_file.read_text()
+    assert token_file.stat().st_mode & 0o777 == 0o600
+    assert _run(script, env).stdout == token

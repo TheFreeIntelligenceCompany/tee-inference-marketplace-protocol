@@ -99,7 +99,7 @@ fetch_checked "$PROTOCOL_TAR_URL" "$PROTOCOL_SHA256" "$TMP_DIR/timp-protocol.tar
 mkdir -p "$INSTALL_DIR"
 install_uv
 tar -xzf "$TMP_DIR/timp-protocol.tar.gz" -C "$INSTALL_DIR"
-(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap) \
+(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --locked --extra dcap) \
   || die "the Python environment in $INSTALL_DIR/protocol could not be built (see the uv error above)."
 
 # --- 3. Launcher -----------------------------------------------------------

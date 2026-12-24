@@ -55,10 +55,12 @@ python3 scripts/apply_mainnet_pins.py --config deployments/base-mainnet-release.
 
 The installers download `timp-protocol-v0.2.0.tar.gz` and refuse to install until `demo/setup.sh` carries its SHA-256. Do this in order, from the repository root.
 
-1. Commit the measurements from step 4. Build the package from that commit:
+1. Commit the measurements from step 4. Build the package from that commit. It must contain `protocol/uv.lock`, because setup runs `uv sync --locked`:
 
    ```bash
+   (cd protocol && uv lock --check)
    git archive --format=tar.gz -o timp-protocol-v0.2.0.tar.gz HEAD protocol
+   tar -tzf timp-protocol-v0.2.0.tar.gz | grep -x protocol/uv.lock
    shasum -a 256 timp-protocol-v0.2.0.tar.gz
    ```
 
