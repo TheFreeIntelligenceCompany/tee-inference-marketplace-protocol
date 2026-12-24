@@ -1,0 +1,23 @@
+# One keeper for many providers, see "Getting paid" in spec/MARKET.md.
+# In this directory: put keeper.json and its policy files into config/, and the settings into keeper.env. Then:
+#   docker compose up -d --build
+services:
+  keeper:
+    build:
+      context: ..
+      dockerfile: keeper/Dockerfile
+    platform: linux/amd64
+    command: ["--providers-config", "/config/keeper.json"]
+    env_file: keeper.env
+    volumes:
+      # The directory and not the file, so that the keeper sees a file that an editor replaces.
+      - ./config:/config:ro
+      # Holds the transaction that is under way. Never run two keepers with one wallet.
+      - keeper-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 150s  # A cycle can wait two minutes for its transaction.
+volumes:
+  keeper-data:

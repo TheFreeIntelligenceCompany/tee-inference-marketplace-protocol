@@ -1,5 +1,8 @@
 """Always-on TIMP Keeper runner with a public read-only JSON status & metrics API.
 
+Serves the providers of one file (`--providers-config` or `TIMP_PROVIDERS_CONFIG`, as `python -m timp.keeper`
+does), or one fixed provider that is described by `TIMP_PROVIDER_URL` and other variables.
+
 Runs `KeeperService.settle_once()` on a configurable poll interval and exposes:
   - GET /healthz     -> liveness check
   - GET /api/status  -> public, secret-free JSON telemetry for dashboards/frontends
@@ -11,9 +14,12 @@ Security:
 
 from __future__ import annotations
 
+import argparse
 from collections import deque
+from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 import re
 import signal
@@ -27,8 +33,18 @@ from pathlib import Path
 from eth_account import Account
 from web3 import Web3
 
+from timp.alerts import Alerts
 from timp.buyer import DELIVERY_CHANNEL_ABI
-from timp.keeper import KeeperConfig, KeeperService
+from timp.keeper import (
+    DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
+    KeeperConfig,
+    KeeperService,
+    KeeperWatch,
+    ProvidersConfig,
+    _gwei_to_wei,
+    _NodeConnection,
+    _parse_providers_config,
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -95,10 +111,19 @@ class _KeeperTelemetry:
         self.last_error: str | None = None
         self.consecutive_errors = 0
         self.recent_settlements: deque[dict[str, Any]] = deque(maxlen=25)
+        self.providers: list[dict[str, Any]] = []
+        self.problems: list[str] = []
 
     def record_balance(self, balance_wei: int | None) -> None:
         with self._lock:
             self.keeper_eth_balance_wei = balance_wei
+
+    def record_watch(self, watch: KeeperWatch) -> None:
+        with self._lock:
+            self.provider_urls = list(watch.keeper.provider_urls)  # The file can have changed.
+            self.keeper_eth_balance_wei = watch.balance_wei
+            self.providers = watch.providers
+            self.problems = list(watch.problems.values())
 
     def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
         now = int(time.time())
@@ -115,7 +140,8 @@ class _KeeperTelemetry:
         errors = list(getattr(report, "errors", []) or [])
         raw_provider_errors = getattr(report, "provider_errors", None) or {}
         if isinstance(raw_provider_errors, dict):
-            provider_error_msgs = [f"{url}: {err}" for url, err in raw_provider_errors.items()]
+            # This page is public and a provider can choose the text of its error, which is in the log.
+            provider_error_msgs = [f"{url}: this provider failed, the log says why" for url in raw_provider_errors]
         else:
             provider_error_msgs = [str(err) for err in raw_provider_errors]
         all_errors = errors + provider_error_msgs
@@ -149,9 +175,12 @@ class _KeeperTelemetry:
                 self.last_skip_reason = _redact_error(str(skipped_jobs[-1]))
             if all_errors:
                 self.last_error = _redact_error(str(all_errors[-1]))
-                self.consecutive_errors += 1
             else:
                 self.last_error = None
+            # One provider that fails does not make a keeper unhealthy that still serves others.
+            if errors or (provider_error_msgs and len(provider_error_msgs) >= len(self.provider_urls)):
+                self.consecutive_errors += 1
+            else:
                 self.consecutive_errors = 0
             for entry in settlement_entries:
                 self.recent_settlements.appendleft(entry)
@@ -186,6 +215,8 @@ class _KeeperTelemetry:
                 "keeper_eth_balance": f"{bal_wei / 1e18:.6f}" if bal_wei is not None else None,
                 "low_gas": low_gas,
                 "provider_urls": list(self.provider_urls),
+                "providers": self.providers,
+                "problems": self.problems,
                 "registry_url": self.registry_url,
                 "metrics": {
                     "cycles_total": self.cycles_total,
@@ -244,6 +275,8 @@ def _make_handler(telemetry: _KeeperTelemetry) -> type[BaseHTTPRequestHandler]:
                         "consecutive_errors": metrics["consecutive_errors"],
                         "low_gas": snap["low_gas"],
                         "total_skipped": metrics["total_skipped"],
+                        "providers": snap["providers"],
+                        "problems": snap["problems"],
                     },
                 )
                 return
@@ -259,7 +292,40 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def main() -> int:
+def _fatal(message: str) -> int:
+    print(f"[timp-keeper] fatal: {message}", file=sys.stderr, flush=True)
+    return 2
+
+
+class _CannotStart(Exception):
+    """The key and the text of the alert about it."""
+
+
+def main(argv: Sequence[str] = ()) -> int:
+    opened: list[Alerts] = []
+    problem = ("start", "The keeper cannot start. Its log says why.")
+    code = 2
+    try:
+        code = _run(argv, opened)
+    except _CannotStart as exc:
+        problem = exc.args
+    finally:
+        for alerts in opened:
+            if code:
+                alerts.update(dict([problem]))
+            alerts.close(10.0)
+    return code
+
+
+def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
+    parser = argparse.ArgumentParser(prog="keeper/runner.py", description="TIMP keeper with a status page.")
+    parser.add_argument(
+        "--providers-config",
+        default=os.environ.get("TIMP_PROVIDERS_CONFIG", "").strip() or None,
+        help="File with all providers, as for `python -m timp.keeper` (or TIMP_PROVIDERS_CONFIG).",
+    )
+    config_file = parser.parse_args(list(argv)).providers_config
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     allow_unsafe = _env_flag("TIMP_ALLOW_UNSAFE_DEFAULTS")
 
     rpc_url = os.environ.get("TIMP_RPC_URL", "").strip()
@@ -287,13 +353,13 @@ def main() -> int:
         missing.append("TIMP_CONTRACT_ADDRESS")
     if not keeper_private_key:
         missing.append("TIMP_KEEPER_PRIVATE_KEY")
-    if not provider_url:
-        missing.append("TIMP_PROVIDER_URL (or TIMP_PROVIDERS)")
-    if not outbox_token:
+    if not config_file and not provider_url:
+        missing.append("TIMP_PROVIDERS_CONFIG (or TIMP_PROVIDER_URL or TIMP_PROVIDERS)")
+    if not config_file and not outbox_token:
         missing.append("TIMP_OUTBOX_TOKEN")
-    if not allow_unsafe:
-        if expected_chain_id is None:
-            missing.append("TIMP_EXPECTED_CHAIN_ID (or TIMP_CHAIN_ID)")
+    if not allow_unsafe and expected_chain_id is None:
+        missing.append("TIMP_EXPECTED_CHAIN_ID (or TIMP_CHAIN_ID)")
+    if not allow_unsafe and not config_file:
         if not provider_tls_spki:
             missing.append("TIMP_PROVIDER_TLS_SPKI")
         if not allowed_provider:
@@ -324,8 +390,51 @@ def main() -> int:
         )
         return 2
 
-    web3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
-    chain_id = int(web3.eth.chain_id)
+    try:
+        alerts = Alerts.from_env("TIMP keeper", Path(state_dir) / "alerts.json")
+    except ValueError as exc:
+        return _fatal(str(exc))
+    if alerts is not None:
+        opened.append(alerts)
+
+    if config_file:
+        fixed = {
+            "TIMP_PROVIDER_URL or TIMP_PROVIDERS": provider_url,
+            "TIMP_OUTBOX_TOKEN": outbox_token,
+            "TIMP_PROVIDER_TLS_SPKI": provider_tls_spki,
+            "TIMP_ALLOWED_PROVIDER_ADDRESS": allowed_provider,
+            "TIMP_ALLOWED_METER_ADDRESS": allowed_meter,
+        }
+        if any(fixed.values()):
+            return _fatal(
+                "a providers file replaces the settings of one fixed provider; remove "
+                + ", ".join(name for name, value in fixed.items() if value)
+            )
+        try:
+            providers = _parse_providers_config(Path(config_file).read_text(encoding="utf-8"), Path(config_file))
+        except (OSError, ValueError) as exc:
+            return _fatal(f"cannot use the providers file: {exc}")
+    else:
+        origin = provider_url.rstrip("/")
+        identities = (
+            {origin: [(Web3.to_checksum_address(allowed_provider), Web3.to_checksum_address(allowed_meter))]}
+            if allowed_provider and allowed_meter
+            else {}
+        )
+        providers = ProvidersConfig(
+            [origin],
+            {origin: {"Authorization": f"Bearer {outbox_token}"}},
+            {origin: provider_tls_spki} if provider_tls_spki else {},
+            identities,
+            {},
+        )
+
+    web3 = Web3(_NodeConnection(rpc_url, request_kwargs={"timeout": 20}))
+    try:
+        chain_id = int(web3.eth.chain_id)
+    except Exception as exc:
+        _fatal(f"cannot read the chain ID: {_redact_error(str(exc))}")
+        raise _CannotStart("failing", "The keeper cannot start, because its blockchain node does not answer.") from None
     if expected_chain_id is not None and chain_id != expected_chain_id:
         print(
             f"[timp-keeper] fatal: RPC chain_id={chain_id} does not match expected_chain_id={expected_chain_id}",
@@ -353,18 +462,27 @@ def main() -> int:
             file=sys.stderr,
             flush=True,
         )
-        return 2
+        raise _CannotStart("low_eth", f"The keeper cannot start, because its wallet {keeper_addr} holds no ETH for gas.")
 
+    try:
+        fee_limits = {
+            argument: _gwei_to_wei(float(os.environ[name]), name)
+            for argument, name in (
+                ("max_fee_per_gas_wei", "TIMP_MAX_FEE_GWEI"),
+                ("max_priority_fee_per_gas_wei", "TIMP_MAX_PRIORITY_FEE_GWEI"),
+            )
+            if os.environ.get(name, "").strip()
+        }
+        if "max_fee_per_gas_wei" in fee_limits:  # The default for the priority fee can be above a low limit.
+            fee_limits.setdefault(
+                "max_priority_fee_per_gas_wei",
+                min(fee_limits["max_fee_per_gas_wei"], DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI),
+            )
+    except ValueError as exc:
+        return _fatal(str(exc))
     contract = web3.eth.contract(
         address=Web3.to_checksum_address(contract_address),
         abi=DELIVERY_CHANNEL_ABI,
-    )
-
-    origin = provider_url.rstrip("/")
-    allowed_identities = (
-        {origin: [(Web3.to_checksum_address(allowed_provider), Web3.to_checksum_address(allowed_meter))]}
-        if allowed_provider and allowed_meter
-        else None
     )
 
     config = KeeperConfig(
@@ -381,26 +499,33 @@ def main() -> int:
         w3=web3,
         contract=contract,
         private_key=keeper_private_key,
-        provider_urls=[origin],
-        origin_auth_headers={origin: {"Authorization": f"Bearer {outbox_token}"}},
-        origin_tls_pins={origin: provider_tls_spki} if provider_tls_spki else None,
-        allowed_identities_by_origin=allowed_identities,
-        allow_any_origin_identity=(allowed_identities is None),
+        provider_urls=providers.urls,
+        origin_auth_headers=providers.auth_headers,
+        origin_tls_pins=providers.tls_pins,
+        allowed_identities_by_origin=providers.identities,
+        allow_any_origin_identity=not config_file and not providers.identities,
+        market_origins=providers.market,
+        providers_config_path=config_file,
         quarantine_path=Path(state_dir) / "quarantine.json",
         tx_state_path=Path(state_dir) / "tx_state.json",
         expected_chain_id=expected_chain_id,
         config=config,
+        **fee_limits,
     )
 
     telemetry = _KeeperTelemetry(
         chain_id=chain_id,
         contract_address=contract_address,
         keeper_address=keeper_addr,
-        provider_urls=[origin],
+        provider_urls=providers.urls,
         registry_url=registry_url,
         low_gas_threshold_wei=low_gas_threshold_wei,
     )
     telemetry.record_balance(initial_balance_wei)
+    try:
+        watch = KeeperWatch(keeper, alerts)
+    except ValueError as exc:
+        return _fatal(str(exc))
 
     stop_event = threading.Event()
 
@@ -421,13 +546,11 @@ def main() -> int:
 
     try:
         while not stop_event.is_set():
+            report = None
             try:
                 report = keeper.settle_once()
+                keeper._log_problems(report)
                 telemetry.record_cycle(report, web3=web3)
-                try:
-                    telemetry.record_balance(int(web3.eth.get_balance(keeper_addr)))
-                except Exception:
-                    pass
             except Exception as exc:
                 telemetry.record_error(exc)
                 print(
@@ -435,6 +558,8 @@ def main() -> int:
                     file=sys.stderr,
                     flush=True,
                 )
+            watch.after_cycle(report)
+            telemetry.record_watch(watch)
             stop_event.wait(timeout=max(1.0, poll_interval_s))
     finally:
         server.shutdown()
@@ -444,4 +569,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

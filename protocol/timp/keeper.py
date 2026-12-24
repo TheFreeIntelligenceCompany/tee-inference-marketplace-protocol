@@ -40,6 +40,7 @@ from web3.contract import Contract
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound, Web3Exception
 from web3.logs import DISCARD
 
+from .alerts import REPEAT_SECONDS, Alerts, setting
 from .recovery import DELIVERY_CHANNEL_ABI
 from .wire import (
     AUTH_EIP1271,
@@ -94,6 +95,10 @@ _MAX_FIRST_SEEN_CACHE = 4096
 MARKET_CHECK_INTERVAL_SEC = 60.0
 MARKET_FIRST_CHECK_SEC = 60.0
 PROBLEM_LOG_INTERVAL_SEC = 60.0
+LISTING_CHECK_INTERVAL_SEC = 600.0
+_MAX_WATCHED_JOBS = 256  # For each provider.
+_MAX_PAID_CHECKS = 32  # For each provider in one cycle, and all of them end after the next number of seconds.
+_MAX_PAID_CHECK_SEC = 5.0
 DEFAULT_MIN_BATCH_SIZE = 1
 DEFAULT_MAX_BATCH_WAIT_SECONDS = 0.0
 # Longest hold when no wait is set. A job has at least an hour, so 15 minutes leave time for an outage.
@@ -1150,6 +1155,11 @@ class SettlementReport:
     gas_used: int = 0
     deferred_count: int = 0
     deferred_reasons: dict[str, int] = field(default_factory=dict)
+    held: set[tuple[bytes, bytes]] = field(default_factory=set)
+    # For each origin, the end of the authorization of every job in its outbox. Not verified.
+    deadlines: dict[str, dict[tuple[bytes, bytes], int]] = field(default_factory=dict)
+    chain_time: int | None = None
+    polled: set[str] = field(default_factory=set)  # The URLs that answered.
 
     @property
     def settled_count(self) -> int:
@@ -1429,6 +1439,7 @@ class KeeperService:
         self._providers_config_text: str | None = None
         self._providers_config_error: str | None = None
         self._first_cycle = True
+        self._cycles = 0
 
         self._private_key: bytes | None = None
         if private_key is not None:
@@ -1451,6 +1462,7 @@ class KeeperService:
         with self._get_tx_lock():
             self._load_tx_state()
         self._stop_event = threading.Event()
+        self.watch: KeeperWatch | None = None
 
     # ------------------------------------------------------------------
     # Providers
@@ -3623,6 +3635,10 @@ class KeeperService:
             urls = list(provider_urls) if provider_urls is not None else self.provider_urls
             if not urls:
                 return report
+            # Start with another provider each time, so that the first ones cannot always use up the gas of a cycle.
+            first = self._cycles % len(urls)
+            self._cycles += 1
+            urls = urls[first:] + urls[:first]
 
             max_pages = getattr(self, "max_pages_per_origin", DEFAULT_MAX_PAGES_PER_ORIGIN)
             max_bytes = getattr(self, "max_bytes_per_origin", DEFAULT_MAX_BYTES_PER_ORIGIN)
@@ -3669,6 +3685,7 @@ class KeeperService:
                     _head_num, _head_hash, cycle_chain_time = self._fetch_cycle_head()
                 except Exception:
                     cycle_chain_time = None
+            report.chain_time = cycle_chain_time
 
             for _pass_idx in range(max_pages):
                 any_polled = False
@@ -3719,6 +3736,7 @@ class KeeperService:
                     state["bytes"] += page_bytes
                     state["rows"] += len(page_envs)
                     any_polled = True
+                    report.polled.add(url)
                     if not has_more:
                         state["done"] = True
 
@@ -3902,6 +3920,8 @@ class KeeperService:
         for idx, (env, url) in enumerate(sourced):
             key = (env.channel, env.receipt.job)
             origin_k = self._origin_key(url)
+            if url is not None:
+                report.deadlines.setdefault(origin_k, {})[key] = env.valid_until
             # M-17: `seen` only contains fully-validated unpaid keys; already-paid deduplication
             # is scoped per origin so one replica can never suppress another replica's ACK.
             if key in seen or (origin_k, key[0], key[1]) in seen_paid_by_origin:
@@ -4031,6 +4051,8 @@ class KeeperService:
                 )
                 continue
 
+            if url is not None:
+                report.deadlines[origin_k][key] = min(env.valid_until, ch_snap.deadline)
             static_err = self._verify_envelope_static_rules(env, ch_snap)
             if static_err is not None:
                 if static_err == "local_invalid:channel_inactive":
@@ -4235,6 +4257,7 @@ class KeeperService:
                     report.deferred_reasons[defer_reason] = (
                         report.deferred_reasons.get(defer_reason, 0) + len(live_batch)
                     )
+                    report.held.update((env.channel, env.receipt.job) for env, _url in live_batch)
                     for env, _url in live_batch:
                         src_idx = idx_by_key.get((env.channel, env.receipt.job))
                         if src_idx is not None and (
@@ -5007,11 +5030,241 @@ class KeeperService:
                 self._log_problems(report)
             except Exception:
                 logger.exception("Unhandled error in keeper settle_once cycle")
+                report = None
+            if self.watch is not None:
+                self.watch.after_cycle(report)
             self._stop_event.wait(poll_interval_sec)
 
     def stop(self) -> None:
         """Signal `run_forever()` to exit."""
         self._stop_event.set()
+
+
+class KeeperWatch:
+    """Knows after each cycle what threatens the money of the owner, and tells `alerts`.
+
+    The status page shows the same facts. No text holds an error message: it can contain a secret, or words that
+    a provider chose.
+    """
+
+    def __init__(self, keeper: KeeperService, alerts: Alerts | None = None) -> None:
+        self.keeper = keeper
+        self.alerts = alerts
+        self.low_eth_wei = int(setting("TIMP_LOW_GAS_THRESHOLD_WEI", 1_000_000_000_000_000))  # 0.001 ETH
+        self.down_seconds = setting("TIMP_ALERT_PROVIDER_DOWN_SECONDS", 300.0)
+        self.deadline_seconds = setting("TIMP_ALERT_DEADLINE_SECONDS", 900.0)
+        self.listing_days = setting("TIMP_ALERT_LISTING_DAYS", 5.0)
+        market = os.environ.get("TIMP_MARKET_ADDRESS", "").strip()
+        if market and not Web3.is_address(market):
+            raise ValueError("TIMP_MARKET_ADDRESS is not a valid address")
+        self.market = to_checksum_address(market) if market else None
+        self.balance_wei: int | None = None
+        self.problems: dict[str, str] = {}
+        self.providers: list[dict[str, Any]] = []
+        self._started = time.time()
+        self._fee_limit: bool | None = None
+        self._failing_since: float | None = None
+        self._reached: set[str] = set()
+        self._down: dict[str, tuple[float, str]] = {}  # Since when, and whether it is unreachable or unverified.
+        self._jobs: dict[str, dict[tuple[bytes, bytes], int]] = {}
+        self._expired: dict[str, tuple[int, float]] = {}  # Number of jobs, and when the last one ended.
+        self._listings: dict[str, tuple[str, int, int]] = {}  # Model, number, and end of the paid time.
+        self._listings_read: set[str] = set()
+        self._listings_at = -math.inf
+        self._listings_thread: threading.Thread | None = None
+
+    def after_cycle(self, report: SettlementReport | None) -> None:
+        """Take note of one cycle, or of None if it failed. Never raises, and never waits for the webhook."""
+        try:
+            self._observe(report)
+            if self.alerts is not None:
+                self.alerts.update(self.problems, [k for k in self.alerts.open() if self._is_unknown(k)])
+        except Exception as exc:
+            logger.error("Could not check for problems: %s", type(exc).__name__)
+
+    def _is_unknown(self, key: str) -> bool:
+        """Whether nothing is known yet about a problem, such as right after a restart."""
+        kind, _, origin = key.partition(" ")
+        if key == "low_eth":
+            return self.balance_wei is None
+        if key == "fee_limit":
+            return self._fee_limit is None
+        if key == "failing":
+            return self._failing_since is not None
+        if origin not in {item["url"] for item in self.providers}:
+            return False
+        if kind == "expired":  # This process does not remember the jobs that an earlier one lost.
+            return 0 <= time.time() - self._started < REPEAT_SECONDS
+        if kind == "listing":
+            return self.market is not None and origin not in self._listings_read
+        return origin in self._down or origin not in self._reached
+
+    def _observe(self, report: SettlementReport | None) -> None:
+        keeper, now = self.keeper, time.time()
+        urls = {_canonical_origin(url): url for url in keeper.provider_urls}
+        try:
+            self.balance_wei, node = int(keeper.w3.eth.get_balance(keeper.sender)), True
+        except Exception:
+            node = False
+        halted = getattr(report, "_tx_halted_reason", None)
+        if report is not None:
+            self._fee_limit = halted == "tx_paused"
+        if node and report is not None and (self._fee_limit or not (halted or report.errors)):
+            self._failing_since = None
+        elif self._failing_since is None:
+            self._failing_since = now
+
+        if report is not None:
+            for origin, url in urls.items():
+                if url in report.provider_errors:
+                    item = keeper._market_origins.get(origin)
+                    state = "unverified" if item is not None and item.stale else "unreachable"
+                    self._down[origin] = (self._down.get(origin, (now, ""))[0], state)
+                elif url in report.polled:  # A cycle can end before it reaches every provider.
+                    self._down.pop(origin, None)
+                    self._reached.add(origin)
+        self._down = {origin: value for origin, value in self._down.items() if origin in urls}
+        self._reached &= urls.keys()
+        near = self._watch_jobs(report, urls, now)
+        self._start_listing_check()
+        listings = dict(self._listings)
+
+        problems: dict[str, str] = {}
+        if self.balance_wei is not None and self.balance_wei < self.low_eth_wei:
+            problems["low_eth"] = (
+                f"The keeper wallet {keeper.sender} holds only {self.balance_wei / 1e18:.6f} ETH for gas. "
+                "Without gas no job is settled."
+            )
+        if self._fee_limit:
+            problems["fee_limit"] = (
+                "The fee limit stops all settlement. Network fees are above it, or a transaction is stuck after the "
+                "most allowed increases. Raise the fee limit or wait until fees fall."
+            )
+        if self._failing_since is not None and now - self._failing_since >= self.down_seconds:
+            problems["failing"] = (
+                "The keeper cannot do its work. Its blockchain node does not answer, or every cycle fails. "
+                "The log of the keeper says why."
+            )
+        self.providers = []
+        for origin in urls:
+            down = self._down.get(origin)
+            if down is not None and now - down[0] >= self.down_seconds:
+                what = "reach" if down[1] == "unreachable" else "verify"
+                problems[f"down {origin}"] = f"The keeper cannot {what} provider {origin}. Its log says why."
+            if near.get(origin):
+                problems[f"deadline {origin}"] = (
+                    f"{near[origin]} job(s) of provider {origin} are not settled and end within "
+                    f"{self.deadline_seconds / 60:g} minutes. After that nobody can be paid for them."
+                )
+            expired, at = self._expired.get(origin, (0, -math.inf))
+            if expired:
+                problems[f"expired {origin}"] = f"{expired} job(s) of provider {origin} ended without payment."
+            listing = listings.get(origin)
+            if listing is not None and listing[2] < now + self.listing_days * 86_400:
+                day = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(listing[2]))
+                problems[f"listing {origin}"] = (
+                    f"Listing {listing[1]} of provider {origin} {'ends' if listing[2] >= now else 'ended'} on {day}. "
+                    f"Pay for 30 more days with `timp market renew {listing[1]}`."
+                )
+            self.providers.append(
+                {
+                    "url": origin,
+                    "state": down[1] if down else "ok" if origin in self._reached else "unknown",
+                    "down_since": int(down[0]) if down else None,
+                    "draining": origin in keeper._draining_origins,
+                    "jobs_near_deadline": near.get(origin, 0),
+                    "jobs_expired_unpaid": expired,
+                    "listing_id": listing[1] if listing else None,
+                    "listing_paid_until": listing[2] if listing else None,
+                }
+            )
+        self.problems = problems
+
+    def _watch_jobs(self, report: SettlementReport | None, urls: Mapping[str, str], now: float) -> dict[str, int]:
+        """Follow each job until it is paid or its time is over. Returns how many are close to that."""
+        self._expired = {o: v for o, v in self._expired.items() if o in urls and 0 <= now - v[1] < REPEAT_SECONDS}
+        self._jobs = {origin: self._jobs.get(origin, {}) for origin in urls}
+        chain_now, done, held = int(now), set(), set()
+        if report is not None:
+            chain_now = report.chain_time or chain_now
+            done = {(item.channel, item.job) for item in report.delivered} | set(report.already_paid)
+            held = report.held  # By the owner's own rules, which let go in time.
+            for origin, jobs in report.deadlines.items():
+                if origin in self._jobs:
+                    self._jobs[origin].update({key: end for key, end in jobs.items() if end > chain_now})
+        near: dict[str, int] = {}
+        stop_at, node = time.monotonic() + _MAX_PAID_CHECK_SEC, True
+        # In random order, so that a provider with many bad jobs cannot always take the time of the others.
+        for origin in random.sample(list(self._jobs), len(self._jobs)):
+            ordered = sorted(self._jobs[origin].items(), key=lambda item: item[1])[:_MAX_WATCHED_JOBS]
+            jobs = self._jobs[origin] = {key: end for key, end in ordered if key not in done}
+            checks = 0
+            for key, end in list(jobs.items()):
+                if end > chain_now + self.deadline_seconds:
+                    break
+                if key in held:
+                    continue
+                paid = None
+                if node and checks < _MAX_PAID_CHECKS and time.monotonic() < stop_at:
+                    checks += 1
+                    try:  # Another keeper may have settled it.
+                        paid = bool(self.keeper.contract.functions.paidJob(*key).call())
+                    except Exception:
+                        node = False
+                if paid or (paid is False and end <= chain_now):
+                    del jobs[key]
+                    if not paid:
+                        self._expired[origin] = (self._expired.get(origin, (0, 0.0))[0] + 1, now)
+                elif end > chain_now:
+                    near[origin] = near.get(origin, 0) + 1
+        return near
+
+    def _start_listing_check(self) -> None:
+        """Read the listings in a thread, because a flood of listings makes it slow."""
+        running = self._listings_thread is not None and self._listings_thread.is_alive()
+        if self.market is None or running or time.monotonic() - self._listings_at < LISTING_CHECK_INTERVAL_SEC:
+            return
+        self._listings_at = time.monotonic()
+        self._listings_thread = threading.Thread(target=self._check_listings, daemon=True, name="timp-listings")
+        self._listings_thread.start()
+
+    def _check_listings(self) -> None:
+        found: dict[str, tuple[str, int, int]] = {}
+        for origin, item in list(self.keeper._market_origins.items()):
+            known = self._listings.get(origin)
+            try:
+                listing = self._find_listing(item, known)
+                self._listings_read.add(origin)
+                if listing is not None:
+                    found[origin] = listing
+            except Exception as exc:  # Only the type: the text can hold the address of the node.
+                logger.warning("Could not read the listing of %s: %s", origin, type(exc).__name__)
+                if known is not None:
+                    found[origin] = known
+        self._listings = found
+
+    def _find_listing(self, item: _MarketOrigin, known: tuple[str, int, int] | None) -> tuple[str, int, int] | None:
+        from .market import MarketPolicy, read_listings
+
+        def is_ours(listing: Any) -> bool:
+            try:
+                return listing.provider == item.payee and _canonical_origin(listing.url) == _canonical_origin(item.url)
+            except ValueError:
+                return False
+
+        w3, market = self.keeper.w3, str(self.market)
+        ours = []
+        if known is not None and known[2] >= time.time() + self.listing_days * 86_400:
+            # Reading one listing is cheap. Search if it left the market, or ends soon and could have a successor.
+            ours = [(known[0], x) for x in read_listings(w3, market, known[0], [known[1]], expired=True) if is_ours(x)]
+        if not ours:
+            for model in MarketPolicy.load(item.policy).models:
+                every = read_listings(w3, market, model, expired=True, sample=False)
+                ours += [(model, listing) for listing in every if is_ours(listing)]
+        if not ours:
+            return None
+        model, listing = max(ours, key=lambda pair: pair[1].paid_until)
+        return model, listing.id, listing.paid_until
 
 
 # ---------------------------------------------------------------------------
@@ -5097,6 +5350,8 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
             if not isinstance(token, str):
                 raise ValueError(f"outbox_token for {clean_url!r} must be a string")
             token_clean = token.strip()
+            if not (token_clean.isascii() and token_clean.isprintable()):
+                raise ValueError(f"outbox_token for {clean_url!r} must be one line of ordinary characters")
             if token_clean:
                 origin_auth_headers[clean_url] = {"Authorization": f"Bearer {token_clean}"}
 
@@ -5646,6 +5901,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_insecure_http=args.allow_insecure_http,
         config=keeper_config,
     )
+    alerts: Alerts | None = None
+    if not args.once and provider_urls:
+        state = Path(args.tx_state_path or "keeper-tx.json")
+        try:
+            alerts = Alerts.from_env("TIMP keeper", state.with_name(state.name + ".alerts.json"))
+            if alerts is not None:
+                keeper.watch = KeeperWatch(keeper, alerts)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_sigint: Any = None
@@ -5711,6 +5975,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     keeper._log_problems(report)
                 except Exception:
                     logger.exception("Unhandled error in keeper settle_once cycle")
+                    report = None
+                if keeper.watch is not None:
+                    keeper.watch.after_cycle(report)
                 if remaining_close and not keeper._stop_event.is_set():
                     try:
                         closed = keeper.close_expired_channels(remaining_close)
@@ -5723,6 +5990,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("TIMP keeper stopped cleanly.")
         return 0
     finally:
+        if alerts is not None:
+            alerts.close()
         if is_main_thread:
             signal.signal(signal.SIGINT, prev_sigint)
             signal.signal(signal.SIGTERM, prev_sigterm)
