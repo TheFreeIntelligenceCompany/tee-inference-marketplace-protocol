@@ -156,8 +156,9 @@ class _MeasuredDevSigner(LocalDevSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
-        report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+        report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
         report["mrtd"] = self.mrtd
         report["rtmr3"] = self.rtmr3
         return report
@@ -1480,13 +1481,15 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 nonce: bytes,
                 *,
                 tls_pubkey_sha256: bytes | None = None,
+                e2ee_pubkey: bytes | None = None,
             ) -> dict[str, Any]:
-                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                 # Claim hardware mode with structurally valid (but unverified) TDX v4 quote bytes.
                 header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
                 body = bytearray(584)
                 body[136:184] = bytes.fromhex(self.mrtd[2:])
                 body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                body[520:584] = bytes.fromhex(report["report_data"][2:]).ljust(64, b"\0")
                 sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
                 report["mode"] = "tdx-hardware"
                 report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()
@@ -1607,12 +1610,14 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 nonce: bytes,
                 *,
                 tls_pubkey_sha256: bytes | None = None,
+                e2ee_pubkey: bytes | None = None,
             ) -> dict[str, Any]:
-                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                 header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
                 body = bytearray(584)
                 body[136:184] = bytes.fromhex(self.mrtd[2:])
                 body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                body[520:584] = bytes.fromhex(report["report_data"][2:]).ljust(64, b"\0")
                 sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
                 report["mode"] = "tdx-hardware"
                 report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()

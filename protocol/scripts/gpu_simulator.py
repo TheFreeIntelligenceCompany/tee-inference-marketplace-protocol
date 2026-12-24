@@ -83,10 +83,7 @@ class _Handler(BaseHTTPRequestHandler):
 class _Dstack(_Handler):
     def do_POST(self) -> None:
         body = self.body()
-        if self.path == "/GetKey":
-            seed = hashlib.sha256(self.machine.root_key + body["path"].encode()).hexdigest()
-            self.reply({"key": seed, "signature_chain": []})
-        elif self.path == "/GetQuote":
+        if self.path == "/GetQuote":
             quote = self.machine.quote(bytes.fromhex(body["report_data"]))
             self.reply({"quote": quote.hex(), "event_log": json.dumps(self.machine.events)})
         elif self.path == "/Info":
@@ -174,7 +171,6 @@ class SimulatedMachine:
         self.model_down = model_down
         self.seconds_per_word = 0.0
         self.written = 0
-        self.root_key = secrets.token_bytes(32)
         self.prefix_cache: set[tuple[Any, str]] = set()
         document = app_compose or {"docker_compose_file": mainnet_compose()}
         self.compose = document["docker_compose_file"]
@@ -239,7 +235,7 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
     # The developer's own TIMP_* settings must not reach the provider or the buyer.
     clean = {k: v for k, v in os.environ.items() if not k.startswith("TIMP_")}
 
-    def build_service(config: Any, *, journal: Any, verifier: Any, **_unused: Any) -> Any:
+    def build_service(config: Any, *, signer: Any, journal: Any, verifier: Any, **_unused: Any) -> Any:
         # Everything else stays at its mainnet value. The local chain only mines on demand.
         local = {
             "DSTACK_SOCKET": machine.socket_path,
@@ -256,7 +252,10 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
             mock.patch.dict(os.environ, {**settings, **local}),
             mock.patch.object(provider, "AdmissionJournal", lambda _path: journal),
         ):
-            return provider._build_service_from_env()
+            service = provider._build_service_from_env()
+        # Each signer makes its own keys, and the devnet already told the buyer about its one.
+        service.signer._key, service.signer._address = signer._key, signer.address
+        return service
 
     def build_server(address: Any, service: Any, **_unused: Any) -> Any:
         return provider.ProviderServer(address, service, tls_enabled=True)
@@ -283,7 +282,6 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
             devnet,
             LocalDevSigner=lambda model_id: DstackTdxSigner(
                 socket_path=machine.socket_path,
-                key_path=settings["TIMP_DSTACK_KEY_PATH"],
                 model_id=model_id,
             ),
             ProviderService=build_service,

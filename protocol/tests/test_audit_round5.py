@@ -202,13 +202,15 @@ class TestAuditRound5(unittest.TestCase):
         spki_bytes = secrets.token_bytes(32)
         spki_hex = "0x" + spki_bytes.hex()
         report_data_32 = hashlib.sha256(
-            b"timp.attest.v1\x00" + bytes.fromhex(meter_addr[2:]) + spki_bytes + nonce
+            b"timp.attest.v2\x00" + bytes.fromhex(meter_addr[2:]) + spki_bytes + bytes(32) + nonce
         ).digest()
         quote_bytes = _build_fake_tdx_quote_v4(report_data_32, mrtd=mrtd, rtmr3=rtmr3)
         report: dict[str, Any] = {
             "mode": "dstack-tdx",
             "meter_address": meter_addr,
             "tls_pubkey_sha256": spki_hex,
+            "report_data_scheme": "timp.attest.v2",
+            "e2ee_x25519_pubkey": "0x" + bytes(32).hex(),
             "report_data": "0x" + report_data_32.hex(),
             "tdx_quote": "0x" + quote_bytes.hex(),
         }

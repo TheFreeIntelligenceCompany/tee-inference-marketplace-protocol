@@ -25,8 +25,9 @@ POLICY = {
 NONCE = bytes.fromhex("11" * 32)
 TLS_SPKI = bytes.fromhex("22" * 32)
 METER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+E2EE_KEY = bytes.fromhex("33" * 32)
 REPORT_DATA = hashlib.sha256(
-    b"timp.attest.v1\x00" + bytes.fromhex(METER[2:]) + TLS_SPKI + NONCE
+    b"timp.attest.v2\x00" + bytes.fromhex(METER[2:]) + TLS_SPKI + E2EE_KEY + NONCE
 ).digest()
 
 
@@ -76,6 +77,7 @@ def _report(*, nonce: bytes = REPORT_DATA, evidence: object | None = None) -> di
         "nonce": "0x" + NONCE.hex(),
         "tls_pubkey_sha256": "0x" + TLS_SPKI.hex(),
         "meter_address": METER,
+        "e2ee_x25519_pubkey": "0x" + E2EE_KEY.hex(),
         "gpu_evidence": {
             "available": True,
             "collected": True,

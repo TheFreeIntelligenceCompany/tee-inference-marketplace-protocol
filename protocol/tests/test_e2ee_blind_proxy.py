@@ -302,6 +302,7 @@ class BlindProxyE2EETests(unittest.TestCase):
                         client_privkey=user_b,
                         expected_enclave_pubkey=enclave_pub,
                         wire_text=delivery["content"],
+                        expected_request_id=rid,
                     )
             finally:
                 fx["journal"].close()
@@ -583,6 +584,7 @@ class BlindProxyE2EETests(unittest.TestCase):
                         client_privkey=user_a,
                         expected_enclave_pubkey=enclave_pub,
                         wire_text=forged_response,
+                        expected_request_id="unused",
                     )
             finally:
                 fx["journal"].close()
@@ -654,11 +656,13 @@ class BlindProxyE2EETests(unittest.TestCase):
                 fx["backend"].generate = lambda request: dataclasses.replace(real(request), content=text)
                 enclave_pub, user = fx["service"].get_quote()["e2ee_x25519_pubkey"], X25519PrivateKey.generate()
                 wire_msgs = seal_e2ee_request(
-                    enclave_pubkey=enclave_pub, client_privkey=user, messages=[{"role": "user", "content": "hello"}]
+                    enclave_pubkey=enclave_pub, client_privkey=user, messages=[{"role": "user", "content": "hello"}],
+                    request_id="r",
                 )
                 resp, delivery = _aggregator_submit(fx, wire_msgs)
                 opened = open_e2ee_payload(
-                    client_privkey=user, expected_enclave_pubkey=enclave_pub, wire_text=delivery["content"]
+                    client_privkey=user, expected_enclave_pubkey=enclave_pub, wire_text=delivery["content"],
+                    expected_request_id="r",
                 )
                 self.assertEqual((delivery["finish_reason"], opened["finish_reason"]), ("length", "length"))
                 self.assertTrue(text.startswith(opened["content"]) and len(opened["content"]) > 15_000)

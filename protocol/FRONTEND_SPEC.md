@@ -106,7 +106,7 @@ Two clean modes so the page is **immediately useful even before installing `timp
 ### View 4: Run a Provider / Run a Keeper (Operator Tab)
 Clean copy-paste cards for supply-side operators:
 - **CPU Intel TDX Provider (Phala Cloud):** Link to `protocol/enclave/docker-compose.dstack.yml`, `build_reproducible.sh`, and note on Phala's `-8788s` L4 SNI TLS passthrough port.
-- **GPU H100 TDX Provider (Local vLLM + `nvattest`):** Link to `protocol/enclave/docker-compose.gpu-tdx.yml` (`TIMP_REQUIRE_GPU_ATTESTATION=1`).
+- **GPU H100 TDX Provider (Local vLLM + `nvattest`):** Link to `protocol/enclave/docker-compose.gpu-tdx.yml` (the measured dstack image checks the GPU at boot).
 - **Always-On Keeper (Railway / Docker):** Link to `protocol/keeper/Dockerfile` + `protocol/keeper/railway.json` and required env vars.
 
 ---

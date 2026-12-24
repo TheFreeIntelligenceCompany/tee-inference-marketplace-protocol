@@ -147,9 +147,27 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 
 These ship in the provider image, so a market launch needs a new image build.
 
-- **New keys at each start** (`TIMP_EPHEMERAL_KEYS=1`). The current keys come from the *app*, which
-  its owner can later point at different software. A restart therefore changes the machine's
-  identity: buyers re-check it and open a new channel, and old deposits return at their deadline.
+- **New keys at each start.** Every machine makes its meter and TLS keys in memory (`TIMP_EPHEMERAL_KEYS: "1"`
+  in every compose file). Keys derived by dstack belong to the *app*, which its owner can later point at
+  different software. A restart therefore changes the machine's identity: buyers re-check it and open a new
+  channel, and old deposits return at their deadline. Unsettled jobs still settle, and stored answers can
+  still be fetched over the old channel.
+- **Hardware proof** (`timp.attest.v2`). The quote's report data is
+  `sha256("timp.attest.v2\0" || meter address (20) || TLS SPKI hash (32) || E2EE public key (32) || nonce)`,
+  followed by 32 zero bytes. A signer without TLS uses 32 zero bytes for the TLS hash. A buyer recomputes it
+  from the values in the report and its own nonce, and trusts those keys only if the quote holds the result.
+- **Sealed messages** (`TIMP-E2EE-v2:`). Every sealed object names its `type` (`request`, `response` or
+  `chunk`) and every answer repeats the request's `rid`. A sealed stream ends with a chunk that says
+  `"final": true`, the finish reason and the number of chunks. Tools of a sealed request come only from the
+  sealed part, and the payer is told no more than that the model server could not answer.
+- **Text only.** Images, video, audio and files are refused before any money is held. Of each message only
+  `role`, `content`, `name`, `tool_calls`, `tool_call_id` and the reasoning fields reach the model server.
+- **Time limit.** A request that takes longer than the time limit of the model server ends there, and what
+  the model wrote is signed and charged with finish reason `length`, streaming or not. A request that gets
+  no first token in time is not charged. One channel may therefore have at most about 1,000,000 estimated
+  prompt tokens (one per byte) running at once; one request is admitted whatever its size. More gets 429.
+- **Usage is checked at start.** If cached or reasoning tokens have another price, the machine sends a test
+  prompt twice and does not start unless the model server reports them.
 - **Shared challenge.** The report for the current block-hash challenge is made once and reused.
 - The report includes the configuration document, so that buyers can compare it with the signed log.
 - **Drain.** `POST /v1/drain`, signed by the payee or its daily key (EIP-191, text `TIMP drain <meter address>`), ends new quotes

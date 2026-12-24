@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+
 import os
 import pathlib
 import sys
@@ -14,6 +16,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "timp"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "enclave"))
 
 import verified_loader
+from fake_sse import sse
 from timp.provider import (
     DeterministicDevBackend,
     InferenceRequest,
@@ -101,16 +104,16 @@ class PrefixCacheIsolationTests(unittest.TestCase):
     def test_openai_backend_forwards_cache_salt_only_when_enabled(self) -> None:
         captured: list[dict] = []
 
-        class _FakeResp:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def read(self, *_):
-                return b'{"model":"Qwen/Qwen4-35B-A3B-FP8","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":6}}}'
+        completion = {
+            "model": "Qwen/Qwen4-35B-A3B-FP8",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 6}},
+        }
 
         def _fake_urlopen(req, timeout=None):
             import json
             captured.append(json.loads(req.data.decode("utf-8")))
-            return _FakeResp()
+            return io.BytesIO(sse(completion))
 
         req = InferenceRequest(
             model="Qwen/Qwen4-35B-A3B-FP8",
