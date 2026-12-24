@@ -116,12 +116,12 @@ class _Vllm(_Handler):
             words = words[: req["max_tokens"]]
             message["content"] = " ".join(words)
 
-        # One token per word or 4 prompt characters. Like vLLM, omit the detail when nothing is cached.
+        # One token per word or 4 prompt characters. Like the pinned vLLM, name 0 cached tokens too.
         used = {"prompt_tokens": len(prompt) // 4 + 1, "completion_tokens": len(words)}
         usage: dict[str, Any] = {**used, "total_tokens": sum(used.values())}
         seen = (req.get("cache_salt"), prompt)
-        if seen in self.machine.prefix_cache:
-            usage["prompt_tokens_details"] = {"cached_tokens": used["prompt_tokens"] // 2}
+        cached = used["prompt_tokens"] // 2 if seen in self.machine.prefix_cache else 0
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
         self.machine.prefix_cache.add(seen)
 
         head = {"id": f"chatcmpl-{secrets.token_hex(16)}", "model": req["model"], "created": int(time.time())}
@@ -136,7 +136,10 @@ class _Vllm(_Handler):
         pieces = [{"tool_calls": calls}] if calls else [
             {"content": word if at == 0 else " " + word} for at, word in enumerate(words)
         ]
-        self.event({**head, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})
+        first: dict[str, Any] = {**head, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}
+        if (req.get("stream_options") or {}).get("continuous_usage_stats"):
+            first["usage"] = {**usage, "completion_tokens": 0, "total_tokens": used["prompt_tokens"]}
+        self.event(first)
         for at, delta in enumerate(pieces, 1):
             time.sleep(self.machine.seconds_per_word)
             if self.machine.model_down:

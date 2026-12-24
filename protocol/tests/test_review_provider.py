@@ -276,6 +276,11 @@ class _Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream" if request.get("stream") else "application/json")
         self.end_headers()
         try:
+            if self.server.cached and request.get("stream"):
+                # As vLLM does it: the cached part is named on the first and the last chunk only.
+                usage_end = {"prompt_tokens_details": {"cached_tokens": self.server.cached}}
+                first = {"model": MODEL, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}
+                self.wfile.write(f"data: {json.dumps(first | {'usage': usage | usage_end})}\n\n".encode())
             for n in range(1, 21):
                 if request.get("stream"):
                     chunk = {"model": MODEL, "choices": [{"index": 0, "delta": {"content": "word "}}]}
@@ -297,7 +302,7 @@ class _Upstream(BaseHTTPRequestHandler):
 @pytest.fixture
 def upstream(fx):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    server.requests, server.pause = [], 0.0
+    server.requests, server.pause, server.cached = [], 0.0, 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     fx["service"].backend = OpenAICompatBackend(url, upstream_model=MODEL, timeout=0.5)
@@ -324,6 +329,15 @@ def test_a_slow_non_streaming_answer_is_signed_and_charged(fx, upstream):
     delivery = _decrypt_aggregator_delivery(fx, job, result["encrypted"], result["release_key"])
     assert delivery["finish_reason"] == "length"
     assert 0 < len(delivery["content"]) < len("word " * 20)
+
+
+def test_a_cut_answer_keeps_the_cached_price_of_the_prompt(fx, upstream):
+    upstream.pause, upstream.cached = 0.1, 8
+    payload, job = _build_aggregator_payload(fx, [{"role": "user", "content": "hi"}])
+    result = fx["service"].handle_infer(payload)
+    delivery = _decrypt_aggregator_delivery(fx, job, result["encrypted"], result["release_key"])
+    assert delivery["finish_reason"] == "length"
+    assert (delivery["usage"]["cached"], delivery["usage"]["uncached"]) == (8, 1)
 
 
 def test_a_channel_cannot_run_many_long_prompts_at_once(fx):

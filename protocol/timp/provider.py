@@ -1846,7 +1846,7 @@ class OpenAICompatBackend(InferenceBackend):
         )
 
     def _counts_so_far(self, usage: Any) -> MeterCounts | None:
-        """Counts in the middle of an answer. vLLM names the cached part of the prompt only at the end."""
+        """Counts in the middle of an answer."""
         try:
             return self.parse_usage(usage, require_reasoning_tokens=self.require_reasoning_tokens)
         except ValueError:
@@ -1905,6 +1905,7 @@ class OpenAICompatBackend(InferenceBackend):
         tool_calls_acc: dict[int, dict[str, Any]] = {}
         returned_model: str | None = None
         finish_reason: str | None = None
+        prompt_details: dict[str, Any] = {}
         usage_obj: dict[str, Any] | None = None
         total_bytes = 0
         max_bytes = 4 * self.max_response_bytes  # Every token comes in an event of about 300 bytes.
@@ -1953,7 +1954,11 @@ class OpenAICompatBackend(InferenceBackend):
 
                     chunk_usage = chunk.get("usage")
                     if isinstance(chunk_usage, Mapping):
-                        usage_obj = dict(chunk_usage)
+                        # vLLM names the cached part of the prompt on the first chunk and the last one only.
+                        chunk_usage = prompt_details | chunk_usage
+                        if "prompt_tokens_details" in chunk_usage:
+                            prompt_details = {"prompt_tokens_details": chunk_usage["prompt_tokens_details"]}
+                        usage_obj = chunk_usage
 
                     choices = chunk.get("choices")
                     if isinstance(choices, list) and choices:
