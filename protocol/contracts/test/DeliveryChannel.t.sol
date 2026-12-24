@@ -17,6 +17,7 @@ interface Vm {
     function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
         external;
     function etch(address target, bytes calldata newRuntimeBytecode) external;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
 }
 
 /// @dev USDT-style token whose transfer/transferFrom return no data.
@@ -668,6 +669,103 @@ contract DeliveryChannelTest {
         // Canonical low-s signatures succeed
         channel.claim(first, 2_000, deadline, goodVoucher, receipt, goodWitness, pkg, RELEASE);
         require(channel.paidJob(first, job), "canonical accepted");
+    }
+
+    // -------------------------------------------------------------------------
+    // Deadline limit, payout to the contract, EIP-7702 buyers
+    // -------------------------------------------------------------------------
+
+    function testOpenRefusesDeadlineBeyondThirtyDays() public {
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        uint64 latest = uint64(block.timestamp + 30 days);
+
+        vm.startPrank(buyer);
+        token.approve(address(channel), 2);
+        token.mint(buyer, 2);
+        terms.deadline = latest + 1;
+        vm.expectRevert(BilateralChannel.InvalidFunding.selector);
+        channel.open(bytes32("too-long"), terms, 1);
+        // A deadline in milliseconds.
+        terms.deadline = uint64((block.timestamp + 1 days) * 1_000);
+        vm.expectRevert(BilateralChannel.InvalidFunding.selector);
+        channel.open(bytes32("millis"), terms, 1);
+        terms.deadline = latest;
+        channel.open(bytes32("longest"), terms, 1);
+        vm.stopPrank();
+    }
+
+    function testCreditCannotBeSentToTheContractItself() public {
+        vm.warp(deadline);
+        channel.close(first);
+        uint256 credit = channel.credit(buyer);
+        uint256 sigDeadline = block.timestamp + 300;
+        bytes memory sig = _sign(BUYER_KEY, channel.withdrawToDigest(buyer, address(channel), 0, sigDeadline));
+
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        vm.prank(buyer);
+        channel.withdrawTo(address(channel));
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.withdrawToWithSig(buyer, address(channel), 0, sigDeadline, sig);
+        require(channel.credit(buyer) == credit && credit != 0, "credit kept");
+    }
+
+    /// @dev Under EIP-7702 a delegated account's code is 0xef0100 and the delegate's address.
+    function testEIP7702DelegatedBuyerOpensClaimsAndWithdraws() public {
+        vm.etch(buyer, abi.encodePacked(hex"ef0100", address(new RevertingERC1271Wallet())));
+        require(buyer.code.length == 23, "delegation designator");
+        // The delegate's code is never asked for anything.
+        vm.expectCall(buyer, "", 0);
+
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        token.mint(buyer, 20_000);
+        vm.startPrank(buyer);
+        token.approve(address(channel), 10_000);
+        bytes32 direct = channel.open(bytes32("7702"), terms, 10_000);
+        vm.stopPrank();
+
+        uint256 sigDeadline = block.timestamp + 300;
+        bytes memory openSig = _sign(
+            BUYER_KEY, channel.openChannelDigest(buyer, bytes32("7702-sig"), terms, 10_000, 0, sigDeadline)
+        );
+        vm.prank(buyer);
+        token.approve(address(channel), 10_000);
+        channel.openChannelWithPermit(
+            buyer, bytes32("7702-sig"), terms, 10_000, 0, sigDeadline, openSig, sigDeadline, 27, 0, 0
+        );
+
+        DeliveryChannel.Entry memory e = _makeEntry(
+            direct, bytes32("one"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+        DeliveryChannel.Entry[] memory batch = new DeliveryChannel.Entry[](1);
+        batch[0] = _makeEntry(
+            direct, bytes32("two"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        require(channel.settleMany(batch) == 1, "batch claim");
+
+        vm.warp(deadline);
+        channel.close(direct);
+        address recipient = address(0xCAFE);
+        bytes memory wSig = _sign(BUYER_KEY, channel.withdrawToDigest(buyer, recipient, 0, block.timestamp));
+        uint256 amount = channel.withdrawToWithSig(buyer, recipient, 0, block.timestamp, wSig);
+        require(amount == 7_600 && token.balanceOf(recipient) == 7_600, "withdrawn by signature");
+    }
+
+    function testOnlyAnExactDelegationCountsAsAKey() public {
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        bytes[3] memory codes = [
+            abi.encodePacked(hex"ef0100", address(this), hex"00"),
+            abi.encodePacked(hex"ef0101", address(this)),
+            abi.encodePacked(hex"600100", address(this))
+        ];
+        for (uint256 i; i < codes.length; ++i) {
+            vm.etch(buyer, codes[i]);
+            vm.prank(buyer);
+            vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+            channel.open(bytes32("not-7702"), terms, 1);
+            vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+            channel.openChannelWithPermit(buyer, bytes32("not-7702"), terms, 1, 0, block.timestamp, "", 0, 27, 0, 0);
+        }
     }
 
     // -------------------------------------------------------------------------

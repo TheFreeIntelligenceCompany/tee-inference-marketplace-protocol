@@ -34,6 +34,8 @@ abstract contract BilateralChannel {
     uint256 public constant BATCH_EIP1271_GAS_CAP = 100_000;
     uint8 public constant AUTH_EOA_ONLY = 0;
     uint8 public constant AUTH_EIP1271 = 1;
+    /// @dev There is no early close, so this bounds how long a mistyped deadline can lock a deposit.
+    uint256 public constant MAX_CHANNEL_DURATION = 30 days;
 
     bytes32 private constant DOMAIN =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -148,7 +150,7 @@ abstract contract BilateralChannel {
         if (block.timestamp > sigDeadline) revert SignatureExpired();
         if (nonce != openNonces[buyer]) revert InvalidNonce();
         if (terms.authMode > AUTH_EIP1271) revert InvalidAuthMode();
-        if (terms.authMode == AUTH_EOA_ONLY && buyer.code.length != 0) revert InvalidAuthMode();
+        if (terms.authMode == AUTH_EOA_ONLY && isContract(buyer)) revert InvalidAuthMode();
 
         bytes32 digest = openChannelDigest(buyer, salt, terms, deposit, nonce, sigDeadline);
         if (!signedByBuyer(digest, openSig, buyer, terms.authMode, type(uint256).max)) {
@@ -180,8 +182,11 @@ abstract contract BilateralChannel {
             revert InvalidIdentity();
         }
         if (terms.authMode > AUTH_EIP1271) revert InvalidAuthMode();
-        if (terms.authMode == AUTH_EOA_ONLY && buyer.code.length != 0) revert InvalidAuthMode();
-        if (terms.deadline <= block.timestamp || deposit == 0) revert InvalidFunding();
+        if (terms.authMode == AUTH_EOA_ONLY && isContract(buyer)) revert InvalidAuthMode();
+        if (
+            terms.deadline <= block.timestamp || terms.deadline - block.timestamp > MAX_CHANNEL_DURATION
+                || deposit == 0
+        ) revert InvalidFunding();
 
         // Effects before external token interactions (CEI).
         channels[channel] = Channel(terms, buyer, deposit, 0, false);
@@ -264,6 +269,13 @@ abstract contract BilateralChannel {
         returns (bytes32)
     {
         return typedDigest(keccak256(abi.encode(WITHDRAW_TO_TYPEHASH, account, recipient, nonce, sigDeadline)));
+    }
+
+    /// @dev True for an address with code, except an EIP-7702 delegation (0xef0100 and an address). That is
+    ///      still a key, and EIP-3541 stops a contract from having code that starts with 0xef.
+    function isContract(address account) private view returns (bool) {
+        bytes memory code = account.code;
+        return code.length != 0 && !(code.length == 23 && bytes3(code) == 0xef0100);
     }
 
     /// @dev Verifies a strict low-s secp256k1 EOA signature.
@@ -423,8 +435,11 @@ abstract contract BilateralChannel {
         if (nonce != withdrawNonces[account]) revert InvalidNonce();
 
         bytes32 digest = withdrawToDigest(account, recipient, nonce, sigDeadline);
-        uint8 authMode = account.code.length > 0 ? AUTH_EIP1271 : AUTH_EOA_ONLY;
-        if (!signedByBuyer(digest, sig, account, authMode, type(uint256).max)) {
+        // The account's own key always counts, also after an EIP-7702 delegation. No key matches a contract.
+        if (
+            !signedByEOA(digest, sig, account)
+                && !signedByBuyer(digest, sig, account, AUTH_EIP1271, type(uint256).max)
+        ) {
             revert InvalidAuthorization();
         }
 
@@ -437,7 +452,7 @@ abstract contract BilateralChannel {
     }
 
     function _withdrawFor(address account, address recipient) private returns (uint256 amount) {
-        if (recipient == address(0)) revert InvalidIdentity();
+        if (recipient == address(0) || recipient == address(this)) revert InvalidIdentity();
         amount = credit[account];
         if (amount == 0) revert NothingToWithdraw();
 
