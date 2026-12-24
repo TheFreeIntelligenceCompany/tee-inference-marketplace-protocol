@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -81,6 +82,13 @@ def _require(condition: bool, detail: str) -> None:
         raise ValueError(f"NVIDIA GPU evidence rejected: {detail}")
 
 
+# nvattest reads evidence from a stranger, so it gets none of the caller's keys, addresses or tokens.
+_VERIFIER_ENV = (
+    "PATH", "HOME", "TMPDIR", "LANG", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+)  # fmt: skip
+
+
 def _appraise_with_nvattest(
     evidence: list[Any], nonce: bytes, nvattest_bin: str
 ) -> list[Mapping[str, Any]]:
@@ -115,6 +123,7 @@ def _appraise_with_nvattest(
                 text=True,
                 timeout=180,
                 check=False,
+                env={name: os.environ[name] for name in _VERIFIER_ENV if name in os.environ},
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"buyer-local nvattest execution failed: {exc}") from exc
