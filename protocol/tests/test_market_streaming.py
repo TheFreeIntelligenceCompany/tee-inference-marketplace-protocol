@@ -316,7 +316,7 @@ def test_answer_that_never_ends_is_cut_off(
     client = market.buyer(provider_timeout_sec=5.0)
     client.chat(market.model, ASK, max_tokens=16)
     alter(monkeypatch, item, endless)
-    monkeypatch.setattr(client_module, "_LIVE_EXTRA_SEC", -4.0)
+    monkeypatch.setattr(client_module, "_ANSWER_EXTRA_SEC", -4.0)
     started = time.monotonic()
     seen, error = read(client.chat_stream(market.model, ASK, max_tokens=64))
     assert time.monotonic() - started < 5 and ends(seen) == [] and faults(client, item) == 1
@@ -658,7 +658,7 @@ def test_slow_reader_gets_the_whole_answer(
     client = market.buyer(provider_timeout_sec=5.0)
     long = [{"role": "user", "content": "word " * 3_900}]
     client.chat(market.model, long, max_tokens=4_000)  # Opens the deposit, which takes some seconds.
-    monkeypatch.setattr(client_module, "_LIVE_EXTRA_SEC", -2.0)
+    monkeypatch.setattr(client_module, "_ANSWER_EXTRA_SEC", -2.0)
     stream = client.chat_stream(market.model, long, max_tokens=4_000)
     seen = [next(stream), next(stream)]
     time.sleep(4)
