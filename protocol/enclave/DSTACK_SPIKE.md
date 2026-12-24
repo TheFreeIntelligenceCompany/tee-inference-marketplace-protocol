@@ -13,7 +13,7 @@
 1. **`DstackTdxSigner` against live `/var/run/dstack.sock`:**
    - Connected on the first boot with zero code changes.
    - Derived deterministic hardware-rooted `secp256k1` meter address (`0x205cD21c5DC3D79a78296E4Ac1461183358679fF`) and P-256 TLS key (`tls_pubkey_sha256: 0xaffe9f788dde935df691d0d10640b0d2e458206a362309e1472ea5a04694f00f`).
-   - Generated a fresh **5,010-byte Intel TDX v4 hardware quote** binding `report_data = sha256(b"timp.attest.v1\x00" || meter_address || tls_pubkey_sha256 || nonce)`.
+   - Generated a fresh **5,010-byte Intel TDX v4 hardware quote** binding `report_data = sha256(b"timp.attest.v1\x00" || meter_address || tls_pubkey_sha256 || nonce)`. That was the binding at the time of this test; the current one is `timp.attest.v2`, which also covers the E2EE key.
 2. **End-to-End Enclave TLS (L4 SNI Passthrough) & SPKI Pinning:**
    - Peer certificate SPKI SHA-256 read over the public gateway matched `tls_pubkey_sha256` inside the signed TDX quote (`SPKI MATCH: True`).
 3. **Live Buyer Cryptographic Appraisal (`dcap-qvl==0.7.1` + Intel PCS):**
@@ -76,7 +76,7 @@ Once the Phala Cloud workspace is upgraded to GPU CVM access, `protocol/enclave/
 
 - **Loopback-only local `vllm`:** `vllm` binds strictly to `127.0.0.1:8000` (`--no-enable-prefix-caching` enabled by default for M-12 tenant isolation) with no published port 8000.
 - **Shared netns & enclave TLS:** `timp-provider` attaches via `network_mode: "service:vllm"`, sends prompts to `http://127.0.0.1:8000`, and exposes only port `8788` (`-8788s` L4 SNI TLS passthrough).
-- **Mandatory GPU attestation (`nvattest`):** Sets `TIMP_REQUIRE_GPU_ATTESTATION=1` and `TIMP_ENABLE_GPU_ATTESTATION=1` so startup fails fast unless NVIDIA `nvattest` is available (baked into a GPU-CC image variant or bind-mounted from `/usr/local/bin/nvattest`), binding live H100 CC evidence into `/v1/attestation` alongside the Intel TDX quote.
+- **GPU attestation:** the GPU is checked at boot by the measured dstack image, which attests it before it releases keys and refuses a GPU without confidential mode (`gpu_policy.attest_gpu`, on by default; `scripts/dump_enclave_pins.py` refuses an app-compose that turns it off). The compose files set `TIMP_REQUIRE_GPU_ATTESTATION: "0"` and `TIMP_ENABLE_GPU_ATTESTATION: "1"`: the provider adds NVIDIA evidence to `/v1/attestation` when `nvattest` is available, and starts without it.
 
 ---
 

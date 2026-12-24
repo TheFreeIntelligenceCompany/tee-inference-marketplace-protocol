@@ -10,8 +10,8 @@
 #         execing vLLM with `--no-enable-prefix-caching` and offline HF mode.
 #   - `timp-provider` shares `vllm`'s network namespace (`network_mode: "service:vllm"`),
 #     talks to `vllm` over `http://127.0.0.1:8000`, terminates enclave TLS on
-#     port `8788`, derives its deterministic secp256k1 meter/execution key and
-#     P-256 TLS key in CVM memory from `/var/run/dstack.sock`, collects raw
+#     port `8788`, makes a new secp256k1 meter/execution key and a new
+#     P-256 TLS key in memory at each start, collects raw
 #     NVIDIA H100 CC evidence bound to the Intel TDX v4 `report_data` nonce via
 #     `nvattest`, and signs per-request `SignedExecutionStatement` receipts
 #     bound to the model manifest, runtime digest, and normalized settings.
@@ -132,9 +132,8 @@ services:
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
       # 1 = new random keys at every start. Required for the open market (spec/MARKET.md).
-      TIMP_EPHEMERAL_KEYS: "${TIMP_EPHEMERAL_KEYS:-0}"
+      TIMP_EPHEMERAL_KEYS: "1"
       # Collect raw NVIDIA H200 CC evidence bound to TDX report_data on every
       # /v1/attestation request. Buyers independently appraise the raw evidence
       # locally via `nvattest --verifier local` (strict 8-field OCSP + RIM policy).
@@ -148,8 +147,9 @@ services:
       TIMP_UPSTREAM_MODEL: "${TIMP_UPSTREAM_MODEL:-}"
       TIMP_ALLOWED_MODEL_ALIASES: "${TIMP_ALLOWED_MODEL_ALIASES:-}"
       TIMP_STRICT_USAGE: "${TIMP_STRICT_USAGE:-0}"
-      # vLLM omits prompt_tokens_details when cached_tokens==0 (exclude_none=True)
-      # and emits {"cached_tokens": N} on every prefix-cache hit.
+      # With --enable-prompt-tokens-details (set by the loader) vLLM names cached_tokens on a
+      # prefix-cache hit and leaves prompt_tokens_details out when there is none. The provider
+      # checks at start that a repeated prompt is reported as cached.
       TIMP_REQUIRE_CACHED_TOKENS: "${TIMP_REQUIRE_CACHED_TOKENS:-0}"
       TIMP_STRICT_SETTINGS: "1"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"

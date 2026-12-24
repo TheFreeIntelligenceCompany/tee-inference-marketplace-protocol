@@ -88,8 +88,11 @@ def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -
         raise SystemExit(f"FAIL: {exc}") from None
     if compose_hash != hashlib.sha256(app_compose.encode()).hexdigest():
         raise SystemExit("FAIL: RTMR3 does not measure this app-compose document")
-    if json.loads(app_compose).get("docker_compose_file", "").strip() != compose.strip():
+    document = json.loads(app_compose)
+    if document.get("docker_compose_file", "").strip() != compose.strip():
         raise SystemExit("FAIL: the machine runs a different compose file from --compose")
+    if (document.get("gpu_policy") or {}).get("attest_gpu") is False:
+        raise SystemExit("FAIL: app-compose turns off the GPU check at boot (gpu_policy.attest_gpu is false)")
 
 
 def main() -> int:

@@ -129,6 +129,7 @@ class VerifiedLoaderLinuxTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
         self.assertEqual(argv[argv.index("--generation-config") + 1], "vllm")
         self.assertIn("--no-enable-prefix-caching", argv)
+        self.assertIn("--enable-prompt-tokens-details", argv)
         self.assertIn("--disable-log-requests", argv)
         self.assertNotIn("--trust-remote-code", argv)
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")

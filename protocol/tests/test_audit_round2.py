@@ -34,6 +34,7 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from fake_sse import sse
 from coincurve import PrivateKey as SigningKey
 from eth_utils import keccak
 from nacl.public import PrivateKey as X25519PrivateKey
@@ -1009,7 +1010,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 _ = self.rfile.read(length)
-                body = json.dumps(
+                body = sse(
                     {
                         "id": "chatcmpl-wrong",
                         "object": "chat.completion",
@@ -1023,9 +1024,9 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                         ],
                         "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
                     }
-                ).encode("utf-8")
+                )
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

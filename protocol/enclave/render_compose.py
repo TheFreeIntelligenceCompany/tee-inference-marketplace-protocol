@@ -57,7 +57,7 @@ def market_app_compose(template: str, env: Mapping[str, str]) -> dict[str, Any]:
         # The compose file has default prices, and `render` reports a missing payee.
         if env.get(name) and not re.fullmatch(pattern, env[name]):
             raise ValueError(f"{name} must be {example}")
-    market = {"TIMP_EPHEMERAL_KEYS": "1", "TIMP_OPERATOR_CONFIG": "/dstack/.host-shared/.user-config"}
+    market = {"TIMP_OPERATOR_CONFIG": "/dstack/.host-shared/.user-config"}
     compose = render(template, {**env, **market}, keep_secrets=False)
     return {**MARKET_APP_COMPOSE, "name": "timp-provider", "docker_compose_file": compose}
 

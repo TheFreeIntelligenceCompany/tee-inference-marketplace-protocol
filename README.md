@@ -41,7 +41,7 @@ flowchart LR
   Chain -. "On-chain RecoveryData\n(if HTTP drops)" .-> Proxy
 ```
 
-1. **Attest & Pin:** The buyer fetches the provider's hardware quote (binding `MRTD`/`RTMR3`, hardware-derived `meter` address, TLS public key hash, and fresh nonce), verifies it via Intel PCS (`dcap-qvl`) against a signed provider registry, and pins the TLS socket directly into the enclave.
+1. **Attest & Pin:** The buyer fetches the provider's hardware quote (measurements, `meter` address, TLS public key hash, E2EE key and fresh nonce), verifies it via Intel PCS (`dcap-qvl`) against a signed provider registry, and pins the TLS socket directly into the enclave.
 2. **Fund Once, Stream at HTTP Speed:** The buyer opens a small USDC `DeliveryChannel` on Base (or uses gasless `openChannelWithPermit` in the latest contract). Every subsequent prompt signs an off-chain EIP-712 `JobVoucher` with a worst-case micro-USDC ceiling—**zero on-chain writes on the inference hot path**.
 3. **4-Bucket Disjoint Metering:** Inside the enclave, the provider meters `[uncached_input, cached_input, visible_output, reasoning_output]` tokens (critical for prefix-cached coding agents and reasoning models), seals the completion to the buyer's X25519 key, and signs an EIP-712 `FinalReceipt`.
 4. **Atomic Settlement & Recovery:** Keepers batch up to **16 claims** into a single `DeliveryChannel.settleMany(...)` call on Base. The contract releases USDC **only** when the buyer-encrypted output is emitted in `RecoveryData` logs. After channel expiry, buyers reclaim unused USDC (`close` / `withdraw` / `withdrawToWithSig`).
@@ -100,7 +100,7 @@ Exposes `timp_chat`, `timp_models`, `timp_status`, and `timp_reclaim` over stdio
 Requirements for full hardware confidentiality: **Intel TDX** CPU + **NVIDIA H100 / H200 / B200** (Confidential Computing), Docker, L4 SNI TLS passthrough on port `8788`, and a Base address for USDC payouts.
 
 - **Reproducible enclave image:** Built automatically via [`.github/workflows/enclave-image.yml`](.github/workflows/enclave-image.yml) (`SOURCE_DATE_EPOCH=0`, non-root, pinned deps) or locally with [`protocol/enclave/build_reproducible.sh`](protocol/enclave/build_reproducible.sh).
-- **GPU TEE Compose (local `vLLM` + `nvattest`):** [`protocol/enclave/docker-compose.gpu-tdx.yml`](protocol/enclave/docker-compose.gpu-tdx.yml) (`TIMP_REQUIRE_GPU_ATTESTATION=1`, loopback `vLLM`, `--disable-log-requests`, zero external API hop).
+- **GPU TEE Compose (local `vLLM` + `nvattest`):** [`protocol/enclave/docker-compose.gpu-tdx.yml`](protocol/enclave/docker-compose.gpu-tdx.yml) (GPU checked at boot by the measured dstack image, loopback `vLLM`, `--disable-log-requests`, zero external API hop).
 - **CPU TDX Compose (Phala `dstack`):** [`protocol/enclave/docker-compose.dstack.yml`](protocol/enclave/docker-compose.dstack.yml) (see [`protocol/enclave/DSTACK_SPIKE.md`](protocol/enclave/DSTACK_SPIKE.md) for the `-8788s` SNI passthrough rule).
 
 ### 4. Keepers & Public Status API (`protocol/keeper/`)

@@ -103,7 +103,7 @@ def test_changed_software_is_refused(market: LocalMarket, honest: Provider) -> N
                 register = hashlib.sha384(register + event).digest()
                 events.append({"imr": 3, "event": name, "event_payload": payload.hex()})
             machine.events, machine.registers["rtmr3"] = events, register
-            signer = DstackTdxSigner(socket_path=machine.socket_path, ephemeral_keys=True)
+            signer = DstackTdxSigner(socket_path=machine.socket_path)
             nonce, spki = secrets.token_bytes(32), secrets.token_bytes(32)
             unsigned = machine.quote
             machine.quote = lambda data: market.intel.sign(unsigned(data))  # type: ignore[method-assign]
@@ -208,10 +208,9 @@ def test_replayed_report_is_refused(market: LocalMarket, honest: Provider) -> No
 def test_keys_are_not_recoverable_from_the_app() -> None:
     machine = SimulatedMachine()
     try:
-        app_key = DstackTdxSigner(socket_path=machine.socket_path)
-        first, second = (DstackTdxSigner(socket_path=machine.socket_path, ephemeral_keys=True) for _ in "ab")
-        assert len({app_key.address, first.address, second.address}) == 3
-        assert len({s.derive_tls_key_pem() for s in (app_key, first, second)}) == 3
+        first, second = (DstackTdxSigner(socket_path=machine.socket_path) for _ in "ab")
+        assert first.address != second.address  # Two services of one app never share a meter.
+        assert len({s.new_tls_key_pem() for s in (first, second)}) == 2
         assert first.address == first.address
     finally:
         machine.close()
@@ -1204,15 +1203,15 @@ def test_full_server_never_drops_paid_work(market: LocalMarket) -> None:
     item = _small_provider(market)
     assert item.register() == 0
     client = market.buyer()
-    entered, release, real = threading.Event(), threading.Event(), item.service.backend.generate
+    entered, release, real = threading.Event(), threading.Event(), item.service.backend.generate_stream
 
     def slow(request: Any) -> Any:
         entered.set()
         release.wait(20)
-        return real(request)
+        yield from real(request)
 
     answers: list[str] = []
-    item.service.backend.generate = slow  # type: ignore[method-assign]
+    item.service.backend.generate_stream = slow  # type: ignore[method-assign]
     idle = []
     try:
         worker = threading.Thread(
@@ -1232,7 +1231,7 @@ def test_full_server_never_drops_paid_work(market: LocalMarket) -> None:
         worker.join(20)
     finally:
         release.set()
-        item.service.backend.generate = real  # type: ignore[method-assign]
+        item.service.backend.generate_stream = real  # type: ignore[method-assign]
         for sock in idle:
             sock.close()
     assert len(answers) == 1

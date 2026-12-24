@@ -847,7 +847,7 @@ def test_answer_that_is_too_long_to_deliver_is_cut_and_paid(
     """Refusing it after the work would let a buyer use the machine for nothing with one small deposit."""
     item = alone.provider()
     assert item.register() == 0
-    real = item.service.backend.generate
+    real = item.service.backend.generate_stream
     line = "\u2500" * 40_000  # The model has tokens for whole runs of this character.
     call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": line}}
     change = {
@@ -855,7 +855,12 @@ def test_answer_that_is_too_long_to_deliver_is_cut_and_paid(
         "reasoning": {"content": "the answer", "reasoning_content": line},
         "tool call": {"content": "the answer", "tool_calls": [call], "finish_reason": "tool_calls"},
     }[too_long]
-    monkeypatch.setattr(item.service.backend, "generate", lambda request: replace(real(request), **change))
+    def altered(request: Any) -> Any:
+        for chunk in real(request):  # Only the end matters to a request that does not stream.
+            if chunk.result is not None:
+                yield replace(chunk, result=replace(chunk.result, **change))
+
+    monkeypatch.setattr(item.service.backend, "generate_stream", altered)
     result = alone.buyer().chat(alone.model, ASK, max_tokens=4_000)
     assert result.finish_reason == "length" and result.charge_micro_usdc > 0
     if too_long == "answer":
