@@ -30,7 +30,8 @@ Check local proxy health, available models, and wallet address/balances:
 ```bash
 PROXY_ROOT="${TIMP_PROXY_URL:-http://127.0.0.1:18799/v1}"
 PROXY_ROOT="${PROXY_ROOT%/v1}"
-TOKEN="${TIMP_API_KEY:-$(cat ~/.typo/timp/proxy.token 2>/dev/null || echo timp-local)}"
+TOKEN="${TIMP_API_KEY:-$(cat ~/.typo/timp/proxy.token 2>/dev/null)}"
+: "${TOKEN:?no proxy token: start the proxy (section 4) or set TIMP_API_KEY}"
 ADDR="$(awk '{print $1}' ~/.typo/timp/wallet.addr 2>/dev/null || echo 'not-initialized')"
 echo "Wallet: $ADDR"
 curl -sS --max-time 4 "${PROXY_ROOT}/healthz" || echo '{"status":"offline"}'
@@ -46,7 +47,8 @@ Fetch `GET /timp/proof` (using stdin `curl -K -` so the bearer token stays off a
 ```bash
 PROXY_ROOT="${TIMP_PROXY_URL:-http://127.0.0.1:18799/v1}"
 PROXY_ROOT="${PROXY_ROOT%/v1}"
-TOKEN="${TIMP_API_KEY:-$(cat ~/.typo/timp/proxy.token 2>/dev/null || echo timp-local)}"
+TOKEN="${TIMP_API_KEY:-$(cat ~/.typo/timp/proxy.token 2>/dev/null)}"
+: "${TOKEN:?no proxy token: start the proxy (section 4) or set TIMP_API_KEY}"
 printf 'url = "%s/timp/proof"\nheader = "Authorization: Bearer %s"\n' "$PROXY_ROOT" "$TOKEN" | curl -sS --max-time 5 -K -
 ```
 
@@ -57,4 +59,4 @@ If `TIMP_KEEPER_STATUS_URL` is set, fetch it and display batches settled, jobs s
 ```bash
 ~/develop/tee-inference-marketplace-protocol/protocol/scripts/timp-up-sepolia.sh
 ```
-Then point any OpenAI-compatible client at `OPENAI_BASE_URL=http://127.0.0.1:18799/v1` and `OPENAI_API_KEY=timp-local` (or your custom `TIMP_PROXY_TOKEN`).
+Then point any OpenAI-compatible client at `OPENAI_BASE_URL=http://127.0.0.1:18799/v1` and `OPENAI_API_KEY="$(cat ~/.typo/timp/proxy.token)"` (or your own `TIMP_PROXY_TOKEN`). The script creates that token, random, on its first run.

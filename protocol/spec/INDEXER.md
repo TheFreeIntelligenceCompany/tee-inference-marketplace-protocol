@@ -17,7 +17,7 @@ python -m timp.indexer --rpc-url URL --market 0x.. --contract 0x.. \
 | `--model NAME` | Show this name instead of the model's hash. Repeatable. |
 | `--once` | One round, then exit. Exit code 1 if it failed. |
 | `--interval 60` | Seconds between rounds. |
-| `--confirmations N` | Read up to head minus N. Default: the block tagged `finalized`, so there is no reorganization handling. |
+| `--confirmations N` | Read up to head minus N. Default: the block tagged `finalized`. The hash of the last indexed block is stored; if the chain no longer has it, the indexer stops and needs a new `--db`. |
 
 A database belongs to one chain, market and payment contract; another one is refused. Each step of
 2,000 blocks is saved together with its position, so a failed round keeps earlier progress and the

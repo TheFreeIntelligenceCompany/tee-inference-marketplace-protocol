@@ -1,0 +1,12 @@
+{
+  "name": "timp-web-vendor",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "@phala/dcap-qvl": "0.7.5",
+    "ethers": "6.13.5",
+    "libsodium-wrappers": "0.7.15"
+  },
+  "devDependencies": { "buffer": "6.0.3", "esbuild": "0.28.2" }
+}

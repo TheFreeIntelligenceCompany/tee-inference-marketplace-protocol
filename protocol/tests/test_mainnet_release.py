@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -52,15 +53,12 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
     # Two rounds, so the second one has to replace the values written by the first.
     for offset in (1, 6):
         pins = {f"pinned_{r}": f"{offset + i:x}" * 96 for i, r in enumerate(REGISTERS)}
-        spki = "0x" + "ab" * 32
         host = f"{offset}" * 40 + "-8788s.dstack-pha1-use1.phala.network"
         filled = {
             **template,
             **pins,
-            "pinned_tls_spki_sha256": spki,
             "enclave_url": f"https://{host}",
             "provider_address": "0x" + "12" * 20,
-            "meter_address": "0x" + "34" * 20,
         }
         config.write_text(json.dumps(filled), "utf-8")
         done = _apply(tmp_path, config)
@@ -69,11 +67,41 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
             text = (tmp_path / rel).read_text("utf-8")
             assert host in text, rel
             if rel.endswith("relay.js"):
-                assert spki in text
                 continue
             for name, value in pins.items():
                 assert value in text, (rel, name)
         assert _apply(tmp_path, config, "--check").returncode == 0
+
+
+def _client_pins() -> dict[str, dict[str, str]]:
+    """The measurements and contract as each checked-in client has them ("" = not set, refuse)."""
+    patterns = {
+        "demo/timp-web3-chat.js": lambda r: rf'pinned{r.capitalize()}:\s*"([^"]*)"',
+        "macos/Sources/TIMPPrivateChat/Config.swift": lambda r: rf'static let pinned{r.upper()} = "([^"]*)"',
+        "protocol/timp/sdk.py": lambda r: rf'"{r}": \[\s*"([^"]*)"',
+        "demo/setup.sh": lambda r: rf'"{r}":\["([^"]*)"\]',
+        "skills/timp/scripts/setup.sh": lambda r: rf'"{r}":\["([^"]*)"\]',
+        "skills/timp/SKILL.md": lambda r: rf"Pinned Intel TDX {r.upper()}:\*\* `([^`]*)`",
+        "demo/index.html": lambda r: rf'<div class="spec-label">Intel TDX {r.upper()}</div>\s*<div class="spec-val">([^<]*)<',
+    }
+    found: dict[str, dict[str, str]] = {}
+    for rel, pattern in patterns.items():
+        text = (ROOT / rel).read_text("utf-8")
+        values = {r: re.search(pattern(r), text) for r in REGISTERS}
+        assert all(values.values()), (rel, values)
+        found[rel] = {r: "" if m[1] == "not set" else m[1].lower() for r, m in values.items()}  # type: ignore[index]
+        found[rel]["contract"] = "0x6da15ff27118f7504641dab20c2100c32e529963" * (
+            "0x6da15ff27118f7504641dab20c2100c32e529963" in text.lower()
+        )
+    return found
+
+
+@pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
+def test_every_checked_in_client_has_the_same_pins() -> None:
+    pins = _client_pins()
+    first = pins["demo/timp-web3-chat.js"]
+    assert first["contract"]
+    assert {rel: values for rel, values in pins.items() if values != first} == {}
 
 
 def test_verifier_reports_the_policy_it_enforces() -> None:

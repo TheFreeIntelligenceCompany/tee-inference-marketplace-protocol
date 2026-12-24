@@ -46,7 +46,7 @@ When `dcap-qvl` is installed in `.venv`, `timp up --registry` automatically cons
 
 ### Inspect Live Proof (`GET /timp/proof`)
 ```bash
-printf 'url = "http://127.0.0.1:18799/timp/proof"\nheader = "Authorization: Bearer timp-local"\n' | curl -sS -K - | jq .
+printf 'url = "http://127.0.0.1:18799/timp/proof"\nheader = "Authorization: Bearer %s"\n' "$(cat ~/.typo/timp/proxy.token)" | curl -sS -K - | jq .
 ```
 
 ### Run Python SDK (`from timp import OpenAI`)

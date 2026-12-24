@@ -164,6 +164,12 @@ def index_once(
         with db:
             db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", (identity | terms).items())
 
+    if "block_hash" in meta and Web3.to_hex(w3.eth.get_block(meta["block"])["hash"]) != meta["block_hash"]:
+        raise SystemExit(
+            f"block {meta['block']} changed after it was indexed (a chain reorganisation); "
+            "index into a new --db, and use a larger --confirmations or none"
+        )
+
     decoders = {}
     for address, abi in ((market, MARKET_EVENTS), (contract, CHANNEL_EVENTS)):
         events = w3.eth.contract(address=address, abi=abi).events
@@ -180,16 +186,21 @@ def index_once(
         head = int(w3.eth.get_block("finalized")["number"])
     else:
         head = int(w3.eth.block_number) - confirmations
-    times: dict[int, int] = {}
+    blocks: dict[int, Any] = {}
+
+    def get_block(number: int) -> Any:
+        if number not in blocks:
+            blocks[number] = w3.eth.get_block(number)
+        return blocks[number]
 
     def block_time(number: int) -> int:
-        if number not in times:
-            times[number] = int(w3.eth.get_block(number)["timestamp"])
-        return times[number]
+        return int(get_block(number)["timestamp"])
 
     first = meta["block"] + 1 if "block" in meta else start_block
     for start in range(first, head + 1, step):
         end = min(start + step - 1, head)
+        # Read before the logs: a reorganisation in between then shows at the next run.
+        end_hash = Web3.to_hex(get_block(end)["hash"])
         rows = []
         for log in get_logs_chunked(source, start, end, chunk_size=step):
             event = decoders.get((to_checksum_address(log["address"]), bytes(log["topics"][0])))
@@ -198,7 +209,7 @@ def index_once(
                 decoded = event.process_log(log)
                 tx = Web3.to_hex(log["transactionHash"])
                 rows.append((decoded["event"], decoded["args"], tx, int(log["logIndex"]), number, block_time(number)))
-        saved = {**identity, "block": end, "block_time": block_time(end)}
+        saved = {**identity, "block": end, "block_time": block_time(end), "block_hash": end_hash}
         with db:
             for row in rows:
                 apply(db, *row)

@@ -16,7 +16,6 @@ final class AppViewModel: ObservableObject {
     @Published var showAttestationSheet: Bool = false
     @Published var showDepositSheet: Bool = false
 
-    private let attestationClient = AttestationClient()
     private let rpc = BaseSepoliaRPC()
     private let backend = TimpBackendManager()
 
@@ -41,24 +40,16 @@ final class AppViewModel: ObservableObject {
 
     func verifyEnclave() async {
         attestation.status = .checking
-        attestation.summary = "Checking live TLS SPKI pin & Intel TDX + H200 quote…"
-
-        let direct = await attestationClient.verifyDirect()
-        if direct.status == .verified || direct.status == .warning || direct.status == .mismatch {
-            attestation = direct
-            return
+        attestation.summary = "Reading the local proxy's proof…"
+        if await backend.ownsListener(),
+           let proof = await AttestationClient.fetchLocalProxyProof(port: backend.port) {
+            attestation = proof
+        } else {
+            attestation = AttestationSnapshot()
         }
-
-        // If direct fetch couldn't reach enclave (e.g. corporate firewall), try local verifying proxy proof
-        if let proxyProof = await attestationClient.fetchLocalProxyProof() {
-            attestation = proxyProof
-            return
-        }
-
-        attestation = direct
     }
 
-    // MARK: - Wallet & Base Sepolia Balances
+    // MARK: - Wallet & Base Balances
 
     func initializeAndRefreshWallet() async {
         if wallet.address == nil {
@@ -77,7 +68,7 @@ final class AppViewModel: ObservableObject {
             wallet.address = backend.readWalletAddress()
         }
 
-        // 1. Direct Base Sepolia JSON-RPC read (zero dependencies)
+        // 1. Direct Base JSON-RPC read (zero dependencies)
         if let addr = wallet.address {
             do {
                 let onchain = try await rpc.fetchBalances(for: addr)
@@ -114,34 +105,12 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func dripFaucet() async {
-        isWalletBusy = true
-        walletBanner = ("Requesting Base Sepolia starter ETH + USDC…", false)
-        defer { isWalletBusy = false }
-
-        if wallet.address == nil {
-            let res = await backend.ensureWalletExists()
-            wallet.address = res.address
-        }
-        guard let addr = wallet.address else {
-            walletBanner = ("No wallet address available. Install TIMP runtime first.", true)
-            return
-        }
-
-        let res = await rpc.dripFaucet(address: addr)
-        walletBanner = (res.message, !res.ok)
-        if res.ok {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            await refreshWalletBalances()
-        }
-    }
-
     func depositUSDC(amount: Double) async {
         isWalletBusy = true
         walletBanner = ("Opening Base Mainnet channel for \(String(format: "%.2f", amount)) USDC…", false)
         defer { isWalletBusy = false }
 
-        let res = await backend.depositToChannel(usdcAmount: amount, model: attestation.modelId)
+        let res = await backend.depositToChannel(usdcAmount: amount)
         walletBanner = (res.message, !res.ok)
         await refreshWalletBalances()
     }
@@ -159,9 +128,8 @@ final class AppViewModel: ObservableObject {
     // MARK: - Local Proxy Toggle (127.0.0.1:8787)
 
     func refreshProxyState() async {
-        let healthy = await backend.isProxyHealthy()
-        if healthy {
-            proxyState = .running(external: !backend.hasManagedProxyRunning())
+        if await backend.ownsListener() {
+            proxyState = .running
         } else if proxyState != .starting {
             proxyState = .stopped
         }
@@ -173,22 +141,16 @@ final class AppViewModel: ObservableObject {
             proxyState = .starting
             let res = await backend.startProxy()
             if res.ok {
-                proxyState = .running(external: !backend.hasManagedProxyRunning())
+                proxyState = .running
                 await refreshWalletBalances()
-                if attestation.status != .verified {
-                    await verifyEnclave()
-                }
+                await verifyEnclave()
             } else {
                 proxyState = .error(res.message)
             }
         } else {
             backend.stopManagedProxy()
-            let stillUp = await backend.isProxyHealthy()
-            if stillUp {
-                proxyState = .running(external: true)
-            } else {
-                proxyState = .stopped
-            }
+            proxyState = .stopped
+            await verifyEnclave()
         }
     }
 
@@ -219,10 +181,10 @@ final class AppViewModel: ObservableObject {
                 proxyState = .starting
             }
             let reply = try await backend.sendChatCompletion(
-                history: messages,
-                model: attestation.modelId
+                history: messages
             )
             await refreshProxyState()
+            await verifyEnclave()
 
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
             let assistantMsg = ChatMessage(

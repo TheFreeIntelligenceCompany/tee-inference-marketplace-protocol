@@ -225,6 +225,19 @@ def test_terms_of_a_payment_contract_without_a_fee(story: SimpleNamespace, tmp_p
         indexer.main(args)
 
 
+def test_a_reorganisation_below_the_cursor_stops_the_indexer(story: SimpleNamespace, tmp_path: Path) -> None:
+    rpc = story.market.w3.provider.make_request
+    snapshot = rpc("evm_snapshot", [])["result"]
+    rpc("evm_mine", [])
+    run(story, tmp_path)
+    rpc("evm_revert", [snapshot])
+    rpc("evm_increaseTime", [600])
+    rpc("evm_mine", [])  # The same height, another block.
+    rpc("evm_mine", [])
+    with pytest.raises(SystemExit, match="changed after it was indexed"):
+        run(story, tmp_path)
+
+
 def test_a_database_from_before_the_terms_gets_them(story: SimpleNamespace, tmp_path: Path) -> None:
     before = run(story, tmp_path)
     db = indexer.open_db(tmp_path / "market.db")

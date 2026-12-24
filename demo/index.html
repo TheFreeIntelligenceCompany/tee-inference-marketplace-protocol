@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src https://mainnet.base.org https://timp-sepolia-faucet.vercel.app https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network http://127.0.0.1:8787 https://pccs.phala.network https://certificates.trustedservices.intel.com; base-uri 'none'; form-action 'none'" />
   <title>Freepi Private · Powered by TIMP — Verifiable Confidential AI on Intel TDX + NVIDIA H200</title>
   <meta name="description" content="Freepi Private, powered by TIMP: cryptographically verified, confidential Qwen4-35B-A3B-FP8 inference on live Intel TDX + NVIDIA H200 hardware. Set up in 5 minutes." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23ffffff'/%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M216 245L204 379' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M332 245V335Q332 383 372 383' stroke='%23F5A03C' stroke-width='100'/%3E%3Cpath d='M146 181H398' stroke='%23F5A03C' stroke-width='148'/%3E%3Cpath d='M184 217L172 351' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M300 217V307Q300 355 340 355' stroke='%233B82F6' stroke-width='100'/%3E%3Cpath d='M114 153H366' stroke='%233B82F6' stroke-width='148'/%3E%3Cpath d='M182 121L220 153L182 185' stroke='%23ffffff' stroke-width='26'/%3E%3C/g%3E%3Crect x='260' y='115' width='40' height='76' rx='20' fill='%2307152B'/%3E%3C/svg%3E" />
@@ -278,26 +279,9 @@
       border-radius: 4px;
       overflow-wrap: anywhere;
     }
+    .w3-endpoint-row[hidden] { display: none; }
     pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
     .c { color: var(--code-muted); }
-
-    /* Faucet cards */
-    .faucet-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 12px;
-      margin: 14px 0 18px;
-    }
-    .faucet-card {
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: var(--fp-radius-quiet);
-      padding: 18px;
-      min-width: 0;
-    }
-    .faucet-card h4 { margin: 0 0 4px; font-size: 15px; }
-    .faucet-card p { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
-    .faucet-card .alt { font-size: 13px; margin: 8px 0 0; }
 
     /* Disclosure */
     details {
@@ -699,7 +683,7 @@
     <section id="web3-chat" aria-labelledby="web3-chat-heading">
       <h2 id="web3-chat-heading">Private Encrypted Chat (Web3 · In-Browser)</h2>
       <p class="muted">
-        Connect any Base Mainnet wallet, deposit USDC into the TIMP <code>DeliveryChannel</code>, verify the live Intel TDX + NVIDIA H200 attestation quote, and chat end-to-end encrypted with <code>TIMP-E2EE-v1</code> (NaCl Box X25519 + XSalsa20-Poly1305) directly from your browser.
+        Connect any Base Mainnet wallet, deposit USDC into the TIMP <code>DeliveryChannel</code>, verify the live Intel TDX attestation quote, and chat end-to-end encrypted with <code>TIMP-E2EE-v2</code> (NaCl Box X25519 + XSalsa20-Poly1305) directly from your browser.
       </p>
 
       <!-- 1. Enclave Connection & Hardware Attestation -->
@@ -726,6 +710,11 @@
           <button type="button" class="w3-btn w3-btn-ghost" id="w3-verify-btn">Verify &amp; Connect</button>
         </div>
 
+        <div class="w3-endpoint-row" id="w3-proxy-token-row" hidden>
+          <label for="w3-proxy-token" class="w3-sr-only">Local proxy token</label>
+          <input type="password" id="w3-proxy-token" class="w3-input" autocomplete="off" placeholder="Proxy token from: ~/.local/bin/timp-demo token" />
+        </div>
+
         <div id="w3-attest-note" class="w3-status w3-status-info" hidden></div>
 
         <details style="margin-top:12px">
@@ -749,7 +738,7 @@
             </div>
             <div class="spec-row">
               <div class="spec-label">Intel TDX RTMR3</div>
-              <div class="spec-val" id="w3-attest-rtmr3">Pinned: 16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
+              <div class="spec-val" id="w3-attest-rtmr3">Pinned: not set</div>
             </div>
             <div class="spec-row">
               <div class="spec-label">Enclave E2EE key</div>
@@ -757,7 +746,7 @@
             </div>
             <div class="spec-row">
               <div class="spec-label">NVIDIA H200 CC</div>
-              <div class="spec-val" id="w3-attest-gpu">Awaiting /v1/attestation…</div>
+              <div class="spec-val" id="w3-attest-gpu">GPU checked at boot by the measured dstack image (not by this page)</div>
             </div>
             <div class="spec-row">
               <div class="spec-label">Browser X25519 key</div>
@@ -831,7 +820,7 @@
       <div class="w3-card">
         <div class="w3-card-head w3-card-head-chat">
           <div class="w3-action-row">
-            <span class="w3-badge w3-badge-ok">E2EE · TIMP-E2EE-v1</span>
+            <span class="w3-badge w3-badge-ok">E2EE · TIMP-E2EE-v2</span>
             <span class="w3-badge w3-badge-muted" id="w3-chat-model">Jaython/Qwen4-35B-A3B-FP8-Uncensored</span>
           </div>
           <button type="button" class="w3-btn w3-btn-sm w3-btn-ghost" id="w3-clear-btn">Clear chat</button>
@@ -877,7 +866,7 @@
         <pre><code>curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplace-protocol/setup.sh | bash</code></pre>
       </div>
       <p class="ok"><strong>Done when</strong> you see <code>Setup complete — ready to chat right now!</code> Takes ~20 seconds.</p>
-      <p class="muted">Want to cryptographically verify the live H200 before sending a prompt? Run <code>~/.local/bin/timp-demo verify</code> (checks Intel TDX DCAP + pinned <code>MRTD</code>/<code>RTMR3</code> + live TLS SPKI with 0 tokens spent).</p>
+      <p class="muted">Want to cryptographically verify the live H200 before sending a prompt? Run <code>~/.local/bin/timp-demo verify</code> (checks the Intel TDX quote, all five pinned measurements and the enclave's keys with 0 tokens spent).</p>
 
       <h3 id="chat"><span class="step-num">2</span> Chat with the live confidential H200</h3>
       <p>
@@ -931,7 +920,7 @@
     <section id="verify">
       <h2>Verify it yourself</h2>
       <p>
-        You don't have to trust us. Before it sends your first prompt, the <code>timp-demo</code> proxy fetches the enclave's Intel TDX v4 DCAP quote, checks it against Intel PCS, and pins the enclave's TLS public key to these exact measurements:
+        You don't have to trust us. Before it sends your first prompt, the <code>timp-demo</code> proxy fetches the enclave's Intel TDX v4 DCAP quote, checks it against Intel PCS, and accepts the enclave's TLS key only if the quote binds it under these exact measurements:
       </p>
 
       <div class="spec-card" id="fingerprint">
@@ -948,12 +937,8 @@
           <div class="spec-val">sha256:4cfe1d14ea10e300d0cc1a949adc3f3863d060a35c8625d1fbfc83344d1dd5b0</div>
         </div>
         <div class="spec-row">
-          <div class="spec-label">Enclave meter</div>
-          <div class="spec-val">0x9355166e067b85b745e66006Ec11B1FBE63e1b7D</div>
-        </div>
-        <div class="spec-row">
-          <div class="spec-label">Pinned TLS SPKI</div>
-          <div class="spec-val">0x636781c7e0f758048db932a0cd74b93761c85d134909338bfbcdba4303b77629</div>
+          <div class="spec-label">Meter, TLS and E2EE keys</div>
+          <div class="spec-val">New at every enclave start; taken from the Intel-signed quote</div>
         </div>
         <div class="spec-row">
           <div class="spec-label">Intel TDX MRTD</div>
@@ -973,11 +958,11 @@
         </div>
         <div class="spec-row">
           <div class="spec-label">Intel TDX RTMR3</div>
-          <div class="spec-val">16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4</div>
+          <div class="spec-val">not set</div>
         </div>
         <div class="spec-row">
           <div class="spec-label">NVIDIA H200 CC</div>
-          <div class="spec-val">GH100 A01 GSP BROM · driver 595.91.07 · secboot=True · dbgstat=disabled · 8/8 OCSP+RIM checks</div>
+          <div class="spec-val">Checked at boot by the measured dstack image</div>
         </div>
         <div class="spec-row">
           <div class="spec-label">Settlement contract</div>
@@ -991,26 +976,26 @@
       <ul class="verify-list">
         <li>
           <strong>1. Read the latest signed receipt</strong>
-          In Typo, type <code>/proof</code> to see the pinned enclave TLS SPKI, your Base Mainnet channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>) — note that <code>verified_dcap_v3</code> is the proxy's status code for a verified Intel DCAP TDX v4 quote:
+          In Typo, type <code>/proof</code> to see the enclave TLS key, your Base Mainnet channel, the model manifest ID, and the latest enclave-signed receipt. To get the same data as JSON while the proxy is running (<code>timp-demo</code> or <code>timp-demo up</code>) — note that <code>verified_dcap_v4</code> is the proxy's status code for a verified Intel DCAP TDX v4 quote:
           <div class="code-wrap">
             <div class="code-head">
               <span>terminal</span>
               <button class="copy-btn" type="button" data-copy>Copy</button>
             </div>
-            <pre><code>curl -H "Authorization: Bearer timp-local" http://127.0.0.1:8787/timp/proof</code></pre>
+            <pre><code>curl -H "Authorization: Bearer $(cat ~/.typo/timp/proxy.token)" http://127.0.0.1:8787/timp/proof</code></pre>
           </div>
         </li>
         <li>
           <strong>2. Inspect a fresh hardware quote from the H200 enclave</strong>
-          The local <code>timp-demo</code> proxy already verifies the full Intel TDX DCAP signature chain and TLS SPKI pin before sending any prompt. To inspect a fresh live quote directly with your own random 32-byte nonce and see <code>report_data</code> change and bind to the H200 evidence (<code>tdx_gpu_match: true</code>, needs <code>jq</code>):
+          The local <code>timp-demo</code> proxy already verifies the full Intel TDX signature chain before sending any prompt. To fetch a fresh quote with your own random 32-byte nonce (needs <code>jq</code>): its <code>report_data</code> is <code>sha256("timp.attest.v2\0" ‖ meter ‖ TLS key hash ‖ E2EE key ‖ nonce)</code>.
           <div class="code-wrap">
             <div class="code-head">
-              <span>terminal · live TDX + H200 attestation</span>
+              <span>terminal · live TDX attestation</span>
               <button class="copy-btn" type="button" data-copy>Copy</button>
             </div>
             <pre><code>NONCE=$(openssl rand -hex 32)
 curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network/v1/attestation?nonce=$NONCE" \
-  | jq '{meter_address, tls_pubkey_sha256, tdx_quote_collected, gpu_collected: .gpu_evidence.collected, tdx_gpu_match: (.report_data == .gpu_evidence.nonce)}'</code></pre>
+  | jq '{report_data_scheme, meter_address, tls_pubkey_sha256, e2ee_x25519_pubkey, report_data}'</code></pre>
           </div>
         </li>
         <li>
@@ -1032,7 +1017,7 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
     <section id="sdk">
       <h2>Use it from your own code</h2>
       <p>
-        Start the proxy on its own and leave that terminal open. It serves an OpenAI-compatible API at <code>http://127.0.0.1:8787/v1</code> (<code>/v1/chat/completions</code> and <code>/v1/responses</code>, streaming and non-streaming) with API key <code>timp-local</code>.
+        Start the proxy on its own and leave that terminal open. It serves an OpenAI-compatible API at <code>http://127.0.0.1:8787/v1</code> (<code>/v1/chat/completions</code> and <code>/v1/responses</code>, streaming and non-streaming) with the API key printed by <code>~/.local/bin/timp-demo token</code> (new for every install, kept in <code>~/.typo/timp/proxy.token</code>).
       </p>
       <div class="code-wrap">
         <div class="code-head">
@@ -1055,7 +1040,7 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
             <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
           <pre><code>curl http://127.0.0.1:8787/v1/chat/completions \
-  -H "Authorization: Bearer timp-local" \
+  -H "Authorization: Bearer $(cat ~/.typo/timp/proxy.token)" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Qwen/Qwen4-35B-A3B-FP8",
@@ -1072,9 +1057,11 @@ curl -sk "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use
             <span>python · needs <code style="background:none;color:inherit;padding:0">pip install openai</code></span>
             <button class="copy-btn" type="button" data-copy>Copy</button>
           </div>
-          <pre><code>from openai import OpenAI
+          <pre><code>from pathlib import Path
+from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="timp-local")
+token = (Path.home() / ".typo/timp/proxy.token").read_text().strip()
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key=token)
 resp = client.chat.completions.create(
     model="Qwen/Qwen4-35B-A3B-FP8",
     messages=[{"role": "user", "content": "Write a haiku about confidential GPUs."}],
@@ -1124,46 +1111,12 @@ with OpenAI.connect() as client:
 
     <footer>
       <strong>Honest trust boundary:</strong> Confidential computing removes trust in the server operator, not in silicon.
-      Verification relies on Intel TDX + NVIDIA H200 CC hardware roots, reproducibly measured open-source enclave images (<code>dstack-0.6.7</code> + GHCR digests), and Base Mainnet settlement.
+      Verification relies on the Intel TDX hardware root (the GPU is checked at boot by the measured dstack image), reproducibly measured open-source enclave images (<code>dstack-0.6.7</code> + GHCR digests), and Base Mainnet settlement.
       Metadata (request timing, token counts, ciphertext lengths) and exotic physical side channels remain outside TEE guarantees.
     </footer>
   </div>
 
-  <script>
-    const liveStatusEl = document.getElementById("live-status");
-    if (liveStatusEl) liveStatusEl.textContent = "LIVE · INTEL TDX + NVIDIA H200 · BASE MAINNET";
-
-    document.querySelectorAll("[data-copy]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const code = btn.closest(".code-wrap").querySelector("pre code").textContent;
-        let label = "Copied";
-        try { await navigator.clipboard.writeText(code); }
-        catch { label = "Select & copy"; }
-        btn.textContent = label;
-        setTimeout(() => (btn.textContent = "Copy"), 1400);
-      });
-    });
-
-    const tabs = [...document.querySelectorAll('[role="tab"]')];
-    const select = (tab) => {
-      tabs.forEach((t) => {
-        const on = t === tab;
-        t.setAttribute("aria-selected", on);
-        t.tabIndex = on ? 0 : -1;
-        document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
-      });
-    };
-    tabs.forEach((tab, i) => {
-      tab.addEventListener("click", () => select(tab));
-      tab.addEventListener("keydown", (e) => {
-        const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-        if (!d) return;
-        const next = tabs[(i + d + tabs.length) % tabs.length];
-        select(next);
-        next.focus();
-      });
-    });
-  </script>
+  <script src="page.js"></script>
   <script type="module" src="timp-web3-chat.js"></script>
 </body>
 </html>

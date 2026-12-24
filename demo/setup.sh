@@ -7,10 +7,16 @@
 # existing wallet. Installs only into your home folder (no sudo):
 #   ~/.timp-demo            TIMP protocol + Python environment
 #   ~/.local/bin/timp-demo  the launcher you run afterwards
-#   ~/.typo/timp/           your testnet wallet (created by Typo, mode 0600)
+#   ~/.typo/timp/           your wallet (created by Typo, mode 0600) and the proxy token
 set -euo pipefail
 
 PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.2.0-timp/timp-protocol-v0.2.0.tar.gz}"
+# The release step fills this with the SHA-256 of timp-protocol-v0.2.0.tar.gz
+# (protocol/enclave/MAINNET_RELEASE.md). Setup installs nothing while it is empty.
+PROTOCOL_SHA256=""
+PROTOCOL_SHA256="${TIMP_PROTOCOL_SHA256:-$PROTOCOL_SHA256}"
+TYPO_VERSION=0.1.30
+UV_VERSION=0.14.0
 INSTALL_DIR="${TIMP_DEMO_DIR:-$HOME/.timp-demo}"
 BIN_DIR="$HOME/.local/bin"
 LAUNCHER="$BIN_DIR/timp-demo"
@@ -24,10 +30,12 @@ case "$(uname -s)" in
   Darwin|Linux) ;;
   *) die "this installer supports macOS and Linux. On Windows, run it inside WSL (Ubuntu)." ;;
 esac
+[[ -n "$PROTOCOL_SHA256" ]] || die "TIMP runtime v0.2.0 is not released yet: this script has no checksum for it. Nothing was installed."
 
 problems=()
 git --version   >/dev/null 2>&1 || problems+=("git is missing. macOS: run 'xcode-select --install'. Linux: install git with your package manager.")
 command -v curl >/dev/null 2>&1 || problems+=("curl is missing. Install it with your package manager.")
+command -v lsof >/dev/null 2>&1 || problems+=("lsof is missing. Install it with your package manager.")
 if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
   problems+=("Node.js 20 or newer is missing. Install it from https://nodejs.org (it includes npm).")
 elif (( $(node -p 'process.versions.node.split(".")[0]') < 20 )); then
@@ -39,11 +47,37 @@ if ((${#problems[@]})); then
   die "missing prerequisites (listed above)."
 fi
 
+sha256_of() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
+# fetch_checked URL SHA256 FILE
+fetch_checked() {
+  curl -fsSL "$1" -o "$3" || die "could not download $1. Check your internet connection."
+  [[ "$(sha256_of "$3")" == "$2" ]] || die "$1 does not match the expected SHA-256. Nothing from it was installed."
+}
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Sets UV_BIN to exactly uv $UV_VERSION, kept inside the install folder.
+install_uv() {
+  local target sum dir="$INSTALL_DIR/uv-$UV_VERSION"
+  UV_BIN="$dir/uv"
+  [[ -x "$UV_BIN" ]] && return 0
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)  target=aarch64-apple-darwin;      sum=9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1 ;;
+    Darwin-x86_64) target=x86_64-apple-darwin;       sum=07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45 ;;
+    Linux-x86_64)  target=x86_64-unknown-linux-gnu;  sum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu; sum=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
+    *) die "no uv $UV_VERSION build is pinned for $(uname -s) $(uname -m)." ;;
+  esac
+  fetch_checked "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$target.tar.gz" "$sum" "$TMP_DIR/uv.tar.gz"
+  mkdir -p "$dir"
+  tar -xzf "$TMP_DIR/uv.tar.gz" -C "$dir" --strip-components=1
+}
+
 # --- 1. Typo ---------------------------------------------------------------
-step "1/4 Installing Typo (npm package free-typo-code >= 0.1.18)"
-if ! npm install -g --no-fund --no-audit --loglevel=error --allow-scripts=free-typo-code "free-typo-code@>=0.1.18" 2>/dev/null \
-  && ! npm install -g --no-fund --no-audit --loglevel=error "free-typo-code@>=0.1.18"; then
-  die "npm could not install free-typo-code (>= 0.1.18).
+step "1/4 Installing Typo (npm package free-typo-code $TYPO_VERSION)"
+if ! npm install -g --no-fund --no-audit --loglevel=error --allow-scripts=free-typo-code "free-typo-code@$TYPO_VERSION" 2>/dev/null \
+  && ! npm install -g --no-fund --no-audit --loglevel=error "free-typo-code@$TYPO_VERSION"; then
+  die "npm could not install free-typo-code $TYPO_VERSION.
 If the error mentions EACCES or 'permission denied', tell npm to install into your home folder:
     npm config set prefix ~/.local"
 fi
@@ -51,16 +85,8 @@ TYPO_BIN="$(npm prefix -g)/bin/typo"
 [[ -x "$TYPO_BIN" ]] || TYPO_BIN="$(command -v typo || true)"
 [[ -n "$TYPO_BIN" && -x "$TYPO_BIN" ]] || die "Typo installed, but the 'typo' command could not be found. Check 'npm prefix -g'."
 
-# Guard against stale CDN / older Typo binaries (< 0.1.18) that do not recognize
-# 'typo timp setup' and would treat those words as chat prompts.
 TYPO_VER="$("$TYPO_BIN" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
-if [[ -z "$TYPO_VER" ]] || ! node -e '
-  const [a,b,c] = (process.argv[1] || "0.0.0").split(".").map(Number);
-  process.exit((a > 0 || b > 1 || (b === 1 && c >= 18)) ? 0 : 1);
-' "$TYPO_VER"; then
-  die "Found Typo version '${TYPO_VER:-unknown}' at $TYPO_BIN, but >= 0.1.18 is required for TIMP.
-Try clearing npm cache and re-running:  npm install -g free-typo-code@latest"
-fi
+[[ "$TYPO_VER" == "$TYPO_VERSION" ]] || die "Found Typo version '${TYPO_VER:-unknown}' at $TYPO_BIN, but this setup installs $TYPO_VERSION."
 SHADOW_TYPO="$(command -v typo || true)"
 if [[ -n "$SHADOW_TYPO" && "$SHADOW_TYPO" != "$TYPO_BIN" ]]; then
   echo "Note: '$SHADOW_TYPO' comes earlier in your PATH than '$TYPO_BIN'." >&2
@@ -69,21 +95,11 @@ fi
 
 # --- 2. TIMP verifying proxy -----------------------------------------------
 step "2/4 Installing the TIMP verifying proxy (with the Intel TDX quote verifier)"
-UV_BIN="$(command -v uv || true)"
-if [[ -z "$UV_BIN" ]]; then
-  echo "Installing uv (Python package manager) into $BIN_DIR ..."
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$BIN_DIR" UV_NO_MODIFY_PATH=1 sh
-  UV_BIN="$BIN_DIR/uv"
-fi
-[[ -x "$UV_BIN" ]] || die "uv could not be installed. See https://docs.astral.sh/uv/ and re-run."
-
+fetch_checked "$PROTOCOL_TAR_URL" "$PROTOCOL_SHA256" "$TMP_DIR/timp-protocol.tar.gz"
 mkdir -p "$INSTALL_DIR"
-tmp_proto="$(mktemp /tmp/timp-protocol.XXXXXX.tar.gz)"
-curl -fsSL "$PROTOCOL_TAR_URL" -o "$tmp_proto" \
-  || { rm -f "$tmp_proto"; die "could not download TIMP protocol package from $PROTOCOL_TAR_URL. Check your internet connection."; }
-tar -xzf "$tmp_proto" -C "$INSTALL_DIR"
-rm -f "$tmp_proto"
-(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap) \
+install_uv
+tar -xzf "$TMP_DIR/timp-protocol.tar.gz" -C "$INSTALL_DIR"
+(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --locked --extra dcap) \
   || die "the Python environment in $INSTALL_DIR/protocol could not be built (see the uv error above)."
 
 # --- 3. Launcher -----------------------------------------------------------
@@ -107,19 +123,26 @@ export TIMP_CONTRACT_ADDRESS="${TIMP_CONTRACT_ADDRESS:-0x6da15Ff27118f7504641DaB
 export TIMP_PROVIDERS="${TIMP_PROVIDERS:-https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network}"
 export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-8453}"
 export TIMP_CONFIRMATIONS="${TIMP_CONFIRMATIONS:-16}"
-export TIMP_PROXY_TOKEN="${TIMP_PROXY_TOKEN:-timp-local}"
+# A random token of this install. Only this user can read the file.
+TOKEN_FILE="$HOME/.typo/timp/proxy.token"
+if [[ ! -s "$TOKEN_FILE" ]]; then
+  (umask 077; mkdir -p "$HOME/.typo/timp"; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$TOKEN_FILE")
+fi
+chmod 600 "$TOKEN_FILE"
+export TIMP_PROXY_TOKEN="$(cat "$TOKEN_FILE")"
+PIDFILE="$INSTALL_DIR/proxy-$PORT.pid"
 # The only web page that may use the proxy: the browser chat on the demo site.
 export TIMP_PROXY_ALLOW_ORIGIN="${TIMP_PROXY_ALLOW_ORIGIN-https://thefreeintelligencecompany.github.io}"
-PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
+PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr0":[""],"rtmr1":[""],"rtmr2":[""],"rtmr3":[""]}'
 export TIMP_EXPECTED_MEASUREMENTS="${TIMP_EXPECTED_MEASUREMENTS:-$PINNED}"
 # One Python for everything (has timp, dcap-qvl, eth_account, web3).
 # Typo's wallet helpers find it through TIMP_PYTHON.
 export TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3"
-export TIMP_PROXY_URL="http://127.0.0.1:$PORT/v1"
-export TIMP_API_KEY="$TIMP_PROXY_TOKEN"
 
 timp() { local cmd="$1"; shift; (cd "$INSTALL_DIR/protocol" && exec "$TIMP_PYTHON" -m timp "$cmd" --private-key-file "$KEY" "$@"); }
-proxy_up() { curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q timp-autopilot-proxy; }
+# Only a proxy that this launcher started is used: another listener must never get the token.
+our_proxy() { local pid; pid="$(cat "$PIDFILE" 2>/dev/null)" && lsof -nP -a -p "$pid" -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
+proxy_up() { our_proxy && curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q timp-autopilot-proxy; }
 port_busy() { curl --noproxy '*' -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; }
 ensure_wallet() { [[ -f "$KEY" ]] || "$TYPO" timp setup; }
 
@@ -154,13 +177,14 @@ EOF
 start_proxy() {
   if proxy_up; then return 1; fi   # already running (e.g. 'timp-demo up' in another terminal)
   if port_busy; then
-    echo "Port $PORT is used by another program. Free it, or pick another port: TIMP_PORT=8790 ~/.local/bin/timp-demo" >&2
+    echo "Port $PORT is used by a program that timp-demo did not start. Free it, or pick another port: TIMP_PORT=8790 ~/.local/bin/timp-demo" >&2
     exit 1
   fi
   echo "Starting the verifying proxy in the background (log: $LOG) ..."
   (cd "$INSTALL_DIR/protocol" && exec nohup "$TIMP_PYTHON" -m timp up \
       --private-key-file "$KEY" --port "$PORT" >"$LOG" 2>&1) &
   PROXY_PID=$!
+  echo "$PROXY_PID" >"$PIDFILE"
   trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
   for _ in $(seq 1 90); do
     proxy_up && return 0
@@ -185,7 +209,8 @@ run_typo() {
     printf '\033[31mHardware attestation check failed:\033[0m %s\n' "$verify_out" >&2
     exit 1
   fi
-  start_proxy || true   # returns 1 when a proxy is already running; reuse it
+  start_proxy || true   # returns 1 when our proxy is already running; reuse it
+  export TIMP_PROXY_URL="http://127.0.0.1:$PORT/v1" TIMP_API_KEY="$TIMP_PROXY_TOKEN"
   echo "Proxy ready (127.0.0.1:$PORT). First message opens a 1h Base Mainnet channel (~10–30s); later turns are ~2–3s." >&2
   "$TYPO" --provider timp "$@"
 }
@@ -199,7 +224,7 @@ from timp.buyer import verify_dcap_tdx_attestation, verify_provider_tls_attestat
 short = len(sys.argv) > 1 and sys.argv[1] == "--short"
 url = os.environ["TIMP_PROVIDERS"].split(",")[0].strip()
 expected = json.loads(os.environ["TIMP_EXPECTED_MEASUREMENTS"])
-missing = [r for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3") if not expected.get(r)]
+missing = [r for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3") if not any(expected.get(r) or [])]
 if missing:
     raise SystemExit("not all five measurements are pinned (missing: " + ", ".join(missing) + ")")
 pin, report = verify_provider_tls_attestation(
@@ -211,16 +236,13 @@ pin, report = verify_provider_tls_attestation(
 )
 spki = "0x" + pin.hex()
 if short:
-    print(f"Intel TDX + H200 CC quote & TLS SPKI verified ({spki[:10]}...{spki[-6:]})")
+    print(f"Intel TDX quote & TLS key verified ({spki[:10]}...{spki[-6:]})")
     raise SystemExit(0)
-print("VERIFIED: Intel TDX DCAP quote + all five pinned measurements + live TLS SPKI match (0 tokens spent)")
+print("VERIFIED: Intel TDX DCAP quote + all five pinned measurements + live TLS key match (0 tokens spent)")
 print(json.dumps({
     "provider_url": url,
     "meter_address": report.get("meter_address"),
     "tls_spki_sha256": spki,
-    "tdx_quote_collected": report.get("tdx_quote_collected"),
-    "gpu_collected": (report.get("gpu_evidence") or {}).get("collected"),
-    "tdx_gpu_report_data_match": report.get("report_data") == (report.get("gpu_evidence") or {}).get("nonce"),
 }, indent=2))
 PY
   )
@@ -230,11 +252,12 @@ usage() {
   cat <<'EOF'
 timp-demo: Typo + live confidential H200 (Jaython/Qwen4-35B-A3B-FP8-Uncensored) on Base Mainnet
 
-  timp-demo verify             Cryptographically verify H200 TDX quote & TLS pin (0 tokens needed!)
+  timp-demo verify             Cryptographically verify the TDX quote & TLS key (0 tokens needed!)
   timp-demo                    Chat in Typo (starts and stops the verifying proxy for you)
   timp-demo -p "question"      One-shot answer, then exit (any Typo flags work)
   timp-demo wallet             Show your wallet address, QR code and balances
   timp-demo status             Show balances and whether the proxy is running
+  timp-demo token              Print the API key of the local proxy
   timp-demo up                 Run only the proxy at http://127.0.0.1:8787/v1 (for curl / SDKs)
   timp-demo withdraw 0xADDR [--dry-run]   Send leftover Base Mainnet USDC to 0xADDR
   timp-demo models | reclaim   Advanced proxy commands
@@ -248,10 +271,16 @@ case "${1:-}" in
   verify)             verify_enclave ;;
   ""|-*)              run_typo "$@" ;;
   chat)               shift; run_typo "$@" ;;
-  wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;
-  status)             "$TYPO" timp status | sed 's/TIMP_PROXY_TOKEN=timp-local timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g' ;;
+  wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=[^ ]* timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;
+  status)             "$TYPO" timp status | sed 's/TIMP_PROXY_TOKEN=[^ ]* timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g' ;;
   withdraw)           shift; "$TYPO" timp withdraw "$@" ;;
-  up)                 shift; ensure_wallet; timp up --port "$PORT" "$@" ;;
+  token)              echo "$TIMP_PROXY_TOKEN" ;;
+  up)
+    shift; ensure_wallet
+    if port_busy; then echo "Port $PORT is already in use." >&2; exit 1; fi
+    cd "$INSTALL_DIR/protocol"
+    echo $$ >"$PIDFILE"   # exec keeps this process ID
+    exec "$TIMP_PYTHON" -m timp up --private-key-file "$KEY" --port "$PORT" "$@" ;;
   *)                  cmd="$1"; shift; timp "$cmd" "$@" ;;
 esac
 LAUNCHER
@@ -299,7 +328,7 @@ ${G}${B}Setup complete.${N} Two steps left:
        USDC: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (e.g. 1–5 USDC)
        ETH:  ~0.001 ETH on Base (one-time channel open gas)
 
-  2. Verify the live H200 hardware attestation (optional, 0 tokens):
+  2. Verify the live hardware attestation (optional, 0 tokens):
        ~/.local/bin/timp-demo verify
 
   3. Start chatting with the live confidential H200:
