@@ -196,6 +196,9 @@ class TimpConfig:
     require_gpu_attestation: bool = False
     # Highest rate this buyer will fund on any token class (micro-USDC per 1M tokens).
     max_price_per_1m_micro_usdc: int = 100_000_000
+    # Gas limits for every transaction. None means TIMP_MAX_FEE_PER_GAS_GWEI and TIMP_MAX_TX_FEE_ETH.
+    max_fee_per_gas_wei: Optional[int] = None
+    max_tx_fee_wei: Optional[int] = None
     # Find providers in the open market (timp/market.py) instead of a fixed list.
     market_address: Optional[str] = None
     market_policy: Any = None  # MarketPolicy, or the path of its JSON file
@@ -233,6 +236,10 @@ class TimpConfig:
             or self.max_price_per_1m_micro_usdc <= 0
         ):
             raise ValueError("max_price_per_1m_micro_usdc must be a positive integer")
+        for name in ("max_fee_per_gas_wei", "max_tx_fee_wei"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+                raise ValueError(f"{name} must be a positive integer or None")
         if (
             isinstance(self.channel_deadline_sec, bool)
             or not isinstance(self.channel_deadline_sec, int)
@@ -729,6 +736,10 @@ class TimpClient:
             attestation_verifier=config.attestation_verifier,
             allow_unverified_dev_attestation=config.allow_unverified_dev_attestation,
         )
+        if config.max_fee_per_gas_wei is not None:
+            self._wallet.max_fee_per_gas_wei = config.max_fee_per_gas_wei
+        if config.max_tx_fee_wei is not None:
+            self._wallet.max_tx_fee_wei = config.max_tx_fee_wei
         self._wallet.daily_micro_usdc = (
             config.budget_micro_usdc if config.daily_micro_usdc is None else config.daily_micro_usdc
         )

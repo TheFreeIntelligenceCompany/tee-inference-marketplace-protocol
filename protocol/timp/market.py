@@ -45,7 +45,9 @@ from timp.buyer import (
     _decode_quote_bytes,
     _parse_tdx_quote_body,
     _read_bounded,
+    check_tx_fee,
     extract_cert_spki_sha256,
+    gas_limits_from_env,
     guard_connection,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
@@ -1161,6 +1163,7 @@ def _send(w3: Any, key: str, call: Any) -> Any:
     tx = call.build_transaction(
         {"from": account.address, "nonce": w3.eth.get_transaction_count(account.address, "pending")}
     )
+    check_tx_fee(tx, *gas_limits_from_env())
     sent = w3.eth.send_raw_transaction(account.sign_transaction(tx).raw_transaction)
     receipt = w3.eth.wait_for_transaction_receipt(sent, timeout=180)
     if receipt["status"] != 1:

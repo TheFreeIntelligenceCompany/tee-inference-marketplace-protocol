@@ -566,10 +566,53 @@ class ChannelFundingError(RuntimeError):
     """The buyer's own wallet or blockchain connection could not complete a deposit."""
 
 
-def guard_connection(conn: http.client.HTTPSConnection, verifier: Any, seconds: float) -> Any:
-    """Apply the open market's address check and total time limit, if `verifier` asks for them.
+class GasFeeTooHighError(ChannelFundingError):
+    """The node asks for more gas money than this wallet allows. Nothing was signed."""
 
-    The caller must close the result when it has read the whole response.
+
+# Base asks far under 0.1 gwei. The node names the price and the gas amount, so both need a limit.
+DEFAULT_MAX_FEE_PER_GAS_WEI = 5 * 10**9
+DEFAULT_MAX_TX_FEE_WEI = 2 * 10**15
+
+
+def gas_limits_from_env() -> tuple[int, int]:
+    """Return (most wei per gas, most wei for one transaction)."""
+
+    def limit(name: str, unit: int, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        value = round(float(raw) * unit) if raw else default
+        if value <= 0:
+            raise ValueError(f"{name} must be a positive number")
+        return value
+
+    return (
+        limit("TIMP_MAX_FEE_PER_GAS_GWEI", 10**9, DEFAULT_MAX_FEE_PER_GAS_WEI),
+        limit("TIMP_MAX_TX_FEE_ETH", 10**18, DEFAULT_MAX_TX_FEE_WEI),
+    )
+
+
+def check_tx_fee(tx: Mapping[str, Any], max_fee_per_gas_wei: int, max_tx_fee_wei: int) -> None:
+    """Call before signing `tx`."""
+    # A transaction without a price or a gas amount cannot be signed, so 0 is safe for a missing one.
+    price = int(tx.get("maxFeePerGas", tx.get("gasPrice", 0)))
+    total = price * int(tx.get("gas", 0))
+    if price > max_fee_per_gas_wei:
+        raise GasFeeTooHighError(
+            f"refusing to sign: the fee is {price / 1e9:g} gwei per gas, above the limit of "
+            f"{max_fee_per_gas_wei / 1e9:g} gwei (TIMP_MAX_FEE_PER_GAS_GWEI)"
+        )
+    if total > max_tx_fee_wei:
+        raise GasFeeTooHighError(
+            f"refusing to sign: this transaction could cost {total / 1e18:g} ETH in gas, above the limit of "
+            f"{max_tx_fee_wei / 1e18:g} ETH (TIMP_MAX_TX_FEE_ETH)"
+        )
+
+
+def guard_connection(conn: http.client.HTTPConnection, verifier: Any, seconds: float) -> Any:
+    """Cut the connection off after `seconds` in total; a socket timeout restarts with every byte.
+
+    The open market's `verifier` also checks the address. A provider that the user configured may be
+    on a private one. The caller must close the result when it has read the whole response.
     """
     dial = getattr(verifier, "dial", None)
     if dial is None:
@@ -939,6 +982,7 @@ class BuyerWallet:
 
         self._lock = threading.RLock()
         self._tx_lock = threading.Lock()
+        self.max_fee_per_gas_wei, self.max_tx_fee_wei = gas_limits_from_env()
         if self.db_path != ":memory:":
             parent_dir = Path(self.db_path).parent
             if parent_dir and not parent_dir.exists():
@@ -1983,6 +2027,7 @@ class BuyerWallet:
             )
         )
         tx = fn_call.build_transaction(tx_params)
+        check_tx_fee(tx, self.max_fee_per_gas_wei, self.max_tx_fee_wei)
         signed = w3.eth.account.sign_transaction(tx, private_key=self._evm_privkey_bytes)
         tx_hash_hex = "0x" + bytes(signed.hash).hex()
         return signed, tx_hash_hex
