@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import argparse
 from dataclasses import dataclass, field, is_dataclass, replace
 from email.utils import parsedate_to_datetime
+import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX
@@ -28,6 +29,7 @@ import ssl
 import sys
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -2364,11 +2366,7 @@ class KeeperService:
             except Exception:
                 continue
 
-        draining: set[str] = self.__dict__.setdefault("_draining_origins", set())
-        if isinstance(payload, Mapping) and payload.get("draining") is True:
-            draining.add(origin)
-        else:
-            draining.discard(origin)
+        self._saw_draining(origin, isinstance(payload, Mapping) and payload.get("draining") is True)
 
         if page_meta is not None:
             page_meta["start_cursor"] = cursor
@@ -3636,17 +3634,34 @@ class KeeperService:
             l1_data_cost_wei = calldata_bytes * DEFAULT_L1_CALLDATA_GAS_PER_BYTE * gas_price_wei
         return gas_units * gas_price_wei + l1_data_cost_wei
 
+    def _saw_draining(self, origin: str, draining: bool) -> None:
+        origins: set[str] = self.__dict__.setdefault("_draining_origins", set())
+        if draining:
+            origins.add(origin)
+        else:
+            origins.discard(origin)
+            self._end_drain_spell(origin)
+
+    def _end_drain_spell(self, origin: str) -> None:
+        """Count the time since the rules were first lifted against the allowance of this provider."""
+        spell = self.__dict__.get("_drain_spells", {}).get(origin)
+        if spell is not None and spell[2] is not None:
+            spell[1] += self._monotonic_now() - spell[2]
+            spell[2] = None
+
     def _honours_draining(self, origin: str) -> bool:
         """A provider chooses what it says, so its word lifts the gas rules only for a limited time.
 
         Not kept over a restart: a provider cannot restart the keeper, and each restart allows one more window.
         """
         now = self._monotonic_now()
-        started: dict[str, float] = self.__dict__.setdefault("_drain_since", {})
-        since = started.get(origin)
-        if since is None or now - since >= DRAINING_PERIOD_SEC:
-            since = started[origin] = now
-        return now - since < DRAINING_HONOUR_SEC
+        spells: dict[str, list[Any]] = self.__dict__.setdefault("_drain_spells", {})
+        spell = spells.get(origin)  # [start of the period, seconds used in it, start of the present spell]
+        if spell is None or now - spell[0] >= DRAINING_PERIOD_SEC:
+            spell = spells[origin] = [now, 0.0, None]
+        if spell[2] is None:
+            spell[2] = now
+        return spell[1] + now - spell[2] < DRAINING_HONOUR_SEC
 
     def _new_gas_budget(self) -> _CycleGasBudget:
         return _CycleGasBudget(
@@ -3897,6 +3912,7 @@ class KeeperService:
                             page_meta=page_meta,
                         )
                     except Exception as exc:
+                        self._end_drain_spell(self._origin_key(url))
                         state["elapsed"] += time.monotonic() - t0
                         state["done"] = True
                         if state["pages"] == 0:
@@ -4054,9 +4070,25 @@ class KeeperService:
             if not prev_defer:
                 self._flush_quarantine()
 
+    def _log_left_out(self, exc: Exception) -> None:
+        """Say what failed and where, at most once an hour for each. Never the text: it can hold the RPC URL."""
+        place = "?"
+        for frame in traceback.extract_tb(exc.__traceback__):
+            if frame.filename == __file__:
+                place = f"{frame.name}, line {frame.lineno}"
+        kind = type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+            kind += f" {errno.errorcode[exc.errno]}"
+        logged: dict[tuple[str, str], float] = self.__dict__.setdefault("_logged_failures", {})
+        now = self._monotonic_now()
+        if now - logged.get((kind, place), -math.inf) >= REPEAT_SECONDS:
+            logged[(kind, place)] = now
+            logger.error("Jobs were left out after an error: %s in %s", kind, place)
+
     def _skip_unread(self, env: ClaimEnvelope, url: str | None, exc: Exception, report: SettlementReport) -> None:
         """Leave out one job that the node did not answer for, for a short time."""
         logger.debug("Node error for job 0x%s: %s", env.receipt.job.hex(), type(exc).__name__)
+        self._log_left_out(exc)
         self._record_transient_cooldown(env, origin=url)
         report.node_errors += 1
         report.skipped.append(

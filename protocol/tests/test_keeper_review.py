@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+import errno
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import socket
@@ -26,7 +27,7 @@ from test_keeper_service import _run, runner  # noqa: E402
 
 from timp import gpu_verification  # noqa: E402
 from timp import keeper as keeper_module  # noqa: E402
-from timp.keeper import KeeperConfig, KeeperWatch, PendingTxIntent  # noqa: E402
+from timp.keeper import KeeperConfig, KeeperService, KeeperWatch, PendingTxIntent  # noqa: E402
 
 URL = "http://127.0.0.1:9"
 
@@ -288,6 +289,62 @@ def test_word_draining_lifts_the_gas_rules_for_a_limited_time() -> None:
     assert reason() == "min_batch_size"
     clock.now += 6 * 3_600
     assert reason() is None
+
+
+def _drain_case() -> tuple[KeeperService, _Clock, Callable[[], str | None]]:
+    h = _EconomicsHarness()
+    keeper = h.make_keeper(config=KeeperConfig(min_batch_size=8))
+    clock = _Clock(keeper)
+
+    def reason() -> str | None:
+        return keeper._evaluate_batch_economics(
+            [(h.make_envelope(), URL)], channel_cache={}, batch_now=h.now, use_single_claim=True
+        )
+
+    return keeper, clock, reason
+
+
+def test_second_drain_of_a_provider_gets_the_rest_of_its_allowance() -> None:
+    keeper, clock, reason = _drain_case()
+    origin = keeper._origin_key(URL)
+    keeper._saw_draining(origin, True)
+    assert reason() is None
+    clock.now += 300
+    keeper._saw_draining(origin, False)  # It restarted.
+    clock.now += 3_600
+    keeper._saw_draining(origin, True)
+    assert reason() is None
+    clock.now += 1_499
+    assert reason() is None
+    clock.now += 2
+    assert reason() == "min_batch_size"
+
+
+def test_toggling_the_word_draining_gives_no_more_than_half_an_hour() -> None:
+    keeper, clock, reason = _drain_case()
+    origin, lifted = keeper._origin_key(URL), 0
+    for _ in range(100):
+        keeper._saw_draining(origin, True)
+        lifted += reason() is None
+        clock.now += 60
+        keeper._saw_draining(origin, False)
+        clock.now += 60
+    assert lifted == 30
+
+
+def test_a_failure_while_settling_is_logged_once_without_its_text(caplog: pytest.LogCaptureFixture) -> None:
+    h = _EconomicsHarness()
+    keeper = h.make_keeper()
+
+    def full_disk(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(errno.ENOSPC, "https://node.example/secret-api-key")
+
+    keeper._submit_batch = full_disk  # type: ignore[method-assign]
+    for _ in range(3):
+        assert keeper.settle_once(envelopes=[h.make_envelope()]).node_errors == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and "OSError ENOSPC in _settle_pass, line " in errors[0]
+    assert "secret" not in caplog.text
 
 
 def test_daily_gas_limit_of_a_provider_survives_a_restart(tmp_path: Path) -> None:
