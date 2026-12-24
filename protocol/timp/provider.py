@@ -3776,8 +3776,12 @@ class ProviderService:
             if e2ee_req is not None:
                 eff_messages = e2ee_req.messages
                 eff_tools = e2ee_req.tools
-                eff_tool_choice = e2ee_req.tool_choice
-                eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+                # Where the sealed part says nothing, the default of the strict settings stays. _open_sealed
+                # refused any value of the payer's that differs.
+                if e2ee_req.tool_choice is not None:
+                    eff_tool_choice = e2ee_req.tool_choice
+                if e2ee_req.parallel_tool_calls is not None:
+                    eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
                 if e2ee_req.temperature is not None:
                     eff_temperature = e2ee_req.temperature
                 if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
@@ -4367,8 +4371,12 @@ class ProviderService:
         if e2ee_req is not None:
             eff_messages = e2ee_req.messages
             eff_tools = e2ee_req.tools
-            eff_tool_choice = e2ee_req.tool_choice
-            eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
+            # Where the sealed part says nothing, the default of the strict settings stays. _open_sealed
+            # refused any value of the payer's that differs.
+            if e2ee_req.tool_choice is not None:
+                eff_tool_choice = e2ee_req.tool_choice
+            if e2ee_req.parallel_tool_calls is not None:
+                eff_parallel_tool_calls = e2ee_req.parallel_tool_calls
             if e2ee_req.temperature is not None:
                 eff_temperature = e2ee_req.temperature
             if e2ee_req.max_tokens is not None and e2ee_req.max_tokens > 0:
