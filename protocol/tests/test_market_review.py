@@ -414,8 +414,9 @@ def test_errors_do_not_show_the_url_of_the_blockchain_node(
         raise Down("Max retries exceeded with url: /v2/SECRETKEY")
 
     with proxy_for(client) as server:
-        monkeypatch.setattr(client._w3.provider, "make_request", down)
-        monkeypatch.setattr(client._w3.provider, "_request_func_cache", (None, None))  # web3 keeps the old one.
+        for w3 in (client._w3, client.registry._impatient):
+            monkeypatch.setattr(w3.provider, "make_request", down)
+            monkeypatch.setattr(w3.provider, "_request_func_cache", (None, None))  # web3 keeps the old one.
         body = {"model": alone.model, "messages": ASK, "max_tokens": 16}
         status, _, text = call(server, "POST", "/v1/chat/completions", body)
         assert status >= 500 and b"SECRETKEY" not in text and b"blockchain node failed" in text

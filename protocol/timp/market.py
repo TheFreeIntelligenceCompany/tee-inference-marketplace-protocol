@@ -807,8 +807,8 @@ class MarketRegistry(ProviderRegistry):
                     if too_old:
                         # This type says that no provider is at fault. The cause can hold the node's API key.
                         raise Web3Exception(
-                            f"cannot read the software blocklist {self.policy.blocklist} ({type(exc).__name__}); "
-                            "nothing was sent to a provider"
+                            f"cannot read the software blocklist {self.policy.blocklist}, so nothing was sent to a provider: "
+                            f"the connection to the blockchain node failed ({type(exc).__name__})"
                         ) from None
                     _LOG.warning("could not read the software blocklist: %s", type(exc).__name__)
                 self._blocklist_next = time.time() + BLOCKLIST_SECONDS
@@ -833,7 +833,7 @@ class MarketRegistry(ProviderRegistry):
             try:
                 nonce = epoch_nonces(self.w3)[0]
             except Exception as exc:  # Its text can hold the node's API key.
-                raise Web3Exception(f"cannot read the current block ({type(exc).__name__})") from None
+                raise Web3Exception(f"the connection to the blockchain node failed ({type(exc).__name__})") from None
             terms = self.policy.check_machine(url, nonce)
             if terms.meter != meter:
                 raise ProviderRestartedError("the machine has restarted since this request was authorized")
