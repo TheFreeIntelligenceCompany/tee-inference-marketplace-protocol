@@ -148,6 +148,11 @@ if [[ "${ALLOW_ANY_CHAIN}" -ne 1 && "${CHAIN_ID}" -ne "${EXPECTED_CHAIN_ID}" ]];
   exit 1
 fi
 
+if [[ "${CHAIN_ID}" == "${EXPECTED_CHAIN_ID}" && "${TOKEN_ADDRESS}" != "${DEFAULT_BASE_MAINNET_USDC}" ]]; then
+  echo "Error: TOKEN_ADDRESS on Base Mainnet must be ${DEFAULT_BASE_MAINNET_USDC}, Circle's native USDC." >&2
+  exit 1
+fi
+
 if [[ "${DRY_RUN}" -ne 1 && -e "${DEPLOYMENT_OUT}" ]]; then
   echo "Error: ${DEPLOYMENT_OUT} exists. A record is never overwritten; move it away first." >&2
   exit 1
