@@ -6,11 +6,14 @@ mainnet compose file, the keeper, and the buyer client. The hardware is simulate
 `gpu_simulator.py`, and the policy does not check GPUs. `SimulatedIntel` stands in for Intel's signature check, and lives here so that
 no shipped client can be told to accept an unsigned machine.
 
-    uv run python scripts/market_simulator.py
+    uv run python scripts/market_simulator.py [--out FILE]
+
+`--out` also runs the indexer and keeps its file, for example for the website.
 """
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
@@ -36,7 +39,7 @@ from gpu_simulator import SimulatedMachine, provider_settings  # noqa: E402
 from render_compose import market_app_compose, market_policy  # noqa: E402
 from web3 import Web3  # noqa: E402
 
-from timp import cli, devnet, provider  # noqa: E402
+from timp import cli, devnet, indexer, provider  # noqa: E402
 from timp.client import TimpClient, TimpConfig  # noqa: E402
 from timp.keeper import KeeperService  # noqa: E402
 from timp.market import PROVIDER_SLOT, RATES_SLOT, MarketPolicy, model_key  # noqa: E402
@@ -282,7 +285,7 @@ def local_market() -> Iterator[LocalMarket]:
             market.close()
 
 
-def main() -> int:
+def main(out: str | None = None) -> int:
     ask = [{"role": "user", "content": "Is this market open?"}]
     with local_market() as market:
         print("\n== Providers list themselves")
@@ -346,6 +349,12 @@ def main() -> int:
         normal.cli(*collect, key_file=daily_file)
         assert market.channel.functions.credit(normal.account.address).call() == earned
         assert normal.cli(*collect) == 0
+        if out is not None:
+            db = indexer.open_db(market.dir / "index.db")
+            indexer.index_once(market.w3, db, market.contract.address, market.channel.address, confirmations=0)
+            indexer.write_json(out, indexer.snapshot(db, [market.model]))
+            db.close()
+            print(f"\nWrote the file of the indexer to {out}")
         print("\nAll market checks passed.")
     return 0
 
@@ -364,4 +373,6 @@ def market_verdicts(client: TimpClient, providers: list[Provider]) -> dict[str, 
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description="Run a complete open market on this computer.")
+    parser.add_argument("--out", help="Write the file of the indexer here.")
+    raise SystemExit(main(parser.parse_args().out))

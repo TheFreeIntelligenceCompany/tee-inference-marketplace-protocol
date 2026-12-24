@@ -22,7 +22,7 @@ and list → buy one answer from it → run a keeper → collect earnings → re
 
 | # | Story | Command | Status |
 | --- | --- | --- | --- |
-| P1 | I know what I need and what I can earn before I spend money: supported hardware, bond, fee, gas, prices of others. | `timp market list <model>` | Partly: `list` shows bonds and prices. Hardware and fee need a page (N2) |
+| P1 | I know what I need and what I can earn before I spend money: supported hardware, bond, fee, gas, prices of others. | Website (N2), `timp market list <model>` | Works: `test_numbers_and_commands`. The page shows hardware, bond, fee and prices of others. It does not estimate gas or demand |
 | P2 | I start the approved software without editing measured text by hand. | `render_compose.py --market` | Partly: works, but no image with the market code is released (O6) |
 | P3 | I check my machine before I pay. I see the first failure, and for changed software the line that differs. | `timp market check <url>` | Partly: the command works, `test_provider_life_cycle`, `test_common_mistakes_get_a_sentence`. There is no released image and no published policy to check against (O6, O7) |
 | P4 | I list without asking anyone, and see my number and expiry date. Mistakes are refused before they cost money. | `timp market register` | Partly: the command works, `test_provider_life_cycle`, `test_common_mistakes_get_a_sentence`. It needs a policy too, see P3 |
@@ -38,7 +38,7 @@ and list → buy one answer from it → run a keeper → collect earnings → re
 | P14 | I leave and get my whole bond back after 7 days. A mistyped address is refused. | `exit`, `withdraw --to` | Works: `test_money_goes_to_the_named_address`, `test_bond_is_not_sent_to_a_mistyped_address` |
 | P15 | A command that did nothing never says that it worked. | all | Works: `test_commands_refuse_an_address_without_a_market`, `test_failed_transaction_is_not_reported_as_done`, `test_keeper_says_why_it_settles_nothing` |
 | P16 | Rivals cannot fill my server with idle connections or bury me under fake listings. | none | Partly: idle connections, `test_idle_connections_do_not_keep_buyers_out`. Fakes cannot hide me from buyers that used me before, `test_known_good_provider_survives_a_flood`. New buyers find me quickly only if I bond more than the fakes do |
-| P17 | I see jobs, earnings, errors and unsettled value over time. | none | Later: provider dashboard. `drain` and `GET /v1/drain` show unsettled value, [INDEXER.md](INDEXER.md) shows settled jobs |
+| P17 | I see jobs, earnings, errors and unsettled value over time. | none | Later: provider dashboard. `drain` and `GET /v1/drain` show unsettled value, the website shows settled jobs and earnings, without errors or changes over time |
 | P18 | I stop the machine for a short planned outage and lose neither money nor my place. | `drain --wait`, stop, start, `check` | Works: `test_provider_is_paid_after_a_restart`, `test_draining_machine_sends_buyers_away_without_a_bad_record`. The listing stays, and its fee keeps running. Every start downloads the model again |
 | P19 | I keep my bond and earnings under a cold key, and use another key for daily work. | `timp market daily-key` | Works: `test_daily_key_works_but_cannot_take_money`, `test_stolenDailyKeyCannotTakeOrRedirectTheBond`, `test_daily_key_drains_until_the_owner_replaces_it`, `test_ownerReplacesTheDailyKeyForAllListingsAtOnce`. The daily key updates, raises, renews and drains. Listing, leaving and collecting still need the cold key |
 | P20 | I run a fleet of machines. | one listing for each machine | Partly: they can share a payee key and one keeper (`test_changed_configuration_is_loaded_without_a_restart`). Each needs its own bond, fee and drain. A failure of one ranks the others lower too, because buyers remember the payee |
@@ -124,7 +124,7 @@ settle → send an invoice.
 | # | Story | Status |
 | --- | --- | --- |
 | O1 | I earn a listing fee, set at deployment, up to 10% of the bond per 30 days. It goes to an address that I choose, and anyone can trigger the payment. | Works: `test_reentrancy_sweepTwicePaysOnce`, `testFuzz_feeFor_isCeilAndAtMostBond`, `test_constructor_rejectsBadConfig`, `test_renew_costsTheFeeForItsOwnBond` (Solidity) |
-| O2 | I can compute my income from public data. | Works: `timp/indexer.py`, `test_the_document_has_exact_numbers`, `test_an_answer_fee_is_counted_once` |
+| O2 | I can compute my income from public data. | Works: `timp/indexer.py` and the website, `test_the_document_has_exact_numbers`, `test_an_answer_fee_is_counted_once`, `test_numbers_and_commands` |
 | O3 | I earn a share of every answer, at most 5%, fixed at deployment. | Works: `MarketChannel`, `test_feeIsSplitFromTheProvidersPart`, `test_constructorRefusesABadFee`, `invariant_conservationOfFundsWithFee` |
 | O4 | I can release a new contract version without taking anyone's money or trust. | Decided: new contracts and new servers next to the old ones, see "New versions" |
 | O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Decided: a new client version brings the new addresses and policy. Nothing announces it on the chain |
@@ -161,9 +161,9 @@ a new client version that knows their addresses and policy.
 | # | Software | Needed for | Status |
 | --- | --- | --- | --- |
 | N1 | **Indexer.** `timp/indexer.py` reads the events of both contracts: listings, bonds, settled amounts, fees. Anyone can run it, and no client depends on it. See [INDEXER.md](INDEXER.md). | N2, N4, O2 | Works: `test_the_document_has_exact_numbers`, `test_continuing_equals_indexing_from_scratch` |
-| N2 | **Website.** For providers: requirements, current prices, my listing and earnings. For users: models, prices, how to start. | P1 | Missing. The present sites know one fixed machine. Later: a dashboard for each provider |
+| N2 | **Website.** For providers: requirements, current prices, my listing and earnings. For users: models, prices, how to start. | P1 | Works, not hosted: `website/`, see [INDEXER.md](INDEXER.md#website). `test_hostile_text_stays_text`, `test_numbers_and_commands`, `test_states` |
 | N3 | **Alerts** for expiry of a listing, unsettled jobs, low gas and low balance. One webhook, see "Alerts" in [MARKET.md](MARKET.md). | P13, K9, T8 | Works: `test_problem_is_told_once_an_hour_and_when_it_is_over`, `test_slow_webhook_delays_nobody_and_gets_no_copies`, `test_restart_neither_repeats_an_alert_nor_forgets_its_end`, and the tests of K9, T8 and P13 |
-| N4 | **Analytics** for the creator: income, active providers, volume, new and returning wallets. Public data only, never prompts. | O2 | Partly: the numbers are in the file of the indexer. No page shows them |
+| N4 | **Analytics** for the creator: income, active providers, volume, new and returning wallets. Public data only, never prompts. | O2 | Works, not hosted: part of the website, `test_numbers_and_commands` |
 | N5 | **Prober.** Regularly runs `timp market check` and buys a small answer from every listing. Publishes uptime, speed and the result of the check. | N6 | Later. `timp market check` is free and anybody can run it |
 | N6 | **Reputation.** Each client keeps its own record of failures, which nobody can fake. A public score may only use what costs something to fake: probe results, bond, age of the listing. Volume, number of jobs and number of buyers do not count: a provider can buy from itself for little more than gas. | C4 | Partly: the private record works, `test_second_name_does_not_clear_a_bad_record`. Later: a public score |
 | N7 | **Faucet and test market**, so that every journey can be walked without real money. | all | Partly: faucet exists, market is not deployed |
