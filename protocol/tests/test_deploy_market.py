@@ -19,6 +19,7 @@ PROTOCOL = Path(__file__).resolve().parents[1]
 DEPLOYER = Account.create()
 KEY = "0x" + DEPLOYER.key.hex().removeprefix("0x")
 RECIPIENT = Account.create().address
+SAFE = Account.create().address
 
 
 @pytest.fixture(scope="module")
@@ -40,6 +41,7 @@ def chain(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Any, dict[
         env = {
             "RPC_URL": rpc_url, "EXPECTED_CHAIN_ID": str(w3.eth.chain_id), "PRIVATE_KEY": KEY, "TOKEN_ADDRESS": usdc.address,
             "MIN_BOND_MICRO_USDC": "25000000", "LISTING_FEE_BPS": "100", "ANSWER_FEE_BPS": "0", "FEE_RECIPIENT": RECIPIENT,
+            "BLOCKLIST_OWNER": SAFE,
         }  # fmt: skip
         yield w3, env, root
     finally:
@@ -53,7 +55,7 @@ def _run(root: Path, env: dict[str, str], *args: str) -> subprocess.CompletedPro
                           start_new_session=True)  # fmt: skip
 
 
-def test_both_contracts_are_deployed_and_recorded(chain: Any) -> None:
+def test_all_contracts_are_deployed_and_recorded(chain: Any) -> None:
     w3, env, root = chain
     # The committed record, which must stay as it is.
     (root / "deployments").mkdir()
@@ -75,6 +77,9 @@ def test_both_contracts_are_deployed_and_recorded(chain: Any) -> None:
         assert (contract.feeBps().call(), contract.feeRecipient().call(), contract.token().call()) == (
             fee, RECIPIENT, env["TOKEN_ADDRESS"],
         )  # fmt: skip
+    abi = devnet._load_artifact("SoftwareBlocklist")["abi"]
+    blocklist = w3.eth.contract(address=w3.to_checksum_address(record["software_blocklist"]), abi=abi)
+    assert blocklist.functions.owner().call() == SAFE
     assert record["min_bond_micro_usdc"] == 25_000_000
 
     again = _run(root, {**env, "DEPLOYMENT_OUT": str(existing)})
@@ -88,6 +93,8 @@ def test_both_contracts_are_deployed_and_recorded(chain: Any) -> None:
         ({"ANSWER_FEE_BPS": ""}, "ANSWER_FEE_BPS is not set"),
         ({"FEE_RECIPIENT": ""}, "FEE_RECIPIENT is not set"),
         ({"FEE_RECIPIENT": RECIPIENT.lower()}, "FEE_RECIPIENT is not a checksummed address"),
+        ({"BLOCKLIST_OWNER": ""}, "BLOCKLIST_OWNER is not set"),
+        ({"BLOCKLIST_OWNER": SAFE.lower()}, "BLOCKLIST_OWNER is not a checksummed address"),
         ({"ANSWER_FEE_BPS": "501"}, "at most 500"),
         ({"LISTING_FEE_BPS": "1%"}, "whole number"),
         ({"EXPECTED_CHAIN_ID": "8453"}, "EXPECTED_CHAIN_ID is 8453"),
@@ -103,6 +110,15 @@ def test_deployment_stops_before_it_sends_anything(chain: Any, change: dict[str,
     block = w3.eth.block_number
     result = _run(root, {**env, **change})
     assert result.returncode == 1 and message in result.stderr, result.stderr
+    assert w3.eth.block_number == block
+
+
+def test_mainnet_blocklist_needs_an_existing_safe(chain: Any, tmp_path: Path) -> None:
+    w3, env, root = chain
+    _shim(tmp_path, "cast", '[ "$1" = chain-id ] && echo 8453 && exit 0\nexec "$REAL" "$@"')
+    block = w3.eth.block_number
+    result = _run(root, {**env, "EXPECTED_CHAIN_ID": "8453", "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert result.returncode == 1 and "there is no Safe at BLOCKLIST_OWNER" in result.stderr
     assert w3.eth.block_number == block
 
 
@@ -137,7 +153,7 @@ def test_sent_contracts_are_recorded_when_the_deployment_breaks_off(
     result = _run(root, {**env, "DEPLOYMENT_OUT": str(out), "PATH": f"{tmp_path}:{os.environ['PATH']}"})
     assert result.returncode != 0
     record = json.loads(out.read_text())
-    for key in ("provider_market", "market_channel"):
+    for key in ("provider_market", "market_channel", "software_blocklist"):
         assert w3.eth.get_code(w3.to_checksum_address(record[key])) and record[f"{key}_confirmed"] is node_answers
     assert "nothing was deployed" not in result.stderr
 
@@ -161,7 +177,7 @@ json.dump(d, open("{run}", "w"))'"""
     result = _run(root, {**env, "DEPLOYMENT_OUT": str(out), "PATH": f"{tmp_path}:{os.environ['PATH']}"})
     assert result.returncode != 0 and "nothing was deployed" not in result.stderr
     record = json.loads(out.read_text())
-    for key in ("provider_market", "market_channel"):
+    for key in ("provider_market", "market_channel", "software_blocklist"):
         assert w3.eth.get_code(w3.to_checksum_address(record[key])) and record[f"{key}_confirmed"] is True
 
 

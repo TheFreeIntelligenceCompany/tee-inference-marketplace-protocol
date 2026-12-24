@@ -21,6 +21,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import copy
 from dataclasses import dataclass, replace
 import datetime
 from email.utils import parsedate_to_datetime
@@ -1461,6 +1462,7 @@ class InferenceStreamChunk:
     delta_tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     result: InferenceResult | None = None
+    counts: MeterCounts | None = None  # Everything up to here, if the model server says so.
 
 
 def _merge_tool_call_deltas(
@@ -1701,6 +1703,7 @@ class OpenAICompatBackend(InferenceBackend):
         require_cached_tokens: bool = False,
         require_reasoning_tokens: bool = False,
         send_cache_salt: bool = False,
+        continuous_usage: bool = False,
         extra_headers: Mapping[str, str] | None = None,
         max_response_bytes: int = DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES,
         max_error_bytes: int = DEFAULT_MAX_UPSTREAM_ERROR_BYTES,
@@ -1721,6 +1724,8 @@ class OpenAICompatBackend(InferenceBackend):
         self.require_cached_tokens = bool(require_cached_tokens)
         self.require_reasoning_tokens = bool(require_reasoning_tokens)
         self.send_cache_salt = send_cache_salt
+        # vLLM then counts in every event, so that an answer that ends early has an exact price.
+        self.continuous_usage = continuous_usage
         self.extra_headers = dict(extra_headers or {})
         self.max_response_bytes = max(1024, int(max_response_bytes))
         self.max_error_bytes = max(256, int(max_error_bytes))
@@ -1839,6 +1844,13 @@ class OpenAICompatBackend(InferenceBackend):
             visible=completion_tokens - reasoning_tokens,
             reasoning=reasoning_tokens,
         )
+
+    def _counts_so_far(self, usage: Any) -> MeterCounts | None:
+        """Counts in the middle of an answer. vLLM names the cached part of the prompt only at the end."""
+        try:
+            return self.parse_usage(usage, require_reasoning_tokens=self.require_reasoning_tokens)
+        except ValueError:
+            return None
 
     def generate(self, request: InferenceRequest) -> InferenceResult:
         payload: dict[str, Any] = {
@@ -2004,7 +2016,10 @@ class OpenAICompatBackend(InferenceBackend):
             "model": self.upstream_model or request.model,
             "messages": list(request.messages),
             "stream": True,
-            "stream_options": {"include_usage": True},
+            "stream_options": {
+                "include_usage": True,
+                **({"continuous_usage_stats": True} if self.continuous_usage else {}),
+            },
             "max_tokens": request.max_tokens,
         }
         if request.temperature is not None:
@@ -2042,19 +2057,20 @@ class OpenAICompatBackend(InferenceBackend):
         finish_reason: str | None = None
         usage_obj: dict[str, Any] | None = None
         total_bytes = 0
+        max_bytes = 4 * self.max_response_bytes  # Every token comes in an event of about 300 bytes.
 
         try:
             with urllib_request.urlopen(req, timeout=self.timeout) as resp:
                 while True:
-                    raw_line = resp.readline(min(65_536, self.max_response_bytes + 1))
+                    raw_line = resp.readline(min(65_536, max_bytes + 1))
                     if not raw_line:
                         break
                     total_bytes += len(raw_line)
-                    if total_bytes > self.max_response_bytes:
+                    if total_bytes > max_bytes:
                         raise ProviderError(
                             HTTPStatus.BAD_GATEWAY,
                             "upstream_response_too_large",
-                            f"upstream SSE stream exceeded {self.max_response_bytes} byte limit",
+                            f"upstream SSE stream exceeded {max_bytes} byte limit",
                         )
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
@@ -2134,6 +2150,7 @@ class OpenAICompatBackend(InferenceBackend):
                                         delta_tool_calls=[dict(tc) for tc in d_tool_calls]
                                         if d_tool_calls
                                         else None,
+                                        counts=self._counts_so_far(chunk_usage),
                                     )
                             c_finish = choice.get("finish_reason")
                             if c_finish is not None:
@@ -2815,6 +2832,7 @@ class ProviderConfig:
     rates: tuple[int, int, int, int]
     min_margin_seconds: int = 90
     outbox_bearer_token: str | None = None
+    market_address: str | None = None  # Open market only: where the payee names its daily key.
     max_request_bytes: int = 1_048_576
     require_request_binding: bool = True
     allow_eip1271: bool = False
@@ -3256,16 +3274,38 @@ class ProviderService:
         """
         return self.config.min_margin_seconds + float(getattr(self.backend, "timeout", 0.0))
 
+    def _is_daily_key(self, signer: str) -> bool:
+        """Ask the market contract. Anybody can sign something, so these questions share a few slots."""
+        w3 = getattr(self.verifier, "w3", None)
+        if w3 is None or not self.config.market_address:
+            return False
+        if not self._unpaid_slots.acquire(timeout=1.0):
+            raise ProviderError(HTTPStatus.SERVICE_UNAVAILABLE, "server_busy", "too many unverified requests")
+        try:
+            from timp.market import daily_key
+
+            return daily_key(w3, self.config.market_address, self.config.provider_address) == signer
+        except Exception as exc:
+            logging.getLogger(__name__).warning("could not read the daily key: %s", type(exc).__name__)
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE, "rpc_unavailable", "could not read the daily key; check TIMP_MARKET_ADDRESS and the blockchain node of this machine"
+            ) from None
+        finally:
+            self._unpaid_slots.release()
+
     def check_owner(self, signature: Any) -> None:
-        """Require the payee's signature. Holders of the outbox token must not be able to stop the machine."""
+        """Require the signature of the payee or its daily key. The outbox token must not be able to stop the machine."""
         text = f"TIMP drain {self.signer.address}"
         try:
             signer = Account.recover_message(encode_defunct(text=text), signature=signature)
         except Exception:
             signer = None
-        if signer != self.config.provider_address:
+        if signer != self.config.provider_address and (signer is None or not self._is_daily_key(signer)):
             raise ProviderError(
-                HTTPStatus.FORBIDDEN, "forbidden", f"needs the payee key's EIP-191 signature of {text!r}"
+                HTTPStatus.FORBIDDEN,
+                "forbidden",
+                f"needs an EIP-191 signature of {text!r} by the payee key, or by its daily key if the operator settings "
+                "of this machine have TIMP_MARKET_ADDRESS",
             )
 
     def drain(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -3951,12 +3991,6 @@ class ProviderService:
                 "synthetic_execution_stream_unsupported",
                 "the synthetic execution profile only supports non-streaming requests",
             )
-        if self.execution_profile is not None:
-            raise ProviderError(
-                HTTPStatus.BAD_REQUEST,
-                "execution_profile_stream_unsupported",
-                "strict confidential execution evidence requires non-streaming requests",
-            )
         channel, voucher, voucher_sig, reader_pk = self._parse_voucher(payload)
 
         model = str(payload.get("model") or self.config.model_id)
@@ -4011,6 +4045,15 @@ class ProviderService:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            if self.execution_profile is not None:
+                assert normalized_settings is not None
+                expected_job = create_job_commitment(
+                    expected_job,
+                    model_id=self.execution_profile.model_id,
+                    runtime_id=self.execution_profile.runtime_id,
+                    settings_id=bytes.fromhex(normalized_settings.digest),
+                    policy_id=self.execution_profile.bound_policy_id,
+                ).job_id
             if expected_job != voucher.job:
                 raise ProviderError(
                     HTTPStatus.BAD_REQUEST,
@@ -4337,7 +4380,10 @@ class ProviderService:
         def _live_generator() -> Iterator[dict[str, Any]]:
             committed = False
             partial_commit_attempted = False
-            margin_stopped = False
+            ended_early = False
+            counts_so_far: MeterCounts | None = None
+            pending: list[dict[str, Any]] = []
+            payable = False
             emitted_any_delta = False
             emitted_content_chunks: int = 0
             emitted_reasoning_chunks: int = 0
@@ -4346,6 +4392,10 @@ class ProviderService:
             emitted_tool_calls_acc: dict[int, dict[str, Any]] = {}
             e2ee_chunk_seq: int = 0
             result: InferenceResult | None = None
+            give_up = math.inf
+            if self.execution_profile is not None:
+                # As in `handle_infer`, where this limits the whole answer. It holds a slot of the server.
+                give_up = time.monotonic() + float(getattr(self.backend, "timeout", math.inf))
 
             def _seal_stream_chunk(chunk_fields: dict[str, Any]) -> str:
                 nonlocal e2ee_chunk_seq
@@ -4411,17 +4461,143 @@ class ProviderService:
                     out["tool_calls"] = d_tool_calls
                 return out
 
+            def _encode_delivery(delivery: Mapping[str, Any], status: str = "complete") -> bytes:
+                if self.execution_profile is not None:
+                    assert normalized_settings is not None
+                    return self.execution_profile.encode_result(
+                        channel=channel,
+                        job_id=voucher.job,
+                        settings_id=bytes.fromhex(normalized_settings.digest),
+                        result={"status": status, **delivery},
+                    )
+                return json.dumps(delivery, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+            room = 0
+
+            def _room_for_text() -> int:
+                """Bytes of text that fit into one signed answer."""
+                most = (1 << 32) - 1
+                empty = _build_stream_delivery_payload(
+                    d_model=max(model, self.config.model_id, *self.config.allowed_model_aliases, key=len),
+                    d_content="",
+                    d_finish_reason="tool_calls",
+                    d_counts=MeterCounts(most, most, most, most),
+                    d_reasoning="",
+                    d_tool_calls=[],
+                )
+                free = MAX_PACKAGE - _DELIVERY_ENCRYPTION_OVERHEAD_BYTES - len(_encode_delivery(empty))
+                # Sealing encodes the text in base64 twice.
+                return free if e2ee_req is None else free * 9 // 16 - 8
+
+            def _size(value: Any) -> int:
+                """Bytes that this adds to the signed answer. Raises if it cannot be encoded."""
+                plain = self.execution_profile is not None and e2ee_req is None
+                return len(json.dumps(value, ensure_ascii=not plain, separators=(",", ":")).encode("utf-8")) - 2
+
+            def _cut_to_room(text: str) -> str:
+                nonlocal room
+                try:
+                    size = _size(text)
+                    if size <= room:
+                        room -= size
+                        return text
+                except UnicodeEncodeError:
+                    pass
+                for end, char in enumerate(text):
+                    try:
+                        size = _size(char)
+                    except UnicodeEncodeError:
+                        size = room + 1
+                    if size > room:
+                        return text[:end]
+                    room -= size
+                return text
+
+            def _tool_calls_fit(deltas: list[dict[str, Any]]) -> bool:
+                nonlocal room
+                merged = copy.deepcopy(emitted_tool_calls_acc)
+                _merge_tool_call_deltas(merged, deltas)
+                try:
+                    size = _size(_finalize_merged_tool_calls(merged) or [])
+                    size -= _size(_finalize_merged_tool_calls(emitted_tool_calls_acc) or [])
+                except UnicodeEncodeError:
+                    return False
+                if size > room:
+                    return False
+                room -= size
+                return True
+
             def _margin_breached() -> bool:
+                if time.monotonic() > give_up:
+                    return True
                 now_ts = self.clock()
                 remaining_window = voucher.valid_until - now_ts
                 channel_remaining = state.terms.deadline - now_ts
                 return min(remaining_window, channel_remaining) <= self.config.min_margin_seconds
 
+            def _now() -> float:
+                try:
+                    return max(self.clock(), self.verifier.current_timestamp())
+                except Exception:  # The work is done. Charge for it even if the node does not answer.
+                    return self.clock()
+
+            def _counts_until_now() -> MeterCounts:
+                """Counts for an answer that ends here: exact ones, or a lower bound from what was sent."""
+                if counts_so_far is not None:
+                    return counts_so_far
+                prompt_lower = max(
+                    1,
+                    sum(
+                        len(str(m.get("content") or "").encode("utf-8"))
+                        for m in inf_req.messages
+                    )
+                    // 4,
+                )
+                if self.config.rates[1] <= self.config.rates[0]:
+                    uncached_lower = 0
+                    cached_lower = prompt_lower
+                else:
+                    uncached_lower = prompt_lower
+                    cached_lower = 0
+                visible_lower = (
+                    min(
+                        emitted_content_chunks,
+                        max(1, len("".join(emitted_content_parts).encode("utf-8")) // 4),
+                    )
+                    if emitted_content_chunks > 0
+                    else 0
+                )
+                reasoning_lower = (
+                    min(
+                        emitted_reasoning_chunks,
+                        max(1, len("".join(emitted_reasoning_parts).encode("utf-8")) // 4),
+                    )
+                    if emitted_reasoning_chunks > 0
+                    else 0
+                )
+                return MeterCounts(
+                    uncached=uncached_lower,
+                    cached=cached_lower,
+                    visible=min(effective_max_tokens, visible_lower),
+                    reasoning=min(effective_max_tokens, reasoning_lower),
+                )
+
+            def _when_payable(chunk: dict[str, Any]) -> list[dict[str, Any]]:
+                """Hold text back while it costs less than 1 micro-USDC. Nobody could charge for it."""
+                nonlocal payable
+                pending.append(chunk)
+                counts, rates = _counts_until_now(), self.config.rates
+                # Only the end says how much of the prompt was cached, so assume the cheapest case.
+                rates = (min(rates[:2]), min(rates[:2]), rates[2], rates[3])
+                payable = payable or compute_charge(counts, rates) > 0
+                ready = pending[:] if payable else []
+                del pending[: len(ready)]
+                return ready
+
             def _commit_emitted_partial() -> dict[str, Any] | None:
                 """Commit a collectible ClaimEnvelope for already-emitted deltas on disconnect/timeout."""
                 try:
-                    chain_now = self.verifier.current_timestamp()
-                    effective_now = max(self.clock(), chain_now)
+                    effective_now = _now()
                     if effective_now >= voucher.valid_until or effective_now >= state.terms.deadline:
                         return None
 
@@ -4442,42 +4618,7 @@ class ProviderService:
                         partial_tool_calls = _finalize_merged_tool_calls(emitted_tool_calls_acc)
                         partial_finish_reason = "length"
                         partial_model = model
-                        prompt_lower = max(
-                            1,
-                            sum(
-                                len(str(m.get("content") or "").encode("utf-8"))
-                                for m in inf_req.messages
-                            )
-                            // 4,
-                        )
-                        if self.config.rates[1] <= self.config.rates[0]:
-                            uncached_lower = 0
-                            cached_lower = prompt_lower
-                        else:
-                            uncached_lower = prompt_lower
-                            cached_lower = 0
-                        visible_lower = (
-                            min(
-                                emitted_content_chunks,
-                                max(1, len(partial_content.encode("utf-8")) // 4),
-                            )
-                            if emitted_content_chunks > 0
-                            else 0
-                        )
-                        reasoning_lower = (
-                            min(
-                                emitted_reasoning_chunks,
-                                max(1, len((partial_reasoning or "").encode("utf-8")) // 4),
-                            )
-                            if emitted_reasoning_chunks > 0
-                            else 0
-                        )
-                        raw_counts = MeterCounts(
-                            uncached=uncached_lower,
-                            cached=cached_lower,
-                            visible=min(effective_max_tokens, visible_lower),
-                            reasoning=min(effective_max_tokens, reasoning_lower),
-                        )
+                        raw_counts = _counts_until_now()
 
                     p_counts, p_charge = self._cap_counts_to_ceiling(
                         raw_counts, self.config.rates, voucher.ceiling
@@ -4493,11 +4634,7 @@ class ProviderService:
                         d_reasoning=partial_reasoning,
                         d_tool_calls=partial_tool_calls,
                     )
-                    p_plaintext = json.dumps(
-                        p_payload,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
+                    p_plaintext = _encode_delivery(p_payload, "complete" if result is not None else "partial")
                     p_encrypted, p_release_key = encrypt_delivery(
                         channel, voucher.job, reader_pk, p_plaintext
                     )
@@ -4519,14 +4656,23 @@ class ProviderService:
                         encrypted=p_encrypted,
                         release_key=p_release_key,
                     )
+                    openai_usage = self._counts_to_openai_usage(p_counts)
                     self.journal.commit_envelope(
                         envelope=p_envelope,
                         buyer=state.buyer,
                         actual_charge=p_charge,
                         now=effective_now,
+                        # A buyer that lost its connection gets the same text again, for the same payment.
+                        idempotent_stream=None
+                        if idem_key is None
+                        else {
+                            "idempotency_key": idem_key,
+                            "model": partial_model,
+                            "finish_reason": partial_finish_reason,
+                            "usage": openai_usage,
+                        },
                     )
                     env_dict = envelope_to_dict(p_envelope)
-                    openai_usage = self._counts_to_openai_usage(p_counts)
                     return {
                         "id": comp_id,
                         "object": "chat.completion.chunk",
@@ -4553,6 +4699,8 @@ class ProviderService:
                     return None
 
             try:
+                # What was sent cannot be taken back, so stop before the answer is too long to deliver.
+                room = _room_for_text()
                 yield {
                     "id": comp_id,
                     "object": "chat.completion.chunk",
@@ -4564,59 +4712,78 @@ class ProviderService:
                 backend_stream = self.backend.generate_stream(inf_req)
                 try:
                     for chunk in backend_stream:
+                        counts_so_far = chunk.counts or counts_so_far
                         if chunk.delta_reasoning_content:
                             if _margin_breached():
-                                margin_stopped = True
+                                ended_early = True
                                 break
-                            emitted_reasoning_parts.append(chunk.delta_reasoning_content)
+                            text = _cut_to_room(chunk.delta_reasoning_content)
+                            if not text:
+                                ended_early = True
+                                break
+                            emitted_reasoning_parts.append(text)
                             emitted_reasoning_chunks += 1
                             emitted_any_delta = True
                             delta_obj = (
-                                {"content": _seal_stream_chunk({"reasoning_content": chunk.delta_reasoning_content})}
+                                {"content": _seal_stream_chunk({"reasoning_content": text})}
                                 if e2ee_req is not None
-                                else {"reasoning_content": chunk.delta_reasoning_content}
+                                else {"reasoning_content": text}
                             )
-                            yield {
-                                "id": comp_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": delta_obj,
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
+                            yield from _when_payable(
+                                {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
+                            if len(text) < len(chunk.delta_reasoning_content):
+                                ended_early = True
+                                break
                         if chunk.delta_content:
                             if _margin_breached():
-                                margin_stopped = True
+                                ended_early = True
                                 break
-                            emitted_content_parts.append(chunk.delta_content)
+                            text = _cut_to_room(chunk.delta_content)
+                            if not text:
+                                ended_early = True
+                                break
+                            emitted_content_parts.append(text)
                             emitted_content_chunks += 1
                             emitted_any_delta = True
                             delta_obj = (
-                                {"content": _seal_stream_chunk({"content": chunk.delta_content})}
+                                {"content": _seal_stream_chunk({"content": text})}
                                 if e2ee_req is not None
-                                else {"content": chunk.delta_content}
+                                else {"content": text}
                             )
-                            yield {
-                                "id": comp_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": delta_obj,
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
+                            yield from _when_payable(
+                                {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
+                            if len(text) < len(chunk.delta_content):
+                                ended_early = True
+                                break
                         if chunk.delta_tool_calls:
-                            if _margin_breached():
-                                margin_stopped = True
+                            if _margin_breached() or not _tool_calls_fit(chunk.delta_tool_calls):
+                                ended_early = True
                                 break
                             _merge_tool_call_deltas(emitted_tool_calls_acc, chunk.delta_tool_calls)
                             emitted_content_chunks += 1
@@ -4626,19 +4793,21 @@ class ProviderService:
                                 if e2ee_req is not None
                                 else {"tool_calls": chunk.delta_tool_calls}
                             )
-                            yield {
-                                "id": comp_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": delta_obj,
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
+                            yield from _when_payable(
+                                {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
                         if chunk.result is not None:
                             result = chunk.result
                 finally:
@@ -4646,12 +4815,15 @@ class ProviderService:
                     if callable(close_backend):
                         close_backend()
 
-                if margin_stopped:
+                if ended_early:
                     partial_commit_attempted = True
-                    if emitted_any_delta and self.clock() < min(voucher.valid_until, state.terms.deadline):
+                    in_time = self.clock() < min(voucher.valid_until, state.terms.deadline)
+                    # The model may have worked without a word that could be sent, such as a very long tool call.
+                    if in_time and (emitted_any_delta or self.execution_profile is not None):
                         terminal_chunk = _commit_emitted_partial()
                         if terminal_chunk is not None:
                             committed = True
+                            yield from pending
                             yield terminal_chunk
                     return
 
@@ -4693,8 +4865,7 @@ class ProviderService:
                         f"computed charge {actual_charge} exceeds voucher ceiling {voucher.ceiling}",
                     )
 
-                post_now = max(self.clock(), self.verifier.current_timestamp())
-                if post_now + self.config.min_margin_seconds >= voucher.valid_until:
+                if _now() + self.config.min_margin_seconds >= voucher.valid_until:
                     raise ProviderError(
                         HTTPStatus.GATEWAY_TIMEOUT,
                         "settlement_window_expired",
@@ -4709,13 +4880,8 @@ class ProviderService:
                     d_reasoning=result.reasoning_content,
                     d_tool_calls=result.tool_calls,
                 )
-                plaintext = json.dumps(
-                    delivery_payload,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-
                 try:
+                    plaintext = _encode_delivery(delivery_payload)
                     encrypted, release_key = encrypt_delivery(channel, voucher.job, reader_pk, plaintext)
                 except ValueError as exc:
                     raise ProviderError(
@@ -4780,6 +4946,7 @@ class ProviderService:
                             self._stream_replay_cache.popitem(last=False)
 
                 env_dict = envelope_to_dict(envelope)
+                yield from pending
                 yield {
                     "id": comp_id,
                     "object": "chat.completion.chunk",
@@ -5859,7 +6026,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         self.server.keep_connection(self.client_address)
 
     def _require_drain_auth(self) -> None:
-        """Earnings are nobody else's business: accept the payee's signature or the keeper's token."""
+        """Earnings are nobody else's business: accept the signature that drains, or the keeper's token."""
         kind, _, signature = self.headers.get("Authorization", "").partition(" ")
         if kind != "TIMP-Drain":
             self._require_outbox_auth()
@@ -6016,7 +6183,7 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         except ProviderError as exc:
             try:
                 err_frame = (
-                    f"data: {json.dumps({'error': {'code': exc.code, 'message': exc.message}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'code': exc.code, 'message': exc.message, 'status': int(exc.status)}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 self.wfile.write(err_frame)
                 self.wfile.flush()
@@ -6084,7 +6251,7 @@ def _parse_confirmations_env(raw: str | None) -> int | None:
 
 
 def _load_operator_settings(path: Path = Path("/run/timp-operator.json")) -> None:
-    """Read the two settings that an open-market operator supplies outside the measured compose file.
+    """Read the settings that an open-market operator supplies outside the measured compose file.
 
     Market machines have no key service, so dstack cannot give them encrypted variables. Nothing
     here may affect what the provider does with prompts: a dishonest RPC can only deny service.
@@ -6096,6 +6263,11 @@ def _load_operator_settings(path: Path = Path("/run/timp-operator.json")) -> Non
         if not isinstance(settings.get(name), str) or not settings[name]:
             raise ValueError(f"operator settings need {name}")
         os.environ[name] = settings[name]
+    market = settings.get("TIMP_MARKET_ADDRESS")  # Optional: lets the payee's daily key drain the machine.
+    if market:
+        from timp.market import _address
+
+        os.environ["TIMP_MARKET_ADDRESS"] = _address(market)
 
 
 def _build_service_from_env() -> ProviderService:
@@ -6166,6 +6338,7 @@ def _build_service_from_env() -> ProviderService:
         rates=rates,
         min_margin_seconds=int(os.environ.get("TIMP_MIN_MARGIN_SECONDS", "90")),
         outbox_bearer_token=outbox_token,
+        market_address=os.environ.get("TIMP_MARKET_ADDRESS") or None,
         allowed_model_aliases=allowed_aliases,
         max_concurrent_attestations=int(os.environ.get("TIMP_MAX_CONCURRENT_ATTESTATIONS", "2")),
         max_attestations_per_minute=int(os.environ.get("TIMP_MAX_ATTESTATIONS_PER_MINUTE", "60")),
@@ -6203,6 +6376,8 @@ def _build_service_from_env() -> ProviderService:
             require_cached_tokens=require_cached_tokens,
             require_reasoning_tokens=require_reasoning_tokens,
             send_cache_salt=send_cache_salt,
+            # Other model servers may refuse the option. With an execution profile, it is our vLLM.
+            continuous_usage=bool(os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip()),
         )
     elif backend_kind == "dev":
         backend = DeterministicDevBackend(model_id=model_id)

@@ -1,0 +1,4 @@
+# Checks Intel's signature of a market machine. The version is the one in pyproject.toml.
+# The other packages of the image come from enclave/requirements-enclave.txt.
+dcap-qvl==0.7.1 \
+    --hash=sha256:0411ae71234f95d779e424a0e21e93f52098e9b95f09f18ea200d495a4c9138e

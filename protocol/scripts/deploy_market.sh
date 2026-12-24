@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploy ProviderMarket and MarketChannel together, via Foundry. See usage() below.
+# Deploy ProviderMarket, MarketChannel and SoftwareBlocklist together, via Foundry. See usage() below.
 
 usage() {
   cat <<'USAGE'
@@ -17,10 +17,12 @@ Required environment variables. None has a default, because no value can be chan
   ANSWER_FEE_BPS       Creator's share of each answer, in basis points (0 to 500)
   FEE_RECIPIENT        Address that receives both fees, with checksum capitals. It must be a wallet that can call
                        withdraw on MarketChannel, so not a deposit address of an exchange.
+  BLOCKLIST_OWNER      Address that can block approved software, with checksum capitals. On Base mainnet it must be a
+                       Safe that already exists on that chain.
 
 Optional environment variables:
   DEPLOYMENT_OUT       New file for the record (default: deployments/market-<chain id>-<UTC time>.json)
-  BASESCAN_API_KEY     If set, verifies both contracts on Basescan
+  BASESCAN_API_KEY     If set, verifies the contracts on Basescan
 
 Options:
   --dry-run            Simulate without sending a transaction or writing a record
@@ -43,7 +45,7 @@ fail() {
 }
 
 missing=0
-for name in RPC_URL EXPECTED_CHAIN_ID PRIVATE_KEY TOKEN_ADDRESS MIN_BOND_MICRO_USDC LISTING_FEE_BPS ANSWER_FEE_BPS FEE_RECIPIENT; do
+for name in RPC_URL EXPECTED_CHAIN_ID PRIVATE_KEY TOKEN_ADDRESS MIN_BOND_MICRO_USDC LISTING_FEE_BPS ANSWER_FEE_BPS FEE_RECIPIENT BLOCKLIST_OWNER; do
   if [[ -z "${!name:-}" ]]; then
     echo "Error: ${name} is not set. It has no default." >&2
     missing=1
@@ -64,15 +66,15 @@ done
 [[ "${MIN_BOND_MICRO_USDC}" -gt 0 ]] || fail "MIN_BOND_MICRO_USDC must be above 0."
 [[ "${LISTING_FEE_BPS}" -le 1000 ]] || fail "LISTING_FEE_BPS must be at most 1000."
 [[ "${ANSWER_FEE_BPS}" -le 500 ]] || fail "ANSWER_FEE_BPS must be at most 500."
-for name in TOKEN_ADDRESS FEE_RECIPIENT; do
-  # The checksum shows a typing error, which would send every fee to nobody.
+for name in TOKEN_ADDRESS FEE_RECIPIENT BLOCKLIST_OWNER; do
+  # The checksum shows a typing error, which would send every fee to nobody, or let nobody block software.
   [[ "$(cast to-check-sum-address "${!name}" 2>/dev/null)" == "${!name}" ]] \
     || fail "${name} is not a checksummed address: '${!name}'."
 done
 # Checked here because forge prints a malformed key in its error message.
 [[ "${PRIVATE_KEY}" =~ ^(0[xX])?[0-9a-fA-F]{64}$ ]] || fail "PRIVATE_KEY is not a 32-byte hex key."
 [[ "${PRIVATE_KEY}" == 0x* || "${PRIVATE_KEY}" == 0X* ]] || PRIVATE_KEY="0x${PRIVATE_KEY}"
-export PRIVATE_KEY TOKEN_ADDRESS MIN_BOND_MICRO_USDC LISTING_FEE_BPS ANSWER_FEE_BPS FEE_RECIPIENT EXPECTED_CHAIN_ID
+export PRIVATE_KEY TOKEN_ADDRESS MIN_BOND_MICRO_USDC LISTING_FEE_BPS ANSWER_FEE_BPS FEE_RECIPIENT BLOCKLIST_OWNER EXPECTED_CHAIN_ID
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROTOCOL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -87,6 +89,11 @@ CHAIN_ID="$(cast chain-id --rpc-url "${RPC_URL}" | tr -d '[:space:]')"
 
 [[ "$(cast call "${TOKEN_ADDRESS}" "decimals()(uint8)" --rpc-url "${RPC_URL}" 2>/dev/null)" == "6" ]] \
   || fail "TOKEN_ADDRESS ${TOKEN_ADDRESS} is not a token with 6 decimals, as USDC is."
+if [[ "${CHAIN_ID}" == "8453" ]]; then
+  # A Safe answers this. A wallet, another contract or a failing node does not.
+  [[ "$(cast call "${BLOCKLIST_OWNER}" "getThreshold()(uint256)" --rpc-url "${RPC_URL}" 2>/dev/null)" =~ ^[1-9] ]] \
+    || fail "there is no Safe at BLOCKLIST_OWNER ${BLOCKLIST_OWNER} on chain ${CHAIN_ID}."
+fi
 
 # Decide on the record before anything is sent, so that a finished deployment is always recorded.
 OUT="${DEPLOYMENT_OUT:-${PROTOCOL_DIR}/deployments/market-${CHAIN_ID}-$(date -u +%Y%m%dT%H%M%SZ).json}"
@@ -95,6 +102,7 @@ OUT="${DEPLOYMENT_OUT:-${PROTOCOL_DIR}/deployments/market-${CHAIN_ID}-$(date -u 
 
 echo "[deploy-market] Chain ${CHAIN_ID}, token ${TOKEN_ADDRESS}, minimum bond ${MIN_BOND_MICRO_USDC} micro-USDC"
 echo "[deploy-market] Listing fee ${LISTING_FEE_BPS} bps, answer fee ${ANSWER_FEE_BPS} bps, both to ${FEE_RECIPIENT}"
+echo "[deploy-market] Software can be blocked by ${BLOCKLIST_OWNER}"
 
 FORGE_ARGS=(script "script/DeployMarket.s.sol:DeployMarket" --rpc-url "${RPC_URL}")
 if [[ "${DRY_RUN}" -ne 1 ]]; then
@@ -150,6 +158,7 @@ record = {
     "listing_fee_bps": int(env["LISTING_FEE_BPS"]),
     "answer_fee_bps": int(env["ANSWER_FEE_BPS"]),
     "fee_recipient": env["FEE_RECIPIENT"],
+    "blocklist_owner": env["BLOCKLIST_OWNER"],
     "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 sent = confirmed = 0
@@ -171,7 +180,11 @@ def is_deployed(address):
 
 
 for tx in run["transactions"]:
-    key = {"ProviderMarket": "provider_market", "MarketChannel": "market_channel"}.get(tx.get("contractName"))
+    key = {
+        "ProviderMarket": "provider_market",
+        "MarketChannel": "market_channel",
+        "SoftwareBlocklist": "software_blocklist",
+    }.get(tx.get("contractName"))
     if key is None:
         continue
     if not tx.get("hash"):
@@ -199,8 +212,8 @@ if not sent:
 out.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 print(f"[deploy-market] Wrote {out}")
 print(json.dumps(record, indent=2))
-if confirmed != 2:
-    raise SystemExit(f"Error: {sent} of 2 contracts were sent and {confirmed} confirmed. Check the record before you run this again.")
+if confirmed != 3:
+    raise SystemExit(f"Error: {sent} of 3 contracts were sent and {confirmed} confirmed. Check the record before you run this again.")
 PY
   [[ -s "${OUT}" ]] || rm -f "${OUT}"
   exit "${status}"

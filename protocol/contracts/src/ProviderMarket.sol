@@ -21,8 +21,10 @@ contract ProviderMarket {
     error InvalidConfig();
     error InvalidListing();
     error BondTooSmall();
+    error FeeTooHigh();
     error NotProvider();
     error NotActive();
+    error Expired();
     error NotExpired();
     error TooEarly();
     error BondLocked();
@@ -53,6 +55,9 @@ contract ProviderMarket {
 
     uint256 public nextId = 1;
     uint256 public accruedFees;
+    /// @notice A second key for daily work, chosen by the owner of the listings. It can change and raise
+    ///         them, and drain the owner's machines. It can never move a bond or become an owner.
+    mapping(address => address) public dailyKeyOf;
     mapping(uint256 => Listing) private _listings;
     mapping(bytes32 => uint256[]) private _active;
     mapping(uint256 => uint256) private _position;
@@ -60,6 +65,8 @@ contract ProviderMarket {
     event Listed(uint256 indexed id, address indexed provider, bytes32 indexed model, uint128 bond);
     event Updated(uint256 indexed id, uint32[4] rates, bytes url);
     event Renewed(uint256 indexed id, uint64 paidUntil, uint256 fee);
+    event BondRaised(uint256 indexed id, uint128 bond, uint256 fee);
+    event DailyKeySet(address indexed owner, address indexed key);
     event Removed(uint256 indexed id, uint64 unlockAt);
     event BondWithdrawn(uint256 indexed id, address indexed to, uint256 amount);
     event FeesSwept(uint256 amount);
@@ -102,9 +109,15 @@ contract ProviderMarket {
         _pull(uint256(bond) + fee);
     }
 
+    /// @notice Choose or replace the daily key for all listings of `msg.sender`. Zero removes it.
+    function setDailyKey(address key) external {
+        dailyKeyOf[msg.sender] = key;
+        emit DailyKeySet(msg.sender, key);
+    }
+
     /// @notice Change the advertised price or address. Open payment channels are not affected.
     function update(uint256 id, uint32[4] calldata rates, bytes calldata url) external {
-        Listing storage l = _owned(id);
+        Listing storage l = _managed(id);
         if (l.unlockAt != 0) revert NotActive();
         _checkUrl(url);
         l.rates = rates;
@@ -123,6 +136,20 @@ contract ProviderMarket {
         l.paidUntil = uint64(start + PERIOD);
         emit Renewed(id, l.paidUntil, fee);
         _pull(fee);
+    }
+
+    /// @notice Raise the bond of a current listing to `bond`. The paid time does not change.
+    ///         The caller pays the difference and `raiseFee`. The whole bond belongs to the owner.
+    /// @param maxFee Highest accepted fee. Anyone can renew the listing just before, and more paid time costs more.
+    function raise(uint256 id, uint128 bond, uint256 maxFee) external {
+        Listing storage l = _managed(id);
+        uint256 fee = raiseFee(id, bond);
+        if (fee > maxFee) revert FeeTooHigh();
+        uint256 added = bond - l.bond;
+        accruedFees += fee;
+        l.bond = bond;
+        emit BondRaised(id, bond, fee);
+        _pull(added + fee);
     }
 
     /// @notice Leave the market now. The bond can be withdrawn after `UNBOND_DELAY`.
@@ -163,6 +190,19 @@ contract ProviderMarket {
         return (uint256(bond) * feeBps + 9_999) / 10_000;
     }
 
+    /// @notice Fee for raising the bond of a current listing to `bond` now, rounded up. It covers the added
+    ///         part for the time that is already paid, and for one period at least. Without this minimum,
+    ///         raising an old listing just before it expires would be a way around the fee of `register`.
+    function raiseFee(uint256 id, uint128 bond) public view returns (uint256) {
+        Listing storage l = _listings[id];
+        if (l.provider == address(0) || l.unlockAt != 0) revert NotActive();
+        if (l.paidUntil <= block.timestamp) revert Expired();
+        if (bond <= l.bond) revert BondTooSmall();
+        uint256 time = l.paidUntil - block.timestamp;
+        if (time < PERIOD) time = PERIOD;
+        return (uint256(bond - l.bond) * feeBps * time + 10_000 * PERIOD - 1) / (10_000 * PERIOD);
+    }
+
     function get(uint256 id) external view returns (Listing memory) {
         return _listings[id];
     }
@@ -188,6 +228,15 @@ contract ProviderMarket {
     function _owned(uint256 id) private view returns (Listing storage l) {
         l = _listings[id];
         if (l.provider == address(0) || l.provider != msg.sender) revert NotProvider();
+    }
+
+    /// @dev For work that cannot move a bond: the owner or its daily key.
+    function _managed(uint256 id) private view returns (Listing storage l) {
+        l = _listings[id];
+        address provider = l.provider;
+        if (provider == address(0) || (provider != msg.sender && dailyKeyOf[provider] != msg.sender)) {
+            revert NotProvider();
+        }
     }
 
     function _checkUrl(bytes calldata url) private pure {
