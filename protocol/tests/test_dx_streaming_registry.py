@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import make_dataclass
 import io
 import json
 import os
@@ -1439,7 +1440,8 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 self.assertIsNone(ch.opened_block)
 
                 seen_from_blocks: list[int | None] = []
-                sentinel = object()
+                sentinel = make_dataclass("_Delivery", ["amount", "tx_hash", "package_hash"])(0, b"", b"")
+                client.wallet.signed_charge = lambda *_a, **_k: 7  # type: ignore[method-assign]
 
                 class _FakePaidFunctions:
                     def paidJob(self, _c: bytes, _j: bytes) -> _FakeCall:
@@ -1467,7 +1469,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
                 client._recovery_reader = _FakeRecoveryReader()  # type: ignore[assignment]
                 recovered = client._try_recover_once(ch, job_id)
-                self.assertIs(recovered, sentinel)
+                self.assertEqual(recovered.amount, 7)
                 self.assertEqual(seen_from_blocks, [0])
 
     def test_strict_mode_rejects_dev_unverified_pins_even_with_hardware_shaped_report(self) -> None:

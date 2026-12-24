@@ -40,7 +40,7 @@ curl -sS --max-time 4 "${PROXY_ROOT}/healthz" || echo '{"status":"offline"}'
 ### 2. Inspect Live Cryptographic Proof (`/proof`)
 Fetch `GET /timp/proof` (using stdin `curl -K -` so the bearer token stays off argv) and present:
 - Buyer address, Chain ID, and BaseScan contract link (`https://sepolia.basescan.org/address/<contract>`)
-- Pinned TEE providers (`provider_id`, `expected_mrtd`, `expected_rtmr3`, `tls_pubkey_sha256`, `trust_level`)
+- Pinned TEE providers (`provider_id`, `expected_mrtd`, `expected_rtmr3`, `tls_pubkey_sha256`, `trust_level`, `verified_at`, `policy_current`). A provider is verified only when `trust_level` is `verified_dcap_v4`.
 - Active payment channel (`channel_id`, `deposit_micro_usdc`, `reserved_micro_usdc`, `spent_micro_usdc`, `remaining_micro_usdc`)
 - Latest verified EIP-712 receipt (`job_id`, `model`, `actual_charge_micro_usdc`, `witness_sig`)
 

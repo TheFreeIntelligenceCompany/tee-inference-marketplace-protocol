@@ -225,7 +225,11 @@ def test_unadopted_channel_closed_by_someone_else_is_refunded(tmp_path) -> None:
             assert result.errors == []
             assert result.withdrawn_micro_usdc == deposited
             assert client._get_usdc_balance() == start
-            assert client._unfinished_opens() == [] and client._committed_budget() == 0
+            assert client._unfinished_opens() == []
+            # Only the node's clock passed the deadline, so the deposit still counts until the local one does.
+            assert client._committed_budget() == deposited
+            with mock.patch("time.time", return_value=time.time() + 700):
+                assert client._committed_budget() == 0
 
 
 def test_reclaim_continues_when_an_earlier_open_is_unresolved(tmp_path) -> None:

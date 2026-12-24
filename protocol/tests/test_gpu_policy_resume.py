@@ -151,6 +151,7 @@ def test_existing_gpu_voucher_rejects_legacy_fingerprint_after_wallet_reopen(tmp
         client.chain_id = 8453
         client.config = SimpleNamespace(
             contract_address=CONTRACT,
+            provider_urls=(),
             attestation_verifier=None,
             allow_unverified_dev_attestation=False,
             allow_insecure_http=False,
@@ -245,6 +246,7 @@ def test_changed_or_removed_gpu_policy_rejects_pending_voucher_after_wallet_reop
         client.chain_id = 8453
         client.config = SimpleNamespace(
             contract_address=CONTRACT,
+            provider_urls=(),
             attestation_verifier=None,
             allow_unverified_dev_attestation=False,
             allow_insecure_http=False,
@@ -315,6 +317,7 @@ def test_unchanged_gpu_policy_resumes_pending_voucher_after_wallet_reopen(tmp_pa
         client.chain_id = 8453
         client.config = SimpleNamespace(
             contract_address=CONTRACT,
+            provider_urls=(),
             attestation_verifier=None,
             allow_unverified_dev_attestation=False,
             allow_insecure_http=False,

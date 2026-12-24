@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -976,11 +977,12 @@ class TestAuditRound4Regressions(unittest.TestCase):
 
                             return _C()
 
-                res = wallet.reconcile_expired(
-                    _ReorgedUnpaidW3(),  # type: ignore[arg-type]
-                    expected_chain_id=CHAIN_ID,
-                    confirmations=0,
-                )
+                with mock.patch("time.time", return_value=now + 120):  # The local clock has to agree.
+                    res = wallet.reconcile_expired(
+                        _ReorgedUnpaidW3(),  # type: ignore[arg-type]
+                        expected_chain_id=CHAIN_ID,
+                        confirmations=0,
+                    )
                 self.assertEqual(res["expired"], 1)
                 v2_rec = wallet.get_voucher(ch_id, v2.job)
                 assert v2_rec is not None

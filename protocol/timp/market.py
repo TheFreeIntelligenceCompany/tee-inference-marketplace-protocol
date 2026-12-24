@@ -45,7 +45,9 @@ from timp.buyer import (
     _decode_quote_bytes,
     _parse_tdx_quote_body,
     _read_bounded,
+    check_tx_fee,
     extract_cert_spki_sha256,
+    gas_limits_from_env,
     guard_connection,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
@@ -557,6 +559,10 @@ class MarketPolicy:
             self.appraise(report, nonce, meter, tls_spki)
 
         verify.pinned_registers = frozenset(TDX_REGISTERS)  # type: ignore[attr-defined]
+        verify._timp_policy = (  # type: ignore[attr-defined]
+            sorted(a.hex() for a in self.approvals),
+            None if self.ppids is None else sorted(self.ppids),
+        )
         verify.shared_nonce = lambda: epoch_nonces(w3)[0]  # type: ignore[attr-defined]
         verify.dial = self.dial  # type: ignore[attr-defined]
         return verify
@@ -1161,6 +1167,7 @@ def _send(w3: Any, key: str, call: Any) -> Any:
     tx = call.build_transaction(
         {"from": account.address, "nonce": w3.eth.get_transaction_count(account.address, "pending")}
     )
+    check_tx_fee(tx, *gas_limits_from_env())
     sent = w3.eth.send_raw_transaction(account.sign_transaction(tx).raw_transaction)
     receipt = w3.eth.wait_for_transaction_receipt(sent, timeout=180)
     if receipt["status"] != 1:
