@@ -65,6 +65,7 @@ from timp.buyer import (
     _read_bounded,
     _resolve_reader_private_key,
     bind_request_fingerprint_to_gpu_policy,
+    channel_is_configured,
     compute_request_fingerprint,
     compute_worst_case_ceiling,
     default_provider_infer,
@@ -138,6 +139,10 @@ class QuotePriceError(ValueError):
 
 class ProviderNotFoundError(TimpClientError):
     """Raised when no configured provider advertises the requested model."""
+
+
+class ExpiredAuthorizationError(TimpClientError):
+    """This Idempotency-Key's authorization expired unpaid, as far as the blockchain node says."""
 
 
 class ProviderInferenceError(TimpClientError):
@@ -1692,12 +1697,8 @@ class TimpClient:
         One wallet file serves all chains and keeps deposits of providers that the user has removed.
         `named_url` is a provider that this request names; without it, `provider_urls` decides.
         """
-        urls = {named_url.rstrip("/")} if named_url is not None else set(self.config.provider_urls)
-        return (
-            channel.chain_id == self.chain_id
-            and to_checksum_address(channel.contract) == self.config.contract_address
-            and (not urls or channel.provider_url.rstrip("/") in urls)
-        )
+        urls = (named_url,) if named_url is not None else self.config.provider_urls
+        return channel_is_configured(channel, self.chain_id, self.config.contract_address, urls)
 
     def _usable_channels(self, model: str, cutoff: int, provider_url: str | None) -> list[ChannelRecord]:
         if self._appraises:
@@ -2948,7 +2949,7 @@ class TimpClient:
         )
 
         if caller_idem is not None:
-            self._release_lapsed_key(caller_idem, request_fingerprint, model)
+            self._refuse_lapsed_key(caller_idem, request_fingerprint, model)
         existing_caller_idem = (
             self._wallet.get_idempotency_record(caller_idem)
             if caller_idem is not None
@@ -3053,11 +3054,11 @@ class TimpClient:
 
         raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
 
-    def _release_lapsed_key(self, key: str, request_fingerprint: str, model: str) -> None:
-        """Free a key whose voucher expired unpaid, so that the same request can be authorized again.
+    def _refuse_lapsed_key(self, key: str, request_fingerprint: str, model: str) -> None:
+        """Say so when the job of this key expired unpaid.
 
-        The contract pays only before `valid_until`. So once a finalized block is past it and `paidJob`
-        is false there, the old voucher can never be paid. The local clock has to agree too.
+        No new voucher is signed for the key: only the node says that the old one was not paid, and if
+        that is false, one request would be paid twice. A new key is the caller's decision to pay again.
         """
         record = self._wallet.get_idempotency_record(key)
         if record is None or record.status != "pending" or record.voucher.valid_until > int(time.time()):
@@ -3083,7 +3084,10 @@ class TimpClient:
             _LOG.warning("Could not check whether job 0x%s was paid: %s", record.job_id.hex(), exc)
             return
         if not paid:
-            self._wallet.release_lapsed_job(key, record.job_id)
+            raise ExpiredAuthorizationError(
+                f"the earlier authorization for this Idempotency-Key (job 0x{record.job_id.hex()}) has expired "
+                "unpaid according to the blockchain node. A new Idempotency-Key makes a new paid request."
+            )
 
     def _live_answer(self, **request: Any) -> Iterator[dict[str, Any]]:
         """Stream from the open market. The last chunk comes only after the whole answer was verified.
@@ -3180,7 +3184,7 @@ class TimpClient:
             else None
         )
         if caller_idem is not None:
-            self._release_lapsed_key(
+            self._refuse_lapsed_key(
                 caller_idem,
                 compute_request_fingerprint(
                     model=model,
@@ -3769,6 +3773,7 @@ __all__ = [
     "ChannelRecord",
     "ChatResult",
     "DailyLimitError",
+    "ExpiredAuthorizationError",
     "IdempotencyConflictError",
     "InsufficientBalanceError",
     "InsufficientBudgetError",

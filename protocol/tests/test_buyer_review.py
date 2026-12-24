@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import json
 import os
 from pathlib import Path
 import socket
@@ -12,6 +13,8 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from eth_account import Account
 import pytest
@@ -331,7 +334,7 @@ def test_a_lowered_price_cap_applies_to_a_deposit_with_a_named_provider(
     assert not seen
 
 
-def test_a_key_whose_voucher_expired_unpaid_can_be_used_again(
+def test_a_key_whose_voucher_expired_unpaid_is_never_authorized_again(
     pair: tuple[LocalMarket, Provider, Provider], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     market, item, _ = pair
@@ -357,9 +360,65 @@ def test_a_key_whose_voucher_expired_unpaid_can_be_used_again(
 
     market.w3.provider.make_request("evm_increaseTime", [1_000])
     market.w3.provider.make_request("anvil_mine", ["0x80"])  # Past finality.
-    answer = client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-1")
-    assert answer.job_id_hex != "0x" + old.job_id.hex()
-    assert client.wallet.get_voucher(old.channel_id, old.job_id).status == "expired"
+    seen = asked(item)
+    # Only the node says that the job was not paid, so the key gets no second voucher.
+    with pytest.raises(Exception, match="expired unpaid according to the blockchain node"):
+        client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-1")
+    with pytest.raises(Exception, match="expired unpaid according to the blockchain node"):
+        list(client.chat_stream(market.model, ASK, max_tokens=16, idempotency_key="job-1"))
+    assert not seen and client.wallet.get_idempotency_record("job-1").job_id == old.job_id
+    assert client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-2").content
+
+
+# --- The older proxy, `python -m timp.buyer proxy` -----------------------------------------------
+
+
+def test_the_older_proxy_uses_only_configured_deposits(tmp_path: Path) -> None:
+    wallet = BuyerWallet(tmp_path / "w.db", "0x" + "11" * 32, reader_private_key=b"\x02" * 32)
+    wallet.daily_micro_usdc = 10**9
+    # Each deposit that must not be used is larger than the configured one.
+    deposits = [
+        ("http://removed.example", CHAIN, CONTRACT, 900_000),
+        ("http://kept.example", 84532, CONTRACT, 800_000),
+        ("http://kept.example", CHAIN, "0x" + "43" * 20, 700_000),
+        ("http://kept.example", CHAIN, CONTRACT, 100_000),
+    ]
+    for number, (url, chain, contract, deposit) in enumerate(deposits):
+        wallet.register_channel(
+            chain_id=chain, contract=contract, channel_id=bytes([number + 1]) * 32, provider_url=url,
+            provider_addr="0x" + "aa" * 20, meter_addr="0x" + "bb" * 20, rates=(1, 1, 1, 1),
+            deposit=deposit, deadline=int(time.time()) + 7200, model="m",
+        )  # fmt: skip
+    sent: list[tuple[str, str]] = []
+
+    def provider(url: str, payload: dict[str, Any], **_: Any) -> Any:
+        sent.append((url, payload["channel"]))
+        raise RuntimeError("stop here")
+
+    server = buyer_module.BuyerProxyServer(
+        ("127.0.0.1", 0), wallet, "token", provider_caller=provider, allow_insecure_http=True,
+        allow_unverified_dev_attestation=True,
+    )  # fmt: skip
+    server.chain_id, server.contract, server.provider_urls = CHAIN, CONTRACT, ("http://kept.example",)
+    server.start_background()
+
+    def ask(key: str) -> None:
+        headers = {"Authorization": "Bearer token", "Idempotency-Key": key, "Content-Type": "application/json"}
+        body = json.dumps({"model": "m", "messages": ASK, "max_tokens": 16}).encode()
+        try:
+            urlopen(Request(f"{server.base_url}/v1/chat/completions", body, headers), timeout=30).close()
+        except HTTPError:
+            pass
+
+    try:
+        ask("a")
+        assert sent == [("http://kept.example", "0x" + "04" * 32)]
+        server.provider_urls = ("http://other.example",)  # A retry of a job of a removed provider.
+        ask("a")
+        assert len(sent) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # --- A slow provider -----------------------------------------------------------------------------

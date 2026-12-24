@@ -411,7 +411,8 @@ sealed, because the payer cannot compare their sealed pieces with the signed ans
 - Answers carry `x-timp-charge`, `x-timp-job` and `x-timp-channel`. Live answers name the cost in their last event.
 - Send an `Idempotency-Key` with every request, with a prefix for each user. A retry with the same key is not paid
   twice. Without a key, do not repeat a request that failed with `x-should-retry: false`: it may be paid already.
-  If a job was never paid and its voucher has expired, the same key and request are authorized again.
+  If the node says that the job of a key was never paid and its voucher has expired, the request fails with
+  `authorization_expired` (409). A new `Idempotency-Key` then makes a new paid request.
 - `x-timp-provider` chooses the provider. Do not pass this header on from users, because the wallet pays the price of
   the provider that they choose.
 - Use one wallet file for all processes with one key. Limits then hold for all of them together.

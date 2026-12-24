@@ -38,6 +38,7 @@ from timp.buyer import (
 )
 from timp.client import (
     _MAX_OUTPUT_TOKENS,
+    ExpiredAuthorizationError,
     IdempotencyConflictError,
     InsufficientBalanceError,
     InsufficientBudgetError,
@@ -420,6 +421,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         text = error_text(exc)
         if isinstance(exc, IdempotencyConflictError):
             self._send_error_json(409, text, "idempotency_conflict")
+        elif isinstance(exc, ExpiredAuthorizationError):
+            # OpenAI's libraries repeat a 409 by themselves.
+            self._send_error_json(409, text, "authorization_expired", {"x-should-retry": "false"})
         elif isinstance(exc, ProviderNotFoundError):
             self._send_error_json(404, text, "model_not_found")
         elif isinstance(exc, InsufficientBudgetError):
@@ -968,6 +972,7 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128  # The default of 5 resets connections when requests arrive together.
 
     def __init__(
         self,

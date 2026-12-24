@@ -5329,6 +5329,7 @@ class ProviderServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128  # The default of 5 resets connections when requests arrive together.
 
     def __init__(
         self,

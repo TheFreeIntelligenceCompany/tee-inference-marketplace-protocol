@@ -967,6 +967,21 @@ def attestation_policy_hash(verifier: Any) -> str:
     return hashlib.sha256(json.dumps(policy, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def channel_is_configured(
+    channel: ChannelRecord, chain_id: int | None, contract: str | None, provider_urls: Sequence[str]
+) -> bool:
+    """Whether a prompt and a voucher may go to this deposit's provider under these settings.
+
+    One wallet file serves all chains and keeps deposits of providers that the user has removed.
+    None or no URLs means any.
+    """
+    return (
+        (chain_id is None or channel.chain_id == chain_id)
+        and (contract is None or to_checksum_address(channel.contract) == to_checksum_address(contract))
+        and (not provider_urls or channel.provider_url.rstrip("/") in {u.rstrip("/") for u in provider_urls})
+    )
+
+
 class BuyerWallet:
     """Persistent buyer wallet managing channels, voucher reservations, and fast-path verification."""
 
@@ -3607,25 +3622,6 @@ class BuyerWallet:
             pass
         return tx_hash_hex, amount
 
-    def select_channel(
-        self,
-        model: str,
-        min_ceiling: int = 1,
-        *,
-        now: int | None = None,
-    ) -> ChannelRecord:
-        """Select an active funded channel supporting `model` with at least `min_ceiling` available."""
-        ts = int(time.time()) if now is None else int(now)
-        candidates = self.list_channels(model=model, active_only=True, now=ts)
-        # Prefer exact model matches before wildcard channels.
-        candidates.sort(key=lambda c: (0 if c.model == model else 1, -self.channel_capacity(c.channel_id)))
-        for ch in candidates:
-            if self.channel_capacity(ch.channel_id) >= min_ceiling:
-                return ch
-        raise InsufficientChannelCapacityError(
-            f"no funded channel for model {model!r} with capacity >= {min_ceiling}"
-        )
-
     # ------------------------------------------------------------------
     # Atomic Voucher Authorization & Logical-Request Idempotency
     # ------------------------------------------------------------------
@@ -3856,27 +3852,6 @@ class BuyerWallet:
             except sqlite3.IntegrityError as exc:
                 self._db.execute("ROLLBACK")
                 raise ValueError("duplicate job_id authorization") from exc
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
-
-    def release_lapsed_job(self, idempotency_key: str, job_id: bytes) -> None:
-        """Mark an expired unpaid job and forget its key. Check the chain first."""
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                # Matching the job too: another thread may have reissued the key already.
-                removed = self._db.execute(
-                    "DELETE FROM idempotency_records WHERE idempotency_key = ? AND job_id = ? AND status = 'pending'",
-                    (idempotency_key, job_id),
-                )
-                if removed.rowcount:
-                    self._db.execute(
-                        "UPDATE vouchers SET status = 'expired' WHERE job_id = ? "
-                        "AND status IN ('pending', 'delivered', 'settled_pending_amount')",
-                        (job_id,),
-                    )
-                self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
@@ -5978,7 +5953,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, f"unknown endpoint: {path}")
             return
 
-        channels = self.server.wallet.list_channels(active_only=True)
+        channels = [c for c in self.server.wallet.list_channels(active_only=True) if self.server.is_configured(c)]
         seen: set[str] = set()
         models: list[dict[str, Any]] = []
         now = int(time.time())
@@ -6140,7 +6115,11 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         # 1. Select funded channel and authorize a fresh voucher if not resuming an idempotent job.
         if voucher is None:
             now = int(time.time())
-            candidates = self.server.wallet.list_channels(model=model, active_only=True, now=now)
+            candidates = [
+                c
+                for c in self.server.wallet.list_channels(model=model, active_only=True, now=now)
+                if self.server.is_configured(c)
+            ]
             if not candidates:
                 self._send_error_json(402, f"no active funded channel for model {model!r}", "insufficient_quota")
                 return
@@ -6244,6 +6223,15 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     return
 
         assert selected is not None and request_salt is not None and voucher is not None and voucher_sig is not None
+
+        if not self.server.is_configured(selected):  # A retry of a job that was sent under other settings.
+            self._send_error_json(
+                502,
+                f"this Idempotency-Key's job was sent to {selected.provider_url!r} on chain {selected.chain_id}, "
+                "which is not configured now",
+                "upstream_error",
+            )
+            return
 
         if pinned_spki is None:
             try:
@@ -6501,6 +6489,10 @@ class BuyerProxyServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128  # The default of 5 resets connections when requests arrive together.
+
+    def is_configured(self, channel: ChannelRecord) -> bool:
+        return channel_is_configured(channel, self.chain_id, self.contract, self.provider_urls)
 
     def __init__(
         self,
@@ -6524,6 +6516,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
         reconcile_confirmations: int | None = None,
         reconcile_from_block: int = 0,
         reconcile_on_startup: bool = True,
+        chain_id: int | None = None,
+        contract: str | None = None,
+        provider_urls: Sequence[str] = (),
     ) -> None:
         if not api_key:
             raise ValueError("api_key must be non-empty")
@@ -6552,6 +6547,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
                 )
 
         self.wallet = wallet
+        self.chain_id = chain_id
+        self.contract = contract
+        self.provider_urls = tuple(provider_urls)
         self.api_key = api_key
         self.default_max_tokens = default_max_tokens
         self.voucher_ttl = voucher_ttl
@@ -6933,6 +6931,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         parents=[common_parent],
         help="Run the OpenAI-compatible BuyerProxyServer.",
     )
+    p_proxy.add_argument("--chain-id", type=int, required=True, help="Chain of the deposits to use.")
+    p_proxy.add_argument("--contract", required=True, help="DeliveryChannel contract of the deposits to use.")
+    p_proxy.add_argument(
+        "--provider-url",
+        action="append",
+        required=True,
+        help="Provider whose deposits may be used. Repeat for several.",
+    )
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
     p_proxy.add_argument(
@@ -7129,6 +7135,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     allow_unverified_dev_attestation=bool(args.allow_unverified_dev_attestation),
                     reconcile_rpc=args.reconcile_rpc,
                     reconcile_chain_id=args.reconcile_chain_id,
+                    chain_id=args.chain_id,
+                    contract=args.contract,
+                    provider_urls=args.provider_url,
                 )
                 stop_event = threading.Event()
 
