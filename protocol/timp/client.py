@@ -2582,8 +2582,9 @@ class TimpClient:
             if not live:
                 return default_provider_infer(channel.provider_url, infer_payload, **options)
             options["timeout"] += _LIVE_EXTRA_SEC
+            # Not the caller's key: a header cannot hold every text, and it is not the provider's business.
             return default_provider_infer_stream(
-                channel.provider_url, infer_payload, idempotency_key=idem_key, read_ahead=True, **options
+                channel.provider_url, infer_payload, idempotency_key=voucher.job.hex(), read_ahead=True, **options
             )
 
         try:

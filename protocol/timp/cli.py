@@ -406,13 +406,17 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
     ) -> None:
         self._send_json(status, {"error": {"message": message, "type": err_type}}, extra_headers=extra_headers)
 
-    def _send_client_error(self, exc: Exception, model: str = "") -> None:
+    def _note_failure(self, exc: Exception, model: str) -> None:
+        """Let the watcher look whether this model still has a provider."""
         if isinstance(exc, (RuntimeError, CollateralError)) and not isinstance(
             exc, (InsufficientBudgetError, InsufficientBalanceError)
         ):
             # Only a name from the policy goes into an alert, never text of a request.
             known = self._open_market() and model in self.server.client.registry.policy.models
             self.server.failed_models.add(model if known else "")
+
+    def _send_client_error(self, exc: Exception, model: str = "") -> None:
+        self._note_failure(exc, model)
         text = error_text(exc)
         if isinstance(exc, IdempotencyConflictError):
             self._send_error_json(409, text, "idempotency_conflict")
@@ -700,6 +704,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
+                self._note_failure(exc, model.strip())
                 err_frame = (
                     f"data: {json.dumps({'error': {'message': error_text(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")

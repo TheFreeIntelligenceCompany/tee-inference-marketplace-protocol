@@ -448,6 +448,32 @@ def test_retry_after_a_lost_connection_gives_the_same_answer_for_one_payment(
     assert len(jobs_of(item, client)) == 1 and sum(client.wallet.voucher_counts_by_status().values()) == 1
 
 
+def test_key_that_no_header_can_hold_works(market: LocalMarket, item: Provider) -> None:
+    client = market.buyer()
+    for key in ("order-\u2713", "two\nlines", "k" * 10_000):
+        first, again = (
+            list(client.chat_stream(market.model, ASK, max_tokens=16, idempotency_key=key)) for _ in range(2)
+        )
+        assert first[-1]["timp"]["job_id"] == again[-1]["timp"]["job_id"]
+    assert client.registry.history.get(item.url)[1] == 0
+
+
+def test_answer_that_breaks_in_the_middle_is_noticed_by_the_alerts(
+    market: LocalMarket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = market.buyer()
+
+    def breaks(*_args: Any, **_options: Any) -> Iterator[Any]:
+        yield {"choices": []}
+        raise ProviderInferenceError("lost")
+
+    monkeypatch.setattr(client, "chat_stream", breaks)
+    with proxy_for(client) as server:
+        body = {"model": market.model, "messages": ASK, "stream": True}
+        assert b"lost" in call(server, "POST", "/v1/chat/completions", body)[2]
+        assert server.failed_models == {market.model}
+
+
 def test_early_retry_blames_nobody(market: LocalMarket, item: Provider) -> None:
     """The first try may still run when a buyer asks again."""
     client = market.buyer()
