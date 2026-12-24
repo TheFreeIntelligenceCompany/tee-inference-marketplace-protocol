@@ -31,11 +31,12 @@ All amounts are integer micro-USDC. All times are Unix seconds. Dates are UTC.
 | --- | --- |
 | `schema`, `chain_id`, `block`, `block_time` | Format version 1, and the last block read. |
 | `listings[]` | `id`, `provider`, `model`, `url`, `rates` (uncached, cached, visible, reasoning, per million tokens), `bond`, `listed_at`, `paid_until`. |
+| `listings[].daily_key` | The key that may update and raise the listings of this provider, or `null`. |
 | `listings[].url` | `null` unless the client would accept it (`clean_url`). |
 | `listings[].state` | `active`, `expired` (fee ran out), `leaving` (bond locked or not yet taken) or `gone` (bond withdrawn). |
 | `listings[].provider_jobs`, `provider_gross` | Settled jobs and their charges for the provider's address, on all its listings together. |
 | `models[]` | For active listings with a usable address: `model`, `providers` (distinct addresses), `min_rates` (lowest of each rate, possibly from different providers). |
-| `creator.listing_fees`, `answer_fees` | Totals. Answer fees are the `Fee` events; a payment contract without them gives 0. |
+| `creator.listing_fees`, `answer_fees` | Totals. Listing fees include those for raising a bond. Answer fees are the `Fee` events; a payment contract without them gives 0. |
 | `creator.unswept` | Listing fees not yet sent to the recipient by `sweepFees`. |
 | `creator.daily[]` | `date`, `listing_fees`, `answer_fees`, `gross`, `jobs`, `unique_buyers`, `new_buyers` (first job ever), `active_providers` (with a job), `listings` (registered that day). Days with no activity are left out. |
 

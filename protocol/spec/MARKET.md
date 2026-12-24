@@ -100,7 +100,7 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | R4b | Open idle connections until a rival has no free slot | A nearly full server drops its oldest connection that carries no paid work | `test_idle_connections_do_not_keep_buyers_out`, `test_full_server_never_drops_paid_work` |
 | R4c | Send requests for work with unknown channels, which cost the attacker nothing | One question to the blockchain node refuses them, and at most 16 are examined at once | `test_unknown_channel_does_not_refresh_the_anchor`, `test_unverified_requests_use_only_some_slots` |
 | R5 | Point listings at a victim's website to flood it | One short contact per name and port, then failed ones are left alone. Someone who lists many names for one victim causes up to 1,000 small requests per new buyer | `test_one_probe_per_address` |
-| R6 | Stop a rival's machine with a false drain command, or with its keeper's token | Only a signature of the payee over the present meter key drains. Keys change at every start, so an old signature is worthless | `test_only_the_payee_can_drain` |
+| R6 | Stop a rival's machine with a false drain command, or with its keeper's token | Only a signature of the payee, or of its daily key, over the present meter key drains. Keys change at every start, so an old signature is worthless | `test_only_the_payee_can_drain` |
 | R7 | Pose as a rival's machine to its keeper, to get the outbox token | The keeper sends the token only to a pinned TLS key, or to a machine that passed the policy with the expected payee | `test_token_is_sent_only_to_a_verified_machine` |
 
 ### Attacks on buyers' clients
@@ -125,6 +125,9 @@ the first 16 contacts, an attacker needs about 8 listings that each bond more th
 | C4 | Break removal so dead listings pile up | Constant-time removal, open to anyone 14 days after a listing expires | Foundry unit tests |
 | C6 | Deploy with a fee recipient that can never be paid | The constructor refuses it | `test_constructor_refusesUnsweepableFeeRecipient` |
 | C5 | Remove a rival in the same second that its fee runs out, or while a pause of USDC blocks renewals | The 14 days are reserved for a late renewal | `test_prune_afterExpiryByStrangerPaysOnlyProvider` |
+| C7 | Avoid the fee by listing with a small bond and raising it later | A raise pays for the added part for all the time that is paid ahead, and for 30 days at least, as a new listing does. It never changes the paid time | `testFuzz_raise_neverAvoidsTheFee`, `test_raise_justBeforeExpiryCostsAWholePeriod` |
+| C8 | Take the bond or the earnings with a stolen daily key | The daily key can only update, raise and drain. It cannot exit, withdraw, collect, change the owner or name another daily key for it. See [Two keys](#two-keys) | `test_stolenDailyKeyCannotTakeOrRedirectTheBond`, `test_daily_key_works_but_cannot_take_money` |
+| C9 | Renew a listing just before its owner raises the bond, so that the raise costs up to twice as much | The caller of `raise` gives the highest fee that it accepts | `test_raise_strangersRenewalCannotRaiseTheFeeUnnoticed`, `test_renewal_by_a_stranger_during_a_raise_costs_nothing` |
 
 ### Attacks by buyers
 
@@ -144,11 +147,12 @@ These ship in the provider image, so a market launch needs a new image build.
   identity: buyers re-check it and open a new channel, and old deposits return at their deadline.
 - **Shared challenge.** The report for the current block-hash challenge is made once and reused.
 - The report includes the configuration document, so that buyers can compare it with the signed log.
-- **Drain.** `POST /v1/drain`, signed by the payee (EIP-191, text `TIMP drain <meter address>`), ends new quotes
+- **Drain.** `POST /v1/drain`, signed by the payee or its daily key (EIP-191, text `TIMP drain <meter address>`), ends new quotes
   and new jobs with 503 `draining` until the next start. Running requests end normally, stored answers can still
   be fetched, and attestation goes on. `GET /v1/drain`, with `Authorization: TIMP-Drain <signature>` or the outbox
   token, reports running requests, unsettled jobs with their amount, and `safe_to_stop`.
-- **Two settings come from a file** (`/run/timp-operator.json`): the RPC URL and the outbox token.
+- **Some settings come from a file** (`/run/timp-operator.json`): the RPC URL, the outbox token and, optionally, the
+  address of the market contract, where the machine looks up the payee's daily key.
 
 A market machine must start empty. dstack measures the configuration but not the data disk, and Docker
 restarts containers that it finds on that disk. The approved configuration therefore sets
@@ -170,7 +174,8 @@ You need a released provider image that contains the market code. The digests in
        python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml > app-compose.json
 
 2. Start the machine with that file and with a dstack user config that holds
-   `{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "..."}`.
+   `{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "...", "TIMP_MARKET_ADDRESS": "0x..."}`. Without the last one, only the
+   payee's own key can drain the machine.
 3. Check, list, and buy one answer:
 
        export TIMP_RPC_URL=... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
@@ -234,6 +239,41 @@ The price is part of the measured configuration, so a new one needs a restart: d
     timp market update ID https://host:8788 --private-key-file key
 
 Between the restart and `update`, buyers refuse the machine because its price is not the listed one.
+
+### Raising the bond
+
+    timp market raise ID --bond 250000000 --private-key-file key
+
+`--bond` is the new total. The listing stays, and so does the date until which it is paid. You pay the difference and
+a fee for it: the normal fee for the time that is paid ahead, and for 30 days at least. If less than 29 days are left,
+the command asks you to run `renew` first, because the raise then costs only what you use. `--pay-30-days` raises at
+once. If somebody renews your listing at the same moment, the fee would be higher, and the raise is refused. A bond
+cannot be lowered, except by leaving. An expired listing must be renewed before it can be raised.
+
+### Two keys
+
+The payee's address owns the listing, the bond and the earnings. Its key can stay on another computer, because an owner
+can name a second key for daily work:
+
+    timp market daily-key 0xDailyKey --private-key-file owner-key
+
+| | Owner's key (the payee) | Daily key | Anybody |
+| --- | --- | --- | --- |
+| `register`, `exit`, `withdraw`, `collect`, `daily-key` | yes | no | no |
+| `update`, `raise`, `drain` | yes | yes | no |
+| `renew`, `prune`, run a keeper | yes | yes | yes |
+
+There is one daily key for all listings of an owner. Anybody can name any address as a daily key, so `raise` with a
+daily key also needs `--owner 0xYourPayee`: otherwise a mistyped ID could give your money to a stranger. The daily key
+pays for `raise` and `renew` with its own USDC, and a bond that it raises belongs to the owner.
+
+A thief with the daily key can point the listing at a wrong address or price, so that buyers no longer find the
+machine, and can drain the machine. The thief can also point it at another genuine machine that names you as payee and
+then fails. Buyers who used that machine rank all your machines lower, until one of them serves that buyer or about a
+day has passed. Machines name their payee themselves, so buyers never pay the thief. The thief can also take the USDC
+and ETH on the daily key itself, so keep little there. To end it, name another daily key, or `none`, with the owner's
+key. The old key is worthless from that transaction on, also for machines that already run. Then run `update` for each
+listing, and restart a machine that was drained.
 
 ### Leaving
 

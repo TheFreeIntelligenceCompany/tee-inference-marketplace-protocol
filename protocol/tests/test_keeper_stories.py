@@ -157,6 +157,37 @@ def test_only_the_payee_can_drain(alone: LocalMarket) -> None:
     assert not item.service.draining
 
 
+def test_daily_key_drains_until_the_owner_replaces_it(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = alone.provider()
+    (old, old_file), (new, new_file) = alone.wallet(), alone.wallet()
+    command = ("drain", item.url, "--policy", str(alone.policy_file))
+    assert item.cli("daily-key", old.address) == 0
+    status = lambda account: _ask(alone, item, "GET", "/v1/drain", auth=f"TIMP-Drain {_signature(item, account=account)}")  # noqa: E731
+    assert status(old)["draining"] is False
+    assert item.cli("daily-key", new.address) == 0
+    # The machine asks the chain, so a stolen key is worthless at once, without a restart.
+    assert item.cli(*command, key_file=old_file) == 1
+    assert "not its daily key" in capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        status(old)
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        _ask(alone, item, "POST", "/v1/drain", body={"signature": _signature(item, account=old)})
+    assert not item.service.draining
+
+    # A node that does not answer must neither let anybody in nor lock the payee out.
+    with monkeypatch.context() as patch:
+        patch.setattr(market_module, "daily_key", lambda *_: (_ for _ in ()).throw(OSError("secret-url")))
+        for account in (old, new):
+            with pytest.raises(RuntimeError, match="HTTP 503") as error:
+                _ask(alone, item, "POST", "/v1/drain", body={"signature": _signature(item, account=account)})
+            assert "secret-url" not in str(error.value)
+        assert status(item.account)["draining"] is False
+    assert item.cli(*command, key_file=new_file) == 0
+    assert item.service.draining and "safe to stop" in capsys.readouterr().out
+
+
 def test_drain_command_talks_only_to_the_checked_machine(
     alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

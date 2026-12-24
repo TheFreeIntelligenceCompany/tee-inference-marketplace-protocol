@@ -84,6 +84,7 @@ MIN_SEARCH_INTERVAL = 5.0
 MAX_COOLDOWN = 3_600.0
 KNOWN_COOLDOWN = 60.0
 MISMATCH_SECONDS = 600.0
+PAYEE_FAILURE_SECONDS = 86_400.0
 DRAIN_POLL_SECONDS = 3.0
 BLOCKLIST_SECONDS = 60.0
 BLOCKLIST_TIMEOUT = 5.0
@@ -119,6 +120,10 @@ MARKET_ABI: list[dict[str, Any]] = [
     _fn("register", [("model", "bytes32"), ("rates", "uint32[4]"), ("url", "bytes"), ("bond", "uint128")], ["uint256"]),
     _fn("update", [("id", "uint256"), ("rates", "uint32[4]"), ("url", "bytes")]),
     _fn("renew", [("id", "uint256")]),
+    _fn("raise", [("id", "uint256"), ("bond", "uint128"), ("maxFee", "uint256")]),
+    _fn("raiseFee", [("id", "uint256"), ("bond", "uint128")], ["uint256"], view=True),
+    _fn("setDailyKey", [("key", "address")]),
+    _fn("dailyKeyOf", [("owner", "address")], ["address"], view=True),
     _fn("exit", [("id", "uint256")]),
     _fn("prune", [("id", "uint256")]),
     _fn("withdraw", [("id", "uint256"), ("to", "address")]),
@@ -144,6 +149,9 @@ _CONTRACT_ERRORS = {
     "BondTooSmall": "the bond is below the market's minimum",
     "NotProvider": "this key does not own that listing, or its bond has already been withdrawn",
     "NotActive": "that listing does not exist or has left the market",
+    "FeeTooHigh": "somebody has just renewed that listing, so the raise must pay for more time; nothing was paid; "
+    "see the new date with `show`, then try again",
+    "Expired": "the fee of that listing ran out; `renew` it first",
     "NotExpired": "that listing can only be removed 14 days after it expires",
     "TooEarly": "that listing is already paid more than 30 days ahead",
     "BondLocked": "the bond is locked until 7 days after the listing leaves the market",
@@ -1088,6 +1096,8 @@ class MarketRegistry(ProviderRegistry):
             self.history.passed(url, listing.id)
         self._payees[terms.meter] = terms.provider
         self._approvals[terms.meter] = terms.approvals
+        _, payee_failures, retry_at = self.history.get(f"payee:{terms.provider}")
+        spoiled_until = retry_at + PAYEE_FAILURE_SECONDS
         return ProviderEntry(
             provider_id=f"market:{listing.id}",
             url=url,
@@ -1098,8 +1108,9 @@ class MarketRegistry(ProviderRegistry):
             expected_meter_address=terms.meter,
             price_per_1m_input_micro_usdc=max(terms.rates[:2]),
             price_per_1m_output_micro_usdc=max(terms.rates[2:]),
-            # The payee is measured, so neither a new name nor a restart gives a clean record.
-            priority=max(self.history.get(url)[1], self.history.get(f"payee:{terms.provider}")[1]),
+            # The payee is measured, so neither a new name nor a restart gives a clean record. It is forgotten
+            # after a day, because a thief with the payee's daily key can spoil it with a machine of its own.
+            priority=max(self.history.get(url)[1], payee_failures if spoiled_until > time.time() else 0),
             **{f"expected_{r}": v for r, v in terms.registers.items()},
         )
 
@@ -1235,6 +1246,12 @@ def _software(w3: Any, policy: MarketPolicy, to_block: Sequence[str]) -> int:
     return 0
 
 
+def daily_key(w3: Any, market: str, owner: str) -> str:
+    """The key that `owner` allows to do its daily work. The zero address if there is none."""
+    contract = w3.eth.contract(address=to_checksum_address(market), abi=MARKET_ABI)
+    return to_checksum_address(contract.functions.dailyKeyOf(owner).call())
+
+
 def explain_error(exc: BaseException) -> str:
     """Turn a contract error code into a sentence."""
     text = str(exc)
@@ -1296,7 +1313,7 @@ def add_cli(subparsers: Any) -> None:
         if policy:
             p.add_argument("--policy", default=argparse.SUPPRESS, help="Market policy file, or TIMP_MARKET_POLICY.")
         if sends:
-            p.add_argument("--private-key-file", required=True, help="File with the provider's private key.")
+            p.add_argument("--private-key-file", required=True, help="File with the private key that signs.")
         return p
 
     p = action("list", "Show listings for a model. Listings are not checked.")
@@ -1322,10 +1339,27 @@ def add_cli(subparsers: Any) -> None:
     p.add_argument("url")
     for name, text in (
         ("renew", "Pay for 30 more days."),
-        ("exit", "Leave the market now."),
+        ("exit", "Leave the market now. Needs the owner's key."),
         ("prune", "Remove a listing that expired more than 14 days ago."),
     ):
         action(name, text, sends=True).add_argument("id", type=int)
+    p = action(
+        "raise",
+        "Raise the bond of a current listing. The fee covers the added part for the time that is paid already, and "
+        "for 30 days at least. If less than 30 days are left, `renew` first and lose nothing.",
+        sends=True,
+    )
+    p.add_argument("id", type=int)
+    p.add_argument("--bond", type=int, required=True, help="The new total bond in micro-USDC.")
+    p.add_argument("--owner", help="Owner of the listing. Required with a daily key, because the bond will be the owner's.")
+    p.add_argument("--pay-30-days", action="store_true", help="Raise now, although less than 29 days are left.")
+    p = action(
+        "daily-key",
+        "Choose the key that may update and raise your listings and drain your machines. It cannot move bonds or "
+        "earnings. Needs the owner's key.",
+        sends=True,
+    )
+    p.add_argument("key", metavar="ADDRESS", help="Address of the daily key, or `none` to remove it.")
     p = action("drain", "Stop taking work, so that the machine can be restarted.", sends=True, policy=True)
     p.add_argument("url")
     p.add_argument("--wait", action="store_true", help="Return only when all jobs are settled.")
@@ -1386,7 +1420,8 @@ def run_cli(args: argparse.Namespace) -> int:
             state = f"EXPIRED {_day(item.paid_until)}, buyers no longer see it, renew it to return"
         else:
             state = f"listed, paid until {_day(item.paid_until)}, {_days_left(item, now)}"
-        print(f"{_describe(item)}\t{state}")
+        daily = daily_key(w3, market, item.provider)
+        print(f"{_describe(item)}\t{state}" + ("" if int(daily, 16) == 0 else f"\tdaily key {daily}"))
         return int(_runs_out([item], now, args.warn_days))
 
     terms: AttestedTerms | None = None
@@ -1420,11 +1455,30 @@ def run_cli(args: argparse.Namespace) -> int:
     key = _read_secret_file(str(Path(args.private_key_file).expanduser()), "private_key")
     me = Account.from_key(key).address
     if terms is not None and terms.provider != me:
-        raise ValueError(f"the machine pays {terms.provider}, but this key is {me}")
+        if daily_key(w3, market, terms.provider) != me:
+            raise ValueError(f"the machine pays {terms.provider}, but this key is {me}, which is not its daily key")
+        if args.action == "register":
+            raise ValueError(f"only {terms.provider}, which the machine pays, can list it; a daily key cannot")
 
     if args.action == "drain":
         assert terms is not None and policy is not None
         return _drain(policy, args.url, terms, key, args.wait)
+
+    if args.action == "daily-key":
+        remove = args.key.lower() == "none"
+        key_address = "0x" + "00" * 20 if remove else _payout_address(args.key)
+        if key_address == me:
+            raise ValueError(f"{me} is the owner's key itself; the daily key must be another one")
+        if daily_key(w3, market, me) == key_address:
+            print(f"Nothing to do: {me} already has {'no daily key' if remove else f'the daily key {key_address}'}.")
+            return 0
+        _send(w3, key, fns.setDailyKey(key_address))
+        if remove:
+            print(f"Done on chain {chain}: {me} has no daily key any more.")
+        else:
+            print(f"Done on chain {chain}: {key_address} may update and raise the listings of {me} and drain its machines.")
+            print("It cannot take a bond or earnings. An earlier daily key has lost its rights.")
+        return 0
 
     if args.action == "collect":
         from timp.recovery import DELIVERY_CHANNEL_ABI
@@ -1434,7 +1488,10 @@ def run_cli(args: argparse.Namespace) -> int:
             raise ValueError(f"there is no payment contract at {channels.address} on chain {chain}")
         earned = int(channels.functions.credit(me).call())
         if not earned:
-            print("There are no settled earnings to collect. Run the keeper to settle finished jobs.")
+            print(
+                f"There are no settled earnings of {me} to collect. Run the keeper to settle finished jobs. "
+                "Only the key of the payee can collect."
+            )
             return 0
         to = _payout_address(args.to) if args.to else me
         _send(w3, key, channels.functions.withdrawTo(to))
@@ -1448,14 +1505,38 @@ def run_cli(args: argparse.Namespace) -> int:
             raise ValueError(f"the bond must be at least {least} micro-USDC, or buyers will not see the listing")
         for item in read_listings(w3, market, terms.model, expired=True):
             if item.provider == me and item.url == clean_url(args.url):
-                raise ValueError(f"this machine is already listing {item.id}; use `update` or `renew`")
+                raise ValueError(f"this machine is already listing {item.id}; use `update`, `renew` or `raise`")
     elif args.action == "update":
         assert terms is not None
-        if bytes(fns.get(args.id).call()[4]) not in (bytes(32), model_key(terms.model)):
+        item = Listing.from_chain(args.id, fns.get(args.id).call())
+        if item.model not in (bytes(32), model_key(terms.model)):
             raise ValueError(f"listing {args.id} is for another model than {terms.model}; register a new listing")
-    if args.action in ("register", "renew"):
-        bond = args.bond if args.action == "register" else int(fns.get(args.id).call()[3])
-        cost = int(fns.feeFor(bond).call()) + (bond if args.action == "register" else 0)
+        if item.bond and item.provider != terms.provider:
+            raise ValueError(f"listing {args.id} belongs to {item.provider}, but the machine pays {terms.provider}")
+    elif args.action == "raise":
+        item = Listing.from_chain(args.id, fns.get(args.id).call())
+        if not item.bond or item.unlock_at:
+            raise ValueError(_CONTRACT_ERRORS["NotActive"])
+        if me != item.provider and daily_key(w3, market, item.provider) != me:
+            raise ValueError(f"listing {args.id} belongs to {item.provider}, and this key {me} is not its daily key")
+        if me != item.provider and (not args.owner or _address(args.owner) != item.provider):
+            raise ValueError(f"listing {args.id} and its bond belong to {item.provider}; if that is right, add --owner {item.provider}")
+        if args.bond <= item.bond:
+            raise ValueError(f"the bond is {item.bond} micro-USDC already; --bond is the new total and must be higher")
+    if args.action in ("register", "renew", "raise"):
+        if args.action == "raise":
+            fee = int(fns.raiseFee(args.id, args.bond).call())
+            cost = args.bond - item.bond + fee
+            left = item.paid_until - w3.eth.get_block("latest")["timestamp"]
+            if left < 29 * 86_400 and not args.pay_30_days:
+                raise ValueError(
+                    f"the fee of {fee} micro-USDC covers 30 days, but only {left // 86_400} full days are left; run `renew` "
+                    "first to pay only for what you use, or add --pay-30-days"
+                )
+            print(f"This costs {cost} micro-USDC: {args.bond - item.bond} for the bond and at most {fee} for the fee.")
+        else:
+            bond = args.bond if args.action == "register" else int(fns.get(args.id).call()[3])
+            cost = int(fns.feeFor(bond).call()) + (bond if args.action == "register" else 0)
         token = w3.eth.contract(address=fns.token().call(), abi=_TOKEN_ABI)
         balance = int(token.functions.balanceOf(me).call())
         if balance < cost:
@@ -1468,6 +1549,8 @@ def run_cli(args: argparse.Namespace) -> int:
     elif args.action == "update":
         assert terms is not None
         call = fns.update(args.id, list(terms.rates), clean_url(args.url).encode())
+    elif args.action == "raise":
+        call = fns["raise"](args.id, args.bond, fee)
     elif args.action == "withdraw":
         call = fns.withdraw(args.id, _payout_address(args.to) if args.to else me)
     else:
@@ -1483,6 +1566,9 @@ def run_cli(args: argparse.Namespace) -> int:
     item = Listing.from_chain(listing_id, fns.get(listing_id).call(block_identifier=receipt["blockNumber"]))
     if args.action in ("register", "renew"):
         print(f"Paid until {_day(item.paid_until)}. Renew before then.")
+    elif args.action == "raise":
+        print(f"The bond of {item.provider} is now {item.bond} micro-USDC.")
+        print(f"Still paid until {_day(item.paid_until)}. From then on, 30 days cost {fns.feeFor(item.bond).call()} micro-USDC.")
     elif args.action in ("exit", "prune"):
         print(f"The bond can be withdrawn from {_day(item.unlock_at)}.")
     return 0

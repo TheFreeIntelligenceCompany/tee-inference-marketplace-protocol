@@ -41,6 +41,8 @@ MARKET_EVENTS = [
     _event("Listed", "*uint256 id, *address provider, *bytes32 model, uint128 bond"),
     _event("Updated", "*uint256 id, uint32[4] rates, bytes url"),
     _event("Renewed", "*uint256 id, uint64 paidUntil, uint256 fee"),
+    _event("BondRaised", "*uint256 id, uint128 bond, uint256 fee"),
+    _event("DailyKeySet", "*address owner, *address key"),
     _event("Removed", "*uint256 id, uint64 unlockAt"),
     _event("BondWithdrawn", "*uint256 id, *address to, uint256 amount"),
     _event("FeesSwept", "uint256 amount"),
@@ -65,6 +67,7 @@ CREATE TABLE IF NOT EXISTS job(channel TEXT, job TEXT, gross INTEGER DEFAULT 0, 
     PRIMARY KEY(channel, job));
 CREATE TABLE IF NOT EXISTS listing_fee(tx TEXT, log_index INTEGER, id INTEGER, amount INTEGER, ts INTEGER,
     PRIMARY KEY(tx, log_index));
+CREATE TABLE IF NOT EXISTS daily_key(owner TEXT PRIMARY KEY, key TEXT);
 CREATE TABLE IF NOT EXISTS sweep(tx TEXT, log_index INTEGER, amount INTEGER, ts INTEGER, PRIMARY KEY(tx, log_index));
 """
 
@@ -92,6 +95,11 @@ def apply(db: sqlite3.Connection, name: str, args: Mapping[str, Any], tx: str, l
     elif name == "Renewed":
         db.execute("UPDATE listing SET paid_until = MAX(paid_until, ?) WHERE id = ?", (a["paidUntil"], a["id"]))
         db.execute("INSERT OR IGNORE INTO listing_fee VALUES(?,?,?,?,?)", (tx, log_index, a["id"], a["fee"], ts))
+    elif name == "BondRaised":
+        db.execute("UPDATE listing SET bond = MAX(bond, ?) WHERE id = ?", (a["bond"], a["id"]))
+        db.execute("INSERT OR IGNORE INTO listing_fee VALUES(?,?,?,?,?)", (tx, log_index, a["id"], a["fee"], ts))
+    elif name == "DailyKeySet":
+        db.execute("INSERT OR REPLACE INTO daily_key VALUES(?,?)", (a["owner"], a["key"]))
     elif name == "Removed":
         db.execute("UPDATE listing SET unlock_at = ? WHERE id = ?", (a["unlockAt"], a["id"]))
     elif name == "BondWithdrawn":
@@ -196,6 +204,7 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
         total[0] += 1
         total[1] += j["gross"]
 
+    daily_keys = {r["owner"]: r["key"] for r in db.execute("SELECT * FROM daily_key") if int(r["key"], 16)}
     listings, offers = [], {}
     for x in db.execute("SELECT * FROM listing ORDER BY id"):
         if x["withdrawn"]:
@@ -209,6 +218,7 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
         item = {
             "id": x["id"],
             "provider": x["provider"],
+            "daily_key": daily_keys.get(x["provider"]),
             "model": names.get(x["model_hash"], x["model_hash"]),
             "url": _public_url(price["url"]),
             "rates": json.loads(price["rates"]),

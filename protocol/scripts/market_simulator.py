@@ -79,10 +79,7 @@ class Provider:
     ) -> None:
         self.market = market
         self.rates = rates
-        self.account = Account.create()
-        market.fund(self.account.address)
-        self.key_file = market.dir / f"{self.account.address}.key"
-        self.key_file.write_text(self.account.key.hex(), "utf-8")
+        self.account, self.key_file = market.wallet()
         compose = market.template.replace(PROVIDER_SLOT, payee or self.account.address).replace(
             RATES_SLOT, ",".join(map(str, rates))
         )
@@ -109,6 +106,7 @@ class Provider:
             "TIMP_RPC_URL": self.market.rpc_url,
             "TIMP_CONFIRMATIONS": "1",
             "TIMP_OUTBOX_TOKEN": OUTBOX_TOKEN,
+            "TIMP_MARKET_ADDRESS": self.market.contract.address,
             "TIMP_JOURNAL_PATH": str(journal),
         }
         with mock.patch.dict(os.environ, {**settings, **local}):
@@ -123,9 +121,9 @@ class Provider:
         self.server.server_close()
         self.service.journal.close()
 
-    def cli(self, *args: str) -> int:
+    def cli(self, *args: str, key_file: Path | None = None) -> int:
         """Run `timp market ...` the way an operator does."""
-        return self.market.cli(*args, "--private-key-file", str(self.key_file))
+        return self.market.cli(*args, "--private-key-file", str(key_file or self.key_file))
 
     def register(self, bond: int = BOND) -> int:
         return self.cli("register", self.url, "--bond", str(bond), "--policy", str(self.market.policy_file))
@@ -186,6 +184,14 @@ class LocalMarket:
 
     def cli(self, *args: str) -> int:
         return cli.main(["market", *args, "--rpc-url", self.rpc_url, "--market", self.contract.address])
+
+    def wallet(self) -> tuple[Any, Path]:
+        """Make a key with money, and the file that holds it."""
+        account = Account.create()
+        self.fund(account.address)
+        key_file = self.dir / f"{account.address}.key"
+        key_file.write_text(account.key.hex(), "utf-8")
+        return account, key_file
 
     def fund(self, address: str, usdc: int = 10_000_000_000) -> None:
         self.w3.eth.wait_for_transaction_receipt(
@@ -284,6 +290,13 @@ def main() -> int:
         cheap = market.provider((200_000, 40_000, 800_000, 800_000))
         assert normal.register() == 0 and cheap.register() == 0
 
+        print("\n== One owner keeps its key away and gives daily work to another key, which raises the bond")
+        daily, daily_file = market.wallet()
+        assert normal.cli("daily-key", daily.address) == 0
+        listing = str(market.contract.functions.nextId().call() - 2)
+        assert normal.cli("raise", listing, "--bond", str(2 * BOND), "--owner", normal.account.address, key_file=daily_file) == 0
+        assert normal.cli("exit", listing, key_file=daily_file) == 1
+
         print("\n== Hostile providers list themselves too")
         spy = market.provider((1, 1, 1, 1), compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
         fake = market.provider((2, 1, 2, 2), genuine=False)
@@ -326,6 +339,13 @@ def main() -> int:
         earned = market.channel.functions.credit(normal.account.address).call()
         print(f"settled {report.settled_count} job(s), provider can withdraw {earned} micro-USDC")
         assert earned == result.charge_micro_usdc
+
+        print("\n== The daily key stops the machine, but cannot collect")
+        assert normal.cli("drain", normal.url, "--policy", str(market.policy_file), "--wait", key_file=daily_file) == 0
+        collect = ("collect", "--contract", market.channel.address)
+        normal.cli(*collect, key_file=daily_file)
+        assert market.channel.functions.credit(normal.account.address).call() == earned
+        assert normal.cli(*collect) == 0
         print("\nAll market checks passed.")
     return 0
 
