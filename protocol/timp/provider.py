@@ -3397,8 +3397,8 @@ class ProviderService:
         """Open a sealed request, or return None for a plain one.
 
         Tools come only from the sealed part. Whoever pays for the request must not be able to add
-        any to a user's sealed prompt, so an outer value that differs is refused. No error says
-        what is inside: the payer must not learn which tools there are.
+        any to a user's sealed prompt, so every outer value is refused. Accepting one that equals the
+        sealed value would let the payer guess what is inside.
         """
         content = messages[0].get("content") if len(messages) == 1 else None
         if not isinstance(content, str) or not content.startswith("TIMP-E2EE"):
@@ -3408,22 +3408,20 @@ class ProviderService:
         except Exception as exc:
             # The text of the error can quote the sealed prompt, which the payer must not see.
             raise _sealed_invalid() from exc
+        names = ("tools", "tool_choice", "parallel_tool_calls")
+        if any(outer is not None for outer in (tools, tool_choice, parallel_tool_calls)):
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST,
+                "sealed_settings_mismatch",
+                "the tool settings of a sealed request must be inside the sealed part only",
+            )
         inner = (
             list(sealed.tools) if sealed.tools is not None else None,
             sealed.tool_choice,
             sealed.parallel_tool_calls,
         )
-        for name, outer, value in zip(
-            ("tools", "tool_choice", "parallel_tool_calls"), (tools, tool_choice, parallel_tool_calls), inner
-        ):
-            if outer is not None and json.dumps(outer, sort_keys=True) != json.dumps(value, sort_keys=True):
-                raise ProviderError(
-                    HTTPStatus.BAD_REQUEST,
-                    "sealed_settings_mismatch",
-                    f"{name} of a sealed request must be inside the sealed part",
-                )
         try:
-            self._parse_tool_params(dict(zip(("tools", "tool_choice", "parallel_tool_calls"), inner)))
+            self._parse_tool_params(dict(zip(names, inner)))
         except ProviderError as exc:
             raise _sealed_invalid() from exc
         _require_text_only(sealed.messages)
