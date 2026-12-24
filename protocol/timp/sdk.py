@@ -550,8 +550,17 @@ class OpenAI:
                     "mrtd": [
                         "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"
                     ],
+                    "rtmr0": [
+                        ""
+                    ],
+                    "rtmr1": [
+                        ""
+                    ],
+                    "rtmr2": [
+                        ""
+                    ],
                     "rtmr3": [
-                        "5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"
+                        ""
                     ],
                 }
             )

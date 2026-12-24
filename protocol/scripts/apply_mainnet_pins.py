@@ -8,6 +8,9 @@ Usage:
     [--enable-freepi] \
     [--check]
 
+Meter and TLS keys change at every enclave start, so no client pins them: they come from the
+hardware quote. The pinned values are the five measurements, contract, provider, rates and model.
+
 Reads the single JSON manifest and updates every target with strict required-match checks,
 validates bash syntax on generated installers, and fails if any target file is missing.
 """
@@ -82,9 +85,7 @@ def main() -> int:
         "provider_address",
         "enclave_url",
         "relay_url",
-        "meter_address",
         *(f"pinned_{r}" for r in REGISTERS),
-        "pinned_tls_spki_sha256",
         "model_id",
     ]
     missing = [k for k in required if not str(cfg.get(k, "")).strip()]
@@ -99,16 +100,12 @@ def main() -> int:
     if parsed_enclave.scheme != "https" or not enclave_host:
         raise SystemExit(f"Invalid enclave_url: {enclave_url}")
     relay_url = cfg["relay_url"].strip().rstrip("/")
-    meter = cfg["meter_address"].strip()
     pins = {r: _norm_hex(cfg[f"pinned_{r}"], prefix=False) for r in REGISTERS}
     for register, value in pins.items():
         if not re.fullmatch(r"[0-9a-f]{96}", value):
             raise SystemExit(f"pinned_{register} must be 96 hex characters, got {value!r}")
     mrtd = pins["mrtd"]
-    spki = _norm_hex(cfg["pinned_tls_spki_sha256"], prefix=True)
-    if not re.fullmatch(r"0x[0-9a-f]{64}", spki):
-        raise SystemExit(f"pinned_tls_spki_sha256 must be 0x + 64 hex characters, got {spki!r}")
-    for name in ("delivery_channel", "provider_address", "meter_address"):
+    for name in ("delivery_channel", "provider_address"):
         if not re.fullmatch(r"0x[0-9a-fA-F]{40}", cfg[name].strip()):
             raise SystemExit(f"{name} must be 0x + 40 hex characters, got {cfg[name]!r}")
     model_id = cfg["model_id"].strip()
@@ -126,15 +123,12 @@ def main() -> int:
         s = _sub_required(s, r'(defaultEnclaveUrl:\s*\n?\s*)"[^"]+"', rf'\g<1>"{relay_url}"', label="web3 defaultEnclaveUrl")
         s = _sub_required(s, r'(directEnclaveUrl:\s*\n?\s*)"[^"]+"', rf'\g<1>"{enclave_url}"', label="web3 directEnclaveUrl")
         s = _sub_required(s, r'(defaultModel:\s*)"[^"]+"', rf'\g<1>"{model_id}"', label="web3 defaultModel")
-        s = _sub_required(s, r'(defaultMeter:\s*)"[^"]+"', rf'\g<1>"{meter}"', label="web3 defaultMeter")
         s = _sub_required(s, r'(defaultProvider:\s*)"[^"]+"', rf'\g<1>"{provider}"', label="web3 defaultProvider")
         s = _sub_required(s, r'(pinnedMrtd:\s*\n?\s*)"[^"]+"', rf'\g<1>"{mrtd}"', label="web3 pinnedMrtd")
         for r in REGISTERS[1:]:
             s = _sub_required(
                 s, rf'(pinned{r.capitalize()}:\s*)"[^"]*"', rf'\g<1>"{pins[r]}"', label=f"web3 {r}"
             )
-        if "pinnedTlsSpkiSha256:" in s:
-            s = _sub_required(s, r'(pinnedTlsSpkiSha256:\s*\n?\s*)"[^"]+"', rf'\g<1>"{spki}"', label="web3 pinnedTlsSpkiSha256")
         return s
 
     if _update_file(root / "demo/timp-web3-chat.js", upd_web3_chat, check=args.check):
@@ -147,13 +141,11 @@ def main() -> int:
         s = _sub_required(s, r'(static let deliveryChannelAddress = )"[^"]+"', rf'\g<1>"{contract}"', label="swift deliveryChannelAddress")
         s = _sub_required(s, r'(static let enclaveBaseURL = URL\(string:\s*)"[^"]+"', rf'\g<1>"{enclave_url}"', label="swift enclaveBaseURL")
         s = _sub_required(s, r'(static let defaultModel = )"[^"]+"', rf'\g<1>"{model_id}"', label="swift defaultModel")
-        s = _sub_required(s, r'(static let meterAddress = )"[^"]+"', rf'\g<1>"{meter}"', label="swift meterAddress")
         s = _sub_required(s, r'(static let pinnedMRTD = )"[^"]+"', rf'\g<1>"{mrtd}"', label="swift pinnedMRTD")
         for r in REGISTERS[1:]:
             s = _sub_required(
                 s, rf'(static let pinned{r.upper()} = )"[^"]*"', rf'\g<1>"{pins[r]}"', label=f"swift {r}"
             )
-        s = _sub_required(s, r'(static let pinnedTLSSPKISHA256 = )"[^"]+"', rf'\g<1>"{spki}"', label="swift pinnedTLSSPKISHA256")
         return s
 
     if _update_file(root / "macos/Sources/TIMPPrivateChat/Config.swift", upd_swift, check=args.check):
@@ -166,12 +158,6 @@ def main() -> int:
             r'(process\.env\.TIMP_ENCLAVE_HOST\s*\|\|\s*\n?\s*)"[^"]+"',
             rf'\g<1>"{enclave_host}"',
             label="relay ENCLAVE_HOST",
-        )
-        s = _sub_required(
-            s,
-            r'(process\.env\.TIMP_ENCLAVE_TLS_SPKI_SHA256\s*\|\|\s*\n?\s*)"[^"]+"',
-            rf'\g<1>"{spki}"',
-            label="relay PINNED_SPKI_SHA256",
         )
         return s
 
@@ -201,7 +187,7 @@ def main() -> int:
         )
         s = _sub_required(
             s,
-            r'^( *)(?:"rtmr[0-2]":\s*\[\s*"[0-9a-fA-F]+"\s*\],\s*)*"rtmr3":\s*\[\s*"[0-9a-fA-F]+"\s*\]',
+            r'^( *)(?:"rtmr[0-2]":\s*\[\s*"[0-9a-fA-F]*"\s*\],\s*)*"rtmr3":\s*\[\s*"[0-9a-fA-F]*"\s*\]',
             ",\n".join(f'\\g<1>"{r}": [\n\\g<1>    "{pins[r]}"\n\\g<1>]' for r in REGISTERS[1:]),
             label="sdk rtmr0-3",
         )
@@ -223,7 +209,7 @@ def main() -> int:
             s = _sub_required(s, r'("mrtd":\[")[^"]+("\])', rf'\g<1>{mrtd}\g<2>', label=f"{rel} mrtd")
             s = _sub_required(
                 s,
-                r'(?:"rtmr[0-2]":\["[^"]+"\],)*"rtmr3":\["[^"]+"\]',
+                r'(?:"rtmr[0-2]":\["[^"]*"\],)*"rtmr3":\["[^"]*"\]',
                 ",".join(f'"{r}":["{pins[r]}"]' for r in REGISTERS[1:]),
                 label=f"{rel} rtmr0-3",
             )
@@ -255,18 +241,6 @@ def main() -> int:
             s = _sub_required(s, rf'(id="w3-attest-{r}">Pinned:\s*)[^<]+', rf'\g<1>{pins[r]}', label=f"index w3 {r}")
         s = _sub_required(
             s,
-            r'(<div class="spec-label">Enclave meter</div>\s*<div class="spec-val">)[^<]+(</div>)',
-            rf'\g<1>{meter}\g<2>',
-            label="index spec meter",
-        )
-        s = _sub_required(
-            s,
-            r'(<div class="spec-label">Pinned TLS SPKI</div>\s*<div class="spec-val">)[^<]+(</div>)',
-            rf'\g<1>{spki}\g<2>',
-            label="index spec spki",
-        )
-        s = _sub_required(
-            s,
             r'(<div class="spec-label">Intel TDX MRTD</div>\s*<div class="spec-val">)[^<]+(</div>)',
             rf'\g<1>{mrtd}\g<2>',
             label="index spec mrtd",
@@ -291,8 +265,6 @@ def main() -> int:
             s = _sub_required(
                 s, rf'(\*\*Pinned Intel TDX {r.upper()}:\*\*\s*`)[^`]+(`)', rf'\g<1>{pins[r]}\g<2>', label=f"skill {r}"
             )
-        s = _sub_required(s, r'(\*\*Pinned TLS SPKI SHA-256:\*\*\s*`)[^`]+(`)', rf'\g<1>{spki}\g<2>', label="skill spki")
-        s = _sub_required(s, r'(\*\*Enclave Meter Address:\*\*\s*`)[^`]+(`)', rf'\g<1>{meter}\g<2>', label="skill meter")
         s = _sub_required(s, r'(\*\*DeliveryChannel Contract:\*\*\s*`)[^`]+(`)', rf'\g<1>{contract}\g<2>', label="skill contract")
         return s
 
