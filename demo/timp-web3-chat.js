@@ -13,8 +13,10 @@ import {
   parseUnits,
   recoverAddress,
   toUtf8Bytes,
-} from "https://esm.sh/ethers@6.13.5";
-import _sodium from "https://esm.sh/libsodium-wrappers@0.7.15";
+  verifyTypedData,
+  sodium as sodiumLib,
+  qvl,
+} from "./vendor/timp-libs.js";
 
 // ---------------------------------------------------------------------------
 // Live Deployment & Pinned Hardware Constants (Base Mainnet + Phala H200)
@@ -33,13 +35,13 @@ const CONFIG = {
   directEnclaveUrl:
     "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network",
   defaultProxyUrl: "http://127.0.0.1:8787",
-  defaultProxyToken: "timp-local",
   defaultModel: "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
-  defaultMeter: "0x9355166e067b85b745e66006Ec11B1FBE63e1b7D",
   defaultProvider: "0xABF213a288Db79dE020794aE4b56ce7A39E64dC9",
   defaultRates: [300000, 60000, 1200000, 1200000],
   pinnedMrtd:
     "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97",
+  // The meter, TLS key and E2EE key change at every enclave start. The page takes them from the
+  // Intel-signed quote, so only the measurements, contract, provider, rates and model are pinned.
   // Filled in from the live enclave by protocol/scripts/apply_mainnet_pins.py.
   // An empty value never matches, so the page stays unverified until then.
   pinnedRtmr0:
@@ -49,11 +51,10 @@ const CONFIG = {
   pinnedRtmr2:
     "",
   pinnedRtmr3:
-    "16801d1875f2ee712b730f926fc43751a67222ebae2f68b1050021224661c25234392b0bde87ca6a3a1a806289ec60f4",
-  pinnedTlsSpkiSha256:
-    "0x636781c7e0f758048db932a0cd74b93761c85d134909338bfbcdba4303b77629",
+    "",
+  deployBlock: 73023835, // Funded events are searched from here.
   rateDenominator: 1_000_000,
-  e2eePrefix: "TIMP-E2EE-v1:",
+  e2eePrefix: "TIMP-E2EE-v2:",
   deliveryFrame: "InferenceDeliveryV1/",
   jobCommitmentDomain: "TIMP/JobCommitment/v1\x00",
   fixedV2Magic: [0x54, 0x49, 0x4d, 0x50, 0x02], // "TIMP\x02"
@@ -71,12 +72,15 @@ const DELIVERY_CHANNEL_ABI = [
   "function credit(address account) view returns (uint256)",
   "function close(bytes32 channel)",
   "function withdraw()",
+  "event Funded(bytes32 indexed channel, address indexed buyer, address indexed provider, uint128 deposited)",
   "function channelFor(address buyer, bytes32 salt, tuple(address provider, address meter, bytes32 reader, uint64 deadline, uint32[4] rates, uint8 authMode) terms, uint128 deposit) view returns (bytes32)",
 ];
 
 const STORAGE_KEYS = {
   x25519: "timp_web_x25519_keypair_v1",
   channelsPrefix: "timp_web_channels_v1_",
+  pendingPrefix: "timp_web_pending_v1_",
+  scannedPrefix: "timp_web_scanned_v1_",
   chatHistory: "timp_web_chat_history_v1",
   mode: "timp_web_mode_v1",
   endpoint: "timp_web_endpoint_v1",
@@ -95,7 +99,7 @@ const abiCoder = AbiCoder.defaultAbiCoder();
 const state = {
   mode: localStorage.getItem(STORAGE_KEYS.mode) || "direct", // "direct" | "proxy"
   endpoint: localStorage.getItem(STORAGE_KEYS.endpoint) || CONFIG.defaultEnclaveUrl,
-  proxyToken: CONFIG.defaultProxyToken,
+  proxyToken: "", // Typed by the user. Kept in memory only: other pages share this origin.
   walletAddress: null,
   walletChainId: null,
   browserProvider: null,
@@ -110,7 +114,7 @@ const state = {
   attestation: null,
   attestationStatus: "idle", // "idle" | "checking" | "verified" | "mismatch" | "blocked" | "error"
   attestationMessage: "",
-  enclaveE2eePkHex: null,
+  verified: null, // { meter, tls, e2ee } from the Intel-signed quote (direct mode only)
   sending: false,
   messages: [], // [{ role, content, reasoning?, meta? }]
 };
@@ -251,7 +255,7 @@ function ensureLocalKeypair() {
 }
 
 // ---------------------------------------------------------------------------
-// TIMP-E2EE-v1 (matches protocol/timp/e2ee.py)
+// TIMP-E2EE-v2 (matches protocol/timp/e2ee.py)
 // ---------------------------------------------------------------------------
 
 function sealE2EERequest({ enclavePubHex, clientKeypair, messages, temperature, maxTokens }) {
@@ -261,7 +265,8 @@ function sealE2EERequest({ enclavePubHex, clientKeypair, messages, temperature, 
   const ridBytes = sodium.randombytes_buf(16);
   const rid = bytesToHex(ridBytes, false);
   const inner = {
-    v: 1,
+    v: 2,
+    type: "request",
     rid,
     messages: messages.map((m) => ({ role: m.role, content: m.content })),
   };
@@ -274,7 +279,7 @@ function sealE2EERequest({ enclavePubHex, clientKeypair, messages, temperature, 
   const sealed = concatBytes(nonce, ciphertext);
 
   const envelope = {
-    v: 1,
+    v: 2,
     cpk: clientKeypair.pubHex,
     ct: b64uEncode(sealed),
   };
@@ -288,11 +293,11 @@ function sealE2EERequest({ enclavePubHex, clientKeypair, messages, temperature, 
 function openE2EEPayload({ clientKeypair, expectedEnclavePubHex, wireText, expectedRid }) {
   const trimmed = String(wireText || "").trim();
   if (!trimmed.startsWith(CONFIG.e2eePrefix)) {
-    throw new Error("Response is not a TIMP-E2EE-v1 envelope");
+    throw new Error("Response is not a TIMP-E2EE-v2 envelope");
   }
   const encoded = trimmed.slice(CONFIG.e2eePrefix.length);
   const envelope = JSON.parse(new TextDecoder().decode(b64uDecode(encoded)));
-  if (envelope.v !== 1) throw new Error(`Unsupported TIMP-E2EE version: ${envelope.v}`);
+  if (envelope.v !== 2) throw new Error(`Unsupported TIMP-E2EE version: ${envelope.v}`);
 
   const expectedPub = hexToBytes(expectedEnclavePubHex);
   const senderPub = hexToBytes(envelope.epk);
@@ -310,10 +315,53 @@ function openE2EEPayload({ clientKeypair, expectedEnclavePubHex, wireText, expec
   const ct = sealed.subarray(nonceLen);
   const plaintext = sodium.crypto_box_open_easy(ct, nonce, expectedPub, clientKeypair.privateKey);
   const opened = JSON.parse(new TextDecoder().decode(plaintext));
-  if (expectedRid && opened.rid !== expectedRid) {
+  // The box uses one key for both directions, so the sealed type says which way it travelled.
+  if (opened.type !== "response") throw new Error("TIMP-E2EE message is not a response");
+  if (!expectedRid || opened.rid !== expectedRid) {
     throw new Error(`TIMP-E2EE request_id mismatch (expected ${expectedRid}, got ${opened.rid})`);
   }
   return opened;
+}
+
+/** Throws unless the verified meter signed this receipt for this job and these delivery bytes. */
+function checkReceipt(envelope, { channelHex, jobHex, meter, rates, ceiling }) {
+  const r = envelope?.receipt || {};
+  const c = r.counters || {};
+  if (String(r.job).toLowerCase() !== jobHex.toLowerCase()) throw new Error("Receipt is for another job");
+  if (keccak256(envelope.encrypted) !== r.package_hash || keccak256(envelope.release_key) !== r.release_hash) {
+    throw new Error("Receipt does not match the delivered bytes");
+  }
+  const counts = [c.uncached, c.cached, c.visible, c.reasoning];
+  const signer = verifyTypedData(
+    { name: "BilateralChannel", version: "1", chainId: CONFIG.chainId, verifyingContract: getAddress(CONFIG.contractAddress) },
+    {
+      FinalReceipt: [
+        { name: "channel", type: "bytes32" },
+        { name: "job", type: "bytes32" },
+        { name: "uncached", type: "uint32" },
+        { name: "cached", type: "uint32" },
+        { name: "visible", type: "uint32" },
+        { name: "reasoning", type: "uint32" },
+        { name: "packageHash", type: "bytes32" },
+        { name: "releaseHash", type: "bytes32" },
+      ],
+    },
+    {
+      channel: channelHex,
+      job: jobHex,
+      uncached: c.uncached,
+      cached: c.cached,
+      visible: c.visible,
+      reasoning: c.reasoning,
+      packageHash: r.package_hash,
+      releaseHash: r.release_hash,
+    },
+    envelope.witness_sig
+  );
+  if (signer !== getAddress(meter)) throw new Error("Receipt is not signed by the verified enclave meter");
+  const charge = Number(counts.reduce((sum, n, i) => sum + BigInt(n) * BigInt(rates[i]), 0n) / BigInt(CONFIG.rateDenominator));
+  if (charge > ceiling) throw new Error("Receipt charges more than the signed ceiling");
+  return { charge, usage: c };
 }
 
 // ---------------------------------------------------------------------------
@@ -449,16 +497,35 @@ function matchRegisters(observed) {
   );
 }
 
-/**
- * The E2EE key is not inside the TDX quote. The enclave's attested meter key signs the whole
- * /v1/quote body, so checking that signature stops a relay from swapping in its own key.
- */
-function assertQuoteSignedByMeter(quote) {
+/** Every value in /v1/quote must equal what the hardware quote and this page's pins say. */
+function checkQuote(quote, verified) {
+  const same = (a, b) => typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+  for (const [name, value, expected] of [
+    ["meter", quote.meter, verified.meter],
+    ["TLS key", quote.tls_pubkey_sha256, verified.tls],
+    ["E2EE key", quote.e2ee_x25519_pubkey, verified.e2ee],
+    ["provider", quote.provider, CONFIG.defaultProvider],
+    ["contract", quote.contract, CONFIG.contractAddress],
+    ["model", quote.model_id, CONFIG.defaultModel],
+  ]) {
+    if (!same(value, expected)) throw new Error(`Quote ${name} does not match the verified enclave`);
+  }
+  if (quote.chain_id !== CONFIG.chainId) throw new Error("Quote is for another chain");
+  if (!Array.isArray(quote.rates) || quote.rates.map(Number).join(",") !== CONFIG.defaultRates.join(",")) {
+    throw new Error("Quote rates do not match pinned release rates");
+  }
   const { quote_digest, quote_sig, attestation, ...body } = quote;
   const digest = keccak256(concat([toUtf8Bytes("TIMPQuoteV1/"), toUtf8Bytes(canonicalJson(body))]));
-  if (!quote_sig || recoverAddress(digest, quote_sig) !== getAddress(CONFIG.defaultMeter)) {
-    throw new Error("Quote is not signed by the pinned enclave meter key");
+  if (!quote_sig || recoverAddress(digest, quote_sig) !== getAddress(verified.meter)) {
+    throw new Error("Quote is not signed by the attested meter key");
   }
+}
+
+/** `timp.attest.v2`: the hash that binds the meter, TLS key and E2EE key into the hardware quote. */
+async function computeReportData(meter, tlsHex, e2eeHex, nonceBytes) {
+  const parts = [getBytes(getAddress(meter)), hexToBytes(tlsHex), hexToBytes(e2eeHex), nonceBytes];
+  if (parts[1].length !== 32 || parts[2].length !== 32) throw new Error("TLS and E2EE keys must be 32 bytes");
+  return bytesToHex(await sha256Bytes(concatBytes(toUtf8Bytes("timp.attest.v2\x00"), ...parts)), false);
 }
 
 /**
@@ -466,10 +533,7 @@ function assertQuoteSignedByMeter(quote) {
  * revocation and patch level. Without this, a relay could invent a quote with the right values.
  */
 async function assertQuoteSignedByIntel(quoteBytes, nowSecs = Math.floor(Date.now() / 1000), collateral = null) {
-  let qvl;
   try {
-    const mod = await import("https://esm.sh/@phala/dcap-qvl@0.7.5");
-    qvl = mod.default ?? mod;
     collateral ??= await qvl.getCollateral(qvl.PHALA_PCCS_URL, quoteBytes);
   } catch (err) {
     throw new Error(`Intel certificates are unavailable, try again (${err.message.replace(/failed to fetch/i, "no response")})`);
@@ -514,7 +578,7 @@ function parseTdxQuoteMeasurements(tdxQuoteHex) {
     rtmr1: bytesToHex(body.subarray(376, 424), false),
     rtmr2: bytesToHex(body.subarray(424, 472), false),
     rtmr3: bytesToHex(body.subarray(472, 520), false),
-    reportData32: bytesToHex(body.subarray(520, 552), false),
+    reportData: bytesToHex(body.subarray(520, 584), false),
   };
 }
 
@@ -533,13 +597,40 @@ function loadStoredChannels(address) {
   }
 }
 
-function saveStoredChannels(address, channels) {
+/** Another tab may have saved channels since this one loaded, so merge by ID and never drop one. */
+function saveStoredChannels(address, channels, removeId = null) {
   if (!address) return;
-  const compact = channels.map((c) => ({
-    id: c.id,
-    localSpentMicro: Number(c.localSpentMicro || 0),
-  }));
-  localStorage.setItem(STORAGE_KEYS.channelsPrefix + address.toLowerCase(), JSON.stringify(compact));
+  const byId = new Map(loadStoredChannels(address).map((c) => [c.id, c]));
+  for (const c of channels) {
+    const spent = Math.max(Number(c.localSpentMicro || 0), Number(byId.get(c.id)?.localSpentMicro || 0));
+    byId.set(c.id, { id: c.id, localSpentMicro: spent });
+  }
+  byId.delete(removeId);
+  localStorage.setItem(STORAGE_KEYS.channelsPrefix + address.toLowerCase(), JSON.stringify([...byId.values()]));
+}
+
+// A paid job is saved before it is sent. Until it is answered or its voucher expires, the provider
+// can still claim it. One key per job, so that tabs do not overwrite each other.
+const pendingKey = (channel, job) => `${STORAGE_KEYS.pendingPrefix}${channel}_${job}`;
+
+function pendingMicro(channel) {
+  const prefix = pendingKey(channel, "");
+  const now = Math.floor(Date.now() / 1000);
+  let total = 0;
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const key = localStorage.key(i);
+    if (!key.startsWith(prefix)) continue;
+    const job = JSON.parse(localStorage.getItem(key));
+    if (job.validUntil < now) localStorage.removeItem(key);
+    else total += job.ceiling;
+  }
+  return total;
+}
+
+/** What may no longer be spent: claimed on chain or charged here, plus unanswered jobs. */
+function committedMicro(c) {
+  const spent = Number(c.spent || 0);
+  return Math.max(spent, Number(c.localSpentMicro || 0)) + pendingMicro(c.id);
 }
 
 function loadChatHistory() {
@@ -595,8 +686,10 @@ function renderModeControls() {
   }
   const modelEl = $("w3-chat-model");
   if (modelEl) {
-    modelEl.textContent = state.quote?.model_id || CONFIG.defaultModel;
+    modelEl.textContent = CONFIG.defaultModel;
   }
+  const tokenRow = $("w3-proxy-token-row");
+  if (tokenRow) tokenRow.hidden = state.mode !== "proxy";
 }
 
 function renderAttestation() {
@@ -613,7 +706,7 @@ function renderAttestation() {
   const badgeMap = {
     idle: ["Not checked", "w3-badge-muted"],
     checking: ["Verifying hardware…", "w3-badge-warn"],
-    verified: ["Verified · Intel TDX + H200 CC", "w3-badge-ok"],
+    verified: ["Verified · Intel TDX", "w3-badge-ok"],
     mismatch: ["Measurement mismatch", "w3-badge-err"],
     blocked: ["Browser blocked (TLS / CORS)", "w3-badge-warn"],
     error: ["Unreachable", "w3-badge-err"],
@@ -631,12 +724,12 @@ function renderAttestation() {
       note.className = "w3-status w3-status-warn";
       note.innerHTML = `
         <strong>Direct browser fetch was blocked by TLS or CORS.</strong>
-        The live Phala H200 enclave terminates TLS inside the TDX guest with an enclave-generated self-signed certificate (pinned via <code>tls_pubkey_sha256</code>), and older enclave builds may not send <code>Access-Control-Allow-Origin</code> headers.
+        The live Phala H200 enclave terminates TLS inside the TDX guest with an enclave-generated self-signed certificate (bound to the hardware quote), and older enclave builds may not send <code>Access-Control-Allow-Origin</code> headers.
         <div class="w3-inline-actions">
           <button type="button" class="w3-btn w3-btn-sm" id="w3-switch-proxy-btn">Switch to Local Proxy (127.0.0.1:8787)</button>
           <a class="w3-btn w3-btn-sm w3-btn-ghost" href="${cleanUrl}/healthz" target="_blank" rel="noreferrer">Open enclave /healthz &rarr;</a>
         </div>
-        <div class="w3-micro">Run <code>~/.local/bin/timp-demo up</code> (see Setup below) to verify Intel TDX DCAP + SPKI locally and chat from this page with zero cert warnings.</div>
+        <div class="w3-micro">Run <code>~/.local/bin/timp-demo up</code> (see Setup below) to verify the Intel TDX quote and TLS key locally and chat from this page with zero cert warnings.</div>
       `;
       const sw = $("w3-switch-proxy-btn");
       if (sw) {
@@ -670,15 +763,16 @@ function renderAttestation() {
       : `Pinned: ${pinnedRegister(r) || "not set"}`;
   }
   if (e2eeEl) {
-    e2eeEl.textContent = state.enclaveE2eePkHex || "Awaiting /v1/quote…";
+    e2eeEl.textContent = state.verified?.e2ee || "Awaiting a verified quote…";
   }
   if (gpuEl) {
-    if (a?.gpuSummary) {
-      gpuEl.textContent = a.gpuSummary;
-    } else {
-      gpuEl.textContent = "Awaiting /v1/attestation…";
-    }
+    gpuEl.textContent = "GPU checked at boot by the measured dstack image (not by this page)";
   }
+}
+
+/** After an enclave restart the meter is new, and an older channel can only be reclaimed. */
+function usableWithEnclave(c) {
+  return !state.verified || String(c.meter).toLowerCase() === state.verified.meter.toLowerCase();
 }
 
 function getActiveChannel() {
@@ -688,6 +782,7 @@ function getActiveChannel() {
       !c.closed &&
       c.deadline > now + 90 &&
       c.deposited > c.spent &&
+      usableWithEnclave(c) &&
       (!state.keypair || c.reader.toLowerCase() === state.keypair.pubHex.toLowerCase())
   );
   return valid || null;
@@ -708,7 +803,6 @@ function renderWallet() {
   const credEl = $("w3-bal-credit");
   const depositBtn = $("w3-deposit-btn");
   const withdrawBtn = $("w3-withdraw-btn");
-  const dripBtn = $("w3-drip-btn");
 
   if (connectBtn) {
     connectBtn.textContent = state.walletAddress
@@ -742,17 +836,20 @@ function renderWallet() {
   state.activeChannelId = active ? active.id : null;
   if (chanEl && chanMetaEl) {
     if (active) {
-      const effectiveSpent =
-        active.spent > BigInt(active.localSpentMicro || 0)
-          ? active.spent
-          : BigInt(active.localSpentMicro || 0);
+      const effectiveSpent = BigInt(committedMicro(active));
       const remaining = active.deposited > effectiveSpent ? active.deposited - effectiveSpent : 0n;
       const secs = active.deadline - Math.floor(Date.now() / 1000);
       chanEl.textContent = `${formatUsdc(remaining, 4)} USDC`;
       chanMetaEl.textContent = `of ${formatUsdc(active.deposited, 2)} · ${formatDuration(secs)}`;
     } else {
       chanEl.textContent = state.walletAddress ? "0.0000 USDC" : "—";
-      chanMetaEl.textContent = state.walletAddress ? "No active channel" : "Connect wallet";
+      const now = Math.floor(Date.now() / 1000);
+      const orphaned = state.channels.some((c) => !c.closed && c.deadline > now && !usableWithEnclave(c));
+      chanMetaEl.textContent = !state.walletAddress
+        ? "Connect wallet"
+        : orphaned
+          ? "The enclave restarted. Reclaim the old channel after its deadline."
+          : "No active channel";
     }
   }
 
@@ -774,10 +871,6 @@ function renderWallet() {
         ? `Close ${expired.length} Expired & Withdraw`
         : "Withdraw Credit to Wallet";
   }
-  if (dripBtn) {
-    dripBtn.disabled = !state.walletAddress;
-  }
-
   const sendBtn = $("w3-send-btn");
   if (sendBtn) {
     sendBtn.disabled = state.sending;
@@ -800,7 +893,7 @@ function renderMessages() {
     list.innerHTML = `
       <div class="w3-empty">
         <strong>Zero-knowledge to the host &amp; proxy.</strong>
-        <p>Prompts are encrypted in your browser with <code>TIMP-E2EE-v1</code> (NaCl Box X25519 + XSalsa20-Poly1305) to the enclave's attested public key. Chat history stays strictly in your browser.</p>
+        <p>Prompts are encrypted in your browser with <code>TIMP-E2EE-v2</code> (NaCl Box X25519 + XSalsa20-Poly1305) to the enclave's attested public key. Chat history stays strictly in your browser.</p>
       </div>
     `;
     return;
@@ -847,7 +940,16 @@ function renderMessages() {
 // Enclave Verification (/v1/quote + /v1/attestation OR Local Proxy /timp/proof)
 // ---------------------------------------------------------------------------
 
+function resetVerification() {
+  state.verified = null;
+  state.quote = null;
+  state.attestation = null;
+  state.attestationStatus = "idle";
+  state.attestationMessage = "";
+}
+
 function setMode(mode) {
+  resetVerification();
   state.mode = mode;
   state.endpoint = mode === "proxy" ? CONFIG.defaultProxyUrl : CONFIG.defaultEnclaveUrl;
   localStorage.setItem(STORAGE_KEYS.mode, state.mode);
@@ -855,7 +957,29 @@ function setMode(mode) {
   renderModeControls();
 }
 
+async function fetchQuote(baseUrl) {
+  const res = await fetch(`${baseUrl}/v1/quote`, { mode: "cors" });
+  if (!res.ok) throw new Error(`/v1/quote returned HTTP ${res.status}`);
+  return res.json();
+}
+
+/** Run before money or a prompt leaves: the enclave may have restarted since the last check. */
+async function ensureVerified() {
+  if (state.mode === "direct" && state.verified) {
+    try {
+      const quote = await fetchQuote(state.endpoint.replace(/\/+$/, ""));
+      checkQuote(quote, state.verified);
+      state.quote = quote;
+      return true;
+    } catch {
+      // verified again below, from a new hardware quote
+    }
+  }
+  return verifyEnclave();
+}
+
 async function verifyEnclave() {
+  resetVerification();
   state.attestationStatus = "checking";
   state.attestationMessage = "Fetching fresh hardware attestation quote…";
   renderAttestation();
@@ -864,119 +988,81 @@ async function verifyEnclave() {
 
   if (state.mode === "proxy") {
     try {
+      if (!state.proxyToken) throw new Error("Paste the proxy token first: run \"~/.local/bin/timp-demo token\"");
       const res = await fetch(`${baseUrl}/timp/proof`, {
         headers: { Authorization: `Bearer ${state.proxyToken}` },
       });
       if (!res.ok) throw new Error(`Proxy returned HTTP ${res.status}`);
       const proof = await res.json();
-      // The proxy does the full Intel check itself. Confirm it enforces this page's pins, and
-      // whether it has already verified this enclave (it does so on the first message).
+      // The proxy does the full Intel check itself. Confirm it enforces this page's measurements,
+      // and whether it has verified this enclave under them (it does so on the first message).
       const registers = matchRegisters(proof.expected_measurements);
       const policyOk = REGISTERS.every((r) => registers[r].match);
       const enclaveUrl = CONFIG.directEnclaveUrl.replace(/\/+$/, "");
-      const seen = (proof.pinned_providers || []).find((p) => p.url === enclaveUrl);
-      const wrongTls =
-        Boolean(seen) &&
-        String(seen.tls_pubkey_sha256).toLowerCase() !== CONFIG.pinnedTlsSpkiSha256.toLowerCase();
-      const checked = seen?.trust_level === "verified_dcap_v4";
-      state.enclaveE2eePkHex = null;
-      state.attestation = {
-        registers,
-        gpuSummary: "Checked by the local TIMP proxy",
-      };
-      state.attestationStatus = !policyOk || wrongTls ? "mismatch" : checked ? "verified" : "idle";
+      const checked = (proof.pinned_providers || []).some(
+        (p) => p.url === enclaveUrl && p.trust_level === "verified_dcap_v4" && p.policy_current === true
+      );
+      state.attestation = { registers };
+      state.attestationStatus = !policyOk ? "mismatch" : checked ? "verified" : "idle";
       state.attestationMessage = !policyOk
         ? "The local proxy is not enforcing the measurements pinned by this page. Re-run setup to update it."
-        : wrongTls
-        ? "The local proxy connected to an enclave whose TLS key does not match this page's pin."
         : checked
-          ? "Local proxy verified the Intel TDX quote, all five measurements and the TLS key."
+          ? "Local proxy verified the Intel TDX quote and all five measurements."
           : "Local proxy connected. It verifies the enclave before sending your first message.";
       renderAttestation();
-      return policyOk && !wrongTls;
+      return policyOk;
     } catch (err) {
       state.attestationStatus = "error";
-      state.attestationMessage = `Could not reach local proxy at ${baseUrl}. Start it with "~/.local/bin/timp-demo up" (ensure latest CLI with CORS). (${err.message})`;
+      state.attestationMessage = `Local proxy at ${baseUrl} was not usable. Start it with "~/.local/bin/timp-demo up". (${err.message})`;
       renderAttestation();
       return false;
     }
   }
 
-  // Direct Enclave Mode: /v1/quote + /v1/attestation?nonce=...
+  // Direct mode: the meter, TLS key and E2EE key come from the report, and count only once the
+  // Intel-signed quote carries their hash together with our own nonce.
   try {
-    const quoteRes = await fetch(`${baseUrl}/v1/quote`, { mode: "cors" });
-    if (!quoteRes.ok) throw new Error(`/v1/quote returned HTTP ${quoteRes.status}`);
-    const quote = await quoteRes.json();
-    // Enforce pinned payment terms — never let an unverified relay redirect deposits.
-    if (quote.provider && getAddress(quote.provider) !== getAddress(CONFIG.defaultProvider)) {
-      throw new Error(`Quote provider (${quote.provider}) does not match pinned provider`);
-    }
-    if (quote.meter && getAddress(quote.meter) !== getAddress(CONFIG.defaultMeter)) {
-      throw new Error(`Quote meter (${quote.meter}) does not match pinned meter`);
-    }
-    if (quote.contract && getAddress(quote.contract) !== getAddress(CONFIG.contractAddress)) {
-      throw new Error(`Quote contract (${quote.contract}) does not match pinned DeliveryChannel`);
-    }
-    if (Array.isArray(quote.rates) && quote.rates.map(Number).join(",") !== CONFIG.defaultRates.join(",")) {
-      throw new Error("Quote rates do not match pinned release rates");
-    }
-    assertQuoteSignedByMeter(quote);
-    state.quote = quote;
-    state.enclaveE2eePkHex = quote.e2ee_x25519_pubkey || null;
-
     const nonceBytes = sodium.randombytes_buf(32);
     const nonceHex = bytesToHex(nonceBytes, false);
     const attRes = await fetch(`${baseUrl}/v1/attestation?nonce=${nonceHex}`, { mode: "cors" });
     if (!attRes.ok) throw new Error(`/v1/attestation returned HTTP ${attRes.status}`);
     const att = await attRes.json();
+    if (att.report_data_scheme !== "timp.attest.v2") {
+      throw new Error(`Enclave uses the report binding "${att.report_data_scheme}", not timp.attest.v2`);
+    }
+    const verified = {
+      meter: getAddress(att.meter_address),
+      tls: String(att.tls_pubkey_sha256),
+      e2ee: String(att.e2ee_x25519_pubkey),
+    };
+    if (/^(0x)?0{64}$/.test(verified.tls)) throw new Error("Enclave reports no TLS key");
 
     const parsed = parseTdxQuoteMeasurements(att.tdx_quote);
     await assertQuoteSignedByIntel(hexToBytes(att.tdx_quote));
     const registers = matchRegisters(parsed);
-
-    // Independently compute expected report_data = sha256("timp.attest.v1\0" || pinnedMeter || pinnedSPKI || nonce)
-    const domainBytes = new TextEncoder().encode("timp.attest.v1\x00");
-    const meterBytes = getBytes(getAddress(CONFIG.defaultMeter));
-    const spkiBytes = getBytes(CONFIG.pinnedTlsSpkiSha256);
-    const preimage = new Uint8Array(domainBytes.length + meterBytes.length + spkiBytes.length + nonceBytes.length);
-    preimage.set(domainBytes, 0);
-    preimage.set(meterBytes, domainBytes.length);
-    preimage.set(spkiBytes, domainBytes.length + meterBytes.length);
-    preimage.set(nonceBytes, domainBytes.length + meterBytes.length + spkiBytes.length);
-    const expectedReportDataHex = bytesToHex(
-      new Uint8Array(await crypto.subtle.digest("SHA-256", preimage)),
-      false
-    ).toLowerCase();
-
-    const reportDataMatch = parsed.reportData32.toLowerCase() === expectedReportDataHex;
-    const gpuCollected = Boolean(att.gpu_evidence?.collected);
-    const gpuNonce = String(att.gpu_evidence?.nonce || "").replace(/^0x/, "").toLowerCase();
-    const gpuMatch = gpuCollected && gpuNonce === expectedReportDataHex;
-
-    if (
-      att.e2ee_x25519_pubkey &&
-      state.enclaveE2eePkHex &&
-      att.e2ee_x25519_pubkey.toLowerCase() !== state.enclaveE2eePkHex.toLowerCase()
-    ) {
-      throw new Error("Enclave E2EE key mismatch between /v1/quote and /v1/attestation");
+    const expected = await computeReportData(verified.meter, verified.tls, verified.e2ee, nonceBytes);
+    const allOk =
+      REGISTERS.every((r) => registers[r].match) && parsed.reportData === expected + "0".repeat(64);
+    state.attestation = { registers };
+    if (!allOk) {
+      state.attestationStatus = "mismatch";
+      state.attestationMessage =
+        "The hardware quote does not match the pinned measurements, or does not bind these keys and our nonce.";
+      renderAttestation();
+      return false;
     }
 
-    state.attestation = {
-      registers,
-      reportDataMatch,
-      gpuSummary: gpuCollected
-        ? `Collected · TDX↔H200 nonce binding: ${gpuMatch ? "MATCH" : "MISMATCH"}`
-        : "Not reported",
-    };
-
-    const allOk = REGISTERS.every((r) => registers[r].match) && reportDataMatch && gpuMatch;
-    state.attestationStatus = allOk ? "verified" : "mismatch";
-    state.attestationMessage = allOk
-      ? "Intel's signature, all five measurements, the TLS key and the fresh H200 binding verified."
-      : "Hardware quote measurements, nonce report_data binding, or H200 evidence did not match pinned values.";
+    const quote = await fetchQuote(baseUrl);
+    checkQuote(quote, verified);
+    state.verified = verified;
+    state.quote = quote;
+    state.attestationStatus = "verified";
+    state.attestationMessage =
+      "Intel's signature, all five measurements and this enclave's meter, TLS and E2EE keys verified.";
     renderAttestation();
     renderModeControls();
-    return allOk;
+    renderWallet();
+    return true;
   } catch (err) {
     const isNetworkBlock =
       err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(err.message);
@@ -1064,35 +1150,75 @@ async function refreshBalances() {
     state.usdcBalance = usdcBal;
     state.creditBalance = creditBal;
 
-    const stored = loadStoredChannels(state.walletAddress);
-    const updated = [];
-    for (const item of stored) {
-      try {
-        const ch = await readChannel.state(item.id);
-        if (ch.buyer && ch.buyer !== "0x0000000000000000000000000000000000000000") {
-          updated.push({
-            id: item.id,
-            deposited: BigInt(ch.deposited),
-            spent: BigInt(ch.spent),
-            deadline: Number(ch.terms.deadline),
-            closed: Boolean(ch.closed),
-            reader: String(ch.terms.reader),
-            localSpentMicro: Math.max(Number(ch.spent), Number(item.localSpentMicro || 0)),
-          });
-        } else {
-          // The RPC node may not have seen the open yet. Keep the ID, or the deposit is lost.
-          updated.push(item);
-        }
-      } catch {
-        // Preserve stored channel on transient RPC failures so reclaim IDs are never lost.
-        updated.push(item);
-      }
-    }
-    state.channels = updated;
-    saveStoredChannels(state.walletAddress, updated);
-    renderWallet();
+    await refreshChannels();
+    scanFundedChannels(); // in the background: finds deposits that this browser does not know
   } catch (err) {
     setTxStatus(`Failed to read Base balances: ${escapeHtml(err.message)}`, "warn");
+  }
+}
+
+async function refreshChannels() {
+  const address = state.walletAddress;
+  const updated = [];
+  for (const item of loadStoredChannels(address)) {
+    try {
+      const ch = await readChannel.state(item.id);
+      if (ch.buyer && ch.buyer !== "0x0000000000000000000000000000000000000000") {
+        updated.push({
+          id: item.id,
+          deposited: BigInt(ch.deposited),
+          spent: BigInt(ch.spent),
+          deadline: Number(ch.terms.deadline),
+          closed: Boolean(ch.closed),
+          reader: String(ch.terms.reader),
+          meter: String(ch.terms.meter),
+          localSpentMicro: Math.max(Number(ch.spent), Number(item.localSpentMicro || 0)),
+        });
+      } else {
+        // The RPC node may not have seen the open yet. Keep the ID, or the deposit is lost.
+        updated.push(item);
+      }
+    } catch {
+      // Preserve stored channel on transient RPC failures so reclaim IDs are never lost.
+      updated.push(item);
+    }
+  }
+  if (address !== state.walletAddress) return;
+  state.channels = updated;
+  saveStoredChannels(address, updated);
+  renderWallet();
+}
+
+let scanning = false;
+
+/** Rebuild the channel list from the contract's `Funded` events for this buyer. */
+async function scanFundedChannels() {
+  const address = state.walletAddress;
+  if (!address || scanning) return;
+  scanning = true;
+  const cursorKey = STORAGE_KEYS.scannedPrefix + address.toLowerCase();
+  try {
+    const head = await readProvider.getBlockNumber();
+    const filter = readChannel.filters.Funded(null, address);
+    const known = new Set(loadStoredChannels(address).map((c) => c.id));
+    let found = false;
+    let from = Math.max(CONFIG.deployBlock, Number(localStorage.getItem(cursorKey) || 0));
+    for (; from <= head; from += 10_000) {
+      const to = Math.min(from + 9_999, head);
+      const events = await readChannel.queryFilter(filter, from, to);
+      const added = events.map((e) => ({ id: e.args.channel })).filter((c) => !known.has(c.id));
+      if (added.length) {
+        saveStoredChannels(address, added);
+        found = true;
+      }
+      // The newest blocks are read again next time: they can still be reorganised.
+      localStorage.setItem(cursorKey, String(Math.min(to, head - 100)));
+    }
+    if (found) await refreshChannels();
+  } catch (err) {
+    console.warn("Channel search stopped; it resumes at the next refresh.", err);
+  } finally {
+    scanning = false;
   }
 }
 
@@ -1112,7 +1238,11 @@ async function depositAndOpenChannel() {
     return;
   }
 
-  if (state.attestationStatus !== "verified") {
+  if (state.mode !== "direct") {
+    setTxStatus("Switch to direct mode to deposit. The local proxy pays from its own wallet.", "warn");
+    return;
+  }
+  if (!(await ensureVerified())) {
     setTxStatus("Verify hardware attestation first before depositing USDC.", "warn");
     return;
   }
@@ -1143,9 +1273,9 @@ async function depositAndOpenChannel() {
 
     const saltHex = bytesToHex(sodium.randombytes_buf(32), true);
     const deadline = Math.floor(Date.now() / 1000) + durationSec;
-    // Always open channels to the pinned mainnet provider, meter, and rates.
+    // Pinned provider and rates; the meter is the one in the verified hardware quote.
     const providerAddr = getAddress(CONFIG.defaultProvider);
-    const meterAddr = getAddress(CONFIG.defaultMeter);
+    const meterAddr = state.verified.meter;
     const rates = CONFIG.defaultRates.map(Number);
 
     const terms = {
@@ -1169,6 +1299,7 @@ async function depositAndOpenChannel() {
       deadline,
       closed: false,
       reader: kp.pubHex,
+      meter: meterAddr,
       localSpentMicro: 0,
     });
     saveStoredChannels(state.walletAddress, state.channels);
@@ -1181,7 +1312,7 @@ async function depositAndOpenChannel() {
     } catch (err) {
       if (err.receipt?.status === 0) {
         state.channels = state.channels.filter((c) => c.id !== channelId);
-        saveStoredChannels(state.walletAddress, state.channels);
+        saveStoredChannels(state.walletAddress, state.channels, channelId);
       }
       throw err;
     }
@@ -1242,11 +1373,7 @@ async function sendChatMessage(promptText) {
   const kp = ensureLocalKeypair();
   const baseUrl = state.endpoint.replace(/\/+$/, "");
 
-  // Ensure attestation/quote is loaded first
-  if (state.attestationStatus !== "verified") {
-    const ok = await verifyEnclave();
-    if (!ok) return;
-  }
+  if (!(await ensureVerified())) return;
 
   state.sending = true;
   state.messages.push({ role: "user", content: cleanPrompt });
@@ -1259,24 +1386,11 @@ async function sendChatMessage(promptText) {
     .slice(-12)
     .map((m) => ({ role: m.role, content: m.content }));
 
+  let held = 0; // ceiling of a job that was sent and not answered
   try {
     if (state.mode === "proxy") {
-      // Local verifying proxy mode (OpenAI-compatible + optional TIMP-E2EE-v1)
-      let outboundMessages = historyForModel;
-      let e2eeRid = null;
-      if (state.enclaveE2eePkHex) {
-        const sealed = sealE2EERequest({
-          enclavePubHex: state.enclaveE2eePkHex,
-          clientKeypair: kp,
-          messages: historyForModel,
-          temperature,
-          maxTokens,
-        });
-        outboundMessages = sealed.wireMessages;
-        e2eeRid = sealed.rid;
-      }
-
-      setTxStatus("Sending encrypted turn via local verifying TIMP proxy…", "info");
+      // The local proxy verifies the enclave and encrypts to it itself.
+      setTxStatus("Sending via the local verifying TIMP proxy…", "info");
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: {
@@ -1284,8 +1398,8 @@ async function sendChatMessage(promptText) {
           Authorization: `Bearer ${state.proxyToken}`,
         },
         body: JSON.stringify({
-          model: state.quote?.model_id || CONFIG.defaultModel,
-          messages: outboundMessages,
+          model: CONFIG.defaultModel,
+          messages: historyForModel,
           max_tokens: maxTokens,
           temperature,
         }),
@@ -1293,20 +1407,8 @@ async function sendChatMessage(promptText) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || data.message || `HTTP ${res.status}`);
 
-      let content = data.choices?.[0]?.message?.content || "";
-      let reasoning = data.choices?.[0]?.message?.reasoning_content || null;
-      let e2eeVerified = false;
-      if (state.enclaveE2eePkHex && content.startsWith(CONFIG.e2eePrefix)) {
-        const opened = openE2EEPayload({
-          clientKeypair: kp,
-          expectedEnclavePubHex: state.enclaveE2eePkHex,
-          wireText: content,
-          expectedRid: e2eeRid,
-        });
-        content = opened.content || "";
-        reasoning = opened.reasoning_content || null;
-        e2eeVerified = true;
-      }
+      const content = data.choices?.[0]?.message?.content || "";
+      const reasoning = data.choices?.[0]?.message?.reasoning_content || null;
 
       const chargeMicro = Number(res.headers.get("x-timp-charge") || 0);
       const jobHeader = res.headers.get("x-timp-job") || null;
@@ -1316,7 +1418,6 @@ async function sendChatMessage(promptText) {
         content,
         reasoning,
         meta: {
-          e2ee: e2eeVerified,
           tokens: usage.total_tokens
             ? `${usage.prompt_tokens || 0} in / ${usage.completion_tokens || 0} out`
             : null,
@@ -1329,8 +1430,9 @@ async function sendChatMessage(promptText) {
       return;
     }
 
-    // Direct Enclave Mode: TIMP-E2EE-v1 + EIP-712 JobVoucher + /v1/infer + local decryptDelivery
-    if (state.attestationStatus !== "verified") {
+    // Direct Enclave Mode: TIMP-E2EE-v2 + EIP-712 JobVoucher + /v1/infer + local decryptDelivery
+    const verified = state.verified;
+    if (!verified) {
       throw new Error("Verify hardware attestation first before sending a prompt.");
     }
     if (!state.signer || !state.walletAddress) {
@@ -1340,17 +1442,13 @@ async function sendChatMessage(promptText) {
     if (!activeChannel) {
       throw new Error("Open a Base Mainnet USDC channel first (Deposit & Open Channel).");
     }
-    if (!state.enclaveE2eePkHex) {
-      throw new Error("Enclave did not advertise e2ee_x25519_pubkey in /v1/quote.");
-    }
-
     const model = CONFIG.defaultModel;
     const rates = CONFIG.defaultRates.map(Number);
     const minMargin = Number(state.quote?.min_margin_seconds || 90);
 
-    setTxStatus("1/3 Encrypting prompt with TIMP-E2EE-v1 (NaCl Box X25519)…", "info");
+    setTxStatus("1/3 Encrypting prompt with TIMP-E2EE-v2 (NaCl Box X25519)…", "info");
     const { rid, wireMessages } = sealE2EERequest({
-      enclavePubHex: state.enclaveE2eePkHex,
+      enclavePubHex: verified.e2ee,
       clientKeypair: kp,
       messages: historyForModel,
       temperature,
@@ -1368,8 +1466,7 @@ async function sendChatMessage(promptText) {
     });
 
     const ceiling = computeWorstCaseCeiling(wireMessages, maxTokens, rates);
-    const effectiveSpent = Math.max(Number(activeChannel.spent), Number(activeChannel.localSpentMicro || 0));
-    const remaining = Number(activeChannel.deposited) - effectiveSpent;
+    const remaining = Number(activeChannel.deposited) - committedMicro(activeChannel);
     if (remaining < ceiling) {
       throw new Error(
         `Channel balance (${(remaining / 1e6).toFixed(4)} USDC) is below worst-case job ceiling (${(ceiling / 1e6).toFixed(4)} USDC). Open a new channel.`
@@ -1405,6 +1502,9 @@ async function sendChatMessage(promptText) {
     };
     const voucherSig = await state.signer.signTypedData(domain, types, voucherVal);
 
+    // Saved before sending: from here on the provider holds a voucher it can claim.
+    localStorage.setItem(pendingKey(activeChannel.id, jobIdHex), JSON.stringify({ ceiling, validUntil }));
+    held = ceiling;
     setTxStatus("3/3 Running confidential inference inside Intel TDX + H200 enclave…", "info");
     const inferRes = await fetch(`${baseUrl}/v1/infer`, {
       method: "POST",
@@ -1432,38 +1532,44 @@ async function sendChatMessage(promptText) {
       throw new Error(inferData.message || inferData.error || `Enclave HTTP ${inferRes.status}`);
     }
 
+    const envelope = inferData.envelope;
+    const { charge: chargeMicro, usage: u } = checkReceipt(envelope, {
+      channelHex: activeChannel.id,
+      jobHex: jobIdHex,
+      meter: verified.meter,
+      rates,
+      ceiling,
+    });
     const { result } = decryptDelivery({
-      encryptedHex: inferData.encrypted,
-      releaseKeyHex: inferData.release_key,
+      encryptedHex: envelope.encrypted,
+      releaseKeyHex: envelope.release_key,
       channelHex: activeChannel.id,
       jobHex: jobIdHex,
       clientKeypair: kp,
     });
 
-    let content = result.content || "";
-    let reasoning = result.reasoning_content || null;
     // Throws unless the enclave sealed the reply, so a relay cannot substitute its own text.
     const opened = openE2EEPayload({
       clientKeypair: kp,
-      expectedEnclavePubHex: state.enclaveE2eePkHex,
-      wireText: content,
+      expectedEnclavePubHex: verified.e2ee,
+      wireText: result.content,
       expectedRid: rid,
     });
-    content = opened.content || "";
-    reasoning = opened.reasoning_content || null;
-    const e2eeVerified = true;
+    const content = opened.content || "";
+    const reasoning = opened.reasoning_content || null;
 
-    const chargeMicro = Number(inferData.charge || 0);
-    const u = inferData.usage || result.usage || {};
-    activeChannel.localSpentMicro = Number(activeChannel.localSpentMicro || 0) + chargeMicro;
+    const stored = loadStoredChannels(state.walletAddress).find((c) => c.id === activeChannel.id);
+    activeChannel.localSpentMicro =
+      Math.max(Number(activeChannel.localSpentMicro || 0), Number(stored?.localSpentMicro || 0)) + chargeMicro;
     saveStoredChannels(state.walletAddress, state.channels);
+    localStorage.removeItem(pendingKey(activeChannel.id, jobIdHex));
 
     state.messages.push({
       role: "assistant",
       content,
       reasoning,
       meta: {
-        e2ee: e2eeVerified,
+        e2ee: true,
         tokens: `${u.uncached || 0} in (${u.cached || 0} cached) · ${u.visible || 0} out${
           u.reasoning ? ` + ${u.reasoning} think` : ""
         }`,
@@ -1481,7 +1587,10 @@ async function sendChatMessage(promptText) {
     // Roll back the pending user message on pre-flight error so user can retry cleanly
     state.messages.pop();
     saveChatHistory();
-    setTxStatus(`Send failed: ${escapeHtml(err.shortMessage || err.message)}`, "err");
+    const note = held
+      ? ` Up to ${held} µUSDC stays reserved until the voucher expires, because the enclave may have done the work.`
+      : "";
+    setTxStatus(`Send failed: ${escapeHtml(err.shortMessage || err.message)}${note}`, "err");
   } finally {
     state.sending = false;
     renderMessages();
@@ -1497,9 +1606,8 @@ async function init() {
   const root = $("web3-chat");
   if (!root) return;
 
-  const lib = _sodium?.default || _sodium;
-  await lib.ready;
-  sodium = lib;
+  await sodiumLib.ready;
+  sodium = sodiumLib;
 
   ensureLocalKeypair();
   state.messages = loadChatHistory();
@@ -1513,13 +1621,19 @@ async function init() {
     setMode("proxy");
     verifyEnclave();
   });
+  $("w3-proxy-token")?.addEventListener("change", (e) => {
+    state.proxyToken = e.target.value.trim();
+    verifyEnclave();
+  });
   $("w3-endpoint-url")?.addEventListener("change", (e) => {
+    resetVerification();
     state.endpoint = e.target.value.trim() || CONFIG.defaultEnclaveUrl;
     localStorage.setItem(STORAGE_KEYS.endpoint, state.endpoint);
   });
   $("w3-verify-btn")?.addEventListener("click", () => {
     const inputVal = $("w3-endpoint-url")?.value.trim();
     if (inputVal) {
+      if (inputVal !== state.endpoint) resetVerification();
       state.endpoint = inputVal;
       localStorage.setItem(STORAGE_KEYS.endpoint, state.endpoint);
     }
