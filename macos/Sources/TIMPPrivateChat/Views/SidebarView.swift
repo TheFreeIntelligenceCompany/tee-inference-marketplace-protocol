@@ -66,7 +66,7 @@ struct SidebarView: View {
                         .foregroundStyle(statusColor)
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Intel TDX + H200")
+                        Text("Intel TDX")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                         Text(viewModel.attestation.status.label)
@@ -95,18 +95,16 @@ struct SidebarView: View {
                         ok: viewModel.attestation.mrtdMatchesPin
                     )
                     attestationMiniRow(
-                        label: "TLS SPKI",
-                        value: HexCodec.short(viewModel.attestation.observedSPKISHA256 ?? TIMPConfig.pinnedTLSSPKISHA256, head: 10, tail: 6),
-                        ok: viewModel.attestation.spkiMatchesPin
+                        label: "RTMR3",
+                        value: viewModel.attestation.rtmr3.flatMap { $0.isEmpty ? nil : HexCodec.short($0, head: 10, tail: 6) } ?? "Not set",
+                        ok: viewModel.attestation.rtmr3MatchesPin
                     )
-                    attestationMiniRow(
-                        label: "GPU CC",
-                        value: viewModel.attestation.gpuCollected ? "H200 Bound" : "Pending",
-                        ok: viewModel.attestation.gpuNonceMatchesReportData
-                    )
+                    Text("GPU checked at boot by the measured dstack image")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
 
-                Text("Inspect hardware quote, measurements & E2EE key")
+                Text("Inspect measurements and the TLS key")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -143,7 +141,6 @@ struct SidebarView: View {
         switch viewModel.attestation.status {
         case .verified: return "checkmark.shield.fill"
         case .mismatch: return "exclamationmark.shield.fill"
-        case .warning: return "shield.lefthalf.filled"
         default: return "shield.fill"
         }
     }
@@ -152,7 +149,6 @@ struct SidebarView: View {
         switch viewModel.attestation.status {
         case .verified: return emerald
         case .checking: return .cyan
-        case .warning: return .orange
         case .mismatch, .unreachable: return .red
         case .idle: return .secondary
         }
@@ -372,12 +368,7 @@ struct SidebarView: View {
             }
 
             Button {
-                let snippet = """
-                curl \(TIMPConfig.localProxyOpenAIBaseURL)/chat/completions \\
-                  -H "Authorization: Bearer \(TIMPConfig.localProxyToken)" \\
-                  -H "Content-Type: application/json" \\
-                  -d '{"model":"\(viewModel.attestation.modelId)","messages":[{"role":"user","content":"Hello from private TEE!"}]}'
-                """
+                let snippet = Self.curlExample()
                 viewModel.copyToPasteboard(snippet)
                 copiedCurl = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedCurl = false }
@@ -388,7 +379,7 @@ struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(copiedCurl ? emerald : Freepi.blue)
-            .help("Copy a ready-to-run curl request against the local proxy")
+            .help("Copy a curl request with this launch's API key. It works while the app and its proxy are running.")
         }
         .padding(14)
         .background(surface)
@@ -397,6 +388,22 @@ struct SidebarView: View {
                 .stroke(border, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    /// A request that runs as pasted into a shell, with this launch's token.
+    static func curlExample(model: String = TIMPConfig.defaultModel, token: String = TIMPConfig.localProxyToken) -> String {
+        func quoted(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let body: [String: Any] = [
+            "model": model,
+            "messages": [["role": "user", "content": "Hello from private TEE!"]],
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+        return """
+        curl \(quoted(TIMPConfig.localProxyOpenAIBaseURL + "/chat/completions")) \\
+          -H \(quoted("Authorization: Bearer " + token)) \\
+          -H 'Content-Type: application/json' \\
+          -d \(quoted(String(decoding: data, as: UTF8.self)))
+        """
     }
 
     private var proxyDotColor: Color {

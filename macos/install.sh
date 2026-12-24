@@ -6,9 +6,8 @@ APP_NAME="TIMP Private Chat.app"
 SRC_APP="$SCRIPT_DIR/dist/$APP_NAME"
 DEST_APP="/Applications/$APP_NAME"
 
-if [[ ! -d "$SRC_APP" ]]; then
-  "$SCRIPT_DIR/build-app.sh" release
-fi
+# Always build: an old dist/ would install old pins and an old contract address.
+"$SCRIPT_DIR/build-app.sh" release
 
 echo "==> Installing to $DEST_APP..."
 rm -rf "$DEST_APP"
