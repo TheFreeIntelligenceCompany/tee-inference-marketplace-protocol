@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -151,3 +152,27 @@ def test_a_short_wallet_key_is_padded_and_the_original_kept(box: Box) -> None:
     assert result.returncode == 0, result.stderr
     assert key.read_text().strip() == "0x00" + "ab" * 31
     assert key.with_name("wallet.key.orig").read_text().strip() == short
+
+
+def test_integrations_install_keeps_a_backup_of_the_users_own_file(box: Box) -> None:
+    mine = box.home / ".claude/commands/timp.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("my own command")
+    env = {"HOME": str(box.home), "PATH": os.environ["PATH"]}
+    for _ in range(2):  # the second run finds our own copy, which needs no backup
+        result = _run(["bash", str(ROOT / "protocol/integrations/install.sh")], env)
+        assert result.returncode == 0, result.stderr
+    backups = list(mine.parent.glob("timp.md.bak.*"))
+    assert [b.read_text() for b in backups] == ["my own command"]
+    assert mine.read_text() != "my own command"
+
+
+def test_every_workflow_action_is_pinned_to_a_commit() -> None:
+    uses = [
+        line.strip()
+        for path in (ROOT / ".github/workflows").glob("*.yml")
+        for line in path.read_text().splitlines()
+        if "uses:" in line
+    ]
+    assert uses
+    assert [u for u in uses if not re.search(r"@[0-9a-f]{40} # v\d", u)] == []
