@@ -13,6 +13,7 @@ Status: built and tested locally. Not deployed on any public chain.
 | `ProviderMarket` contract | `contracts/src/ProviderMarket.sol` | Holds listings, bonds and listing fees. No owner, no pause, no upgrade, no slashing. |
 | `MarketChannel` contract | `contracts/src/MarketChannel.sol` | Holds buyer deposits and pays providers. It is `DeliveryChannel`, which is live on Base, plus a share of each answer for the creator: at most 5%, fixed at deployment, rounded down, taken from the provider's part. The market never touches this money. |
 | Market client | `timp/market.py` | Reads listings, picks which to contact, checks the machine, ranks by price. |
+| `SoftwareBlocklist` contract | `contracts/src/SoftwareBlocklist.sol` | Names approved software that clients must stop using. Its owner, a Safe, can only add to it. It holds no money and approves nothing. |
 | Buyer client | `timp/client.py` | Existing payment and inference code, fed by the market client. |
 | Provider | `timp/provider.py`, `timp/enclave.py` | Existing provider, plus "Changes inside the machine". |
 | Keeper | `timp/keeper.py` | Turns finished jobs into payments. Anyone can run one. |
@@ -296,6 +297,27 @@ A model can have several accepted versions: write a list `[{"compose": ..., "app
 the single object, the newest first. Publish the new version next to the old one, and remove the old one when
 providers have moved. `timp market check` says which version a machine runs.
 
+### Blocking broken software
+
+A policy file stays on each buyer's computer, so a mistake in approved software needs another way to reach them.
+The field `blocklist` names a `SoftwareBlocklist` contract. On Base mainnet the client refuses a policy without it.
+
+The client reads it at most once a minute: before it chooses a provider, directly before a deposit and a payment
+authorization, and again just before a prompt leaves. A
+machine that relies on a blocked entry gets no new deposit and no prompt, also if a channel with it is open. If the
+blockchain node fails, the last answer is good for 10 minutes. Then the client stops, because it cannot know.
+
+    timp market software --policy policy.json                  # every approved entry, its ID and its state
+    timp market software --policy policy.json --block ID       # the transaction for the Safe to send
+
+Every version of a model, every platform and every GPU profile is one entry. Two policies that approve exactly the
+same thing share its ID. Blocking is for ever. To allow the software again, publish a policy with a new version.
+
+Keepers still settle finished jobs of a machine with blocked software, and `timp market drain` still works.
+
+Whoever controls the Safe can stop buyers from using the approved software, but cannot approve other software or
+take money. A buyer whose blockchain node lies does not see a block.
+
 ## Trying it out
 
 To run the whole market on one computer, with hostile providers: `python scripts/market_simulator.py`.
@@ -304,9 +326,10 @@ To run the whole market on one computer, with hostile providers: `python scripts
 
     scripts/deploy_market.sh --help
 
-It deploys `ProviderMarket` and `MarketChannel` together and writes a new file in `deployments/`. The fees, their
+It deploys `ProviderMarket`, `MarketChannel` and `SoftwareBlocklist` together and writes a new file in `deployments/`. The fees, their
 recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
-`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. If the script stops early, it
+`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. The owner of the blocklist must be a Safe
+that already exists on Base mainnet. Write the address of the blocklist into the policy. If the script stops early, it
 records what is on the chain.
 
 Anybody can send the collected listing fees to the recipient:
@@ -330,7 +353,7 @@ The recipient collects its share of the answers with `timp market collect`, as a
 - **Real hardware.** Intel's and NVIDIA's signatures are simulated in the local tests. The empty-disk
   settings were checked against dstack 0.6.7 source code, not on a running machine.
 - **Network floods** against one provider are absorbed by moving buyers to others, not by the protocol.
-- **A dishonest blockchain connection** can hide listings or freeze them in time. Buyers should use
+- **A dishonest blockchain connection** can hide listings, freeze them in time, or hide that software was blocked. Buyers should use
   their own.
 - **The issuer of USDC.** It can pause the token or block the market contract. Bonds and fees then stay
   locked until it reverses that. A pause of more than 14 days can also cost a provider its listing.

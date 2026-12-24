@@ -34,9 +34,12 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
+from web3.exceptions import Web3Exception
 
 from timp.buyer import (
+    BlockedSoftwareError,
     CollateralError,
+    ProviderRestartedError,
     TLSPinMismatchError,
     _build_pinned_ssl_context,
     _decode_quote_bytes,
@@ -82,6 +85,9 @@ MAX_COOLDOWN = 3_600.0
 KNOWN_COOLDOWN = 60.0
 MISMATCH_SECONDS = 600.0
 DRAIN_POLL_SECONDS = 3.0
+BLOCKLIST_SECONDS = 60.0
+BLOCKLIST_TIMEOUT = 5.0
+MAX_BLOCKLIST_AGE = 600.0  # While the blockchain node fails, an earlier answer is good for this long.
 DEFAULT_MAX_PRICE = 100_000_000  # Also the default in `TimpConfig`.
 
 _LISTING = {
@@ -127,6 +133,10 @@ MARKET_ABI: list[dict[str, Any]] = [
         [{"name": "out", "type": "tuple[]", "components": [{"name": "id", "type": "uint256"}, _LISTING]}],
         view=True,
     ),
+]
+BLOCKLIST_ABI = [
+    _fn("blockSoftware", [("ids", "bytes32[]")]),
+    _fn("areBlocked", [("ids", "bytes32[]")], ["bool[]"], view=True),
 ]
 # Plain text for each error of the contract. Without it, people see only a hexadecimal code.
 _CONTRACT_ERRORS = {
@@ -294,6 +304,7 @@ class AttestedTerms:
     meter: str
     tls_spki: str
     version: str = ""  # Which of the approved versions, such as "1 of 2".
+    approvals: frozenset[bytes] = frozenset()  # The entries of the policy that this machine relies on.
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -370,6 +381,16 @@ class NotListedError(ValueError):
     """The machine is genuine, but no listing matches it. That is the lister's fault, not the machine's."""
 
 
+def approval_id(item: Mapping[str, Any]) -> bytes:
+    """Name one entry of a policy for `SoftwareBlocklist`. Equal entries of different policies have one name."""
+    return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).digest()
+
+
+def read_blocked(w3: Any, blocklist: str, ids: Sequence[bytes]) -> frozenset[bytes]:
+    contract = w3.eth.contract(address=blocklist, abi=BLOCKLIST_ABI)
+    return frozenset(i for i, blocked in zip(ids, contract.functions.areBlocked(ids).call(), strict=True) if blocked)
+
+
 class MarketPolicy:
     """The software, hardware and GPUs that one buyer accepts.
 
@@ -381,16 +402,18 @@ class MarketPolicy:
       gpus                 [{"hwmodel", "driver_version", "vbios_version"}], required on Base mainnet
       ppids                optional list of accepted processor IDs
       min_bond             optional, micro-USDC
+      blocklist            SoftwareBlocklist contract that can end an approval of this file, required on Base mainnet
       allow_private_hosts  local testing only, refused on Base mainnet
     """
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        known = {"chain_id", "contract", "models", "platforms", "gpus", "ppids", "min_bond", "allow_private_hosts"}
+        known = {"chain_id", "contract", "models", "platforms", "gpus", "ppids", "min_bond", "blocklist", "allow_private_hosts"}
         if set(data) - known:
             raise ValueError(f"unknown market policy fields: {sorted(set(data) - known)}")
         self.chain_id = int(data["chain_id"])
         self.contract = to_checksum_address(data["contract"])
         self.min_bond = int(data.get("min_bond", 0))
+        self.blocklist = to_checksum_address(data["blocklist"]) if "blocklist" in data else None
         self.allow_private_hosts = data.get("allow_private_hosts", False) is True
         self.gpus = [dict(g) for g in data.get("gpus", [])]
         # An empty list must not read as "no restriction".
@@ -404,8 +427,13 @@ class MarketPolicy:
             raise ValueError("each market policy GPU needs hwmodel, driver_version and vbios_version")
         if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and (not self.gpus or self.allow_private_hosts):
             raise ValueError("a mainnet market policy must check GPUs and refuse private addresses")
+        if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and self.blocklist is None:
+            raise ValueError("a mainnet market policy must name a blocklist, so that broken software can be stopped")
 
-        self.models: dict[str, list[tuple[re.Pattern[str], str, str]]] = {}
+        # What each entry of this file is called in the blocklist.
+        self.approvals = {approval_id(p): f"platform {p['mrtd'][:16]}..." for p in self.platforms}
+        self.approvals |= {approval_id(g): f"GPU {g['hwmodel']}, driver {g['driver_version']}" for g in self.gpus}
+        self.models: dict[str, list[tuple[re.Pattern[str], str, str, bytes]]] = {}
         versions = [
             (name, version)
             for name, model in data["models"].items()
@@ -424,7 +452,9 @@ class MarketPolicy:
                 .replace(re.escape(RATES_SLOT), "(?P<rates>[0-9]{1,10}(?:,[0-9]{1,10}){3})")
             )
             approved = json.dumps(model["app_compose"], sort_keys=True)
-            self.models.setdefault(name, []).append((re.compile(pattern), approved, text))
+            name_in_blocklist = approval_id({"compose": text, "app_compose": model["app_compose"]})
+            self.models.setdefault(name, []).append((re.compile(pattern), approved, text, name_in_blocklist))
+            self.approvals[name_in_blocklist] = f"{name}, version {len(self.models[name])}"
         if set(self.models) != set(data["models"]) or not self.models:
             raise ValueError("market policy approves no models, or no version of one")
 
@@ -442,7 +472,7 @@ class MarketPolicy:
         if self.gpus and shutil.which("nvattest") is None:
             raise ValueError("this market policy checks GPUs, which needs NVIDIA's nvattest on PATH")
 
-    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int], str]:
+    def _match_software(self, app_compose: str) -> tuple[str, str, tuple[int, int, int, int], str, bytes]:
         doc = json.loads(app_compose, object_pairs_hook=_no_duplicates)
         compose = doc.pop("docker_compose_file")
         if not isinstance(doc.pop("name", ""), str):
@@ -451,12 +481,12 @@ class MarketPolicy:
         rest = json.dumps(doc, sort_keys=True)
         difference = ""
         for name, versions in self.models.items():
-            for number, (pattern, approved, text) in enumerate(versions, 1):
+            for number, (pattern, approved, text, approval) in enumerate(versions, 1):
                 match = pattern.fullmatch(compose.strip("\n"))
                 if match and rest == approved:
                     r = [int(v) for v in match["rates"].split(",")]
                     version = f"{number} of {len(versions)}"
-                    return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3]), version
+                    return name, to_checksum_address(match["provider"]), (r[0], r[1], r[2], r[3]), version, approval
                 difference = difference or _difference(text, compose, json.loads(approved), doc)
         raise ValueError(f"the machine does not run approved software: {difference}")
 
@@ -470,7 +500,8 @@ class MarketPolicy:
             raise ValueError("report has no Intel TDX quote")
         parsed = _parse_tdx_quote_body(quote)
         registers = {r: str(parsed[r]).lower() for r in TDX_REGISTERS}
-        if {r: registers[r] for r in _PLATFORM_REGISTERS} not in self.platforms:
+        platform = {r: registers[r] for r in _PLATFORM_REGISTERS}
+        if platform not in self.platforms:
             found = ", ".join(f"{r} {registers[r]}" for r in _PLATFORM_REGISTERS)
             raise ValueError(f"the machine's platform is not approved; it reports, not verified yet: {found}")
         body = quote[48:] if parsed["version"] == 4 else quote[54:]
@@ -483,7 +514,7 @@ class MarketPolicy:
         measured = measured_compose_hash(report.get("event_log"), registers["rtmr3"])
         if not secrets.compare_digest(measured, hashlib.sha256(app_compose.encode()).hexdigest()):
             raise ValueError("the boot log does not measure this configuration document")
-        model, provider, rates, version = self._match_software(app_compose)
+        model, provider, rates, version, approval = self._match_software(app_compose)
 
         # Signature last: it needs network access, so junk is rejected before reaching it.
         verified = verify_dcap_tdx_attestation(
@@ -493,17 +524,20 @@ class MarketPolicy:
             ppid = getattr(verified, "ppid", b"")
             if (ppid if isinstance(ppid, str) else bytes(ppid).hex()).lower() not in self.ppids:
                 raise ValueError("the machine's processor is not on this buyer's list")
+        approvals = {approval, approval_id(platform)}
         if self.gpus:
-            self._check_gpu(report, nonce, meter, tls_spki)
-        return AttestedTerms(model, provider, rates, registers, to_checksum_address(meter), tls_spki, version)
+            approvals.add(approval_id(self._check_gpu(report, nonce, meter, tls_spki)))
+        return AttestedTerms(
+            model, provider, rates, registers, to_checksum_address(meter), tls_spki, version, frozenset(approvals)
+        )
 
-    def _check_gpu(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> None:
+    def _check_gpu(self, report: Mapping[str, Any], nonce: bytes, meter: str, tls_spki: str) -> dict[str, Any]:
         spki = bytes.fromhex(tls_spki.removeprefix("0x"))
         last: Exception | None = None
         for profile in self.gpus:
             try:
                 verify_gpu_evidence(report, nonce, meter, spki, {**profile, "ueid": "*"})
-                return
+                return profile
             except ValueError as exc:
                 last = exc
         raise ValueError(f"the machine's GPU was refused: {last}")
@@ -739,11 +773,77 @@ class MarketRegistry(ProviderRegistry):
         self._mismatched: dict[Any, float] = {}
         self._unknown: set[str] = set()
         self._payees: dict[str, str] = {}  # Payee of each meter key that passed.
+        self._approvals: dict[str, frozenset[bytes]] = {}  # What each of them relies on.
+        self._blocked: frozenset[bytes] = frozenset()
+        self._blocklist_lock = threading.Lock()
+        # Every request may wait for this read, so a hanging node must not hold it for minutes.
+        self._impatient = w3
+        if isinstance(w3.provider, Web3.HTTPProvider):
+            options = {**w3.provider.get_request_kwargs(), "timeout": BLOCKLIST_TIMEOUT}
+            self._impatient = Web3(
+                Web3.HTTPProvider(w3.provider.endpoint_uri, request_kwargs=options, exception_retry_configuration=None)
+            )
+        self._blocklist_read = self._blocklist_next = -math.inf
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
         self._named: set[str] = set()  # Checked only because a request named them. Others do not use them.
         self.last_search: dict[str, str] = {}  # What the last search for a model found, in words.
         self._faults = 0  # Since the last answer.
         self._proven_first = False
+
+    def read_blocklist(self) -> frozenset[bytes]:
+        """Return the entries of the policy that are blocked. Raises if that has been unknown for too long."""
+        if self.policy.blocklist is None:
+            return self._blocked
+        with self._blocklist_lock:
+            # The time of day, because the other clock stops while a laptop sleeps.
+            now = time.time()
+            too_old = not 0 <= now - self._blocklist_read <= MAX_BLOCKLIST_AGE
+            if too_old or now >= self._blocklist_next:
+                try:
+                    # Nothing is ever unblocked, so a node that is behind cannot take a name back.
+                    self._blocked |= read_blocked(self._impatient, self.policy.blocklist, list(self.policy.approvals))
+                    self._blocklist_read = now
+                except Exception as exc:
+                    if too_old:
+                        # This type says that no provider is at fault. The cause can hold the node's API key.
+                        raise Web3Exception(
+                            f"cannot read the software blocklist {self.policy.blocklist}, so nothing was sent to a provider: "
+                            f"the connection to the blockchain node failed ({type(exc).__name__})"
+                        ) from None
+                    _LOG.warning("could not read the software blocklist: %s", type(exc).__name__)
+                self._blocklist_next = time.time() + BLOCKLIST_SECONDS
+            return self._blocked
+
+    def drop_blocked(self) -> None:
+        """Forget machines whose software was blocked, so that a new one is searched before money moves."""
+        blocked = self.read_blocklist()
+        with self._lock:
+            kept = [e for e in self._entries if not self._approvals.get(str(e.expected_meter_address), blocked) & blocked]
+            if len(kept) < len(self._entries):
+                _LOG.warning("stopped using %d provider(s): their software was blocked", len(self._entries) - len(kept))
+                self._entries = kept
+                self._searched.clear()
+
+    def require_not_blocked(self, url: str, meter: str) -> None:
+        """Call this directly before a deposit, a payment authorization or a prompt."""
+        if self.policy.blocklist is None:
+            return
+        blocked, meter = self.read_blocklist(), to_checksum_address(meter)
+        if meter not in self._approvals:  # An earlier program chose this machine.
+            try:
+                nonce = epoch_nonces(self.w3)[0]
+            except Exception as exc:  # Its text can hold the node's API key.
+                raise Web3Exception(f"the connection to the blockchain node failed ({type(exc).__name__})") from None
+            terms = self.policy.check_machine(url, nonce)
+            if terms.meter != meter:
+                raise ProviderRestartedError("the machine has restarted since this request was authorized")
+            self._approvals[meter] = terms.approvals
+        self._refuse_blocked(self._approvals[meter] & blocked)
+
+    def _refuse_blocked(self, found: frozenset[bytes]) -> None:
+        if found:
+            names = "; ".join(self.policy.approvals[i] for i in found)
+            raise BlockedSoftwareError(f"the publisher of the market policy has blocked what this machine runs: {names}")
 
     def select_providers(
         self, model: str | None = None, chain_id: int | None = None, require_gpu: bool = False
@@ -826,6 +926,7 @@ class MarketRegistry(ProviderRegistry):
 
     def check_url(self, model: str, url: str) -> ProviderEntry:
         url = clean_url(url)
+        self.read_blocklist()
         listings = []
         for listing in read_listings(self.w3, self.market, model):
             if listing.bond < self.policy.min_bond:
@@ -846,6 +947,7 @@ class MarketRegistry(ProviderRegistry):
 
     def search(self, model: str, ids: Sequence[int] | None = None) -> list[ProviderEntry]:
         """Contact a bounded number of listed machines and return those that pass every check."""
+        self.read_blocklist()
         groups: dict[str, list[Listing]] = {}
         small = dear = 0
         self._refusal = ""
@@ -944,7 +1046,7 @@ class MarketRegistry(ProviderRegistry):
                 self._unknown.add(url)
             else:
                 self._unknown.discard(url)
-            if isinstance(result, NotListedError):
+            if isinstance(result, (NotListedError, BlockedSoftwareError)):  # Not the machine's fault.
                 self._skip_for_now(url, groups[url])
             else:
                 out.append((url, None))
@@ -974,6 +1076,7 @@ class MarketRegistry(ProviderRegistry):
         named: bool = False,
     ) -> ProviderEntry:
         terms = self.policy.check_machine(url, nonce)
+        self._refuse_blocked(terms.approvals & self._blocked)
         if not resting and self.history.get(f"meter:{terms.meter}")[2] > time.time():
             raise ValueError("this machine failed recently under another name")
         # The machine names its own payee and price. A copied listing never matches, and does not
@@ -984,6 +1087,7 @@ class MarketRegistry(ProviderRegistry):
         if not named:
             self.history.passed(url, listing.id)
         self._payees[terms.meter] = terms.provider
+        self._approvals[terms.meter] = terms.approvals
         return ProviderEntry(
             provider_id=f"market:{listing.id}",
             url=url,
@@ -1111,6 +1215,26 @@ def _drain(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, wait:
                 raise
 
 
+def _software(w3: Any, policy: MarketPolicy, to_block: Sequence[str]) -> int:
+    if policy.blocklist is None:
+        raise ValueError("this policy names no blocklist")
+    names = {Web3.to_hex(i): name for i, name in policy.approvals.items()}
+    if unknown := [i for i in to_block if i not in names]:
+        raise ValueError(f"the policy approves nothing with the ID {unknown[0]}")
+    if to_block:
+        contract = w3.eth.contract(address=policy.blocklist, abi=BLOCKLIST_ABI)
+        print("This cannot be undone. Every buyer whose policy approves these will stop using them:")
+        for item in to_block:
+            print(f"  {names[item]}")
+        print(f"Send from the owner of the blocklist:\nTo: {policy.blocklist}\nValue: 0")
+        print(f"Data: {contract.encode_abi('blockSoftware', [[Web3.to_bytes(hexstr=i) for i in to_block]])}")
+        return 0
+    blocked = {Web3.to_hex(i) for i in read_blocked(w3, policy.blocklist, list(policy.approvals))}
+    for item, name in names.items():
+        print(f"{item}\t{'BLOCKED' if item in blocked else 'approved'}\t{name}")
+    return 0
+
+
 def explain_error(exc: BaseException) -> str:
     """Turn a contract error code into a sentence."""
     text = str(exc)
@@ -1188,6 +1312,8 @@ def add_cli(subparsers: Any) -> None:
         )  # fmt: skip
     p = action("check", "Run every buyer check against a machine.", policy=True)
     p.add_argument("url")
+    p = action("software", "Show what the policy approves, and what has been blocked since.", policy=True)
+    p.add_argument("--block", nargs="+", metavar="ID", default=[], help="Print the transaction that blocks these.")
     p = action("register", "Check a machine, then list it.", sends=True, policy=True)
     p.add_argument("url")
     p.add_argument("--bond", type=int, required=True, help="Bond in micro-USDC, returned after you leave.")
@@ -1215,7 +1341,7 @@ def run_cli(args: argparse.Namespace) -> int:
     from timp.buyer import _read_secret_file
 
     needs = {"rpc_url": "TIMP_RPC_URL", "market": "TIMP_MARKET_ADDRESS"}
-    if args.action in ("check", "register", "update", "drain"):
+    if args.action in ("check", "software", "register", "update", "drain"):
         needs["policy"] = "TIMP_MARKET_POLICY"
     if args.action == "collect":
         needs["contract"] = "TIMP_CONTRACT_ADDRESS"
@@ -1269,9 +1395,17 @@ def run_cli(args: argparse.Namespace) -> int:
         policy = MarketPolicy.load(args.policy)
         if chain != policy.chain_id:
             raise ValueError("the policy is for a different chain")
+        if args.action == "software":
+            return _software(w3, policy, args.block)
         terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
         print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
         print(f"Software: approved version {terms.version} in the policy")
+        # A machine with blocked software must still be drained and paid.
+        if policy.blocklist and args.action != "drain":
+            blocked = read_blocked(w3, policy.blocklist, sorted(terms.approvals))
+            if blocked:
+                names = "; ".join(policy.approvals[i] for i in blocked)
+                raise ValueError(f"buyers no longer use this machine, because this was blocked: {names}")
         print(f"Keeper settings: meter {terms.meter}, TLS key {terms.tls_spki}")
         print(
             "These two change at every start. A restart erases unsettled earnings, so first run "

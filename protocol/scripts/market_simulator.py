@@ -156,6 +156,7 @@ class LocalMarket:
         self.contract, _ = devnet._deploy_contract(
             self.w3, self.owner, "ProviderMarket", self.usdc.address, 25_000_000, 100, self.w3.eth.accounts[9]
         )
+        self.blocklist, _ = devnet._deploy_contract(self.w3, self.owner, "SoftwareBlocklist", self.owner)
 
         env_file = (PROTOCOL / "enclave/base-mainnet.env").read_text("utf-8").splitlines()
         env = dict(line.split("=", 1) for line in env_file if line and not line.startswith("#"))
@@ -175,6 +176,7 @@ class LocalMarket:
         self.policy_data = {
             **market_policy(compose_file, env),
             "platforms": [platform],
+            "blocklist": self.blocklist.address,
             "allow_private_hosts": True,
         }
         self.policy = MarketPolicy(self.policy_data)
