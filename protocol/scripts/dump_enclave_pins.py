@@ -9,6 +9,9 @@ Intel PCS DCAP verification via `timp.buyer.verify_dcap_tdx_attestation()`, cros
 release manifest for `protocol/scripts/apply_mainnet_pins.py`. It also replays RTMR3 to prove that
 the machine runs exactly the compose file that was rendered for this release.
 
+The meter key and the TLS key change at each start, so the manifest holds neither. It prints the
+`keeper.json` entry for the machine.
+
 Usage:
   cd protocol && uv run python scripts/dump_enclave_pins.py \
     --enclave-url https://<app-id>-8788s.dstack-pha1-use1.phala.network \
@@ -39,7 +42,7 @@ from timp.buyer import (
     _parse_tdx_quote_body,
     verify_dcap_tdx_attestation,
 )
-from timp.market import measured_compose_hash
+from timp.market import _require_empty_start, measured_compose_hash
 
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
@@ -93,6 +96,27 @@ def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -
         raise SystemExit("FAIL: the machine runs a different compose file from --compose")
     if (document.get("gpu_policy") or {}).get("attest_gpu") is False:
         raise SystemExit("FAIL: app-compose turns off the GPU check at boot (gpu_policy.attest_gpu is false)")
+
+
+def keeper_json(url: str, provider: str, meter: str, spki: str, model: str, app_compose: str) -> str:
+    """Say what to put into keeper.json, and whether it stays right after a restart of the machine."""
+    entry: dict[str, Any] = {"outbox_token": "<TIMP_OUTBOX_TOKEN of the machine>"}
+    try:
+        _require_empty_start(model, json.loads(app_compose))
+    except ValueError:
+        entry |= {"tls_spki_sha256": spki, "allowed_identities": [[provider, meter]]}
+        note = (
+            "No market policy can approve this app-compose, so a keeper cannot follow restarts: the entry is\n"
+            "for this start only. After a restart run this script again, put the new tls_spki_sha256 in, and add\n"
+            "the new [payee, meter] pair to allowed_identities. Keep the old pair until its jobs are settled."
+        )
+    else:
+        entry |= {"market_policy": "policy.json", "payee": provider}
+        note = (
+            "The keeper checks the machine against policy.json again after each restart. Make that file with\n"
+            "render_compose.py --market-policy and complete it as in spec/MARKET.md, \"Publishing a policy\"."
+        )
+    return f"--- keeper.json ---\n{note}\n{json.dumps({url: entry}, indent=2)}"
 
 
 def main() -> int:
@@ -223,9 +247,7 @@ def main() -> int:
         "provider_address": live_provider,
         "enclave_url": enclave_url,
         "relay_url": args.relay_url.strip().rstrip("/"),
-        "meter_address": live_meter,
         **{f"pinned_{r}": observed[r] for r in REGISTERS},
-        "pinned_tls_spki_sha256": spki_hex,
         "model_id": args.model_id.strip(),
     }
 
@@ -233,17 +255,8 @@ def main() -> int:
     args.out.write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
     print(f"[dump-pins] Verified & wrote release manifest to {args.out}\n")
     print(json.dumps(release, indent=2))
-    print("\n--- Railway Keeper Environment Variables ---")
-    print(f"TIMP_EXPECTED_CHAIN_ID={release['chain_id']}")
-    print(f"TIMP_CONTRACT_ADDRESS={release['delivery_channel']}")
-    print(f"TIMP_PROVIDER_URL={release['enclave_url']}")
-    print(f"TIMP_PROVIDER_TLS_SPKI={release['pinned_tls_spki_sha256']}")
-    print(f"TIMP_ALLOWED_PROVIDER_ADDRESS={release['provider_address']}")
-    print(f"TIMP_ALLOWED_METER_ADDRESS={release['meter_address']}")
-    print("RAILWAY_RUN_UID=0")
-    print("TIMP_RPC_URL=<dedicated Base Mainnet RPC>")
-    print("TIMP_KEEPER_PRIVATE_KEY=<funded Base Mainnet keeper EOA key>")
-    print("TIMP_OUTBOX_TOKEN=<matching 32-byte hex>")
+    print()
+    print(keeper_json(enclave_url, live_provider, live_meter, spki_hex, args.model_id.strip(), tcb_info["app_compose"]))
     return 0
 
 
