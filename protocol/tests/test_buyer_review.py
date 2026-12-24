@@ -251,8 +251,8 @@ def pair() -> Iterator[tuple[LocalMarket, Provider, Provider]]:
 def asked(item: Provider) -> list[Any]:
     """Count the prompts that reach `item`'s model server."""
     seen: list[Any] = []
-    real = item.service.backend.generate
-    item.service.backend.generate = lambda request: seen.append(request) or real(request)  # type: ignore[method-assign]
+    real = item.service.backend.generate_stream
+    item.service.backend.generate_stream = lambda request: seen.append(request) or real(request)  # type: ignore[method-assign]
     return seen
 
 
@@ -339,15 +339,15 @@ def test_a_key_whose_voucher_expired_unpaid_is_never_authorized_again(
 ) -> None:
     market, item, _ = pair
     client = fixed(market, item, voucher_ttl_sec=900, budget_micro_usdc=3_000_000)
-    real_generate = item.service.backend.generate
+    real_generate = item.service.backend.generate_stream
 
     def broken(_request: Any) -> Any:
         raise RuntimeError("model crashed")
 
-    item.service.backend.generate = broken  # type: ignore[method-assign]
+    item.service.backend.generate_stream = broken  # type: ignore[method-assign]
     with pytest.raises(Exception):
         client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-1")
-    item.service.backend.generate = real_generate  # type: ignore[method-assign]
+    item.service.backend.generate_stream = real_generate  # type: ignore[method-assign]
     old = client.wallet.get_idempotency_record("job-1")
     assert old is not None
 
