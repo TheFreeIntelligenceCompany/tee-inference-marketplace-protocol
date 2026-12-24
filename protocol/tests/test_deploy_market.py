@@ -16,7 +16,7 @@ import pytest
 from web3 import Web3
 
 from timp import devnet, market
-from timp.client import ClientConfig
+from timp.client import TimpConfig
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 DEPLOYER = Account.create()
@@ -208,9 +208,9 @@ def test_collect_refuses_the_payment_contract_as_recipient(
 @pytest.mark.parametrize("seconds", [29 * 86_400 + 1, 1_900_000_000])
 def test_client_refuses_a_deposit_longer_than_the_contract_allows(seconds: int) -> None:
     with pytest.raises(ValueError, match="at most 29 days"):
-        ClientConfig(
-            contract_address=RECIPIENT, rpc_url="http://127.0.0.1:1", expected_chain_id=31337,
-            budget_micro_usdc=1, channel_deadline_sec=seconds,
+        TimpConfig(
+            rpc_url="http://127.0.0.1:1", contract_address=RECIPIENT, provider_urls=(), private_key=KEY,
+            channel_deadline_sec=seconds,
         )  # fmt: skip
 
 
