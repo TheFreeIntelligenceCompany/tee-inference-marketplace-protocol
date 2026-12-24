@@ -619,6 +619,20 @@ def test_container_refuses_two_ways_to_name_providers(
     assert "cannot use the providers file" in capsys.readouterr().err
 
 
+def test_broken_token_of_a_fixed_provider_is_refused_unseen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in {
+        "TIMP_RPC_URL": "http://127.0.0.1:1", "TIMP_CONTRACT_ADDRESS": "0x" + "11" * 20, "TIMP_KEEPER_STATE_DIR": str(tmp_path),
+        "TIMP_KEEPER_PRIVATE_KEY": "0x" + "11" * 32, "TIMP_ALLOW_UNSAFE_DEFAULTS": "1",
+        "TIMP_PROVIDER_URL": "https://a.example", "TIMP_OUTBOX_TOKEN": "TOKEN\nSECRET",
+    }.items():  # fmt: skip
+        monkeypatch.setenv(name, value)
+    assert runner.main() == 2
+    shown = capsys.readouterr().err
+    assert "TIMP_OUTBOX_TOKEN must be one line" in shown and "SECRET" not in shown
+
+
 def test_keeper_that_cannot_start_says_so(
     hook: Webhook, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

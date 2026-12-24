@@ -453,8 +453,9 @@ def test_second_keeper_sends_nothing_for_a_paid_job(alone: LocalMarket, tmp_path
     assert late.tx_hashes == [] and late.settled_count == 0 and not late.errors
 
 
-def test_changed_policy_applies_to_a_verified_machine(alone: LocalMarket, tmp_path: Path) -> None:
+def test_verified_machine_is_paid_after_its_version_left_the_policy(alone: LocalMarket, tmp_path: Path) -> None:
     item = alone.provider()
+    assert item.register() == 0
     policy, config = tmp_path / "policy.json", tmp_path / "keeper.json"
     policy.write_text(json.dumps(alone.policy_data))
     config.write_text(_by_policy(alone, item, market_policy="policy.json"))
@@ -465,7 +466,10 @@ def test_changed_policy_applies_to_a_verified_machine(alone: LocalMarket, tmp_pa
     model = alone.policy_data["models"][alone.model]
     other = {**model, "compose": model["compose"].replace("TIMP_STRICT_SETTINGS", "TIMP_NEW_SETTING")}
     policy.write_text(json.dumps({**alone.policy_data, "models": {alone.model: other}}))
-    assert "has not been verified" in keeper.settle_once().provider_errors[item.url]
+    charge = _chat(alone.buyer(), alone).charge_micro_usdc
+    report = keeper.settle_once()
+    assert report.total_amount == charge and not report.provider_errors
+    assert "has not been verified" in _keeper(alone, config).settle_once().provider_errors[item.url]
 
 
 def _outbox(jobs: list[tuple[Any, int]]) -> Any:

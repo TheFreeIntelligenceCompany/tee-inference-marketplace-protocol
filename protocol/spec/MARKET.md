@@ -437,7 +437,9 @@ blockchain node fails, the last answer is good for 10 minutes. Then the client s
 Every version of a model, every platform and every GPU profile is one entry. Two policies that approve exactly the
 same thing share its ID. Blocking is for ever. To allow the software again, publish a policy with a new version.
 
-Keepers still settle finished jobs of a machine with blocked software, and `timp market drain` still works.
+Keepers still settle finished jobs of a machine with blocked software, and `timp market drain` still works. Both check
+the machine against the provider's own policy file, so a provider keeps the blocked version in that file until the
+machine is drained. A keeper that has verified a machine goes on without it, but not after a restart of the keeper.
 
 Whoever controls the Safe can stop buyers from using the approved software, but cannot approve other software or
 take money. A buyer whose blockchain node lies does not see a block.

@@ -36,6 +36,7 @@ from web3 import Web3
 from timp.alerts import Alerts
 from timp.buyer import DELIVERY_CHANNEL_ABI
 from timp.keeper import (
+    _clean_token,
     DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
     KeeperConfig,
     KeeperService,
@@ -374,6 +375,12 @@ def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
             file=sys.stderr,
             flush=True,
         )
+        return 2
+
+    try:
+        outbox_token = _clean_token(outbox_token, "TIMP_OUTBOX_TOKEN")
+    except ValueError as exc:
+        print(f"[timp-keeper] fatal: {exc}", file=sys.stderr, flush=True)
         return 2
 
     os.makedirs(state_dir, exist_ok=True)

@@ -1135,8 +1135,8 @@ class _MarketOrigin:
     error: str = "the check has not finished"
 
     @property
-    def settings(self) -> tuple[str, Path, str, str]:
-        return self.url, self.policy, self.policy_hash, self.payee
+    def settings(self) -> tuple[str, Path, str]:
+        return self.url, self.policy, self.payee
 
 
 @dataclass
@@ -1485,8 +1485,11 @@ class KeeperService:
             if origin in market or origin in pins or origin in identities:
                 raise ValueError(f"{url!r} is listed twice, with different ways to verify it")
             known = self._market_origins.get(origin)
-            if known is not None and known.settings == item.settings:
-                item = known  # It keeps the keys that we have verified.
+            # A machine that was verified keeps its keys, also when its version leaves the policy: it must still be paid.
+            if known is not None and known.settings == item.settings and (
+                known.policy_hash == policy_hash or not known.stale
+            ):
+                item = known if known.policy_hash == policy_hash else replace(known, policy_hash=policy_hash)
                 if origin in self._origin_tls_pin_bytes:
                     pins[origin] = self._origin_tls_pin_bytes[origin]
                     identities[origin] = self.allowed_identities_by_origin[origin]
@@ -5319,6 +5322,14 @@ def _gwei_to_wei(value: float, flag_name: str) -> int:
     return wei
 
 
+def _clean_token(token: str, name: str) -> str:
+    """Refuse what `http.client` would refuse later, with the token in its error message."""
+    token = token.strip()
+    if not (token.isascii() and token.isprintable()):
+        raise ValueError(f"{name} must be one line of ordinary characters")
+    return token
+
+
 def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
     """Validate `--providers-config` JSON, which maps each provider URL to its settings."""
     try:
@@ -5349,9 +5360,7 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
         if token is not None:
             if not isinstance(token, str):
                 raise ValueError(f"outbox_token for {clean_url!r} must be a string")
-            token_clean = token.strip()
-            if not (token_clean.isascii() and token_clean.isprintable()):
-                raise ValueError(f"outbox_token for {clean_url!r} must be one line of ordinary characters")
+            token_clean = _clean_token(token, f"outbox_token for {clean_url!r}")
             if token_clean:
                 origin_auth_headers[clean_url] = {"Authorization": f"Bearer {token_clean}"}
 
@@ -5827,7 +5836,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         token_raw = os.environ.get("TIMP_OUTBOX_TOKEN")
         if token_raw is not None and token_raw.strip():
-            origin_auth_headers = {clean_url: {"Authorization": f"Bearer {token_raw.strip()}"}}
+            try:
+                token = _clean_token(token_raw, "TIMP_OUTBOX_TOKEN")
+            except ValueError as exc:
+                parser.error(str(exc))
+            origin_auth_headers = {clean_url: {"Authorization": f"Bearer {token}"}}
 
         if args.tls_pin is not None:
             pin_clean = args.tls_pin.strip()
