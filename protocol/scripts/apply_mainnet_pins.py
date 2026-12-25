@@ -27,6 +27,12 @@ from urllib.parse import urlparse
 
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
+# What the web chat may connect to besides the RPC node, the relay and the enclave.
+CSP_FIXED_ORIGINS = (
+    "http://127.0.0.1:8787",  # the local proxy
+    "https://pccs.phala.network",  # Intel certificates for quote checks
+    "https://certificates.trustedservices.intel.com",
+)
 ENCLAVE_ORIGIN_RE = r"https://[a-z0-9-]+-8788s\.dstack-[a-z0-9.-]+"
 
 
@@ -42,6 +48,13 @@ def _sub_required(text: str, pattern: str, replacement: str, *, label: str, coun
     if n == 0:
         raise ValueError(f"Pattern did not match for {label}: {pattern}")
     return new_text
+
+
+def _origin(url: str, name: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", parsed.netloc):
+        raise SystemExit(f"{name} must be an https URL with a plain host name, got {url!r}")
+    return f"https://{parsed.netloc.lower()}"
 
 
 def _update_file(path: Path, updater, *, check: bool, required: bool = True) -> bool:
@@ -100,6 +113,7 @@ def main() -> int:
     if parsed_enclave.scheme != "https" or not enclave_host:
         raise SystemExit(f"Invalid enclave_url: {enclave_url}")
     relay_url = cfg["relay_url"].strip().rstrip("/")
+    relay_origin = _origin(relay_url, "relay_url")
     pins = {r: _norm_hex(cfg[f"pinned_{r}"], prefix=False) for r in REGISTERS}
     for register, value in pins.items():
         if not re.fullmatch(r"[0-9a-f]{96}", value):
@@ -111,6 +125,9 @@ def main() -> int:
     model_id = cfg["model_id"].strip()
     usdc = cfg.get("usdc_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").strip()
     rpc_url = cfg.get("rpc_url", "https://mainnet.base.org").strip()
+
+    csp_origins = [_origin(rpc_url, "rpc_url"), relay_origin, _origin(enclave_url, "enclave_url")]
+    connect_src = " ".join(["connect-src", *csp_origins, *CSP_FIXED_ORIGINS])
 
     root: Path = args.repo_root
     changed = 0
@@ -224,6 +241,8 @@ def main() -> int:
     # 6. demo/index.html (origin-only replacement + all "Verify it yourself" rows)
     def upd_index(s: str) -> str:
         s = _sub_required(s, ENCLAVE_ORIGIN_RE, enclave_url, label="index enclave_url")
+        # The whole list is written each time, so no old origin stays behind.
+        s = _sub_required(s, r'(Content-Security-Policy" content="[^"]*?)connect-src [^;"]*', rf"\g<1>{connect_src}", label="index CSP connect-src")
         s = _sub_required(
             s,
             r'https://(?:sepolia\.)?basescan\.org/address/0x[0-9a-fA-F]{40}',

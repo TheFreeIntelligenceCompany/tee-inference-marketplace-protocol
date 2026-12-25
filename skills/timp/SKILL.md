@@ -70,4 +70,6 @@ printf 'url = "%s/timp/proof"\nheader = "Authorization: Bearer %s"\n' "$PROXY_RO
 ```bash
 ~/.local/bin/timp-demo reclaim
 ~/.local/bin/timp-demo withdraw <0xDestination> --dry-run
+~/.local/bin/timp-demo withdraw <0xDestination> [--amount 2.5]
 ```
+`withdraw` sends the wallet's USDC (all of it unless `--amount` is given) on Base Mainnet and prints the transaction hash. It needs a little ETH for gas. Money in open channels or withdrawable credit is not part of the wallet balance: run `reclaim` first.

@@ -11,6 +11,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 import csv
 from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -57,6 +58,7 @@ from timp.e2ee import is_e2ee_messages
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _DEFAULT_READER_KEY_PATH = Path.home() / ".timp" / "reader.key"
 _MAX_PROXY_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB
+_NETWORK_NAMES = {8453: "Base Mainnet", 84532: "Base Sepolia"}
 
 
 # ---------------------------------------------------------------------------
@@ -1293,7 +1295,9 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
 
     eth_str = f"{st.eth_balance_wei / 1e18:.6f} ETH"
     print(f"Buyer:            {st.buyer_address}")
+    print(f"Network:          {_NETWORK_NAMES.get(st.chain_id, 'unknown network')}")
     print(f"Chain ID:         {st.chain_id}")
+    print(f"USDC Contract:    {client._get_token_address()}")
     print(f"ETH Balance:      {eth_str}")
     print(f"USDC Balance:     {_format_usdc(st.usdc_balance_micro)} ({st.usdc_balance_micro} micro-USDC)")
     print(
@@ -1311,6 +1315,37 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
             f"{_format_usdc(int(ch['deposit_micro_usdc']))}  "
             f"ttl={int(ch['seconds_remaining'])}s  provider={ch['provider_url']}"
         )
+    return 0
+
+
+def _cmd_withdraw(client: TimpClient, args: argparse.Namespace) -> int:
+    if client.config.expected_chain_id is None:
+        raise ValueError("--expected-chain-id (or TIMP_EXPECTED_CHAIN_ID) is required to move money")
+    amount = None
+    if args.amount is not None:
+        try:
+            micro = Decimal(args.amount) * 1_000_000
+            if micro != int(micro) or micro <= 0:
+                raise ValueError
+        except (InvalidOperation, ValueError, OverflowError):
+            raise ValueError("--amount must be a positive USDC amount with at most 6 decimals") from None
+        amount = int(micro)
+    try:
+        sent, tx_hash = client.send_usdc(args.to, amount, dry_run=args.dry_run)
+    finally:
+        deposits, credit = client.locked_funds()
+        if deposits or credit:
+            print(
+                f"Not included: {_format_usdc(deposits)} in open deposits and {_format_usdc(credit)} of "
+                "withdrawable credit. Run `reclaim` (deposits only after their deadline), then withdraw again.",
+                file=sys.stderr,
+            )
+    network = _NETWORK_NAMES.get(client.chain_id, f"chain {client.chain_id}")
+    if tx_hash is None:
+        print(f"Dry run: would send {_format_usdc(sent)} to {args.to} on {network}. Nothing was sent.")
+    else:
+        print(f"Sent {_format_usdc(sent)} to {args.to} on {network}.")
+        print(f"Transaction: {tx_hash}")
     return 0
 
 
@@ -1599,6 +1634,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(p_status, suppress_defaults=True)
     p_status.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_status.set_defaults(_handler=_cmd_status)
+
+    # timp withdraw
+    p_withdraw = subparsers.add_parser("withdraw", help="Send this wallet's USDC to another address.")
+    _add_common_args(p_withdraw, suppress_defaults=True)
+    p_withdraw.add_argument("to", help="Recipient address (0x...).")
+    p_withdraw.add_argument("--amount", metavar="USDC", help="How much to send (default: all).")
+    p_withdraw.add_argument("--dry-run", action="store_true", help="Check everything, send nothing.")
+    p_withdraw.set_defaults(_handler=_cmd_withdraw)
 
     # timp reclaim
     p_reclaim = subparsers.add_parser(

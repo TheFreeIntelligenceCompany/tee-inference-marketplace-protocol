@@ -46,7 +46,14 @@ class Box:
 
     def env(self, install: str, **extra: str) -> dict[str, str]:
         uv = self.home / install / "uv-0.14.0/uv"
-        _script(uv, f'echo "$*" >>"{self.home.parent}/uv.log"\n')
+        # `uv sync` leaves a Python behind; here it is the one that runs the tests.
+        python = self.home / install / "protocol/.venv/bin/python3"
+        _script(
+            uv,
+            f'echo "$*" >>"{self.home.parent}/uv.log"\n'
+            f'[[ -x "{python}" ]] || {{ mkdir -p "{python.parent}"; '
+            f'printf \'#!/bin/sh\\nexec "{sys.executable}" "$@"\\n\' >"{python}"; chmod +x "{python}"; }}\n',
+        )
         _script(self.bin / "uv", "exit 0\n")
         return {
             "HOME": str(self.home),
@@ -213,3 +220,23 @@ def test_the_sepolia_script_makes_a_private_random_token(box: Box) -> None:
     assert len(token) == 64 and token == token_file.read_text()
     assert token_file.stat().st_mode & 0o777 == 0o600
     assert _run(script, env).stdout == token
+
+
+def test_setup_creates_the_wallet_itself_and_never_replaces_it(box: Box) -> None:
+    pytest.importorskip("eth_account")
+    env = box.env(".timp-demo", TIMP_PROTOCOL_SHA256=box.sha)
+    result = _run(["bash", str(SETUP)], env)
+    assert result.returncode == 0, result.stderr
+    key = box.home / ".typo/timp/wallet.key"
+    first = key.read_text()
+    assert len(first.strip()) == 66 and key.stat().st_mode & 0o777 == 0o600
+    assert first.strip()[2:] not in result.stdout + result.stderr
+    assert "Wallet address: 0x" in result.stdout
+    assert _run(["bash", str(SETUP)], env).returncode == 0
+    assert key.read_text() == first
+
+
+@pytest.mark.parametrize("script", ["demo/setup.sh", "skills/timp/scripts/setup.sh"])
+def test_setup_never_calls_typos_wallet_commands(script: str) -> None:
+    text = (ROOT / script).read_text("utf-8")
+    assert not re.search(r'(typo|\$TYPO\w*"?) timp\b', text)

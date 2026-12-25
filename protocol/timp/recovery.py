@@ -255,6 +255,16 @@ DELIVERY_CHANNEL_ABI: list[dict[str, Any]] = [
 ERC20_ABI: list[dict[str, Any]] = [
     {
         "type": "function",
+        "name": "transfer",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "to", "type": "address"},
+            {"name": "amount", "type": "uint256"},
+        ],
+        "outputs": [{"name": "", "type": "bool"}],
+    },
+    {
+        "type": "function",
         "name": "approve",
         "stateMutability": "nonpayable",
         "inputs": [

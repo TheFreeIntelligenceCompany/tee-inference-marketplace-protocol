@@ -7,7 +7,7 @@
 # existing wallet. Installs only into your home folder (no sudo):
 #   ~/.timp-demo            TIMP protocol + Python environment
 #   ~/.local/bin/timp-demo  the launcher you run afterwards
-#   ~/.typo/timp/           your wallet (created by Typo, mode 0600) and the proxy token
+#   ~/.typo/timp/           your wallet (mode 0600) and the proxy token
 set -euo pipefail
 
 PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.2.0-timp/timp-protocol-v0.2.0.tar.gz}"
@@ -136,7 +136,7 @@ export TIMP_PROXY_ALLOW_ORIGIN="${TIMP_PROXY_ALLOW_ORIGIN-https://thefreeintelli
 PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr0":[""],"rtmr1":[""],"rtmr2":[""],"rtmr3":[""]}'
 export TIMP_EXPECTED_MEASUREMENTS="${TIMP_EXPECTED_MEASUREMENTS:-$PINNED}"
 # One Python for everything (has timp, dcap-qvl, eth_account, web3).
-# Typo's wallet helpers find it through TIMP_PYTHON.
+# Typo finds it through TIMP_PYTHON.
 export TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3"
 
 timp() { local cmd="$1"; shift; (cd "$INSTALL_DIR/protocol" && exec "$TIMP_PYTHON" -m timp "$cmd" --private-key-file "$KEY" "$@"); }
@@ -144,7 +144,39 @@ timp() { local cmd="$1"; shift; (cd "$INSTALL_DIR/protocol" && exec "$TIMP_PYTHO
 our_proxy() { local pid; pid="$(cat "$PIDFILE" 2>/dev/null)" && lsof -nP -a -p "$pid" -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
 proxy_up() { our_proxy && curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q timp-autopilot-proxy; }
 port_busy() { curl --noproxy '*' -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; }
-ensure_wallet() { [[ -f "$KEY" ]] || "$TYPO" timp setup; }
+# Creates the wallet once and never replaces it.
+ensure_wallet() {
+  "$TIMP_PYTHON" - "$KEY" <<'PY' >/dev/null
+import os, pathlib, sys
+from eth_account import Account
+
+key_path = pathlib.Path(sys.argv[1])
+key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+if key_path.exists():
+    raw = key_path.read_text().strip()
+    digits = raw[2:] if raw.startswith("0x") else raw
+    if 0 < len(digits) < 64:
+        # An earlier setup dropped leading zeros. Keep that file and write the full key.
+        backup = os.open(str(key_path) + ".orig", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(backup, "w") as f:
+            f.write(raw + "\n")
+        raw = "0x" + digits.zfill(64)
+        tmp = str(key_path) + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(raw + "\n")
+        os.replace(tmp, key_path)
+    Account.from_key(raw)
+else:
+    acct = Account.create()
+    with os.fdopen(os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write("0x" + bytes(acct.key).hex() + "\n")
+    if Account.from_key(key_path.read_text().strip()).address != acct.address:
+        raise SystemExit("the wallet key could not be read back from " + str(key_path))
+PY
+}
+wallet_address() {
+  "$TIMP_PYTHON" -c 'import pathlib,sys; from eth_account import Account; print(Account.from_key(pathlib.Path(sys.argv[1]).read_text().strip()).address)' "$KEY"
+}
 
 check_funds() {
   local json verdict
@@ -255,11 +287,11 @@ timp-demo: Typo + live confidential H200 (Jaython/Qwen4-35B-A3B-FP8-Uncensored) 
   timp-demo verify             Cryptographically verify the TDX quote & TLS key (0 tokens needed!)
   timp-demo                    Chat in Typo (starts and stops the verifying proxy for you)
   timp-demo -p "question"      One-shot answer, then exit (any Typo flags work)
-  timp-demo wallet             Show your wallet address, QR code and balances
+  timp-demo wallet             Show your wallet address, network and balances
   timp-demo status             Show balances and whether the proxy is running
   timp-demo token              Print the API key of the local proxy
   timp-demo up                 Run only the proxy at http://127.0.0.1:8787/v1 (for curl / SDKs)
-  timp-demo withdraw 0xADDR [--dry-run]   Send leftover Base Mainnet USDC to 0xADDR
+  timp-demo withdraw 0xADDR [--amount USDC] [--dry-run]   Send your wallet USDC to 0xADDR
   timp-demo models | reclaim   Advanced proxy commands
 
   TIMP_BUDGET_USD=5 timp-demo  Raise the total spending cap (default: $1 across all sessions)
@@ -271,9 +303,11 @@ case "${1:-}" in
   verify)             verify_enclave ;;
   ""|-*)              run_typo "$@" ;;
   chat)               shift; run_typo "$@" ;;
-  wallet|fund|setup)  "$TYPO" timp setup | sed 's/TIMP_PROXY_TOKEN=[^ ]* timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g; s/typo --provider timp/~\/.local\/bin\/timp-demo/g' ;;
-  status)             "$TYPO" timp status | sed 's/TIMP_PROXY_TOKEN=[^ ]* timp up.*/timp-demo up/g; s/`timp up`/~\/.local\/bin\/timp-demo up/g' ;;
-  withdraw)           shift; "$TYPO" timp withdraw "$@" ;;
+  wallet|fund|setup)  ensure_wallet; timp status
+                      echo "Fund it: send USDC and about 0.001 ETH for gas, both on Base Mainnet, to the Buyer address above." ;;
+  status)             ensure_wallet; timp status
+                      if proxy_up; then echo "Proxy:            running on 127.0.0.1:$PORT"; else echo "Proxy:            not running"; fi ;;
+  wallet-address)     ensure_wallet; wallet_address ;;
   token)              echo "$TIMP_PROXY_TOKEN" ;;
   up)
     shift; ensure_wallet
@@ -316,15 +350,14 @@ fi
 
 # --- 4. Wallet -------------------------------------------------------------
 step "4/4 Creating your Base Mainnet wallet"
-TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3" "$TYPO_BIN" timp setup \
-  | sed '/^Next steps:/,$d' \
-  || die "Typo could not create your wallet (see the error above)."
+WALLET_ADDR="$("$LAUNCHER" wallet-address)" || die "could not create your wallet (see the error above)."
+echo "Wallet address: $WALLET_ADDR"
 
 cat <<DONE
 
 ${G}${B}Setup complete.${N} Two steps left:
 
-  1. Fund the wallet address printed above on Base Mainnet (chain ID 8453):
+  1. Fund ${WALLET_ADDR} on Base Mainnet (chain ID 8453):
        USDC: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (e.g. 1–5 USDC)
        ETH:  ~0.001 ETH on Base (one-time channel open gas)
 

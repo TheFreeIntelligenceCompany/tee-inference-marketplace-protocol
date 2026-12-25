@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -58,6 +59,7 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
             **template,
             **pins,
             "enclave_url": f"https://{host}",
+            "relay_url": "https://relay.example/relay",
             "provider_address": "0x" + "12" * 20,
         }
         config.write_text(json.dumps(filled), "utf-8")
@@ -71,6 +73,38 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
             for name, value in pins.items():
                 assert value in text, (rel, name)
         assert _apply(tmp_path, config, "--check").returncode == 0
+
+
+@pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
+def test_the_web_chat_may_connect_to_the_origins_it_is_given(tmp_path: Path) -> None:
+    for rel in TARGETS:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, tmp_path / rel)
+    template = json.loads((ROOT / "protocol/deployments/base-mainnet-release.template.json").read_text("utf-8"))
+    config = tmp_path / "release.json"
+    base = {
+        **template,
+        **{f"pinned_{r}": "a" * 96 for r in REGISTERS},
+        "enclave_url": f"https://{'1' * 40}-8788s.dstack-pha1-use1.phala.network",
+        "provider_address": "0x" + "12" * 20,
+    }
+    for n in (1, 2):  # The relay and node change twice.
+        config.write_text(
+            json.dumps({**base, "relay_url": f"https://relay{n}.example/relay", "rpc_url": f"https://rpc{n}.example/v1"}),
+            "utf-8",
+        )
+        done = _apply(tmp_path, config)
+        assert done.returncode == 0, done.stderr
+        page = (tmp_path / "demo/index.html").read_text("utf-8")
+        allowed = re.search(r"connect-src ([^;]*);", page)[1].split()  # type: ignore[index]
+        chat = (tmp_path / "demo/timp-web3-chat.js").read_text("utf-8")
+        for name in ("defaultEnclaveUrl", "directEnclaveUrl", "rpcUrl"):
+            url = urlsplit(re.search(rf'{name}:\s*"([^"]+)"', chat)[1])  # type: ignore[index]
+            assert f"{url.scheme}://{url.netloc}" in allowed, name
+        assert len(allowed) == 6, allowed  # nothing old stays behind
+        assert _apply(tmp_path, config, "--check").returncode == 0
+    (tmp_path / "demo/index.html").write_text(page.replace("connect-src", "x-src"), "utf-8")
+    assert _apply(tmp_path, config).returncode != 0, "a page without connect-src must fail loudly"
 
 
 def _client_pins() -> dict[str, dict[str, str]]:

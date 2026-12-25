@@ -37,7 +37,7 @@ from eth_utils import to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
 from requests.exceptions import RequestException
 from web3 import Web3
-from web3.exceptions import Web3Exception
+from web3.exceptions import TimeExhausted, Web3Exception
 
 from timp.buyer import (
     AttestationVerifier,
@@ -3661,6 +3661,67 @@ class TimpClient:
             ),
             "last_receipt": last_receipt,
         }
+
+    def locked_funds(self) -> tuple[int, int]:
+        """Return (most that open deposits of this wallet file still hold, withdrawable credit)."""
+        deposits = sum(
+            self._most_unused(ch)
+            for ch in self._wallet.list_channels(active_only=False)
+            if not ch.closed
+            and ch.chain_id == self.chain_id
+            and to_checksum_address(ch.contract) == self.config.contract_address
+        )
+        return deposits, int(self._contract.functions.credit(self.buyer_address).call())
+
+    def send_usdc(self, recipient: str, amount: int | None = None, *, dry_run: bool = False) -> tuple[int, str | None]:
+        """Send `amount` micro-USDC (default: all) from this wallet. Return (amount, transaction hash)."""
+        body = recipient[2:]
+        if not (recipient.startswith("0x") and Web3.is_address(recipient)):
+            raise ValueError("the recipient is not an address (0x and 40 hex characters)")
+        if body not in (body.lower(), body.upper()) and not Web3.is_checksum_address(recipient):
+            raise ValueError("the recipient address has a wrong checksum; copy it again")
+        to = to_checksum_address(recipient)
+        token = self._get_token_address()
+        if int(to, 16) == 0 or to in (token, self.config.contract_address, self.buyer_address):
+            raise ValueError("refusing to send to the zero address, USDC, the payment contract or this wallet")
+        usdc = self._w3.eth.contract(address=token, abi=ERC20_ABI)
+        with self._funding_lock:  # One transaction at a time per wallet, across processes.
+            self._refuse_if_transaction_pending()
+            balance = self._get_usdc_balance()
+            amount = balance if amount is None else amount
+            if amount <= 0 or amount > balance:
+                raise ValueError(f"cannot send {amount / 1e6:.6f} USDC: the wallet holds {balance / 1e6:.6f} USDC")
+            call = usdc.functions.transfer(to, amount)
+            gas = call.estimate_gas({"from": self.buyer_address})
+            fees = self._wallet._build_tx_fee_params(self._w3)
+            price = fees.get("maxFeePerGas", fees.get("gasPrice", 0))
+            have = int(self._w3.eth.get_balance(self.buyer_address))
+            if have < gas * price or not have:
+                raise ValueError(
+                    f"not enough ETH for gas: this transfer needs up to {gas * price / 1e18:.8f} ETH, "
+                    f"{self.buyer_address} holds {have / 1e18:.8f} ETH. Send it some ETH and run this again."
+                )
+            if dry_run:
+                return amount, None
+            sent: list[str] = []
+            try:
+                receipt, tx_hash = self._wallet._send_and_wait_tx(
+                    self._w3,
+                    call,
+                    nonce=int(self._w3.eth.get_transaction_count(self.buyer_address, "pending")),
+                    chain_id=self.chain_id,
+                    tx_timeout=self.config.tx_timeout_sec,
+                    on_signed=lambda _nonce, tx: sent.append(tx),
+                    max_replacements=0,
+                )
+            except TimeExhausted:
+                raise TimpClientError(
+                    f"transaction {sent[-1]} is still pending. Do not send it again: check it on a block explorer, "
+                    "or run `status` later."
+                ) from None
+            if receipt["status"] != 1:
+                raise TimpClientError(f"transaction {tx_hash} failed on the chain; no USDC was sent")
+            return amount, tx_hash
 
     def reclaim(
         self,

@@ -893,7 +893,7 @@
           <dt>npm fails with <code>EACCES</code> or "permission denied"</dt>
           <dd>Run <code>npm config set prefix ~/.local</code>, then run the install command again.</dd>
           <dt>"Your wallet still needs: ETH" (or USDC)</dt>
-          <dd>Send a small amount of Base ETH (~0.001 ETH for gas) and Base USDC (<code>0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913</code>) to your address from <code>~/.local/bin/timp-demo wallet</code>, then run <code>~/.local/bin/timp-demo status</code>.</dd>
+          <dd>Send a small amount of Base ETH (~0.001 ETH for gas) and Base USDC (<code>0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913</code>) to the address shown by <code>~/.local/bin/timp-demo wallet</code>, then run <code>~/.local/bin/timp-demo status</code>.</dd>
           <dt>"The proxy stopped while starting"</dt>
           <dd>The last lines of the log are printed with the error. The full log is in <code>~/.timp-demo/proxy.log</code>. If the enclave's quote does not match the pinned measurements, the proxy refuses to connect on purpose.</dd>
           <dt>"Port 8787 is used by another program"</dt>
