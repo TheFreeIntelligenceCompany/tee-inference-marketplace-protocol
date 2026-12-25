@@ -60,6 +60,7 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
             **pins,
             "enclave_url": f"https://{host}",
             "relay_url": "https://relay.example/relay",
+            "model_id": f"Maker/Model-{offset}",
             "provider_address": "0x" + "12" * 20,
         }
         config.write_text(json.dumps(filled), "utf-8")
@@ -72,6 +73,9 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
                 continue
             for name, value in pins.items():
                 assert value in text, (rel, name)
+            if rel.endswith("setup.sh"):  # Typo's own default model is another one.
+                assert f'MODEL="${{TIMP_MODEL:-Maker/Model-{offset}}}"' in text
+                assert '--provider timp --model "$MODEL"' in text
         assert _apply(tmp_path, config, "--check").returncode == 0
 
 

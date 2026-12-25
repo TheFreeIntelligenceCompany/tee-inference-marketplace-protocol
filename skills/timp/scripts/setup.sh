@@ -121,6 +121,7 @@ LOG="$INSTALL_DIR/proxy.log"
 export TIMP_RPC_URL="${TIMP_RPC_URL:-https://mainnet.base.org}"
 export TIMP_CONTRACT_ADDRESS="${TIMP_CONTRACT_ADDRESS:-0x6da15Ff27118f7504641DaB20c2100C32E529963}"
 export TIMP_PROVIDERS="${TIMP_PROVIDERS:-https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network}"
+MODEL="${TIMP_MODEL:-Jaython/Qwen4-35B-A3B-FP8-Uncensored}"
 export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-8453}"
 export TIMP_CONFIRMATIONS="${TIMP_CONFIRMATIONS:-16}"
 # A random token of this install. Only this user can read the file.
@@ -244,7 +245,8 @@ run_typo() {
   start_proxy || true   # returns 1 when our proxy is already running; reuse it
   export TIMP_PROXY_URL="http://127.0.0.1:$PORT/v1" TIMP_API_KEY="$TIMP_PROXY_TOKEN"
   echo "Proxy ready (127.0.0.1:$PORT). First message opens a 1h Base Mainnet channel (~10–30s); later turns are ~2–3s." >&2
-  "$TYPO" --provider timp "$@"
+  # Typo's own default is another model. A --model among the user's flags comes later and wins.
+  "$TYPO" --provider timp --model "$MODEL" "$@"
 }
 
 verify_enclave() {

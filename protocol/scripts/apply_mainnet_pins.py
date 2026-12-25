@@ -223,6 +223,8 @@ def main() -> int:
                 rf'\g<1>{contract}\g<2>',
                 label=f"{rel} contract",
             )
+            s = _sub_required(s, r'(MODEL="\$\{TIMP_MODEL:-)[^}]+(\}")', rf'\g<1>{model_id}\g<2>', label=f"{rel} model")
+            s = _sub_required(s, r'(confidential H200 \()[^)]+(\) on Base)', rf'\g<1>{model_id}\g<2>', label=f"{rel} help")
             s = _sub_required(s, r'("mrtd":\[")[^"]+("\])', rf'\g<1>{mrtd}\g<2>', label=f"{rel} mrtd")
             s = _sub_required(
                 s,
