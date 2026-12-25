@@ -592,12 +592,20 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
     def resend(*args: Any, timeout: float = 120.0, **kwargs: Any) -> Any:
         give_up = time.monotonic() + timeout
         pause = 0.25
+        busy: ProviderHTTPError | None = None
         while True:
             try:
                 return send(*args, timeout=timeout, **kwargs)
+            except TLSPinMismatchError:
+                # Restarted between two tries. The callers take a pin mismatch for "the voucher never left",
+                # but the machine that was busy has it.
+                if busy is not None:
+                    raise busy from None
+                raise
             except ProviderHTTPError as exc:
                 if not is_busy(exc) or time.monotonic() + pause >= give_up:
                     raise
+                busy = exc
             time.sleep(pause)
             pause = min(pause * 2, 5.0)
 

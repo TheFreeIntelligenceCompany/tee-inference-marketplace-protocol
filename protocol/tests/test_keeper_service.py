@@ -138,7 +138,9 @@ def test_alert_reaches_a_webhook_that_was_down(
         hook.server.server_close()
     alerts = Alerts(hook.url, "keeper", tmp_path / "alerts.json")
     alerts.update({"expired": "a job was lost"})
-    time.sleep(0.3)
+    give_up = time.monotonic() + 20
+    while "does not take messages" not in caplog.text and time.monotonic() < give_up:
+        time.sleep(0.02)
     alerts.update({})  # The problem ends before anybody heard of it.
     time.sleep(0.5)
     assert hook.got == [] and "does not take messages" in caplog.text

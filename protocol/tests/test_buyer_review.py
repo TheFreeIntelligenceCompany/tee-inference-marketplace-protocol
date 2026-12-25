@@ -459,6 +459,24 @@ def test_a_channel_that_stays_busy_answers_429_and_keeps_the_job(
     assert len(set(jobs)) == 1 and client.wallet.voucher_counts_by_status() == {"pending": 1}
 
 
+def test_a_voucher_that_a_busy_machine_got_is_not_taken_for_unsent() -> None:
+    """A pin mismatch means "never sent" to the callers, who then forget the voucher."""
+    answers: list[Exception] = [
+        buyer_module.ProviderHTTPError(429, json.dumps({"error": "channel_busy"})),
+        buyer_module.TLSPinMismatchError("restarted"),
+        buyer_module.TLSPinMismatchError("restarted"),
+    ]
+
+    def send(**_: Any) -> None:
+        raise answers.pop(0)
+
+    resend = buyer_module._resend_while_busy(send)
+    with pytest.raises(buyer_module.ProviderHTTPError, match="channel_busy"):
+        resend(timeout=5.0)
+    with pytest.raises(buyer_module.TLSPinMismatchError):
+        resend(timeout=5.0)
+
+
 # --- The older proxy, `python -m timp.buyer proxy` -----------------------------------------------
 
 
