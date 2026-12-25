@@ -96,10 +96,10 @@ class Provider:
         self.port = 0
         self.start()
 
-    def start(self) -> None:
-        """Start the machine. As on real hardware, every start erases the disk and makes new keys."""
+    def start(self, keep_disk: bool = False) -> None:
+        """Start the machine with new keys. As on real hardware, a market machine also erases its disk."""
         journal = self.market.dir / f"{self.account.address}.db"
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in () if keep_disk else ("", "-wal", "-shm"):
             Path(f"{journal}{suffix}").unlink(missing_ok=True)
         settings = provider_settings(self.machine.compose)
         local = {

@@ -209,11 +209,14 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     assert not {"meter_address", "pinned_tls_spki_sha256"} & set(release)
     printed = capsys.readouterr().out
     assert "TIMP_PROVIDER_TLS_SPKI" not in printed and "TIMP_ALLOWED_METER_ADDRESS" not in printed
-    assert "for this start only" in printed and '"allowed_identities"' in printed
+    # No market policy can approve this app-compose, so the keeper entry pins the measurements.
+    entry = json.loads(printed[printed.rindex('{\n  "https://e.example"') :])["https://e.example"]
+    assert entry["payee"] == provider and "allowed_identities" not in entry
+    assert entry["measurements"] == {r: release[f"pinned_{r}"] for r in dump.REGISTERS}
 
     market = {"manifest_version": "3", "key_provider": "none", "allowed_envs": []}
     market["requirements"] = {"ephemeral_data_disk": True}
-    entry = dump.keeper_json("https://e.example", provider, meter, "0x05", "m", json.dumps(market))
+    entry = dump.keeper_json("https://e.example", provider, {}, "m", json.dumps(market))
     assert json.loads(entry[entry.index("{") :])["https://e.example"] == {
         "outbox_token": "<TIMP_OUTBOX_TOKEN of the machine>",
         "market_policy": "policy.json",

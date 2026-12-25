@@ -6,12 +6,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import argparse
 from dataclasses import dataclass, field, is_dataclass, replace
 from email.utils import parsedate_to_datetime
+import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None  # type: ignore[assignment]
 import hashlib
 import http.client
+import importlib.util
 import io
 import ipaddress
 import json
@@ -20,12 +22,15 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import secrets
 import signal
 import ssl
 import sys
 import threading
 import time
+import traceback
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -1175,7 +1180,8 @@ class ProvidersConfig:
     auth_headers: Mapping[str, Mapping[str, str]] = field(repr=False)
     tls_pins: Mapping[str, str | bytes]
     identities: Mapping[str, Iterable[tuple[str, str]]]
-    market: Mapping[str, tuple[Path, str, str]]  # Policy file, its hash, and payee, instead of a pin and identities.
+    # Policy file or measurements, the file's hash, and payee, instead of a pin and identities.
+    market: Mapping[str, tuple[Path | dict[str, Any], str, str]]
 
 
 @dataclass
@@ -1183,7 +1189,7 @@ class _MarketOrigin:
     """A provider whose keys come from its attestation. `terms` is a result that is not applied yet."""
 
     url: str
-    policy: Path
+    policy: Path | dict[str, Any]  # A market policy file, or the five pinned measurements of one deployment.
     policy_hash: str
     payee: str
     stale: bool = True
@@ -1193,7 +1199,7 @@ class _MarketOrigin:
     error: str = "the check has not finished"
 
     @property
-    def settings(self) -> tuple[str, Path, str]:
+    def settings(self) -> tuple[str, Path | dict[str, Any], str]:
         return self.url, self.policy, self.payee
 
 
@@ -1290,7 +1296,7 @@ class KeeperService:
         max_gas_to_value_ratio: float | None = None,
         max_batch_bytes: int | None = None,
         l1_data_fee_per_byte_wei: int | None = None,
-        market_origins: Mapping[str, tuple[Path, str, str]] | None = None,
+        market_origins: Mapping[str, tuple[Path | dict[str, Any], str, str]] | None = None,
         providers_config_path: str | Path | None = None,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
@@ -1596,7 +1602,9 @@ class KeeperService:
         try:
             text = self.providers_config_path.read_text(encoding="utf-8")
             if text == self._providers_config_text and all(
-                _file_hash(item.policy) == item.policy_hash for item in self._market_origins.values()
+                _file_hash(item.policy) == item.policy_hash
+                for item in self._market_origins.values()
+                if isinstance(item.policy, Path)
             ):
                 return
             self.set_providers(_parse_providers_config(text, self.providers_config_path))
@@ -1640,6 +1648,9 @@ class KeeperService:
         from .market import MarketPolicy, epoch_nonces
 
         try:
+            if not isinstance(item.policy, Path):
+                item.terms = _check_pinned_machine(item.url, item.policy, item.payee)
+                return
             policy = MarketPolicy.load(item.policy)
             try:
                 chain_id, nonce = self._get_chain_id(), epoch_nonces(self.w3)[0]
@@ -2355,11 +2366,7 @@ class KeeperService:
             except Exception:
                 continue
 
-        draining: set[str] = self.__dict__.setdefault("_draining_origins", set())
-        if isinstance(payload, Mapping) and payload.get("draining") is True:
-            draining.add(origin)
-        else:
-            draining.discard(origin)
+        self._saw_draining(origin, isinstance(payload, Mapping) and payload.get("draining") is True)
 
         if page_meta is not None:
             page_meta["start_cursor"] = cursor
@@ -3627,17 +3634,34 @@ class KeeperService:
             l1_data_cost_wei = calldata_bytes * DEFAULT_L1_CALLDATA_GAS_PER_BYTE * gas_price_wei
         return gas_units * gas_price_wei + l1_data_cost_wei
 
+    def _saw_draining(self, origin: str, draining: bool) -> None:
+        origins: set[str] = self.__dict__.setdefault("_draining_origins", set())
+        if draining:
+            origins.add(origin)
+        else:
+            origins.discard(origin)
+            self._end_drain_spell(origin)
+
+    def _end_drain_spell(self, origin: str) -> None:
+        """Count the time since the rules were first lifted against the allowance of this provider."""
+        spell = self.__dict__.get("_drain_spells", {}).get(origin)
+        if spell is not None and spell[2] is not None:
+            spell[1] += self._monotonic_now() - spell[2]
+            spell[2] = None
+
     def _honours_draining(self, origin: str) -> bool:
         """A provider chooses what it says, so its word lifts the gas rules only for a limited time.
 
         Not kept over a restart: a provider cannot restart the keeper, and each restart allows one more window.
         """
         now = self._monotonic_now()
-        started: dict[str, float] = self.__dict__.setdefault("_drain_since", {})
-        since = started.get(origin)
-        if since is None or now - since >= DRAINING_PERIOD_SEC:
-            since = started[origin] = now
-        return now - since < DRAINING_HONOUR_SEC
+        spells: dict[str, list[Any]] = self.__dict__.setdefault("_drain_spells", {})
+        spell = spells.get(origin)  # [start of the period, seconds used in it, start of the present spell]
+        if spell is None or now - spell[0] >= DRAINING_PERIOD_SEC:
+            spell = spells[origin] = [now, 0.0, None]
+        if spell[2] is None:
+            spell[2] = now
+        return spell[1] + now - spell[2] < DRAINING_HONOUR_SEC
 
     def _new_gas_budget(self) -> _CycleGasBudget:
         return _CycleGasBudget(
@@ -3888,6 +3912,7 @@ class KeeperService:
                             page_meta=page_meta,
                         )
                     except Exception as exc:
+                        self._end_drain_spell(self._origin_key(url))
                         state["elapsed"] += time.monotonic() - t0
                         state["done"] = True
                         if state["pages"] == 0:
@@ -4045,9 +4070,25 @@ class KeeperService:
             if not prev_defer:
                 self._flush_quarantine()
 
+    def _log_left_out(self, exc: Exception) -> None:
+        """Say what failed and where, at most once an hour for each. Never the text: it can hold the RPC URL."""
+        place = "?"
+        for frame in traceback.extract_tb(exc.__traceback__):
+            if frame.filename == __file__:
+                place = f"{frame.name}, line {frame.lineno}"
+        kind = type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+            kind += f" {errno.errorcode[exc.errno]}"
+        logged: dict[tuple[str, str], float] = self.__dict__.setdefault("_logged_failures", {})
+        now = self._monotonic_now()
+        if now - logged.get((kind, place), -math.inf) >= REPEAT_SECONDS:
+            logged[(kind, place)] = now
+            logger.error("Jobs were left out after an error: %s in %s", kind, place)
+
     def _skip_unread(self, env: ClaimEnvelope, url: str | None, exc: Exception, report: SettlementReport) -> None:
         """Leave out one job that the node did not answer for, for a short time."""
         logger.debug("Node error for job 0x%s: %s", env.receipt.job.hex(), type(exc).__name__)
+        self._log_left_out(exc)
         self._record_transient_cooldown(env, origin=url)
         report.node_errors += 1
         report.skipped.append(
@@ -5385,6 +5426,8 @@ class KeeperWatch:
     def _check_listings(self) -> None:
         found: dict[str, tuple[str, int, int]] = {}
         for origin, item in list(self.keeper._market_origins.items()):
+            if not isinstance(item.policy, Path):  # Pinned measurements: not a market machine, so no listing.
+                continue
             known = self._listings.get(origin)
             try:
                 listing = self._find_listing(item, known)
@@ -5515,7 +5558,7 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
             if token_clean:
                 origin_auth_headers[clean_url] = {"Authorization": f"Bearer {token_clean}"}
 
-        if "market_policy" in entry or "payee" in entry:
+        if "market_policy" in entry or "measurements" in entry or "payee" in entry:
             market[clean_url] = _parse_market_entry(clean_url, entry, cfg_path)
 
         pin = entry.get("tls_spki_sha256")
@@ -5554,15 +5597,30 @@ def _file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> tuple[Path, str, str]:
+def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> tuple[Path | dict[str, Any], str, str]:
+    """An entry whose meter and TLS key come from the attestation of the machine."""
     from .market import MarketPolicy, clean_url
 
-    policy, payee = entry.get("market_policy"), entry.get("payee")
-    if not isinstance(policy, str) or not isinstance(payee, str) or not Web3.is_address(payee):
-        raise ValueError(f"{url!r} needs both market_policy (a file) and payee (an address)")
+    policy, measurements, payee = entry.get("market_policy"), entry.get("measurements"), entry.get("payee")
+    if ("market_policy" in entry) == ("measurements" in entry) or not isinstance(payee, str) or not Web3.is_address(payee):
+        raise ValueError(f"{url!r} needs payee (an address) and one of market_policy (a file) or measurements")
     if "tls_spki_sha256" in entry or "allowed_identities" in entry:
-        raise ValueError(f"{url!r}: market_policy replaces tls_spki_sha256 and allowed_identities; remove them")
+        raise ValueError(
+            f"{url!r}: market_policy and measurements replace tls_spki_sha256 and allowed_identities; remove them"
+        )
     clean_url(url)
+    if "measurements" in entry:
+        registers = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
+        if not isinstance(measurements, Mapping) or sorted(measurements) != list(registers) or not all(
+            values and all(isinstance(v, str) and re.fullmatch(r"(0x)?[0-9a-fA-F]{96}", v) for v in values)
+            for values in (v if isinstance(v, list) else [v] for v in measurements.values())
+        ):
+            raise ValueError(f"{url!r}: measurements needs {', '.join(registers)}, each 96 hex digits")
+        if importlib.util.find_spec("dcap_qvl") is None:
+            raise ValueError("measurements needs dcap-qvl: pip install 'timp-protocol[dcap]'")
+        return dict(measurements), "", to_checksum_address(payee)
+    if not isinstance(policy, str):
+        raise ValueError(f"market_policy for {url!r} must be a file name")
     path = cfg_path.parent / Path(policy).expanduser()
     try:
         policy_hash = _file_hash(path)  # First, so that a change in between is noticed later.
@@ -5570,6 +5628,18 @@ def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> t
     except OSError as exc:
         raise ValueError(f"failed to read the market policy for {url!r}: {exc}") from exc
     return path, policy_hash, to_checksum_address(payee)
+
+
+def _check_pinned_machine(url: str, measurements: Mapping[str, Any], payee: str) -> Any:
+    """Ask Intel about the machine at `url`. Only its own verified report names the meter and TLS key."""
+    from .buyer import make_dcap_tdx_attestation_verifier, verify_provider_tls_attestation
+    from .market import clean_url
+
+    verify = make_dcap_tdx_attestation_verifier(expected_measurements=measurements)
+    spki, report = verify_provider_tls_attestation(clean_url(url), attestation_verifier=verify)
+    return SimpleNamespace(
+        provider=payee, meter=to_checksum_address(str(report["meter_address"])), tls_spki="0x" + spki.hex()
+    )
 
 
 def _settlement_report_to_dict(
@@ -5676,7 +5746,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Path to JSON file mapping provider/outbox URL -> "
             '{"outbox_token": ..., "tls_spki_sha256": ..., "allowed_identities": [["0xProvider", "0xMeter"]]} '
-            'or, for a market machine, {"outbox_token": ..., "market_policy": "policy.json", "payee": "0x..."}. '
+            'or, to follow restarts of a machine, {"outbox_token": ..., "payee": "0x..."} with "market_policy": "policy.json" '
+            'or "measurements": {"mrtd": ..., "rtmr0": ..., ..., "rtmr3": ...}. '
             "A policy path is relative to this file. Changes are read without a restart."
         ),
     )
@@ -5972,7 +6043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     origin_auth_headers: Mapping[str, Mapping[str, str]] | None = None
     origin_tls_pins: Mapping[str, str | bytes] | None = None
     allowed_identities_by_origin: Mapping[str, Iterable[tuple[str, str]]] | None = None
-    market_origins: Mapping[str, tuple[Path, str, str]] | None = None
+    market_origins: Mapping[str, tuple[Path | dict[str, Any], str, str]] | None = None
 
     if args.providers_config:
         try:

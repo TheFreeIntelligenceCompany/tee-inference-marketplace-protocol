@@ -341,6 +341,93 @@ def test_keeper_follows_a_machine_through_a_restart(alone: LocalMarket, tmp_path
         item.start()
 
 
+def _by_measurements(item: Provider, **changes: Any) -> str:
+    """The `keeper.json` of a machine that no market policy approves."""
+    measurements = {r: item.machine.registers[r].hex() for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")}
+    entry = {"outbox_token": OUTBOX_TOKEN, "payee": item.account.address, "measurements": measurements}
+    return json.dumps({item.url: {**entry, **changes}})
+
+
+@pytest.mark.parametrize("by", ["policy", "measurements"])
+@pytest.mark.parametrize("running", [True, False], ids=["running keeper", "new keeper"])
+def test_jobs_from_before_a_restart_with_new_keys_are_settled(
+    alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str, running: bool
+) -> None:
+    monkeypatch.setattr(keeper_module, "MARKET_CHECK_INTERVAL_SEC", 0.0)
+    item, client = alone.provider(), alone.buyer()
+    assert item.register() == 0
+    config = tmp_path / "keeper.json"
+    config.write_text(_by_policy(alone, item) if by == "policy" else _by_measurements(item))
+    keeper = _keeper(alone, config)
+    if running:
+        assert not keeper.settle_once().provider_errors
+    charge = _chat(client, alone, provider_url=item.url).charge_micro_usdc
+    old = item.service.signer.address, item.server.tls_pubkey_sha256
+    item.stop()
+    item.start(keep_disk=True)
+    assert item.service.signer.address != old[0] and item.server.tls_pubkey_sha256 != old[1]
+    for _ in range(40):
+        if (report := keeper.settle_once()).total_amount:
+            break
+        time.sleep(0.25)
+    assert report.total_amount == charge, report
+
+
+def test_token_is_sent_only_to_a_machine_with_the_pinned_measurements(
+    alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item, fake = alone.provider(), alone.provider(genuine=False)
+    tokens: list[str] = []
+    real = provider_module._ProviderRequestHandler._require_outbox_auth
+    monkeypatch.setattr(
+        provider_module._ProviderRequestHandler, "_require_outbox_auth",
+        lambda self: (tokens.append(self.headers["Authorization"]), real(self))[1],
+    )  # fmt: skip
+    monkeypatch.setattr(keeper_module.ssl, "create_default_context", keeper_module._build_pinned_ssl_context)
+    config = tmp_path / "keeper.json"
+    other = json.loads(_by_measurements(item))[item.url]["measurements"] | {"rtmr3": "11" * 48}
+    for machine, text, reason in (
+        (item, _by_measurements(item, measurements=other), "rtmr3"),
+        (fake, _by_measurements(fake), "not signed by Intel"),
+    ):
+        config.write_text(text)
+        assert reason in _keeper(alone, config).settle_once().provider_errors[machine.url]
+    assert tokens == []
+
+    checks: list[str] = []
+    check = keeper_module._check_pinned_machine
+    monkeypatch.setattr(keeper_module, "_check_pinned_machine", lambda *a: (checks.append(a[0]), check(*a))[1])
+    config.write_text(_by_measurements(item))
+    keeper = _keeper(alone, config)
+    assert not keeper.settle_once().provider_errors
+    seen = len(tokens)
+    item.stop()
+    item.start()
+    for _ in range(5):
+        assert "pin mismatch" in keeper.settle_once().provider_errors[item.url]
+    assert len(tokens) == seen and checks == [item.url], "one check a minute"
+
+
+def test_measurements_entry_is_refused_when_incomplete_or_mixed(alone: LocalMarket, tmp_path: Path) -> None:
+    item = alone.provider()
+    config = tmp_path / "keeper.json"
+    good = json.loads(_by_measurements(item))[item.url]["measurements"]
+    keeper_module._parse_providers_config(_by_measurements(item), config)
+    for changes in (
+        {"measurements": {k: v for k, v in good.items() if k != "rtmr2"}},
+        {"measurements": good | {"rtmr2": ""}},
+        {"measurements": good | {"rtmr2": []}},
+        {"measurements": good | {"mrconfigid": "00" * 48}},
+        {"measurements": "all"},
+        {"payee": None},
+        {"market_policy": str(alone.policy_file)},
+        {"tls_spki_sha256": "11" * 32},
+        {"allowed_identities": [[item.account.address, item.account.address]]},
+    ):
+        with pytest.raises(ValueError, match="measurements"):
+            keeper_module._parse_providers_config(_by_measurements(item, **changes), config)
+
+
 def test_keeper_command_needs_no_hand_edited_keys(
     alone: LocalMarket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
