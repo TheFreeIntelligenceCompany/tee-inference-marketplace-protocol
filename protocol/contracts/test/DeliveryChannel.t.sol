@@ -1599,11 +1599,7 @@ contract DeliveryChannelTest {
         channel.withdrawTo(recipient);
 
         require(channel.credit(PROVIDER) == 0, "fuzz credit zeroed");
-        if (recipient == address(channel)) {
-            require(token.balanceOf(recipient) == recipientBefore, "self-transfer keeps escrow balance");
-        } else {
-            require(token.balanceOf(recipient) == recipientBefore + actual, "fuzz recipient credited");
-        }
+        require(token.balanceOf(recipient) == recipientBefore + actual, "fuzz recipient credited");
 
         vm.prank(PROVIDER);
         vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
