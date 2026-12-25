@@ -18,6 +18,7 @@ Cryptography:
   `response` or `chunk`. The opener refuses any other type.
 - Every answer repeats the request's `rid`. A stream ends with a sealed chunk that says
   `"final": true`, the finish reason and the number of chunks, so a cut stream is detected.
+- All chunks of one answer have the same random `aid`, so chunks of two answers cannot be mixed.
 - Each end-user's X25519 public key also namespaces `cache_salt` inside the enclave,
   preserving per-user KV prefix-cache isolation even behind a shared aggregator channel.
 """
@@ -270,6 +271,7 @@ class E2EEStreamDecryptor:
         )
         self._expected_rid = expected_request_id
         self._next_seq = 0
+        self._answer_id: str | None = None
         self._finish_reason: str | None = None
 
     def open_chunk(self, wire_text: str) -> dict[str, Any]:
@@ -283,6 +285,10 @@ class E2EEStreamDecryptor:
             expected_type="chunk",
             expected_seq=self._next_seq,
         )
+        aid = opened.get("aid")
+        if not isinstance(aid, str) or not aid or (self._answer_id is not None and aid != self._answer_id):
+            raise ValueError("TIMP-E2EE chunk belongs to another answer")
+        self._answer_id = aid
         if opened.get("final") is True:
             reason = opened.get("finish_reason")
             if opened.get("chunks") != self._next_seq + 1 or not isinstance(reason, str):

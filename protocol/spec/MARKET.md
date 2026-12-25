@@ -158,7 +158,8 @@ These ship in the provider image, so a market launch needs a new image build.
   from the values in the report and its own nonce, and trusts those keys only if the quote holds the result.
 - **Sealed messages** (`TIMP-E2EE-v2:`). Every sealed object names its `type` (`request`, `response` or
   `chunk`) and every answer repeats the request's `rid`. A sealed stream ends with a chunk that says
-  `"final": true`, the finish reason and the number of chunks. Tools of a sealed request come only from the
+  `"final": true`, the finish reason and the number of chunks. All chunks of one answer carry the same
+  random `aid`, and a client refuses a chunk with another one. Tools of a sealed request come only from the
   sealed part, and the payer is told no more than that the model server could not answer. The payer is not
   told which tools they are: the job ID and the execution evidence carry the settings of the payer's own
   request, the finish reason outside the box is `stop` where the one inside is `tool_calls`, and an invalid

@@ -686,16 +686,16 @@ class BlindProxyE2EETests(unittest.TestCase):
         rid_b = "req_bbb"
 
         c0 = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 0, "content": "A"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "aid": "a", "seq": 0, "content": "A"}, chunk=True
         )
         c1 = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 1, "content": "B"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "aid": "a", "seq": 1, "content": "B"}, chunk=True
         )
         c2 = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 2, "content": "C"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "aid": "a", "seq": 2, "content": "C"}, chunk=True
         )
         c_other_req = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_b, "seq": 1, "content": "EVIL"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_b, "aid": "a", "seq": 1, "content": "EVIL"}, chunk=True
         )
 
         # Drop chunk 1 (0 -> 2)
@@ -720,6 +720,19 @@ class BlindProxyE2EETests(unittest.TestCase):
         d_splice.open_chunk(c0)
         with self.assertRaisesRegex(ValueError, "request_id mismatch"):
             d_splice.open_chunk(c_other_req)
+
+        # A chunk of a second answer to the same request, or of an unnamed one
+        for other in ({"aid": "b"}, {}):
+            mixed = seal_e2ee_payload(
+                enclave_privkey=enclave,
+                client_pubkey=user.public_key,
+                payload={"rid": rid_a, "seq": 1, "content": "B", **other},
+                chunk=True,
+            )
+            d_mix = E2EEStreamDecryptor(client_privkey=user, expected_enclave_pubkey=enclave.public_key, expected_request_id=rid_a)
+            d_mix.open_chunk(c0)
+            with self.assertRaisesRegex(ValueError, "another answer"):
+                d_mix.open_chunk(mixed)
 
     def test_inner_max_tokens_cannot_exceed_outer_voucher_bound_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:

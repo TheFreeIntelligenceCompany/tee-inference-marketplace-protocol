@@ -4511,6 +4511,7 @@ class ProviderService:
             emitted_reasoning_parts: list[str] = []
             emitted_tool_calls_acc: dict[int, dict[str, Any]] = {}
             e2ee_chunk_seq: int = 0
+            e2ee_answer_id = secrets.token_hex(16)
             result: InferenceResult | None = None
             give_up = math.inf
             if self.execution_profile is not None:
@@ -4523,6 +4524,7 @@ class ProviderService:
                 inner_chunk = dict(chunk_fields)
                 inner_chunk["seq"] = e2ee_chunk_seq
                 inner_chunk["rid"] = e2ee_req.request_id
+                inner_chunk["aid"] = e2ee_answer_id
                 e2ee_chunk_seq += 1
                 return seal_e2ee_payload(
                     enclave_privkey=self._e2ee_privkey,
@@ -5034,7 +5036,9 @@ class ProviderService:
                     with self._stream_replay_lock:
                         if e2ee_req is not None:
                             # Sealed now, to the key that asked. A retry gets exactly these two chunks.
-                            live_seq, e2ee_chunk_seq = e2ee_chunk_seq, 0
+                            # They have their own `aid`: the final one must not end the live chunks.
+                            live = e2ee_chunk_seq, e2ee_answer_id
+                            e2ee_chunk_seq, e2ee_answer_id = 0, secrets.token_hex(16)
                             body: dict[str, Any] = {"content": result.content}
                             if result.reasoning_content is not None:
                                 body["reasoning_content"] = result.reasoning_content
@@ -5046,7 +5050,7 @@ class ProviderService:
                                 None,
                                 _final_delta(result.finish_reason),
                             )
-                            e2ee_chunk_seq = live_seq
+                            e2ee_chunk_seq, e2ee_answer_id = live
                         else:
                             self._stream_replay_cache[(channel, idem_key)] = (
                                 result.content,

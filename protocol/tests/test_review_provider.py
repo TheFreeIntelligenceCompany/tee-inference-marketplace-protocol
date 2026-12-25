@@ -144,6 +144,12 @@ def test_a_cut_sealed_stream_is_detected(fx):
     assert [decryptor.open_chunk(d).get("content", "") for d in replayed] == ["CONFIDENTIAL_ANSWER_771", ""]
     assert decryptor.finish() == "tool_calls"
 
+    # The last chunk of the retry must not end the live answer after its first chunk.
+    decryptor, _ = stream_chunks(fx, user, payload)
+    decryptor.open_chunk(deltas[0])
+    with pytest.raises(ValueError, match="another answer"):
+        decryptor.open_chunk(replayed[1])
+
 
 def test_the_payer_cannot_add_tools_to_a_sealed_prompt(fx):
     user = X25519PrivateKey.generate()
