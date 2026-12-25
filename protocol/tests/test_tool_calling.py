@@ -518,7 +518,7 @@ class TestToolCallingStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=128,
+                    channel_id=fx["channel_id"], max_tokens=128,
                     temperature=0.0,
                     tools=SAMPLE_TOOLS,
                     tool_choice="auto",
@@ -606,7 +606,7 @@ class TestToolCallingStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=128,
+                    channel_id=fx["channel_id"], max_tokens=128,
                     tools=SAMPLE_TOOLS,
                 )
             )

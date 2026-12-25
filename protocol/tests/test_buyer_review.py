@@ -26,7 +26,10 @@ from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 
 from timp import buyer as buyer_module  # noqa: E402
 from timp.buyer import BuyerWallet, default_provider_infer_stream, make_dcap_tdx_attestation_verifier  # noqa: E402
-from timp.client import TimpClient, TimpConfig  # noqa: E402
+from timp import provider as provider_module  # noqa: E402
+from timp.cli import AutoPilotProxyServer  # noqa: E402
+from timp.client import ProviderBusyError, TimpClient, TimpConfig  # noqa: E402
+from timp.registry import ProviderEntry, ProviderRegistry  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
 CHAIN, CONTRACT, CHANNEL = 31337, "0x" + "42" * 20, b"\x07" * 32
@@ -228,12 +231,13 @@ def fixed(market: LocalMarket, *providers: Provider, key: str | None = None, **o
         key = account.key.hex()
     name = Account.from_key(key).address
     settings: dict[str, Any] = {
-        "attestation_verifier": verifier(providers[0]), "auto_recover_timeout_sec": 0.5, **options
+        "attestation_verifier": verifier(providers[0]), "auto_recover_timeout_sec": 0.5,
+        "provider_urls": tuple(p.url for p in providers), **options,
     }  # fmt: skip
     client = TimpClient(
         TimpConfig(
             rpc_url=market.rpc_url, contract_address=market.channel.address,
-            provider_urls=tuple(p.url for p in providers), private_key=key,
+            private_key=key,
             db_path=market.dir / f"{name}.fixed.db", reader_key_path=market.dir / f"{name}.fixed.reader",
             confirmations=1, **settings,
         )  # fmt: skip
@@ -275,6 +279,36 @@ def test_a_restarted_fixed_provider_is_verified_again_and_gets_a_new_deposit(
     # A second wallet start with the old pins on disk works too.
     again = fixed(market, item, key=client.config.private_key)
     assert again.chat(market.model, ASK, max_tokens=16).content
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_restarted_provider_that_only_the_registry_names_gets_a_new_deposit(
+    pair: tuple[LocalMarket, Provider, Provider], pinned: bool, live: bool
+) -> None:
+    market, item, _ = pair
+    registers = {r: item.machine.registers[r].hex() for r in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")}
+    entry = ProviderEntry(
+        provider_id="one", url=item.url, models=[market.model], chain_id=market.w3.eth.chain_id,
+        contract_address=market.channel.address,
+        **{f"expected_{r}": v for r, v in registers.items() if pinned},
+    )  # fmt: skip
+    client = fixed(market, item, provider_urls=(), registry=ProviderRegistry.from_entries([entry]))
+
+    def ask() -> str:
+        if not live:
+            return client.chat(market.model, ASK, max_tokens=16).content
+        return "".join(c["choices"][0]["delta"].get("content") or "" for c in client.chat_stream(market.model, ASK, max_tokens=16))
+
+    def pending() -> int:
+        return client.wallet.voucher_counts_by_status().get("pending", 0)
+
+    assert ask()
+    item.stop()
+    item.start()  # New meter and TLS keys, while the client still has the old quote and pin.
+    assert ask()
+    assert ask()
+    assert len(client.wallet.list_channels()) == 2 and pending() == 0
 
 
 def test_a_changed_policy_or_an_old_verification_is_checked_again(
@@ -370,6 +404,61 @@ def test_a_key_whose_voucher_expired_unpaid_is_never_authorized_again(
     assert client.chat(market.model, ASK, max_tokens=16, idempotency_key="job-2").content
 
 
+# --- A provider that cannot start the job yet ---------------------------------------------------
+
+
+def busy(item: Provider, times: int) -> list[bytes]:
+    """Make the provider answer `channel_busy` this often. Returns the job of every request."""
+    jobs: list[bytes] = []
+    real = item.service._reserve
+
+    def reserve(*, prompt_tokens: int, **claim: Any) -> None:
+        jobs.append(claim["job"])
+        if len(jobs) <= times:
+            raise provider_module.ProviderError(429, "channel_busy", "too many prompt tokens running")
+        real(prompt_tokens=prompt_tokens, **claim)
+
+    item.service._reserve = reserve  # type: ignore[method-assign]
+    return jobs
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_busy_channel_gets_the_same_voucher_again(
+    pair: tuple[LocalMarket, Provider, Provider], live: bool
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item)
+    jobs = busy(item, 2)
+    if live:
+        assert list(client.chat_stream(market.model, ASK, max_tokens=16))
+    else:
+        assert client.chat(market.model, ASK, max_tokens=16).content
+    assert len(jobs) == 3 and len(set(jobs)) == 1
+
+
+def test_a_channel_that_stays_busy_answers_429_and_keeps_the_job(
+    pair: tuple[LocalMarket, Provider, Provider]
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item, provider_timeout_sec=1.0)
+    jobs = busy(item, 10**6)
+    server = AutoPilotProxyServer(("127.0.0.1", 0), client, api_key="token")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    body = json.dumps({"model": market.model, "messages": ASK, "max_tokens": 16}).encode()
+    headers = {"Authorization": "Bearer token", "Idempotency-Key": "k", "Content-Type": "application/json"}
+    try:
+        for _ in range(2):
+            with pytest.raises(HTTPError) as refused:
+                urlopen(Request(f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions", body, headers), timeout=60)
+            assert (refused.value.code, refused.value.headers["x-should-retry"]) == (429, "true")
+    finally:
+        server.shutdown()
+        server.server_close()
+    with pytest.raises(ProviderBusyError):
+        client.chat(market.model, ASK, max_tokens=16, idempotency_key="k")
+    assert len(set(jobs)) == 1 and client.wallet.voucher_counts_by_status() == {"pending": 1}
+
+
 # --- The older proxy, `python -m timp.buyer proxy` -----------------------------------------------
 
 
@@ -449,3 +538,37 @@ def test_a_fixed_provider_that_trickles_is_cut_off() -> None:
     finally:
         listener.close()
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_older_proxy_answers_429_while_the_channel_is_busy(
+    pair: tuple[LocalMarket, Provider, Provider], stream: bool
+) -> None:
+    market, item, _ = pair
+    client = fixed(market, item)
+    client.chat(market.model, ASK, max_tokens=16)  # Funds the channel and pins the provider.
+    server = buyer_module.BuyerProxyServer(
+        ("127.0.0.1", 0), client.wallet, "token", provider_timeout=1.0, allow_insecure_http=True,
+        attestation_verifier=client.config.attestation_verifier,
+    )  # fmt: skip
+    server.chain_id, server.contract = client.chain_id, client.config.contract_address
+    server.provider_urls = (item.url,)
+    server.start_background()
+    item.service.execution_profile = None  # The older proxy does not commit to a profile.
+    jobs = busy(item, 10**6)
+    headers = {"Authorization": "Bearer token", "Idempotency-Key": "k", "Content-Type": "application/json"}
+    body = json.dumps({"model": market.model, "messages": ASK, "max_tokens": 16, "stream": stream}).encode()
+    try:
+        with pytest.raises(HTTPError) as refused:
+            urlopen(Request(f"{server.base_url}/v1/chat/completions", body, headers), timeout=60)
+        assert (refused.value.code, refused.value.headers["x-should-retry"]) == (429, "true")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(jobs) > 1 and len(set(jobs)) == 1
+
+
+def test_the_wallet_never_chooses_the_channel_of_a_stream(tmp_path: Path) -> None:
+    wallet = BuyerWallet(tmp_path / "w.db", "0x" + "11" * 32, reader_private_key=b"\x02" * 32)
+    with pytest.raises(TypeError, match="channel_id"):
+        wallet.chat_completions_stream("m", ASK)

@@ -346,7 +346,8 @@ def test_live_prompt_goes_only_to_a_verified_machine(
     monkeypatch.setattr(client_module, "default_provider_infer_stream", take_over)
     try:
         seen, error = read(market.buyer().chat_stream(market.model, ASK, max_tokens=64))
-        assert spy.port == good.port and error is not None and seen == [] and asked == []
+        # The voucher never left, so another verified machine answers. The spy gets no prompt.
+        assert spy.port == good.port and error is None and seen and asked == []
     finally:
         good.cli("exit", str(market.contract.functions.nextId().call() - 1))
 
