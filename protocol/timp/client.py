@@ -3719,6 +3719,14 @@ class TimpClient:
                     f"transaction {sent[-1]} is still pending. Do not send it again: check it on a block explorer, "
                     "or run `status` later."
                 ) from None
+            except Exception as exc:
+                if not sent:
+                    raise
+                # Signed, and perhaps sent: an error of the node does not tell.
+                raise TimpClientError(
+                    f"transaction {sent[-1]} may have been sent ({type(exc).__name__}). Check it on a block explorer "
+                    "before you send again."
+                ) from exc
             if receipt["status"] != 1:
                 raise TimpClientError(f"transaction {tx_hash} failed on the chain; no USDC was sent")
             return amount, tx_hash

@@ -1330,23 +1330,31 @@ def _cmd_withdraw(client: TimpClient, args: argparse.Namespace) -> int:
         except (InvalidOperation, ValueError, OverflowError):
             raise ValueError("--amount must be a positive USDC amount with at most 6 decimals") from None
         amount = int(micro)
+    network = _NETWORK_NAMES.get(client.chain_id, f"chain {client.chain_id}")
     try:
         sent, tx_hash = client.send_usdc(args.to, amount, dry_run=args.dry_run)
+        # Say so before anything else can fail: without the hash a user might send twice.
+        if tx_hash is None:
+            print(f"Dry run: would send {_format_usdc(sent)} to {args.to} on {network}. Nothing was sent.", flush=True)
+        else:
+            print(f"Sent {_format_usdc(sent)} to {args.to} on {network}.\nTransaction: {tx_hash}", flush=True)
     finally:
-        deposits, credit = client.locked_funds()
-        if deposits or credit:
-            print(
-                f"Not included: {_format_usdc(deposits)} in open deposits and {_format_usdc(credit)} of "
-                "withdrawable credit. Run `reclaim` (deposits only after their deadline), then withdraw again.",
-                file=sys.stderr,
-            )
-    network = _NETWORK_NAMES.get(client.chain_id, f"chain {client.chain_id}")
-    if tx_hash is None:
-        print(f"Dry run: would send {_format_usdc(sent)} to {args.to} on {network}. Nothing was sent.")
-    else:
-        print(f"Sent {_format_usdc(sent)} to {args.to} on {network}.")
-        print(f"Transaction: {tx_hash}")
+        _print_locked_funds(client)
     return 0
+
+
+def _print_locked_funds(client: TimpClient) -> None:
+    try:
+        deposits, credit = client.locked_funds()
+    except Exception as exc:  # Only a hint: it must not hide the result of the transfer.
+        print(f"Could not check for open deposits ({type(exc).__name__}). See `status`.", file=sys.stderr)
+        return
+    if deposits or credit:
+        print(
+            f"Not included: {_format_usdc(deposits)} in open deposits and {_format_usdc(credit)} of "
+            "withdrawable credit. Run `reclaim` (deposits only after their deadline), then withdraw again.",
+            file=sys.stderr,
+        )
 
 
 def _cmd_reclaim(client: TimpClient, args: argparse.Namespace) -> int:

@@ -19,6 +19,7 @@ from market_simulator import local_market  # noqa: E402
 
 from test_installers import SETUP, Box, _run  # noqa: E402
 from timp import cli  # noqa: E402
+from timp.buyer import BuyerWallet  # noqa: E402
 from timp.client import TimpClient, TimpClientError, TimpConfig  # noqa: E402
 
 TO = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
@@ -112,6 +113,28 @@ def test_a_pending_transfer_is_never_sent_twice(market: Any, capsys: pytest.Capt
         assert nonce(market, account.address) == 1
     finally:
         rpc("evm_setIntervalMining", [1])
+
+
+def test_the_hash_is_shown_when_the_node_fails_after_sending(
+    market: Any, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(*_: Any, **__: Any) -> Any:
+        raise ConnectionError("node down")
+
+    _, key_file = market.wallet()
+    with monkeypatch.context() as patch:
+        patch.setattr(TimpClient, "locked_funds", down)
+        assert cli.main(args(market, key_file, TO, "--amount", "1")) == 0
+        assert "Transaction: 0x" in capsys.readouterr().out
+    real = BuyerWallet._send_and_wait_tx
+
+    def fails_afterwards(*a: Any, **k: Any) -> Any:
+        real(*a, **k)
+        down()
+
+    monkeypatch.setattr(BuyerWallet, "_send_and_wait_tx", fails_afterwards)
+    assert cli.main(args(market, key_file, TO, "--amount", "1")) == 1
+    assert "may have been sent" in capsys.readouterr().err
 
 
 def test_money_in_an_open_deposit_is_pointed_out(market: Any, capsys: pytest.CaptureFixture[str]) -> None:
