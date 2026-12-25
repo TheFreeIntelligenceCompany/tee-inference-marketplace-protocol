@@ -38,6 +38,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from fake_sse import sse
 from coincurve import PrivateKey as SigningKey
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
@@ -368,6 +369,7 @@ class PreInfraHardeningTests(unittest.TestCase):
         )
 
         fake_w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=lambda *_: {"result": hex(1_000_000_000)}),
             eth=SimpleNamespace(
                 chain_id=CHAIN_ID,
                 max_priority_fee=1_000_000_000,
@@ -392,6 +394,8 @@ class PreInfraHardeningTests(unittest.TestCase):
             fake_w3,
             fake_contract,
             sender=KEEPER_ADDR,
+            max_fee_per_gas_wei=50_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
             private_key=KEEPER_PRIVKEY,
             max_fee_bumps=2,
             tx_receipt_timeout_sec=0.1,
@@ -667,10 +671,9 @@ class PreInfraHardeningTests(unittest.TestCase):
         self.assertLess(argv.index("--format"), argv.index("collect-evidence"))
         self.assertEqual(argv[argv.index("--format") + 1], "json")
 
-        # 2. Verify 400/422 fallback across dstack UDS endpoints & thread-safe _ensure_key.
+        # 2. Verify 400/422 fallback across dstack UDS endpoints & one key per signer.
         request_log: list[str] = []
         req_lock = threading.Lock()
-        key_derive_hits = {"count": 0}
 
         class _FallbackDstackHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -682,19 +685,12 @@ class PreInfraHardeningTests(unittest.TestCase):
                 with req_lock:
                     request_log.append(self.path)
 
-                if self.path in ("/GetKey", "/GetQuote"):
+                if self.path == "/GetQuote":
                     body = b'{"error":"bad request"}'
                     self.send_response(400)
-                elif self.path in ("/prpc/Dstack.GetKey", "/prpc/Dstack.GetQuote"):
+                elif self.path == "/prpc/Dstack.GetQuote":
                     body = b'{"error":"unprocessable entity"}'
                     self.send_response(422)
-                elif self.path == "/prpc/Tappd.DeriveKey":
-                    # Small delay to expose any concurrency race in _ensure_key.
-                    time.sleep(0.03)
-                    with req_lock:
-                        key_derive_hits["count"] += 1
-                    body = json.dumps({"key": "0x" + ("44" * 32)}).encode("utf-8")
-                    self.send_response(200)
                 elif self.path == "/prpc/Tappd.TdxQuote":
                     body = json.dumps({"quote": "0x" + ("55" * 64), "event_log": "[]"}).encode("utf-8")
                     self.send_response(200)
@@ -740,16 +736,11 @@ class PreInfraHardeningTests(unittest.TestCase):
 
                 self.assertEqual(len(derived_addrs), 8)
                 self.assertEqual(len(set(derived_addrs)), 1)
-                # Double-checked lock guarantees only ONE key derivation RPC round-trip.
-                self.assertEqual(key_derive_hits["count"], 1)
 
                 report = signer.attestation_report(b"0123456789abcdef")
                 self.assertTrue(report["tdx_quote_collected"])
                 self.assertEqual(report["tdx_quote_bytes"], 64)
                 # Confirm 400 and 422 endpoints were tried before falling back to Tappd.*.
-                self.assertIn("/GetKey", request_log)
-                self.assertIn("/prpc/Dstack.GetKey", request_log)
-                self.assertIn("/prpc/Tappd.DeriveKey", request_log)
                 self.assertIn("/GetQuote", request_log)
                 self.assertIn("/prpc/Dstack.GetQuote", request_log)
                 self.assertIn("/prpc/Tappd.TdxQuote", request_log)
@@ -772,7 +763,7 @@ class PreInfraHardeningTests(unittest.TestCase):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 _ = self.rfile.read(length)
-                body = json.dumps(response_plan["payload"]).encode("utf-8")
+                body = sse(response_plan["payload"])
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -961,6 +952,7 @@ class PreInfraHardeningTests(unittest.TestCase):
 
         fake_contract = SimpleNamespace(address=CONTRACT_ADDR)
         fake_w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=lambda *_: {"result": hex(1_000_000_000)}),
             eth=SimpleNamespace(
                 chain_id=CHAIN_ID,
                 max_priority_fee=1_000_000_000,
@@ -986,6 +978,8 @@ class PreInfraHardeningTests(unittest.TestCase):
             fake_w3,
             fake_contract,
             sender=KEEPER_ADDR,
+            max_fee_per_gas_wei=50_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
             private_key=KEEPER_PRIVKEY,
             max_fee_bumps=0,
             tx_receipt_timeout_sec=0.05,

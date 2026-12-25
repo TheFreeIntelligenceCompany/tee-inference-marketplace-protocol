@@ -7,8 +7,8 @@
 #
 # Phala Cloud L4 SNI TLS Passthrough URL (`-8788s`):
 #   With `TIMP_TLS_ENABLED=1`, `timp-provider` terminates TLS inside the enclave
-#   using a deterministic P-256 key derived in CVM memory from `/var/run/dstack.sock`
-#   and binds its SPKI SHA-256 into fresh TDX quotes (`timp.attest.v1`).
+#   using a new random P-256 key at each start,
+#   and binds its SPKI SHA-256 into fresh TDX quotes (`timp.attest.v2`).
 #   Buyers and keepers MUST connect via the trailing-`s` passthrough hostname:
 #     https://<app-id>-8788s.<gateway>
 #   (The non-`s` `-8788` route expects plaintext HTTP and will fail TLS handshakes.)
@@ -31,14 +31,13 @@ services:
       # Hardcoded (no env substitution) so an operator cannot disable enclave TLS
       # or switch away from dstack signer mode without changing Intel TDX RTMR3.
       TIMP_TLS_ENABLED: "1"
-      # In dstack mode, the P-256 TLS key is derived in CVM memory from
-      # /var/run/dstack.sock via DstackTdxSigner.derive_tls_key_pem() and never
-      # written to disk.
+      # In dstack mode, the P-256 TLS key is made in memory at each start by
+      # DstackTdxSigner.new_tls_key_pem() and never written to disk.
       TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_EPHEMERAL_KEYS: "1"
       TIMP_ENABLE_GPU_ATTESTATION: "${TIMP_ENABLE_GPU_ATTESTATION:-0}"
       TIMP_BACKEND: "${TIMP_BACKEND:-openai}"
       # SECURITY (RTMR3): Production CPU-TDX deployments should hardcode the

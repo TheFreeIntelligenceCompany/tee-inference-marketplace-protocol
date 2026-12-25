@@ -482,6 +482,8 @@ def _engine_invocation(model_path: Path) -> tuple[list[str], dict[str, str]]:
         "--generation-config", "vllm",
         "--disable-log-requests",
         prefix_caching_flag,
+        # Without this vLLM names no cached tokens, and every cache hit is billed as new input.
+        "--enable-prompt-tokens-details",
         *profile["extra_args"],
     ]
     if gpu_mem:

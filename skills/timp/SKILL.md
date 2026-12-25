@@ -1,6 +1,6 @@
 ---
 name: timp
-description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-agent harness — install the local verifying proxy (`scripts/setup.sh`), cryptographically verify the live Intel TDX + NVIDIA H200 enclave (`timp-demo verify`), inspect Base Mainnet wallet & channel balances, verify cryptographic TEE + EIP-712 receipts (`/timp/proof`), and reclaim/withdraw USDC.
+description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-agent harness — install the local verifying proxy (`scripts/setup.sh`), cryptographically verify the Intel TDX quote of the live H200 enclave (`timp-demo verify`), inspect Base Mainnet wallet & channel balances, verify cryptographic TEE + EIP-712 receipts (`/timp/proof`), and reclaim/withdraw USDC.
 ---
 
 # TIMP (TEE Inference Marketplace Protocol) Skill
@@ -8,7 +8,7 @@ description: Operate TIMP (TEE Inference Marketplace Protocol) from any coding-a
 Use this skill whenever the user wants to set up, verify, fund, query, or troubleshoot **TIMP** (private, hardware-attested AI inference settled in USDC on Base Mainnet) from any coding-agent harness (Typo, Claude Code, Codex, Cursor, OpenCode, etc.).
 
 ## Architecture in One Line
-Run `scripts/setup.sh` (or `timp-demo up`) to start a local OpenAI-compatible proxy at `http://127.0.0.1:8787/v1`. The proxy cryptographically verifies the enclave's Intel TDX v4 DCAP quote against Intel PCS + pinned `MRTD` and `RTMR0`–`RTMR3` + live TLS SPKI, auto-funds a Base Mainnet USDC `DeliveryChannel`, signs off-chain EIP-712 micro-vouchers at normal HTTP speed, and exposes `GET /timp/proof` for live receipt inspection.
+Run `scripts/setup.sh` (or `timp-demo up`) to start a local OpenAI-compatible proxy at `http://127.0.0.1:8787/v1`. The proxy cryptographically verifies the enclave's Intel TDX v4 DCAP quote against Intel PCS + pinned `MRTD` and `RTMR0`–`RTMR3`, accepts the TLS key only if that quote binds it, auto-funds a Base Mainnet USDC `DeliveryChannel`, signs off-chain EIP-712 micro-vouchers at normal HTTP speed, and exposes `GET /timp/proof` for live receipt inspection.
 
 ## Live Confidential H200 Enclave (Base Mainnet)
 - **Enclave Endpoint (L4 TLS Passthrough):** `https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network`
@@ -17,12 +17,11 @@ Run `scripts/setup.sh` (or `timp-demo up`) to start a local OpenAI-compatible pr
 - **Pinned Intel TDX RTMR0:** `not set`
 - **Pinned Intel TDX RTMR1:** `not set`
 - **Pinned Intel TDX RTMR2:** `not set`
-- **Pinned Intel TDX RTMR3:** `5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b`
-- **Pinned TLS SPKI SHA-256:** `0x636781c7e0f758048db932a0cd74b93761c85d134909338bfbcdba4303b77629`
-- **Enclave Meter Address:** `0x9355166e067b85b745e66006Ec11B1FBE63e1b7D`
+- **Pinned Intel TDX RTMR3:** `not set`
+- **Meter, TLS and E2EE keys:** new at every enclave start; taken from the Intel-signed quote, never pinned
 - **DeliveryChannel Contract:** `0x6da15Ff27118f7504641DaB20c2100C32E529963` (Base Mainnet, Chain ID `8453`)
 - **Circle Native USDC (Base):** `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals)
-- **Local Proxy:** `${TIMP_PROXY_URL:-http://127.0.0.1:8787/v1}` (API key: `${TIMP_PROXY_TOKEN:-timp-local}`)
+- **Local Proxy:** `${TIMP_PROXY_URL:-http://127.0.0.1:8787/v1}` (API key: random for each install, in `~/.typo/timp/proxy.token`, mode 0600)
 
 ## Security Rules (ALWAYS FOLLOW)
 1. **NEVER** print, log, or pass `~/.typo/timp/wallet.key` (or `~/.timp/wallet.key`) contents into stdout or CLI arguments.
@@ -42,7 +41,7 @@ curl -fsSL https://thefreeintelligencecompany.github.io/tee-inference-marketplac
 ```
 
 ### 2. Verify Live H200 Hardware Attestation (Zero Tokens Needed)
-Cryptographically verifies the live Intel TDX v4 DCAP quote, pinned `MRTD` and `RTMR0`–`RTMR3`, and live TLS SPKI before spending any USDC:
+Cryptographically verifies the live Intel TDX v4 DCAP quote, pinned `MRTD` and `RTMR0`–`RTMR3`, and the live TLS key before spending any USDC:
 ```bash
 ~/.local/bin/timp-demo verify
 ```
@@ -57,13 +56,13 @@ Fund your wallet on Base Mainnet (Chain ID `8453`) with USDC (`0x833589fCD6eDb6E
 ### 4. Run Verified Inference
 - **Interactive Typo session** (auto-starts & stops the verifying proxy): `~/.local/bin/timp-demo`
 - **One-shot verified prompt:** `~/.local/bin/timp-demo -p "Explain in one sentence why hardware attestation matters."`
-- **Standalone OpenAI-compatible proxy** (`http://127.0.0.1:8787/v1`, key `timp-local`): `~/.local/bin/timp-demo up`
+- **Standalone OpenAI-compatible proxy** (`http://127.0.0.1:8787/v1`, key from `~/.local/bin/timp-demo token`): `~/.local/bin/timp-demo up`
 
 ### 5. Inspect Live Cryptographic Receipts (`/timp/proof`)
 ```bash
 PROXY_ROOT="${TIMP_PROXY_URL:-http://127.0.0.1:8787/v1}"
 PROXY_ROOT="${PROXY_ROOT%/v1}"
-TOKEN="${TIMP_API_KEY:-timp-local}"
+TOKEN="${TIMP_API_KEY:-$(cat ~/.typo/timp/proxy.token)}"
 printf 'url = "%s/timp/proof"\nheader = "Authorization: Bearer %s"\n' "$PROXY_ROOT" "$TOKEN" | curl -sS --max-time 5 -K -
 ```
 
@@ -71,4 +70,6 @@ printf 'url = "%s/timp/proof"\nheader = "Authorization: Bearer %s"\n' "$PROXY_RO
 ```bash
 ~/.local/bin/timp-demo reclaim
 ~/.local/bin/timp-demo withdraw <0xDestination> --dry-run
+~/.local/bin/timp-demo withdraw <0xDestination> [--amount 2.5]
 ```
+`withdraw` sends the wallet's USDC (all of it unless `--amount` is given) on Base Mainnet and prints the transaction hash. It needs a little ETH for gas. Money in open channels or withdrawable credit is not part of the wallet balance: run `reclaim` first.

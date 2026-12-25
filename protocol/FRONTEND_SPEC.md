@@ -96,16 +96,17 @@ Fetches `base-sepolia-registry.json`, **verifies its EIP-191 signature in the br
 Two clean modes so the page is **immediately useful even before installing `timp`**:
 1. **Local Auto-Pilot Mode (Live SSE Streaming):**
    - Connects directly from the browser to the user's local `timp up` proxy (`http://127.0.0.1:8787`, configurable in a small settings input).
+   - The proxy answers `403` to every web page unless the user allowed the page's origin (see 5.3).
    - Auto-detects if `127.0.0.1:8787/healthz` is reachable:
      - **If reachable:** Shows green `Local TIMP Proxy Connected` pill, lets the user pick a model, send prompts with `stream: true`, renders live SSE tokens (including collapsible `reasoning_content` for DeepSeek reasoning models), and displays a side-by-side **Cryptographic Receipt Inspector** (`job_id`, `channel_id`, `actual_charge` in micro-USDC, `witness_sig`, and `receipt` JSON).
-     - **If not reachable:** Shows a friendly 2-command setup card (`pip install -e ./protocol` + `timp up --registry ...`) with a **"Retry Connection"** button and a **"View Recorded Base Sepolia Proof"** demo mode.
+     - **If not reachable:** Shows a friendly 2-command setup card (`pip install -e ./protocol` + `timp up --registry ... --allow-origin <origin of this page>`) with a **"Retry Connection"** button and a **"View Recorded Base Sepolia Proof"** demo mode.
 2. **Recorded Proof Mode (Zero-Setup Fallback):**
    - Lets any website visitor step through a real recorded Base Sepolia execution (prompt -> signed EIP-712 voucher -> streamed DeepSeek response -> EIP-712 `FinalReceipt` -> Base Sepolia `settleMany` tx `0x23f6a7df...` -> X25519 on-chain log decryption proof).
 
 ### View 4: Run a Provider / Run a Keeper (Operator Tab)
 Clean copy-paste cards for supply-side operators:
 - **CPU Intel TDX Provider (Phala Cloud):** Link to `protocol/enclave/docker-compose.dstack.yml`, `build_reproducible.sh`, and note on Phala's `-8788s` L4 SNI TLS passthrough port.
-- **GPU H100 TDX Provider (Local vLLM + `nvattest`):** Link to `protocol/enclave/docker-compose.gpu-tdx.yml` (`TIMP_REQUIRE_GPU_ATTESTATION=1`).
+- **GPU H100 TDX Provider (Local vLLM + `nvattest`):** Link to `protocol/enclave/docker-compose.gpu-tdx.yml` (the measured dstack image checks the GPU at boot).
 - **Always-On Keeper (Railway / Docker):** Link to `protocol/keeper/Dockerfile` + `protocol/keeper/railway.json` and required env vars.
 
 ---
@@ -186,6 +187,19 @@ Served with `Access-Control-Allow-Origin: *` by `protocol/keeper/runner.py`:
   "provider_urls": [
     "https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network"
   ],
+  "providers": [
+    {
+      "url": "https://a3b492c8b219852854d5443d1fb0a0e20650a945-8788s.dstack-pha1-prod5.phala.network:443",
+      "state": "ok",
+      "down_since": null,
+      "draining": false,
+      "jobs_near_deadline": 0,
+      "jobs_expired_unpaid": 0,
+      "listing_id": null,
+      "listing_paid_until": null
+    }
+  ],
+  "problems": [],
   "registry_url": "https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/protocol/deployments/base-sepolia-registry.json",
   "metrics": {
     "cycles_total": 240,
@@ -210,7 +224,11 @@ Served with `Access-Control-Allow-Origin: *` by `protocol/keeper/runner.py`:
 }
 ```
 
+`state` is `ok`, `unreachable`, `unverified` or `unknown` (not contacted yet). `problems` holds the texts of the
+present alerts. `/healthz` has the same `providers` and `problems`.
+
 ### 5.3 Local `timp up` Streaming Chat API (`POST http://127.0.0.1:8787/v1/chat/completions`)
+- **Allowed pages:** `timp up --allow-origin https://your-site.example` (repeatable, or comma-separated in `TIMP_PROXY_ALLOW_ORIGIN`). The origin must match exactly: scheme, host and port, no path, no `*`. The proxy echoes it in `Access-Control-Allow-Origin`. Any other `Origin`, and any `Host` that is not loopback, gets `403` on every route, `OPTIONS` included. A blocked page cannot read that answer: `fetch` fails as if the proxy were not running, so show the setup card. Programs that send no `Origin` need no setting.
 - Standard OpenAI request body:
   ```json
   {

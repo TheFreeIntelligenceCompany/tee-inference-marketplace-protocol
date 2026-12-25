@@ -7,13 +7,7 @@ struct OnChainBalances: Equatable {
     let creditMicro: UInt64
 }
 
-struct FaucetDripResult: Equatable {
-    let ok: Bool
-    let status: String
-    let message: String
-}
-
-/// Zero-dependency Base Sepolia JSON-RPC & Testnet Faucet client.
+/// Zero-dependency Base JSON-RPC & Testnet Faucet client.
 final class BaseSepoliaRPC: @unchecked Sendable {
     private let session: URLSession
 
@@ -50,35 +44,6 @@ final class BaseSepoliaRPC: @unchecked Sendable {
         )
     }
 
-    func dripFaucet(address: String) async -> FaucetDripResult {
-        var req = URLRequest(url: TIMPConfig.faucetURL)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 45
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["address": address])
-
-        do {
-            let (data, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            let status = (json["status"] as? String) ?? (code >= 200 && code < 300 ? "funded" : "error")
-            let rawText = String(data: data, encoding: .utf8) ?? ""
-
-            if status == "funded" || status == "already_funded" {
-                let msg = (json["message"] as? String)
-                    ?? (status == "already_funded"
-                        ? "Wallet already has starter testnet ETH & USDC."
-                        : "Sent Base Sepolia starter ETH + USDC to wallet!")
-                return FaucetDripResult(ok: true, status: status, message: msg)
-            }
-            let errMsg = (json["error"] as? String)
-                ?? (json["message"] as? String)
-                ?? "Faucet returned HTTP \(code): \(rawText.prefix(160))"
-            return FaucetDripResult(ok: false, status: status, message: errMsg)
-        } catch {
-            return FaucetDripResult(ok: false, status: "network_error", message: error.localizedDescription)
-        }
-    }
 
     private func rpcCall(method: String, params: [Any]) async throws -> String {
         var req = URLRequest(url: TIMPConfig.rpcURL)
@@ -96,7 +61,7 @@ final class BaseSepoliaRPC: @unchecked Sendable {
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw NSError(domain: "BaseSepoliaRPC", code: code, userInfo: [
-                NSLocalizedDescriptionKey: "Base Sepolia RPC returned HTTP \(code)"
+                NSLocalizedDescriptionKey: "Base RPC returned HTTP \(code)"
             ])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

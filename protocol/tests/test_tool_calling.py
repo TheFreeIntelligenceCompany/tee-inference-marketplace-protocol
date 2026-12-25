@@ -29,6 +29,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from coincurve import PrivateKey as SigningKey
+from fake_sse import sse
 from nacl.public import PrivateKey as X25519PrivateKey
 
 from timp.buyer import (
@@ -126,6 +127,7 @@ def _parse_sse_body(raw_body: str) -> tuple[list[dict[str, Any]], bool]:
 @contextmanager
 def _mock_openai_upstream(
     *,
+    one_call: bool = False,
     non_stream_tool_calls: list[dict[str, Any]] | None = None,
     stream_tool_call_deltas: list[list[dict[str, Any]]] | None = None,
 ) -> Iterator[dict[str, Any]]:
@@ -178,7 +180,7 @@ def _mock_openai_upstream(
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             captured_requests.append(body)
 
-            if not body.get("stream", False):
+            if one_call:
                 resp = {
                     "id": "chatcmpl-upstream-tool",
                     "object": "chat.completion",
@@ -203,9 +205,9 @@ def _mock_openai_upstream(
                         "completion_tokens_details": {"reasoning_tokens": 0},
                     },
                 }
-                raw = json.dumps(resp).encode("utf-8")
+                raw = sse(resp)
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -390,7 +392,7 @@ def _tool_calling_stack(upstream_url: str, *, deposit: int = 50_000_000) -> Iter
 
 class TestToolCallingNonStreamingAndRecovery(unittest.TestCase):
     def test_non_streaming_tool_calls_e2e_and_recovery(self) -> None:
-        with _mock_openai_upstream() as upstream, _tool_calling_stack(upstream["base_url"]) as fx:
+        with _mock_openai_upstream(one_call=True) as upstream, _tool_calling_stack(upstream["base_url"]) as fx:
             proxy: BuyerProxyServer = fx["proxy"]
             journal: AdmissionJournal = fx["journal"]
             reader_sk: X25519PrivateKey = fx["reader_sk"]
@@ -516,7 +518,7 @@ class TestToolCallingStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=128,
+                    channel_id=fx["channel_id"], max_tokens=128,
                     temperature=0.0,
                     tools=SAMPLE_TOOLS,
                     tool_choice="auto",
@@ -604,7 +606,7 @@ class TestToolCallingStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=128,
+                    channel_id=fx["channel_id"], max_tokens=128,
                     tools=SAMPLE_TOOLS,
                 )
             )

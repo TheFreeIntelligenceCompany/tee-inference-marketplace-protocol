@@ -56,37 +56,23 @@ struct AttestationSheetView: View {
                     )
 
                     hashRow(
-                        title: "Live TLS SPKI SHA-256 Pin",
-                        value: viewModel.attestation.observedSPKISHA256 ?? TIMPConfig.pinnedTLSSPKISHA256,
-                        badge: viewModel.attestation.spkiMatchesPin ? "PINNED" : "OBSERVED",
-                        badgeOK: viewModel.attestation.spkiMatchesPin
-                    )
-
-                    hashRow(
-                        title: "Enclave E2EE X25519 Public Key (TIMP-E2EE-v1)",
-                        value: viewModel.attestation.e2eeX25519Pubkey ?? "Fetched on live enclave connection",
-                        badge: viewModel.attestation.e2eeX25519Pubkey != nil ? "ATTESTED" : "PENDING",
-                        badgeOK: viewModel.attestation.e2eeX25519Pubkey != nil
+                        title: "Enclave TLS Key SHA-256 (from the proxy's verified quote)",
+                        value: viewModel.attestation.tlsKeySHA256 ?? "Shown after the proxy has connected",
+                        badge: viewModel.attestation.status == .verified ? "VERIFIED" : "PENDING",
+                        badgeOK: viewModel.attestation.status == .verified
                     )
 
                     hashRow(
                         title: "NVIDIA H200 Confidential Computing",
-                        value: viewModel.attestation.gpuSummary,
-                        badge: viewModel.attestation.gpuNonceMatchesReportData ? "BOUND" : "INFO",
-                        badgeOK: viewModel.attestation.gpuNonceMatchesReportData
-                    )
-
-                    hashRow(
-                        title: "Meter Address (EIP-712 Voucher Signer)",
-                        value: viewModel.attestation.meterAddress,
-                        badge: "BASE MAINNET",
-                        badgeOK: true
+                        value: "Checked at boot by the measured dstack image, not by this app",
+                        badge: "INFO",
+                        badgeOK: false
                     )
 
                     hashRow(
                         title: "Enclave Endpoint",
                         value: TIMPConfig.enclaveBaseURL.absoluteString,
-                        badge: viewModel.attestation.source.uppercased(),
+                        badge: "BASE MAINNET",
                         badgeOK: true
                     )
                 }

@@ -27,7 +27,7 @@ Drop **TIMP** (private, hardware-attested AI inference paid in USDC on Base) int
 2. **Point your harness at the local proxy:**
    ```bash
    export OPENAI_BASE_URL=http://127.0.0.1:18799/v1
-   export OPENAI_API_KEY=timp-local   # or your custom TIMP_PROXY_TOKEN
+   export OPENAI_API_KEY="$(cat ~/.typo/timp/proxy.token)"   # or your own TIMP_PROXY_TOKEN
    ```
 3. **Inspect proofs anytime:**
    - In **Claude Code:** run `/timp`, `/proof`, or `/keeper`.

@@ -10,6 +10,7 @@ and resists active MITM, tampering, splicing, reordering, and cap-bypass attacks
 from __future__ import annotations
 
 import base64
+import dataclasses
 import http.server
 import json
 import pathlib
@@ -301,6 +302,7 @@ class BlindProxyE2EETests(unittest.TestCase):
                         client_privkey=user_b,
                         expected_enclave_pubkey=enclave_pub,
                         wire_text=delivery["content"],
+                        expected_request_id=rid,
                     )
             finally:
                 fx["journal"].close()
@@ -582,6 +584,7 @@ class BlindProxyE2EETests(unittest.TestCase):
                         client_privkey=user_a,
                         expected_enclave_pubkey=enclave_pub,
                         wire_text=forged_response,
+                        expected_request_id="unused",
                     )
             finally:
                 fx["journal"].close()
@@ -625,6 +628,49 @@ class BlindProxyE2EETests(unittest.TestCase):
             finally:
                 fx["journal"].close()
 
+    def test_request_id_cannot_make_the_answer_undeliverable(self) -> None:
+        """It is part of the answer. A huge one would be noticed only after the work, which nobody pays then."""
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            try:
+                work: list[Any] = []
+                fx["backend"].generate = work.append
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=fx["service"].get_quote()["e2ee_x25519_pubkey"],
+                    client_privkey=X25519PrivateKey.generate(),
+                    messages=[{"role": "user", "content": "hello"}],
+                    request_id="r" * 40_000,
+                )
+                with self.assertRaises(ProviderError) as ctx:
+                    _aggregator_submit(fx, wire_msgs)
+                self.assertEqual(ctx.exception.code, "invalid_e2ee_envelope")
+                self.assertEqual(work, [])
+            finally:
+                fx["journal"].close()
+
+    def test_long_answer_is_cut_and_still_readable_by_the_user_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            try:
+                real, text = fx["backend"].generate, "SECRET " * 10_000
+                fx["backend"].generate = lambda request: dataclasses.replace(real(request), content=text)
+                enclave_pub, user = fx["service"].get_quote()["e2ee_x25519_pubkey"], X25519PrivateKey.generate()
+                wire_msgs = seal_e2ee_request(
+                    enclave_pubkey=enclave_pub, client_privkey=user, messages=[{"role": "user", "content": "hello"}],
+                    request_id="r",
+                )
+                resp, delivery = _aggregator_submit(fx, wire_msgs)
+                opened = open_e2ee_payload(
+                    client_privkey=user, expected_enclave_pubkey=enclave_pub, wire_text=delivery["content"],
+                    expected_request_id="r",
+                )
+                self.assertEqual((delivery["finish_reason"], opened["finish_reason"]), ("length", "length"))
+                self.assertTrue(text.startswith(opened["content"]) and len(opened["content"]) > 15_000)
+                self.assertGreater(resp["charge"], 0)
+                self.assertNotIn("SECRET", json.dumps(delivery))
+            finally:
+                fx["journal"].close()
+
     def test_ind_cpa_randomization_same_prompt_produces_distinct_ciphertexts(self) -> None:
         enclave = X25519PrivateKey.generate()
         user = X25519PrivateKey.generate()
@@ -640,16 +686,16 @@ class BlindProxyE2EETests(unittest.TestCase):
         rid_b = "req_bbb"
 
         c0 = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 0, "content": "A"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "aid": "a", "seq": 0, "content": "A"}, chunk=True
         )
         c1 = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 1, "content": "B"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "aid": "a", "seq": 1, "content": "B"}, chunk=True
         )
         c2 = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "seq": 2, "content": "C"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_a, "aid": "a", "seq": 2, "content": "C"}, chunk=True
         )
         c_other_req = seal_e2ee_payload(
-            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_b, "seq": 1, "content": "EVIL"}, chunk=True
+            enclave_privkey=enclave, client_pubkey=user.public_key, payload={"rid": rid_b, "aid": "a", "seq": 1, "content": "EVIL"}, chunk=True
         )
 
         # Drop chunk 1 (0 -> 2)
@@ -674,6 +720,19 @@ class BlindProxyE2EETests(unittest.TestCase):
         d_splice.open_chunk(c0)
         with self.assertRaisesRegex(ValueError, "request_id mismatch"):
             d_splice.open_chunk(c_other_req)
+
+        # A chunk of a second answer to the same request, or of an unnamed one
+        for other in ({"aid": "b"}, {}):
+            mixed = seal_e2ee_payload(
+                enclave_privkey=enclave,
+                client_pubkey=user.public_key,
+                payload={"rid": rid_a, "seq": 1, "content": "B", **other},
+                chunk=True,
+            )
+            d_mix = E2EEStreamDecryptor(client_privkey=user, expected_enclave_pubkey=enclave.public_key, expected_request_id=rid_a)
+            d_mix.open_chunk(c0)
+            with self.assertRaisesRegex(ValueError, "another answer"):
+                d_mix.open_chunk(mixed)
 
     def test_inner_max_tokens_cannot_exceed_outer_voucher_bound_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:

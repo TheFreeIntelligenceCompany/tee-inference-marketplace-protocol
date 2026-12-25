@@ -130,7 +130,7 @@ def test_quote_above_listed_price_or_buyer_cap_is_not_funded() -> None:
 # --- funding ---------------------------------------------------------------
 
 
-def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
+def test_interrupted_open_is_adopted_and_counts_as_locked(tmp_path) -> None:
     with _live_stack() as stack:
         key, addr = stack.fund_buyer(1_000_000)
         cfg = TimpConfig(
@@ -155,13 +155,9 @@ def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
             assert channel.deposit == deposited
             assert before - balance() == deposited, "retry must not deposit twice"
 
-            # Only the spent part of an expired channel counts against the budget.
-            spent = deposited // 4
-            with (
-                mock.patch.object(client._wallet, "channel_capacity", return_value=deposited - spent),
-                mock.patch("timp.client.time.time", return_value=channel.deadline + 1),
-            ):
-                assert client._committed_budget() == spent
+            # An expired channel counts with what it still holds: here everything, until it is reclaimed.
+            with mock.patch("timp.client.time.time", return_value=channel.deadline + 1):
+                assert client._committed_budget() == deposited
 
 
 def _open_but_do_not_adopt(client) -> int:
@@ -229,7 +225,11 @@ def test_unadopted_channel_closed_by_someone_else_is_refunded(tmp_path) -> None:
             assert result.errors == []
             assert result.withdrawn_micro_usdc == deposited
             assert client._get_usdc_balance() == start
-            assert client._unfinished_opens() == [] and client._committed_budget() == 0
+            assert client._unfinished_opens() == []
+            # Only the node's clock passed the deadline, so the deposit still counts until the local one does.
+            assert client._committed_budget() == deposited
+            with mock.patch("time.time", return_value=time.time() + 700):
+                assert client._committed_budget() == 0
 
 
 def test_reclaim_continues_when_an_earlier_open_is_unresolved(tmp_path) -> None:

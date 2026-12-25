@@ -18,7 +18,7 @@ copied into the enclave image.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +31,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 from unittest import mock
 
@@ -82,18 +83,17 @@ class _Handler(BaseHTTPRequestHandler):
 class _Dstack(_Handler):
     def do_POST(self) -> None:
         body = self.body()
-        if self.path == "/GetKey":
-            seed = hashlib.sha256(self.machine.root_key + body["path"].encode()).hexdigest()
-            self.reply({"key": seed, "signature_chain": []})
-        elif self.path == "/GetQuote":
+        if self.path == "/GetQuote":
             quote = self.machine.quote(bytes.fromhex(body["report_data"]))
             self.reply({"quote": quote.hex(), "event_log": json.dumps(self.machine.events)})
+        elif self.path == "/Info":
+            self.reply({"tcb_info": json.dumps({"app_compose": self.machine.app_compose})})
         else:
             self.reply({"error": "not found"}, 404)
 
 
 class _Vllm(_Handler):
-    """Non-streaming only: with an execution profile the provider never streams from the model."""
+    """Answers at once, or word by word with `stream`. `machine.written` counts the streamed words."""
 
     def do_GET(self) -> None:
         self.reply({}, 200 if self.path == "/health" else 404)
@@ -116,17 +116,51 @@ class _Vllm(_Handler):
             words = words[: req["max_tokens"]]
             message["content"] = " ".join(words)
 
-        # One token per word or 4 prompt characters. Like vLLM, omit the detail when nothing is cached.
+        # One token per word or 4 prompt characters. Like the pinned vLLM, name 0 cached tokens too.
         used = {"prompt_tokens": len(prompt) // 4 + 1, "completion_tokens": len(words)}
         usage: dict[str, Any] = {**used, "total_tokens": sum(used.values())}
         seen = (req.get("cache_salt"), prompt)
-        if seen in self.machine.prefix_cache:
-            usage["prompt_tokens_details"] = {"cached_tokens": used["prompt_tokens"] // 2}
+        cached = used["prompt_tokens"] // 2 if seen in self.machine.prefix_cache else 0
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
         self.machine.prefix_cache.add(seen)
 
-        head = {"id": "chatcmpl-sim", "model": req["model"], "created": 0}
+        head = {"id": f"chatcmpl-{secrets.token_hex(16)}", "model": req["model"], "created": int(time.time())}
         choice = {"index": 0, "message": message, "finish_reason": finish}
-        self.reply({**head, "object": "chat.completion", "choices": [choice], "usage": usage})
+        if not req.get("stream"):
+            self.reply({**head, "object": "chat.completion", "choices": [choice], "usage": usage})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        calls = [{"index": 0, **call} for call in message.get("tool_calls", ())]
+        pieces = [{"tool_calls": calls}] if calls else [
+            {"content": word if at == 0 else " " + word} for at, word in enumerate(words)
+        ]
+        first: dict[str, Any] = {**head, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}
+        if (req.get("stream_options") or {}).get("continuous_usage_stats"):
+            first["usage"] = {**usage, "completion_tokens": 0, "total_tokens": used["prompt_tokens"]}
+        self.event(first)
+        for at, delta in enumerate(pieces, 1):
+            time.sleep(self.machine.seconds_per_word)
+            if self.machine.model_down:
+                return  # The model server died in the middle of an answer.
+            choices = [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": None}]
+            event: dict[str, Any] = {**head, "object": "chat.completion.chunk", "choices": choices}
+            if at == len(pieces):
+                event["choices"][0]["finish_reason"] = finish
+            if (req.get("stream_options") or {}).get("continuous_usage_stats"):
+                total = used["prompt_tokens"] + at
+                event["usage"] = {"prompt_tokens": used["prompt_tokens"], "completion_tokens": at, "total_tokens": total}
+            try:
+                self.event(event)
+            except OSError:
+                return  # The provider stopped reading. vLLM stops then, too.
+            self.machine.written += 1
+        self.event({**head, "choices": [], "usage": usage})
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def event(self, payload: Any) -> None:
+        self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
 
 
 class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -136,12 +170,14 @@ class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class SimulatedMachine:
     """The parts of a Phala H200 that the provider talks to. Set `model_down` to break inference."""
 
-    def __init__(self, model_down: bool = False) -> None:
+    def __init__(self, model_down: bool = False, app_compose: Mapping[str, Any] | None = None) -> None:
         self.model_down = model_down
-        self.root_key = secrets.token_bytes(32)
+        self.seconds_per_word = 0.0
+        self.written = 0
         self.prefix_cache: set[tuple[Any, str]] = set()
-        self.compose = mainnet_compose()
-        self.app_compose = json.dumps({"docker_compose_file": self.compose})
+        document = app_compose or {"docker_compose_file": mainnet_compose()}
+        self.compose = document["docker_compose_file"]
+        self.app_compose = json.dumps(document)
 
         # RTMR3 is extended as dstack does it, so release tools can replay the event log.
         self.events: list[dict[str, Any]] = []
@@ -202,7 +238,7 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
     # The developer's own TIMP_* settings must not reach the provider or the buyer.
     clean = {k: v for k, v in os.environ.items() if not k.startswith("TIMP_")}
 
-    def build_service(config: Any, *, journal: Any, verifier: Any, **_unused: Any) -> Any:
+    def build_service(config: Any, *, signer: Any, journal: Any, verifier: Any, **_unused: Any) -> Any:
         # Everything else stays at its mainnet value. The local chain only mines on demand.
         local = {
             "DSTACK_SOCKET": machine.socket_path,
@@ -219,7 +255,10 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
             mock.patch.dict(os.environ, {**settings, **local}),
             mock.patch.object(provider, "AdmissionJournal", lambda _path: journal),
         ):
-            return provider._build_service_from_env()
+            service = provider._build_service_from_env()
+        # Each signer makes its own keys, and the devnet already told the buyer about its one.
+        service.signer._key, service.signer._address = signer._key, signer.address
+        return service
 
     def build_server(address: Any, service: Any, **_unused: Any) -> Any:
         return provider.ProviderServer(address, service, tls_enabled=True)
@@ -246,7 +285,6 @@ def simulated_h200(model_down: bool = False) -> Iterator[SimulatedMachine]:
             devnet,
             LocalDevSigner=lambda model_id: DstackTdxSigner(
                 socket_path=machine.socket_path,
-                key_path=settings["TIMP_DSTACK_KEY_PATH"],
                 model_id=model_id,
             ),
             ProviderService=build_service,

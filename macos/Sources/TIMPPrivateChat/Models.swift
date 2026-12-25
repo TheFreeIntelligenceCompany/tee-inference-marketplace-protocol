@@ -4,7 +4,6 @@ enum VerificationStatus: String, Equatable {
     case idle
     case checking
     case verified
-    case warning
     case mismatch
     case unreachable
 
@@ -13,7 +12,6 @@ enum VerificationStatus: String, Equatable {
         case .idle: return "Not Verified"
         case .checking: return "Verifying TEE…"
         case .verified: return "Hardware Verified"
-        case .warning: return "Partial Match"
         case .mismatch: return "Mismatch"
         case .unreachable: return "Unreachable"
         }
@@ -22,16 +20,10 @@ enum VerificationStatus: String, Equatable {
 
 struct AttestationSnapshot: Equatable {
     var status: VerificationStatus = .idle
-    var summary: String = "Click to inspect live Intel TDX + NVIDIA H200 attestation."
+    var summary: String = "Turn on the local proxy: it verifies the enclave before your first message."
     var checkedAt: Date?
-    var source: String = "Direct Enclave TLS"
 
-    // Live TLS SPKI
-    var observedSPKISHA256: String?
-    var spkiMatchesPin: Bool = false
-
-    // TDX v4/v5 Quote
-    var tdxQuoteVersion: Int?
+    // The measurements that the local proxy enforces
     var mrtd: String?
     var mrtdMatchesPin: Bool = false
     var rtmr3: String?
@@ -39,16 +31,7 @@ struct AttestationSnapshot: Equatable {
     var bootRTMRs: String?
     var bootRTMRsMatchPins: Bool = false
     var measurementsMatchPins: Bool { mrtdMatchesPin && bootRTMRsMatchPins && rtmr3MatchesPin }
-    var reportData: String?
-    var reportDataMatchesQuote: Bool = false
-
-    // Enclave identity & GPU CC
-    var modelId: String = TIMPConfig.defaultModel
-    var meterAddress: String = TIMPConfig.meterAddress
-    var e2eeX25519Pubkey: String?
-    var gpuCollected: Bool = false
-    var gpuNonceMatchesReportData: Bool = false
-    var gpuSummary: String = "Pending verification"
+    var tlsKeySHA256: String?
 }
 
 struct ActiveChannelInfo: Identifiable, Equatable, Codable {
@@ -87,19 +70,16 @@ struct WalletSnapshot: Equatable {
 enum ProxyRunState: Equatable {
     case stopped
     case starting
-    case running(external: Bool)
+    case running
     case error(String)
 
-    var isRunning: Bool {
-        if case .running = self { return true }
-        return false
-    }
+    var isRunning: Bool { self == .running }
 
     var label: String {
         switch self {
         case .stopped: return "Stopped"
         case .starting: return "Starting…"
-        case .running(let external): return external ? "Running (External)" : "Running"
+        case .running: return "Running"
         case .error: return "Error"
         }
     }

@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import make_dataclass
 import io
 import json
 import os
@@ -156,8 +157,9 @@ class _MeasuredDevSigner(LocalDevSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
-        report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+        report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
         report["mrtd"] = self.mrtd
         report["rtmr3"] = self.rtmr3
         return report
@@ -1438,7 +1440,8 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 self.assertIsNone(ch.opened_block)
 
                 seen_from_blocks: list[int | None] = []
-                sentinel = object()
+                sentinel = make_dataclass("_Delivery", ["amount", "tx_hash", "package_hash"])(0, b"", b"")
+                client.wallet.signed_charge = lambda *_a, **_k: 7  # type: ignore[method-assign]
 
                 class _FakePaidFunctions:
                     def paidJob(self, _c: bytes, _j: bytes) -> _FakeCall:
@@ -1466,7 +1469,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
                 client._recovery_reader = _FakeRecoveryReader()  # type: ignore[assignment]
                 recovered = client._try_recover_once(ch, job_id)
-                self.assertIs(recovered, sentinel)
+                self.assertEqual(recovered.amount, 7)
                 self.assertEqual(seen_from_blocks, [0])
 
     def test_strict_mode_rejects_dev_unverified_pins_even_with_hardware_shaped_report(self) -> None:
@@ -1480,13 +1483,15 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 nonce: bytes,
                 *,
                 tls_pubkey_sha256: bytes | None = None,
+                e2ee_pubkey: bytes | None = None,
             ) -> dict[str, Any]:
-                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                 # Claim hardware mode with structurally valid (but unverified) TDX v4 quote bytes.
                 header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
                 body = bytearray(584)
                 body[136:184] = bytes.fromhex(self.mrtd[2:])
                 body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                body[520:584] = bytes.fromhex(report["report_data"][2:]).ljust(64, b"\0")
                 sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
                 report["mode"] = "tdx-hardware"
                 report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()
@@ -1607,12 +1612,14 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 nonce: bytes,
                 *,
                 tls_pubkey_sha256: bytes | None = None,
+                e2ee_pubkey: bytes | None = None,
             ) -> dict[str, Any]:
-                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                 header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
                 body = bytearray(584)
                 body[136:184] = bytes.fromhex(self.mrtd[2:])
                 body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                body[520:584] = bytes.fromhex(report["report_data"][2:]).ljust(64, b"\0")
                 sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
                 report["mode"] = "tdx-hardware"
                 report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()

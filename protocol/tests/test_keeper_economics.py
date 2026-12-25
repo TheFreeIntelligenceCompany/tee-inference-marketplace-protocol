@@ -251,7 +251,8 @@ class _EconomicsHarness:
 
                     return _Fn()
 
-        self.w3 = SimpleNamespace(eth=_Eth())
+        node = SimpleNamespace(make_request=lambda *_: {"result": hex(harness.priority_fee_wei)})
+        self.w3 = SimpleNamespace(eth=_Eth(), provider=node)
         self.contract = _Contract()
 
     def make_envelope(

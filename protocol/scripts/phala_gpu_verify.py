@@ -4,7 +4,7 @@
 Verifies in one shot before any private prompt is transmitted:
   1. Live enclave-terminated TLS peer SPKI SHA-256 (L4 SNI passthrough `-8788s`).
   2. Fresh Intel TDX v4 DCAP quote (`dcap-qvl` + Intel PCS) bound to
-     `report_data = sha256("timp.attest.v1\\0" || meter || tls_spki || nonce)`
+     `report_data = sha256("timp.attest.v2\\0" || meter || tls_spki || e2ee_key || nonce)`
      and pinned `MRTD` / `RTMR3` measurements.
   3. Raw NVIDIA Confidential Computing GPU evidence appraised locally with
      `nvattest` against all 8 strict OCSP + driver/VBIOS RIM version checks,

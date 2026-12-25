@@ -15,18 +15,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+import functools
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+import queue
 import re
 from pathlib import Path
 import secrets
 import signal
+import socket
 import sqlite3
 import ssl
 import struct
@@ -46,6 +49,9 @@ from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound
 
+from timp.e2ee import is_e2ee_messages
+from timp.enclave import REPORT_DATA_SCHEME, compute_report_data
+from timp.execution_recovery import _settlement_entry
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
@@ -82,7 +88,7 @@ _LOG = logging.getLogger(__name__)
 _ZERO_BYTES32 = b"\x00" * 32
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_INFER_RESPONSE_BYTES = 262_144  # 256 KiB (covers max 32 KiB hex-encoded package + JSON envelope)
-MAX_STREAM_RESPONSE_BYTES = 1_048_576  # 1 MiB cap for SSE streaming responses
+MAX_STREAM_RESPONSE_BYTES = 4_194_304  # 4 MiB: each of up to 4,000 tokens comes in an event of about 300 bytes
 MAX_SSE_LINE_BYTES = 262_144  # 256 KiB per-line SSE cap (covers 32 KiB hex ciphertext + JSON framing)
 MAX_ERROR_RESPONSE_BYTES = 8_192  # 8 KiB
 _TDX_TEE_TYPE = 0x00000081
@@ -100,6 +106,30 @@ if TYPE_CHECKING:
 
 class TLSPinMismatchError(RuntimeError):
     """Raised when a provider presents a TLS SPKI SHA-256 different from the pinned key."""
+
+
+class TimpClientError(RuntimeError):
+    """Base error raised by `TimpClient`."""
+
+
+class InsufficientBudgetError(TimpClientError):
+    """Raised when a job's worst-case ceiling exceeds the locked-money cap or the daily limit."""
+
+
+class DailyLimitError(InsufficientBudgetError):
+    """Raised when a job would take the last 24 hours of spending over the daily limit."""
+
+
+class ProviderRestartedError(RuntimeError):
+    """The machine attests another meter key than expected, as an open-market machine does after a restart."""
+
+
+class CollateralError(ValueError):
+    """Intel's certificates could not be downloaded, so nothing is known about the machine."""
+
+
+class BlockedSoftwareError(ValueError):
+    """The machine runs what the policy approved, but the publisher of the policy has blocked it since."""
 
 
 def _read_bounded(stream: Any, max_bytes: int, label: str = "response") -> bytes:
@@ -267,6 +297,14 @@ def _normalize_measurement_hex(value: str) -> str:
     return cleaned[2:] if cleaned.startswith("0x") else cleaned
 
 
+def _expected_report_data(report: Mapping[str, Any], meter: str, spki: bytes, nonce: bytes) -> bytes:
+    """Recompute the `timp.attest.v2` binding. The quote body must carry it, or no key is trusted."""
+    if report.get("report_data_scheme") != REPORT_DATA_SCHEME:
+        raise ValueError(f"attestation report does not use {REPORT_DATA_SCHEME}")
+    e2ee = _parse_hex_bytes(report.get("e2ee_x25519_pubkey"), name="attestation.e2ee_x25519_pubkey")
+    return compute_report_data(meter, nonce, tls_pubkey_sha256=spki, e2ee_pubkey=e2ee)
+
+
 def verify_dcap_tdx_attestation(
     report: dict[str, Any],
     nonce: bytes,
@@ -285,7 +323,7 @@ def verify_dcap_tdx_attestation(
     collateral_provider: Callable[[bytes], Any] | None = None,
     now: int | None = None,
     allow_sw_hardening: bool = False,
-) -> None:
+) -> Any:
     """Cryptographically appraise an Intel TDX DCAP attestation report.
 
     Verifies:
@@ -294,16 +332,17 @@ def verify_dcap_tdx_attestation(
        measurement checks are never skipped and unauthenticated JSON fields
        such as `compose_hash` are never accepted.
     2. Report is hardware-mode (`mode != "dev-software"`) and carries non-empty quote bytes.
-    3. `meter_address`, `tls_pubkey_sha256`, and `report_data` bind
-       `sha256(b"timp.attest.v1\\x00" || meter_bytes || peer_spki_sha256 || nonce)`.
-    4. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, embeds the exact expected
-       64-byte `report_data` (`report_data_32 || 0x00*32`), and matches the mandatory
+    3. `meter_address` and `tls_pubkey_sha256` match the values the caller expects.
+    4. Raw Intel TDX DCAP quote (v4/v5) parses cleanly, carries the `timp.attest.v2`
+       binding of the meter, TLS key, `e2ee_x25519_pubkey` and nonce, which is recomputed
+       here (`report_data_32 || 0x00*32`), and matches the mandatory
        `expected_measurements` policy against the quote's attested measurement registers.
     5. Intel DCAP quote signature chain verifies via `dcap_qvl` against PCS/PCCS collateral
        with an acceptable TCB status (`OK` / `UpToDate`, plus `SW_HARDENING_NEEDED` only
        when `allow_sw_hardening=True`).
 
-    Raises `ValueError` on any verification failure, missing policy, or if `dcap_qvl` is unavailable.
+    Returns the verified `dcap_qvl` report. Raises `ValueError` on any verification failure,
+    missing policy, or if `dcap_qvl` is unavailable.
     """
     policy = expected_measurements if expected_measurements is not None else approved_measurements
     if policy is None:
@@ -365,16 +404,10 @@ def verify_dcap_tdx_attestation(
         raise ValueError("attestation report missing valid TDX quote bytes")
 
     meter_cs = to_checksum_address(expected_meter_address)
-    meter_bytes = bytes.fromhex(meter_cs[2:])
     spki_bytes = _normalize_bytes32(peer_tls_pubkey_sha256, "peer_tls_pubkey_sha256")
     nonce_b = bytes(nonce)
     if not (1 <= len(nonce_b) <= 64):
         raise ValueError("attestation nonce must be between 1 and 64 bytes")
-
-    expected_rd_32 = hashlib.sha256(
-        b"timp.attest.v1\x00" + meter_bytes + spki_bytes + nonce_b
-    ).digest()
-    expected_rd_64 = expected_rd_32 + (b"\x00" * 32)
 
     raw_meter = report.get("meter_address")
     if raw_meter is None or to_checksum_address(str(raw_meter)) != meter_cs:
@@ -384,19 +417,10 @@ def verify_dcap_tdx_attestation(
         _normalize_bytes32(raw_spki, "attestation.tls_pubkey_sha256"), spki_bytes
     ):
         raise ValueError("attestation report tls_pubkey_sha256 mismatch")
-    raw_rd = report.get("report_data")
-    if raw_rd is None:
-        raise ValueError("attestation report missing report_data")
-    rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
-    if len(rd_bytes) not in (32, 64) or not secrets.compare_digest(rd_bytes[:32], expected_rd_32):
-        raise ValueError("attestation report report_data does not match timp.attest.v1 binding")
-
     parsed_quote = _parse_tdx_quote_body(quote_bytes)
-    quote_rd = parsed_quote["report_data"]
-    if not secrets.compare_digest(quote_rd, expected_rd_64):
-        raise ValueError(
-            "TDX quote report_data does not match expected timp.attest.v1 binding"
-        )
+    expected_rd_64 = _expected_report_data(report, meter_cs, spki_bytes, nonce_b) + bytes(32)
+    if not secrets.compare_digest(parsed_quote["report_data"], expected_rd_64):
+        raise ValueError("TDX quote report_data does not match expected timp.attest.v2 binding")
 
     if normalized_mapping is not None:
         for key, normalized_allowed in normalized_mapping.items():
@@ -449,9 +473,12 @@ def verify_dcap_tdx_attestation(
             raise ValueError(
                 "dcap_qvl lacks get_collateral_and_verify and no collateral_provider was supplied"
             )
-    except ValueError:
-        raise
     except Exception as exc:
+        # The library raises ValueError for both, and reports a malformed quote as missing collateral.
+        if "Failed to get collateral" in str(exc) and "parse quote" not in str(exc):
+            raise CollateralError(f"Intel's certificates are not available: {exc}") from exc
+        if isinstance(exc, ValueError):
+            raise
         raise ValueError(f"Intel TDX DCAP quote verification failed: {exc}") from exc
 
     status = getattr(verified, "status", None)
@@ -464,6 +491,7 @@ def verify_dcap_tdx_attestation(
     )
     if status is None or str(status) not in allowed_statuses:
         raise ValueError(f"Intel TDX DCAP quote verification status rejected: {status!r}")
+    return verified
 
 
 def make_dcap_tdx_attestation_verifier(
@@ -509,7 +537,144 @@ def make_dcap_tdx_attestation_verifier(
         if isinstance(expected_measurements, Mapping)
         else None
     )
+    _verifier._timp_policy = (  # type: ignore[attr-defined]
+        _verifier.expected_measurements or sorted(map(str, expected_measurements)),
+        allow_sw_hardening,
+    )
     return _verifier
+
+
+class _NoGuard:
+    def close(self) -> None:
+        pass
+
+
+class ProviderHTTPError(RuntimeError):
+    """An error answer to `/v1/infer`, received after the connection's TLS key was checked."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(f"provider HTTP {status}: {detail}")
+        self.status = status
+        try:
+            body = json.loads(detail)
+        except (ValueError, RecursionError):
+            body = None
+        code = body.get("error") if isinstance(body, dict) else None
+        self.code = code if isinstance(code, str) else None
+
+
+# The provider refused before it started the work, for a reason that passes. Sending the same voucher
+# and job again is safe, and it is the only way to finish the job without paying for a second one.
+_NOT_STARTED_CODES = frozenset(
+    {
+        "channel_busy",
+        "server_busy",
+        "stale_channel_snapshot",
+        "reorg_detected",
+        "anchor_mismatch",
+        "insufficient_confirmations",
+        "missing_anchor_hash",
+    }
+)
+
+
+def is_busy(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, ProviderHTTPError):
+            return exc.status in (409, 429, 503) and exc.code in _NOT_STARTED_CODES
+        exc = exc.__cause__
+    return False
+
+
+def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
+    """Send the same request again, with growing pauses, while the provider cannot start it."""
+
+    @functools.wraps(send)
+    def resend(*args: Any, timeout: float = 120.0, **kwargs: Any) -> Any:
+        give_up = time.monotonic() + timeout
+        pause = 0.25
+        busy: ProviderHTTPError | None = None
+        while True:
+            try:
+                return send(*args, timeout=timeout, **kwargs)
+            except TLSPinMismatchError:
+                # Restarted between two tries. The callers take a pin mismatch for "the voucher never left",
+                # but the machine that was busy has it.
+                if busy is not None:
+                    raise busy from None
+                raise
+            except ProviderHTTPError as exc:
+                if not is_busy(exc) or time.monotonic() + pause >= give_up:
+                    raise
+                busy = exc
+            time.sleep(pause)
+            pause = min(pause * 2, 5.0)
+
+    return resend
+
+
+class ChannelFundingError(RuntimeError):
+    """The buyer's own wallet or blockchain connection could not complete a deposit."""
+
+
+class GasFeeTooHighError(ChannelFundingError):
+    """The node asks for more gas money than this wallet allows. Nothing was signed."""
+
+
+# Base asks far under 0.1 gwei. The node names the price and the gas amount, so both need a limit.
+DEFAULT_MAX_FEE_PER_GAS_WEI = 5 * 10**9
+DEFAULT_MAX_TX_FEE_WEI = 2 * 10**15
+
+
+def gas_limits_from_env() -> tuple[int, int]:
+    """Return (most wei per gas, most wei for one transaction)."""
+
+    def limit(name: str, unit: int, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        value = round(float(raw) * unit) if raw else default
+        if value <= 0:
+            raise ValueError(f"{name} must be a positive number")
+        return value
+
+    return (
+        limit("TIMP_MAX_FEE_PER_GAS_GWEI", 10**9, DEFAULT_MAX_FEE_PER_GAS_WEI),
+        limit("TIMP_MAX_TX_FEE_ETH", 10**18, DEFAULT_MAX_TX_FEE_WEI),
+    )
+
+
+def check_tx_fee(tx: Mapping[str, Any], max_fee_per_gas_wei: int, max_tx_fee_wei: int) -> None:
+    """Call before signing `tx`."""
+    # A transaction without a price or a gas amount cannot be signed, so 0 is safe for a missing one.
+    price = int(tx.get("maxFeePerGas", tx.get("gasPrice", 0)))
+    total = price * int(tx.get("gas", 0))
+    if price > max_fee_per_gas_wei:
+        raise GasFeeTooHighError(
+            f"refusing to sign: the fee is {price / 1e9:g} gwei per gas, above the limit of "
+            f"{max_fee_per_gas_wei / 1e9:g} gwei (TIMP_MAX_FEE_PER_GAS_GWEI)"
+        )
+    if total > max_tx_fee_wei:
+        raise GasFeeTooHighError(
+            f"refusing to sign: this transaction could cost {total / 1e18:g} ETH in gas, above the limit of "
+            f"{max_tx_fee_wei / 1e18:g} ETH (TIMP_MAX_TX_FEE_ETH)"
+        )
+
+
+def guard_connection(conn: http.client.HTTPConnection, verifier: Any, seconds: float) -> Any:
+    """Cut the connection off after `seconds` in total; a socket timeout restarts with every byte.
+
+    The open market's `verifier` also checks the address. A provider that the user configured may be
+    on a private one. The caller must close the result when it has read the whole response.
+    """
+    dial = getattr(verifier, "dial", None)
+    if dial is None:
+        from timp.market import _GuardedDial
+
+        def dial(limit: float) -> Any:
+            return _GuardedDial(limit, True)
+
+    guard = dial(seconds)
+    conn._create_connection = guard  # type: ignore[attr-defined]
+    return guard
 
 
 def verify_provider_tls_attestation(
@@ -534,8 +699,9 @@ def verify_provider_tls_attestation(
        in the attestation report returned over that exact TLS connection.
     4. Echoed `nonce` matches the freshly generated request nonce.
     5. `meter_address` is present and matches `expected_meter_addr` when supplied.
-    6. `report_data` is present and equals
-       `sha256(b"timp.attest.v1\\x00" + meter_bytes + peer_spki_sha256 + nonce)`.
+    6. The quote body carries the `timp.attest.v2` binding of the meter, the peer TLS key,
+       the E2EE key and the nonce. A dev-software report has no quote; its own
+       `report_data` field is checked instead, which proves nothing.
 
     Returns `(peer_spki_sha256, attestation_report)`.
     """
@@ -554,7 +720,10 @@ def verify_provider_tls_attestation(
     if not parsed.hostname:
         raise ValueError(f"invalid provider URL: {provider_url!r}")
 
-    nonce_b = secrets.token_bytes(32) if nonce is None else bytes(nonce)
+    if nonce is None:
+        # An open-market verifier supplies the challenge that all buyers share (timp/market.py).
+        nonce = getattr(attestation_verifier, "shared_nonce", lambda: secrets.token_bytes(32))()
+    nonce_b = bytes(nonce)
     if not (1 <= len(nonce_b) <= 64):
         raise ValueError("attestation nonce must be between 1 and 64 bytes")
 
@@ -567,6 +736,7 @@ def verify_provider_tls_attestation(
         timeout=timeout,
         context=ctx,
     )
+    dial = guard_connection(conn, attestation_verifier, timeout)
     try:
         conn.connect()
         if conn.sock is None:
@@ -588,6 +758,7 @@ def verify_provider_tls_attestation(
         raise RuntimeError(f"provider TLS attestation connection error: {exc}") from exc
     finally:
         conn.close()
+        dial.close()
 
     try:
         report = json.loads(raw.decode("utf-8"))
@@ -612,7 +783,7 @@ def verify_provider_tls_attestation(
     if expected_meter_addr is not None:
         expected_cs = to_checksum_address(expected_meter_addr)
         if meter_checksum != expected_cs:
-            raise RuntimeError(
+            raise ProviderRestartedError(
                 f"provider attestation meter_address mismatch: expected {expected_cs}, got {meter_checksum}"
             )
 
@@ -626,28 +797,18 @@ def verify_provider_tls_attestation(
             "provider TLS certificate SPKI SHA-256 does not match attested tls_pubkey_sha256"
         )
 
-    # 4. Require report_data binding under timp.attest.v1:
-    #    sha256(b"timp.attest.v1\x00" || meter_bytes || peer_spki_sha256 || nonce).
-    raw_rd = report.get("report_data")
-    if raw_rd is None:
-        raise RuntimeError("provider attestation missing 'report_data'")
-    rd_bytes = _parse_hex_bytes(raw_rd, name="attestation.report_data")
-    if len(rd_bytes) not in (32, 64):
-        raise RuntimeError(f"provider attestation report_data has invalid length {len(rd_bytes)}")
-    rd_32 = rd_bytes[:32]
-    addr_bytes = bytes.fromhex(meter_checksum[2:])
-    expected_rd_v1 = hashlib.sha256(
-        b"timp.attest.v1\x00" + addr_bytes + peer_spki_sha256 + nonce_b
-    ).digest()
-    if not secrets.compare_digest(rd_32, expected_rd_v1):
+    # 4. Recompute the binding and compare it with the quote body, not with a field of the report.
+    expected_rd = _expected_report_data(report, meter_checksum, peer_spki_sha256, nonce_b)
+    quote_bytes = _decode_quote_bytes(report.get("tdx_quote") or report.get("quote"))
+    if quote_bytes is not None and str(report.get("mode", "")).strip() != "dev-software":
+        bound = _parse_tdx_quote_body(quote_bytes)["report_data"]
+        expected_rd += bytes(32)
+    else:
+        bound = _parse_hex_bytes(report.get("report_data"), name="attestation.report_data")
+    if not secrets.compare_digest(bound, expected_rd):
         raise RuntimeError(
-            "provider attestation report_data does not bind (meter_address, tls_pubkey_sha256, nonce) under timp.attest.v1"
+            "provider attestation does not bind the meter, TLS key, E2EE key and nonce under timp.attest.v2"
         )
-    raw_rd64 = report.get("report_data_64")
-    if raw_rd64 is not None:
-        rd64_bytes = _parse_hex_bytes(raw_rd64, name="attestation.report_data_64")
-        if len(rd64_bytes) != 64 or not secrets.compare_digest(rd64_bytes[:32], rd_32):
-            raise RuntimeError("provider attestation report_data_64 mismatch")
 
     # 5. Cryptographic attestation appraisal BEFORE trusting or pinning the peer TLS key.
     peer_spki_hex = "0x" + peer_spki_sha256.hex()
@@ -834,6 +995,30 @@ class IdempotencyConflictError(ValueError):
 # ---------------------------------------------------------------------------
 
 
+PIN_MAX_AGE_SEC = 86_400  # Then a verified provider is verified again, so that new TCB findings reach it.
+
+
+def attestation_policy_hash(verifier: Any) -> str:
+    """Name the policy that `verifier` enforces. A verifier that does not say is re-checked only by age."""
+    policy = getattr(verifier, "_timp_policy", None)
+    return hashlib.sha256(json.dumps(policy, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def channel_is_configured(
+    channel: ChannelRecord, chain_id: int | None, contract: str | None, provider_urls: Sequence[str]
+) -> bool:
+    """Whether a prompt and a voucher may go to this deposit's provider under these settings.
+
+    One wallet file serves all chains and keeps deposits of providers that the user has removed.
+    None or no URLs means any.
+    """
+    return (
+        (chain_id is None or channel.chain_id == chain_id)
+        and (contract is None or to_checksum_address(channel.contract) == to_checksum_address(contract))
+        and (not provider_urls or channel.provider_url.rstrip("/") in {u.rstrip("/") for u in provider_urls})
+    )
+
+
 class BuyerWallet:
     """Persistent buyer wallet managing channels, voucher reservations, and fast-path verification."""
 
@@ -853,6 +1038,8 @@ class BuyerWallet:
         self.allow_insecure_http: bool = bool(allow_insecure_http)
         self.attestation_verifier: AttestationVerifier | None = attestation_verifier
         self.allow_unverified_dev_attestation: bool = bool(allow_unverified_dev_attestation)
+        # Most that new vouchers may cost in any 24 hours; None for no limit.
+        self.daily_micro_usdc: int | None = None
         self._pinned_spki: dict[tuple[str, str], bytes] = {}
         self._pinned_appraisal_mode: dict[tuple[str, str], str] = {}
         if reader_private_key is None and self.db_path != ":memory:":
@@ -865,6 +1052,7 @@ class BuyerWallet:
 
         self._lock = threading.RLock()
         self._tx_lock = threading.Lock()
+        self.max_fee_per_gas_wei, self.max_tx_fee_wei = gas_limits_from_env()
         if self.db_path != ":memory:":
             parent_dir = Path(self.db_path).parent
             if parent_dir and not parent_dir.exists():
@@ -1309,6 +1497,12 @@ class BuyerWallet:
             finally:
                 self._db.execute("PRAGMA foreign_keys=ON")
 
+        # Added after the rebuilds above. Older rows have neither, so those providers are verified again.
+        pin_cols = {str(r["name"]) for r in self._db.execute("PRAGMA table_info(provider_tls_pins)")}
+        for column in ("policy_hash TEXT", "verified_at INTEGER"):
+            if column.split()[0] not in pin_cols:
+                self._db.execute(f"ALTER TABLE provider_tls_pins ADD COLUMN {column}")
+
         # Warm in-memory pin cache from persisted provider_tls_pins table.
         pin_rows = self._db.execute(
             "SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode FROM provider_tls_pins"
@@ -1457,6 +1651,38 @@ class BuyerWallet:
             open_tx_hashes=open_tx_hashes,
         )
 
+    def usable_tls_pin(
+        self, channel: ChannelRecord, verifier: AttestationVerifier | None, allow_dev: bool
+    ) -> bytes | None:
+        """Return the TLS key to hold this channel's provider to, or None if it must be verified first.
+
+        A verified key counts only under the same policy and for PIN_MAX_AGE_SEC. Unverified dev mode
+        trusts a key on first use and keeps it.
+        """
+        if not allow_dev:
+            return self.verified_tls_pin(channel.provider_url, channel.meter_addr, verifier)
+        record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
+        return record[0] if record is not None else channel.tls_spki_sha256
+
+    def verified_tls_pin(
+        self, provider_url: str, meter_addr: str, verifier: AttestationVerifier | None
+    ) -> bytes | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT tls_spki_sha256, appraisal_mode, policy_hash, verified_at FROM provider_tls_pins "
+                "WHERE provider_url = ? AND meter_addr = ?",
+                (provider_url.rstrip("/"), to_checksum_address(meter_addr)),
+            ).fetchone()
+        if (
+            row is None
+            or row["appraisal_mode"] != "verified_dcap_v4"
+            or row["policy_hash"] != attestation_policy_hash(verifier)
+            or row["verified_at"] is None
+            or not 0 <= int(time.time()) - int(row["verified_at"]) <= PIN_MAX_AGE_SEC  # Future: verify again.
+        ):
+            return None
+        return bytes(row["tls_spki_sha256"])
+
     def enroll_provider_tls_pin(
         self,
         provider_url: str,
@@ -1559,14 +1785,25 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     INSERT INTO provider_tls_pins (
-                        provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
+                        provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at,
+                        policy_hash, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(provider_url, meter_addr) DO UPDATE SET
                         tls_spki_sha256 = excluded.tls_spki_sha256,
                         appraisal_mode = excluded.appraisal_mode,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        policy_hash = COALESCE(excluded.policy_hash, policy_hash),
+                        verified_at = COALESCE(excluded.verified_at, verified_at)
                     """,
-                    (normalized_url, meter_key, spki, effective_mode, now),
+                    (
+                        normalized_url,
+                        meter_key,
+                        spki,
+                        effective_mode,
+                        now,
+                        attestation_policy_hash(verifier) if is_verified_dcap else None,
+                        now if is_verified_dcap else None,
+                    ),
                 )
                 self._db.execute(
                     """
@@ -1656,9 +1893,9 @@ class BuyerWallet:
         with self._lock:
             rows = self._db.execute(
                 """
-                SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at
+                SELECT provider_url, meter_addr, tls_spki_sha256, appraisal_mode, updated_at, verified_at
                 FROM provider_tls_pins
-                ORDER BY provider_url ASC, meter_addr ASC
+                ORDER BY provider_url ASC, verified_at DESC, meter_addr ASC
                 """
             ).fetchall()
             result: list[dict[str, Any]] = []
@@ -1676,6 +1913,7 @@ class BuyerWallet:
                         "tls_spki_sha256": "0x" + bytes(row["tls_spki_sha256"]).hex(),
                         "appraisal_mode": str(row["appraisal_mode"]),
                         "updated_at": int(row["updated_at"]),
+                        "verified_at": None if row["verified_at"] is None else int(row["verified_at"]),
                     }
                 )
             for (url, meter), spki in self._pinned_spki.items():
@@ -1909,6 +2147,7 @@ class BuyerWallet:
             )
         )
         tx = fn_call.build_transaction(tx_params)
+        check_tx_fee(tx, self.max_fee_per_gas_wei, self.max_tx_fee_wei)
         signed = w3.eth.account.sign_transaction(tx, private_key=self._evm_privkey_bytes)
         tx_hash_hex = "0x" + bytes(signed.hash).hex()
         return signed, tx_hash_hex
@@ -1974,7 +2213,7 @@ class BuyerWallet:
                     continue
                 raise
 
-        raise RuntimeError(f"failed to confirm transaction at nonce {nonce}")
+        raise ChannelFundingError(f"failed to confirm transaction at nonce {nonce}")
 
     def _ensure_erc20_allowance(
         self,
@@ -2563,7 +2802,7 @@ class BuyerWallet:
                     # `max_nonce` belongs to an earlier open that looked unsent. It has been used
                     # since, possibly by that open, so opening now could deposit twice.
                     self._update_open_intent(resolved_intent_id, status="abandoned")
-                    raise RuntimeError(
+                    raise ChannelFundingError(
                         f"an earlier channel open at nonce {max_nonce} may have been mined; "
                         "retry to check it before depositing again"
                     )
@@ -2580,7 +2819,7 @@ class BuyerWallet:
                     intent_id=resolved_intent_id,
                 )
                 if not approve_ok:
-                    raise RuntimeError(f"on-chain approve transaction reverted: {approve_tx_hex}")
+                    raise ChannelFundingError(f"on-chain approve transaction reverted: {approve_tx_hex}")
 
                 # 2. Sign, journal BEFORE broadcast, send & wait for open tx (EIP-1559 + replacement).
                 def _journal_open(used_nonce: int, tx_hex: str) -> None:
@@ -2601,7 +2840,7 @@ class BuyerWallet:
                 )
                 if int(open_receipt.status) != 1:
                     self._update_open_intent(resolved_intent_id, status="failed")
-                    raise RuntimeError(f"on-chain open transaction reverted: {open_tx_hex}")
+                    raise ChannelFundingError(f"on-chain open transaction reverted: {open_tx_hex}")
                 open_block_num = (
                     int(open_receipt["blockNumber"])
                     if isinstance(open_receipt, Mapping)
@@ -2633,12 +2872,12 @@ class BuyerWallet:
                 if intent.status in ("confirmed", "active"):
                     return ch_id
             if intent.status == "failed":
-                raise RuntimeError(
+                raise ChannelFundingError(
                     f"on-chain open transaction failed for channel 0x{ch_id.hex()}"
                 )
             if intent.status == "abandoned":
-                raise RuntimeError(f"channel open intent {resolved_intent_id} was abandoned")
-            raise RuntimeError(
+                raise ChannelFundingError(f"channel open intent {resolved_intent_id} was abandoned")
+            raise ChannelFundingError(
                 f"in-flight open intent {resolved_intent_id} for channel 0x{ch_id.hex()} "
                 f"did not confirm (status={intent.status!r}); intent remains journaled for resume_open_intents()"
             )
@@ -2651,7 +2890,7 @@ class BuyerWallet:
             confirmations=confirmations,
             timeout=tx_timeout,
         ):
-            raise RuntimeError(
+            raise ChannelFundingError(
                 f"timed out waiting for {confirmations} confirmations for channel 0x{ch_id.hex()}; "
                 "intent remains journaled for resume_open_intents()"
             )
@@ -2660,7 +2899,7 @@ class BuyerWallet:
         if intent.status in ("confirmed", "active"):
             return ch_id
         if not self._verify_onchain_channel_state(w3, intent, confirmations=confirmations):
-            raise RuntimeError(
+            raise ChannelFundingError(
                 f"on-chain state verification failed for channel 0x{ch_id.hex()} at depth {confirmations}"
             )
         self._activate_open_intent(intent)
@@ -2812,7 +3051,7 @@ class BuyerWallet:
                 anchor_num = head - effective_confs
                 anchor = w3.eth.get_block(anchor_num)
                 anchor_hash = bytes(anchor["hash"])
-                confirmed_timestamp = int(anchor["timestamp"])
+                confirmed_timestamp = min(int(anchor["timestamp"]), int(time.time()))  # Never the node's alone.
                 confirmed_nonce = int(w3.eth.get_transaction_count(self.buyer_address, anchor_num))
                 latest_nonce = int(w3.eth.get_transaction_count(self.buyer_address, "latest"))
 
@@ -3361,17 +3600,7 @@ class BuyerWallet:
         if int(receipt.status) != 1:
             raise RuntimeError(f"on-chain close transaction reverted: {tx_hash_hex}")
 
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                self._db.execute(
-                    "UPDATE channels SET closed = 1 WHERE channel_id = ?",
-                    (ch_id,),
-                )
-                self._db.execute("COMMIT")
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
+        self.mark_closed(ch_id)
         return tx_hash_hex
 
     def withdraw(
@@ -3430,25 +3659,6 @@ class BuyerWallet:
             pass
         return tx_hash_hex, amount
 
-    def select_channel(
-        self,
-        model: str,
-        min_ceiling: int = 1,
-        *,
-        now: int | None = None,
-    ) -> ChannelRecord:
-        """Select an active funded channel supporting `model` with at least `min_ceiling` available."""
-        ts = int(time.time()) if now is None else int(now)
-        candidates = self.list_channels(model=model, active_only=True, now=ts)
-        # Prefer exact model matches before wildcard channels.
-        candidates.sort(key=lambda c: (0 if c.model == model else 1, -self.channel_capacity(c.channel_id)))
-        for ch in candidates:
-            if self.channel_capacity(ch.channel_id) >= min_ceiling:
-                return ch
-        raise InsufficientChannelCapacityError(
-            f"no funded channel for model {model!r} with capacity >= {min_ceiling}"
-        )
-
     # ------------------------------------------------------------------
     # Atomic Voucher Authorization & Logical-Request Idempotency
     # ------------------------------------------------------------------
@@ -3460,6 +3670,97 @@ class BuyerWallet:
                 (idempotency_key,),
             ).fetchone()
         return self._row_to_idempotency(row) if row is not None else None
+
+    def _check_daily_unlocked(self, chain_id: int, ceiling: int, now: int) -> None:
+        """Raise if `ceiling` more would exceed the daily limit. Call inside the voucher transaction."""
+        limit = self.daily_micro_usdc
+        if limit is None:
+            return
+        spent = [
+            (int(row["created_at"]), int(row["ceiling"] if row["actual_charge"] is None else row["actual_charge"]))
+            for row in self._db.execute(
+                """
+                SELECT v.created_at, v.ceiling, v.actual_charge
+                FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status != 'expired' AND v.created_at > ?
+                ORDER BY v.created_at
+                """,
+                (chain_id, now - 86_400),
+            )
+        ]
+        used = sum(amount for _, amount in spent)
+        if used + ceiling <= limit:
+            return
+        when = "a request this large never fits; raise the daily limit or ask for fewer tokens"
+        left = used
+        for created_at, amount in spent:
+            left -= amount
+            if left + ceiling <= limit:
+                free_at = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(created_at + 86_400))
+                when = f"enough frees up at {free_at}"
+                break
+        raise DailyLimitError(
+            f"daily limit of {limit} micro-USDC reached: {used} used in the last 24 hours and "
+            f"this request can cost {ceiling}; {when}"
+        )
+
+    def check_daily_limit(self, chain_id: int, ceiling: int) -> None:
+        """Refuse before a deposit is made. The authorize functions enforce the limit atomically."""
+        with self._lock:
+            self._check_daily_unlocked(chain_id, ceiling, int(time.time()))
+
+    def has_lapsed_jobs(self, chain_id: int) -> bool:
+        """Return whether a job that counts as spending can no longer be paid, unless it already was."""
+        with self._lock:
+            return self._db.execute(
+                """
+                SELECT 1 FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status IN ('pending', 'delivered', 'settled_pending_amount')
+                  AND v.valid_until <= ? LIMIT 1
+                """,
+                (chain_id, int(time.time())),
+            ).fetchone() is not None
+
+    def export_jobs(self) -> list[tuple[Any, ...]]:
+        """Return one row for each job, oldest first, in the column order of `timp export`."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT v.*, c.chain_id, c.contract, c.provider_addr, c.provider_url, c.model, i.idempotency_key
+                FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                LEFT JOIN idempotency_records i ON i.channel_id = v.channel_id AND i.job_id = v.job_id
+                ORDER BY v.created_at, v.rowid
+                """
+            ).fetchall()
+        return [
+            (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row["created_at"])),
+                "0x" + bytes(row["job_id"]).hex(),
+                "0x" + bytes(row["channel_id"]).hex(),
+                int(row["chain_id"]),
+                row["contract"],
+                row["provider_addr"],
+                row["provider_url"],
+                row["model"],
+                int(row["ceiling"]),
+                "" if row["actual_charge"] is None else int(row["actual_charge"]),
+                row["status"],
+                "yes" if row["status"] in ("settled", "settled_pending_amount") else "no",
+                row["idempotency_key"] or "",
+            )
+            for row in rows
+        ]
+
+    def mark_closed(self, channel_id: bytes | str) -> None:
+        ch_id = _normalize_bytes32(channel_id, "channel_id")
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("UPDATE channels SET closed = 1 WHERE channel_id = ?", (ch_id,))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
 
     def authorize_or_resume_job(
         self,
@@ -3529,6 +3830,7 @@ class BuyerWallet:
                         f"ceiling {ceiling} exceeds remaining channel capacity "
                         f"{channel.deposit - committed} (deposit={channel.deposit}, committed={committed})"
                     )
+                self._check_daily_unlocked(channel.chain_id, ceiling, now)
 
                 voucher = JobVoucher(
                     channel=ch_id,
@@ -3587,6 +3889,18 @@ class BuyerWallet:
             except sqlite3.IntegrityError as exc:
                 self._db.execute("ROLLBACK")
                 raise ValueError("duplicate job_id authorization") from exc
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def release_unsent_job(self, job_id: bytes) -> None:
+        """Forget a voucher that never left this machine. Nobody else has its signature."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("DELETE FROM idempotency_records WHERE job_id = ? AND status = 'pending'", (job_id,))
+                self._db.execute("UPDATE vouchers SET status = 'expired' WHERE job_id = ? AND status = 'pending'", (job_id,))
+                self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
@@ -3719,6 +4033,7 @@ class BuyerWallet:
                         f"ceiling {ceiling} exceeds remaining channel capacity "
                         f"{channel.deposit - committed} (deposit={channel.deposit}, committed={committed})"
                     )
+                self._check_daily_unlocked(channel.chain_id, ceiling, now)
 
                 voucher = JobVoucher(
                     channel=ch_id,
@@ -3982,10 +4297,49 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def signed_charge(
+        self,
+        w3: Web3,
+        channel_id: bytes,
+        job_id: bytes,
+        tx_hash: bytes,
+        *,
+        package_hash: bytes | None = None,
+    ) -> int:
+        """Return what the settlement transaction charged, proven by the meter's signature in its calldata.
+
+        A node can invent logs and `paidJob`, but not this signature. With `package_hash`, also require
+        that the signed receipt commits to that package.
+        """
+        channel = self.get_channel(channel_id)
+        voucher = self.get_voucher(channel_id, job_id)
+        if voucher is None:
+            raise ValueError("voucher was not issued by this wallet")
+        contract = w3.eth.contract(address=channel.contract, abi=DELIVERY_CHANNEL_ABI)
+        *_, witness, receipt, encrypted, release, _ = _settlement_entry(
+            contract, w3.eth.get_transaction(tx_hash), channel.channel_id, voucher.job_id
+        )
+        if not verify_receipt(channel.separator, channel.channel_id, receipt, witness, channel.meter_addr):
+            raise ValueError("invalid meter receipt signature")
+        if keccak(encrypted) != receipt.package_hash or keccak(release) != receipt.release_hash:
+            raise ValueError("settlement package differs from the signed receipt")
+        if package_hash is not None and package_hash != receipt.package_hash:
+            raise ValueError("recovered package differs from the signed receipt")
+        charge = compute_charge(receipt.counters, channel.rates)
+        if not 0 < charge <= voucher.ceiling:
+            raise ValueError(f"computed charge {charge} outside (0, {voucher.ceiling}]")
+        return charge
+
     def mark_settled(self, channel_id: bytes | str, job_id: bytes | str, actual_charge: int) -> None:
-        """Record canonical on-chain settlement of a job (even if previously marked expired or unverified legacy settled)."""
+        """Record canonical on-chain settlement of a job (even if previously marked expired or unverified legacy settled).
+
+        Only pass an amount taken from evidence that the meter signed (`signed_charge`, `verify_and_decrypt`).
+        """
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         jb_id = _normalize_bytes32(job_id, "job_id")
+        voucher = self.get_voucher(ch_id, jb_id)
+        if voucher is not None and not 0 < int(actual_charge) <= voucher.ceiling:
+            raise ValueError(f"settled amount {actual_charge} outside (0, {voucher.ceiling}]")
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -4007,7 +4361,7 @@ class BuyerWallet:
                 raise
 
     def mark_settled_pending_amount(self, channel_id: bytes | str, job_id: bytes | str) -> None:
-        """Mark a job as paid on-chain while exact Delivered event amount is not yet confirmed.
+        """Mark a job as paid on-chain while its exact amount is not yet verified.
 
         Keeps the full voucher ceiling reserved and retains the row in future reconciliation
         passes until the canonical `Delivered` event amount is fetched.
@@ -4020,7 +4374,8 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     UPDATE vouchers
-                    SET status = 'settled_pending_amount', amount_verified = 0
+                    SET status = 'settled_pending_amount', amount_verified = 0,
+                        actual_charge = CASE WHEN status = 'settled' THEN NULL ELSE actual_charge END
                     WHERE channel_id = ? AND job_id = ?
                       AND (
                           status IN ('pending', 'delivered', 'expired')
@@ -4053,11 +4408,11 @@ class BuyerWallet:
         3. For each selected voucher:
            - If `paidJob(channel, job)` is True at the anchor, queries `Delivered` event logs
              (widening from `opened_block` to `anchor_num`, and falling back to `0..anchor_num`
-             if not found). If the `Delivered` event is fetched, stages `'settled'` with the
-             exact paid `amount` and marks `amount_verified = 1`. If the event cannot be fetched
-             (e.g., transient RPC error or log range miss), stages `'settled_pending_amount'` so
+             if not found) and reads the meter-signed receipt from that transaction. If the signature
+             verifies, stages `'settled'` with the signed charge and marks `amount_verified = 1`.
+             Otherwise (RPC error, log range miss, forged data) stages `'settled_pending_amount'` so
              full ceiling remains reserved and the row is NOT excluded from future reconciliation passes.
-           - Otherwise, if `valid_until <= anchor.timestamp`, stages `'expired'` (releasing
+           - Otherwise, if `valid_until` is past both on the anchor and on the local clock, stages `'expired'` (releasing
              unused reservation for unpaid expired vouchers, including reorged `settled_pending_amount` rows).
         4. Rechecks that the anchor block hash is still canonical BEFORE committing any updates.
         """
@@ -4081,7 +4436,8 @@ class BuyerWallet:
             anchor = w3.eth.get_block(head - confirmations)
         anchor_num = int(anchor["number"])
         anchor_hash = bytes(anchor["hash"])
-        anchor_ts = int(anchor["timestamp"])
+        # The node's clock alone must not free money: the local clock has to agree that a voucher expired.
+        expiry_ts = min(int(anchor["timestamp"]), int(time.time()))
 
         with self._lock:
             rows = self._db.execute(
@@ -4142,10 +4498,10 @@ class BuyerWallet:
                                 chunk_size=chunk_size,
                             )
                     if logs:
-                        delivered_amount = int(logs[0]["args"]["amount"])
+                        delivered_amount = self.signed_charge(w3, ch_id, jb_id, logs[0]["transactionHash"])
                 except Exception as exc:
                     _LOG.warning(
-                        "Failed to fetch Delivered log for channel=0x%s job=0x%s after adaptive chunking: %s",
+                        "Failed to verify the Delivered amount of channel=0x%s job=0x%s: %s",
                         ch_id.hex(),
                         jb_id.hex(),
                         exc,
@@ -4156,7 +4512,7 @@ class BuyerWallet:
                     pending_updates.append(("settled", ch_id, jb_id, delivered_amount))
                 else:
                     pending_updates.append(("settled_pending_amount", ch_id, jb_id, None))
-            elif valid_until <= anchor_ts:
+            elif valid_until <= expiry_ts:
                 pending_updates.append(("expired", ch_id, jb_id, None))
 
         if not pending_updates:
@@ -4181,7 +4537,7 @@ class BuyerWallet:
                 self.mark_settled_pending_amount(ch_id, jb_id)
                 pending_amount_count += 1
             else:
-                self.mark_expired(ch_id, jb_id, now=anchor_ts, paid_onchain=False)
+                self.mark_expired(ch_id, jb_id, now=expiry_ts, paid_onchain=False)
                 expired_count += 1
 
         return {
@@ -4239,20 +4595,8 @@ class BuyerWallet:
             )
             if force_fresh_gpu_attestation:
                 allow_dev = False
-            pin_record = self.get_pinned_spki_record(channel.provider_url, channel.meter_addr)
-            pin: bytes | None = None
-            appraisal_mode: str | None = None
-            if pin_record is not None:
-                pin, appraisal_mode = pin_record
-            elif channel.tls_spki_sha256 is not None:
-                pin = channel.tls_spki_sha256
-                appraisal_mode = "legacy_unverified"
-
-            if (
-                pin is None
-                or force_fresh_gpu_attestation
-                or (not allow_dev and appraisal_mode != "verified_dcap_v4")
-            ):
+            pin = None if force_fresh_gpu_attestation else self.usable_tls_pin(channel, eff_verifier, allow_dev)
+            if pin is None:
                 pin, _ = self.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -4275,10 +4619,10 @@ class BuyerWallet:
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
-        channel_id: bytes | str | None = None,
+        channel_id: bytes | str,
         idempotency_key: str | None = None,
         ceiling: int | None = None,
-        voucher_ttl: int = 300,
+        voucher_ttl: int = 7200,
         timeout: float = 120.0,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] | None = None,
         provider_stream_caller: Callable[..., Iterator[dict[str, Any]]] | None = None,
@@ -4301,6 +4645,8 @@ class BuyerWallet:
             raise ValueError("model must be a non-empty string")
         if not isinstance(messages, Sequence) or not messages or not all(isinstance(m, Mapping) for m in messages):
             raise ValueError("messages must be a non-empty sequence of message mappings")
+        if is_e2ee_messages(messages):
+            raise ValueError("a sealed request cannot be streamed: its pieces cannot be compared with the signed answer")
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer")
         if temperature is not None and (isinstance(temperature, bool) or not isinstance(temperature, (int, float))):
@@ -4368,51 +4714,24 @@ class BuyerWallet:
                 voucher = existing.voucher
                 voucher_sig = existing.voucher_sig
 
+        newly_signed = False
         if voucher is None:
+            newly_signed = True
             now = int(time.time())
-            if channel_id is not None:
-                selected = self.get_channel(channel_id)
-                if selected.closed or selected.deadline <= now:
-                    raise ValueError("specified channel is closed or expired")
-                eff_ceiling = (
-                    int(ceiling)
-                    if ceiling is not None
-                    else compute_worst_case_ceiling(
-                        normalized_messages,
-                        max_tokens,
-                        selected.rates,
-                        prompt_estimator=estimator,
-                        tools=normalized_tools,
-                    )
+            selected = self.get_channel(channel_id)
+            if selected.closed or selected.deadline <= now:
+                raise ValueError("specified channel is closed or expired")
+            eff_ceiling = (
+                int(ceiling)
+                if ceiling is not None
+                else compute_worst_case_ceiling(
+                    normalized_messages,
+                    max_tokens,
+                    selected.rates,
+                    prompt_estimator=estimator,
+                    tools=normalized_tools,
                 )
-            else:
-                candidates = self.list_channels(model=model, active_only=True, now=now)
-                if not candidates:
-                    raise InsufficientChannelCapacityError(f"no active funded channel for model {model!r}")
-                candidates.sort(
-                    key=lambda c: (0 if c.model == model else 1, -self.channel_capacity(c.channel_id))
-                )
-                eff_ceiling = 0
-                for ch in candidates:
-                    est = (
-                        int(ceiling)
-                        if ceiling is not None
-                        else compute_worst_case_ceiling(
-                            normalized_messages,
-                            max_tokens,
-                            ch.rates,
-                            prompt_estimator=estimator,
-                            tools=normalized_tools,
-                        )
-                    )
-                    if self.channel_capacity(ch.channel_id) >= est:
-                        selected = ch
-                        eff_ceiling = est
-                        break
-                if selected is None:
-                    raise InsufficientChannelCapacityError(
-                        f"insufficient channel capacity for model {model!r}"
-                    )
+            )
 
             valid_until = min(now + voucher_ttl, selected.deadline)
             if valid_until <= now:
@@ -4451,6 +4770,7 @@ class BuyerWallet:
                     request_salt=request_salt,
                     job_id=bound_job_id,
                 )
+                newly_signed = created
                 if not created:
                     if idem_rec.status == "delivered" and idem_rec.response_json is not None:
                         cached_completion = json.loads(idem_rec.response_json)
@@ -4539,14 +4859,19 @@ class BuyerWallet:
             except TLSPinMismatchError:
                 if eff_verifier is None:
                     raise
-                rotated_pin, _ = self.enroll_provider_tls_pin(
-                    selected.provider_url,
-                    expected_meter_addr=selected.meter_addr,
-                    timeout=timeout,
-                    cafile=cafile,
-                    attestation_verifier=eff_verifier,
-                    allow_unverified_dev_attestation=False,
-                )
+                try:
+                    rotated_pin, _ = self.enroll_provider_tls_pin(
+                        selected.provider_url,
+                        expected_meter_addr=selected.meter_addr,
+                        timeout=timeout,
+                        cafile=cafile,
+                        attestation_verifier=eff_verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
+                except ProviderRestartedError:
+                    if newly_signed:  # The connection was refused, so the voucher never left.
+                        self.release_unsent_job(voucher.job)
+                    raise
                 stream_iter = default_provider_infer_stream(
                     selected.provider_url,
                     infer_payload,
@@ -4630,6 +4955,7 @@ class BuyerWallet:
 # ---------------------------------------------------------------------------
 
 
+@_resend_while_busy
 def default_provider_infer(
     provider_url: str,
     payload: Mapping[str, Any],
@@ -4675,7 +5001,7 @@ def default_provider_infer(
             detail = _read_bounded(exc, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
                 "utf-8", errors="replace"
             )
-            raise RuntimeError(f"provider HTTP {exc.code}: {detail}") from exc
+            raise ProviderHTTPError(int(exc.code), detail) from exc
         except URLError as exc:
             raise RuntimeError(f"provider connection error: {exc.reason}") from exc
     elif scheme == "https":
@@ -4702,6 +5028,7 @@ def default_provider_infer(
             timeout=timeout,
             context=ctx,
         )
+        dial = guard_connection(conn, attestation_verifier, timeout)
         try:
             conn.connect()
             if conn.sock is None:
@@ -4728,12 +5055,13 @@ def default_provider_infer(
                 detail = _read_bounded(resp, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
                     "utf-8", errors="replace"
                 )
-                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
+                raise ProviderHTTPError(resp.status, detail)
             raw = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="infer response")
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
             raise RuntimeError(f"provider connection error: {exc}") from exc
         finally:
             conn.close()
+            dial.close()
     else:
         raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
@@ -4746,6 +5074,7 @@ def default_provider_infer(
     return parsed
 
 
+@_resend_while_busy
 def default_provider_infer_stream(
     provider_url: str,
     payload: Mapping[str, Any],
@@ -4759,11 +5088,13 @@ def default_provider_infer_stream(
     allow_unverified_dev_attestation: bool = False,
     idempotency_key: str | None = None,
     max_stream_bytes: int = MAX_STREAM_RESPONSE_BYTES,
+    read_ahead: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """POST a streaming voucher-authorized request (`stream: true`) to `<provider_url>/v1/infer`.
 
     Connects, verifies TLS SPKI pin (for `https://`), validates HTTP status synchronously
-    before returning, and returns a generator yielding parsed SSE JSON chunk dicts.
+    before returning, and returns a generator yielding parsed SSE JSON chunk dicts. With `read_ahead`,
+    a thread reads for the caller, so that a slow caller does not use up the provider's time.
     """
     base = provider_url.rstrip("/")
     parsed_url = urlsplit(base)
@@ -4779,6 +5110,8 @@ def default_provider_infer_stream(
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
 
+    dial: Any = _NoGuard()
+    handle: socket.socket | None = None  # A second one, because TLS cannot be closed from another thread.
     if scheme == "http":
         if not allow_insecure_http:
             raise RuntimeError(
@@ -4793,6 +5126,7 @@ def default_provider_infer_stream(
             parsed_url.port or 80,
             timeout=timeout,
         )
+        dial = guard_connection(conn, attestation_verifier, timeout)
         try:
             conn.request("POST", infer_path, body=body, headers=headers)
             resp = conn.getresponse()
@@ -4801,7 +5135,7 @@ def default_provider_infer_stream(
                     "utf-8", errors="replace"
                 )
                 conn.close()
-                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
+                raise ProviderHTTPError(resp.status, detail)
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             raise RuntimeError(f"provider connection error: {exc}") from exc
@@ -4829,6 +5163,7 @@ def default_provider_infer_stream(
             timeout=timeout,
             context=ctx,
         )
+        dial = guard_connection(conn, attestation_verifier, timeout)
         try:
             conn.connect()
             if conn.sock is None:
@@ -4841,20 +5176,23 @@ def default_provider_infer_stream(
                 raise TLSPinMismatchError(
                     "provider TLS certificate SPKI SHA-256 pin mismatch; aborting before sending prompt"
                 )
+            if read_ahead:
+                handle = socket.socket(fileno=os.dup(conn.sock.fileno()))
             conn.request("POST", infer_path, body=body, headers=headers)
             resp = conn.getresponse()
             if resp.status >= 400:
                 detail = _read_bounded(resp, MAX_ERROR_RESPONSE_BYTES, label="error response").decode(
                     "utf-8", errors="replace"
                 )
-                conn.close()
-                raise RuntimeError(f"provider HTTP {resp.status}: {detail}")
-        except TLSPinMismatchError:
+                raise ProviderHTTPError(resp.status, detail)
+        except BaseException as exc:
             conn.close()
+            dial.close()
+            if handle is not None:
+                handle.close()
+            if isinstance(exc, (OSError, http.client.HTTPException)):
+                raise RuntimeError(f"provider connection error: {exc}") from exc
             raise
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
-            conn.close()
-            raise RuntimeError(f"provider connection error: {exc}") from exc
     else:
         raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
@@ -4886,9 +5224,40 @@ def default_provider_infer_stream(
                     raise RuntimeError("provider SSE chunk must be a JSON object")
                 yield parsed_chunk
         finally:
+            resp.close()  # It owns the socket. Closing it tells the provider to stop the model.
             conn.close()
+            dial.close()
 
-    return _iter_sse()
+    return _iter_sse() if handle is None else _read_ahead(_iter_sse(), handle)
+
+
+def _read_ahead(chunks: Iterator[dict[str, Any]], handle: socket.socket) -> Iterator[dict[str, Any]]:
+    """Read `chunks` in a thread, which `max_stream_bytes` and the time limit bound. Closing cuts `handle`."""
+    waiting: queue.Queue[Any] = queue.Queue()
+
+    def pump() -> None:
+        try:
+            for chunk in chunks:
+                waiting.put(chunk)
+            waiting.put(None)
+        except BaseException as exc:
+            waiting.put(exc)
+
+    def read() -> Iterator[dict[str, Any]]:
+        try:
+            while (item := waiting.get()) is not None:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            try:
+                handle.shutdown(socket.SHUT_RDWR)  # Tells the provider to stop the model.
+            except OSError:
+                pass
+            handle.close()
+
+    threading.Thread(target=pump, daemon=True, name="timp-live-answer").start()
+    return read()
 
 
 def _merge_tool_call_deltas(
@@ -4974,6 +5343,41 @@ def _normalize_tool_calls_for_compare(
     return result
 
 
+def _require_same_text(
+    completion: Mapping[str, Any],
+    streamed_content: str,
+    streamed_reasoning: str,
+    streamed_tool_calls: Sequence[Mapping[str, Any]] | None,
+) -> None:
+    """Raise unless a stream that carried text carried exactly the text of the verified answer."""
+    verified_content = ""
+    verified_reasoning = ""
+    verified_tool_calls: list[dict[str, Any]] | None = None
+    choices = completion.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        msg = choices[0].get("message")
+        if isinstance(msg, Mapping):
+            if isinstance(msg.get("content"), str):
+                verified_content = msg["content"]
+            if isinstance(msg.get("reasoning_content"), str):
+                verified_reasoning = msg["reasoning_content"]
+            raw_tc = msg.get("tool_calls")
+            if isinstance(raw_tc, list):
+                verified_tool_calls = raw_tc
+    had_streamed_deltas = (
+        bool(streamed_content) or bool(streamed_reasoning) or bool(streamed_tool_calls)
+    )
+    if had_streamed_deltas:
+        if verified_content != streamed_content:
+            raise ValueError("streamed content does not match cryptographically verified delivery payload")
+        if verified_reasoning != streamed_reasoning:
+            raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
+        if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
+            streamed_tool_calls
+        ):
+            raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
+
+
 def _verify_timp_stream_chunk(
     wallet: BuyerWallet,
     channel_id: bytes,
@@ -5015,34 +5419,83 @@ def _verify_timp_stream_chunk(
         )
 
     completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
-    verified_content = ""
-    verified_reasoning = ""
-    verified_tool_calls: list[dict[str, Any]] | None = None
-    choices = completion.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        msg = choices[0].get("message")
-        if isinstance(msg, Mapping):
-            if isinstance(msg.get("content"), str):
-                verified_content = msg["content"]
-            if isinstance(msg.get("reasoning_content"), str):
-                verified_reasoning = msg["reasoning_content"]
-            raw_tc = msg.get("tool_calls")
-            if isinstance(raw_tc, list):
-                verified_tool_calls = raw_tc
-    had_streamed_deltas = (
-        bool(streamed_content) or bool(streamed_reasoning) or bool(streamed_tool_calls)
-    )
-    if had_streamed_deltas:
-        if verified_content != streamed_content:
-            raise ValueError("streamed content does not match cryptographically verified delivery payload")
-        if verified_reasoning != streamed_reasoning:
-            raise ValueError("streamed reasoning_content does not match cryptographically verified delivery payload")
-        if _normalize_tool_calls_for_compare(verified_tool_calls) != _normalize_tool_calls_for_compare(
-            streamed_tool_calls
-        ):
-            raise ValueError("streamed tool_calls does not match cryptographically verified delivery payload")
-
+    _require_same_text(completion, streamed_content, streamed_reasoning, streamed_tool_calls)
     return completion, actual_charge
+
+
+@dataclass
+class ShownText:
+    """What a live stream has shown to the buyer. The signed answer must hold exactly the same."""
+
+    content: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.content or self.reasoning or self.tool_calls)
+
+    def require_same(self, completion: Mapping[str, Any]) -> None:
+        _require_same_text(
+            completion,
+            "".join(self.content),
+            "".join(self.reasoning),
+            _finalize_merged_tool_calls(self.tool_calls),
+        )
+
+
+def _known_tool_call_fields(deltas: Sequence[Any]) -> list[dict[str, Any]]:
+    """Keep what is compared with the signed answer later."""
+    out: list[dict[str, Any]] = []
+    for pos, raw in enumerate(deltas):
+        if not isinstance(raw, Mapping):
+            continue
+        index = raw.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            index = pos
+        function = raw.get("function") if isinstance(raw.get("function"), Mapping) else {}
+        out.append(
+            {"index": index}
+            | {k: raw[k] for k in ("id", "type") if isinstance(raw.get(k), str)}
+            | {"function": {k: function[k] for k in ("name", "arguments") if isinstance(function.get(k), str)}}
+        )
+    return out
+
+
+def read_live_answer(
+    chunks: Iterator[Mapping[str, Any]], shown: ShownText
+) -> Generator[dict[str, Any], None, Mapping[str, Any]]:
+    """Yield the text of a provider's stream as deltas, and return its final `timp` object, unchecked.
+
+    Only text that `shown` records gets through. A finish reason, for example, does not: nothing may
+    look like the end of an answer before its signature is checked.
+    """
+    for chunk in chunks:
+        error = chunk.get("error")
+        if isinstance(error, Mapping):
+            status = error.get("status")
+            raise ProviderHTTPError(
+                status if isinstance(status, int) else 502,
+                json.dumps({"error": error.get("code"), "message": error.get("message")}),
+            )
+        choices = chunk.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        raw = choice.get("delta") if isinstance(choice, Mapping) else None
+        delta: dict[str, Any] = {}
+        if isinstance(raw, Mapping):
+            for name, parts in (("reasoning_content", shown.reasoning), ("content", shown.content)):
+                text = raw.get(name)
+                if isinstance(text, str) and text:
+                    parts.append(text)
+                    delta[name] = text
+            if isinstance(raw.get("tool_calls"), list) and raw["tool_calls"]:
+                if calls := _known_tool_call_fields(raw["tool_calls"]):
+                    delta["tool_calls"] = calls
+                    _merge_tool_call_deltas(shown.tool_calls, calls)
+        if delta:
+            yield delta
+        if isinstance(chunk.get("timp"), Mapping):
+            return chunk["timp"]
+    raise RuntimeError("the connection ended before the provider signed the answer")
 
 
 def _synthesized_replay_delta_chunks(completion: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -5386,8 +5839,22 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_error_json(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
-        self._send_json(status, {"error": {"message": message, "type": err_type}})
+    def _send_error_json(
+        self,
+        status: int,
+        message: str,
+        err_type: str = "invalid_request_error",
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self._send_json(status, {"error": {"message": message, "type": err_type}}, extra_headers=extra_headers)
+
+    def _send_inference_error(self, exc: Exception) -> None:
+        if not is_busy(exc):
+            self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+            return
+        # A retry is the same job only with the same key. Without one it would be a new, second job.
+        retry = "true" if self.headers.get("Idempotency-Key", "").strip() else "false"
+        self._send_error_json(429, f"the provider is busy: {exc}", "provider_busy", {"x-should-retry": retry})
 
     def _send_completion(
         self,
@@ -5459,11 +5926,14 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 self.server.wallet.reader_sk,
                 from_block=from_block,
             )
-            self.server.wallet.mark_settled(channel.channel_id, job_id, recovered.amount)
+            amount = self.server.wallet.signed_charge(
+                rpc, channel.channel_id, job_id, recovered.tx_hash, package_hash=recovered.package_hash
+            )
             completion = _normalize_completion_payload(
                 recovered.plaintext, model=model, job_id=job_id
             )
-            return completion, recovered.amount
+            self.server.wallet.mark_settled(channel.channel_id, job_id, amount)
+            return completion, amount
         except Exception:
             return None
 
@@ -5483,9 +5953,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
     def _ensure_provider_transport_pinned(self, channel: ChannelRecord) -> bytes | None:
         """Enforce HTTPS + SPKI attestation pinning before forwarding prompts.
 
-        When `allow_unverified_dev_attestation=False` (default), refuses to trust or reuse
-        any pin whose persisted `appraisal_mode != "verified_dcap_v4"` and forces fresh full
-        cryptographic appraisal via `attestation_verifier` before sending any prompt.
+        When `allow_unverified_dev_attestation=False` (default), a pin is reused only if it was
+        verified under the same policy within `PIN_MAX_AGE_SEC`; otherwise the provider is
+        appraised again before any prompt is sent.
         """
         scheme = urlsplit(channel.provider_url).scheme.lower()
         allow_http = self.server.allow_insecure_http or self.server.wallet.allow_insecure_http
@@ -5498,18 +5968,8 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             return None
         if scheme == "https":
             allow_dev = self._effective_allow_dev_attestation()
-            pin_record = self.server.wallet.get_pinned_spki_record(
-                channel.provider_url, channel.meter_addr
-            )
-            pin: bytes | None = None
-            appraisal_mode: str | None = None
-            if pin_record is not None:
-                pin, appraisal_mode = pin_record
-            elif channel.tls_spki_sha256 is not None:
-                pin = channel.tls_spki_sha256
-                appraisal_mode = "legacy_unverified"
-
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
+            pin = self.server.wallet.usable_tls_pin(channel, self._effective_attestation_verifier(), allow_dev)
+            if pin is None:
                 pin, _ = self.server.wallet.enroll_provider_tls_pin(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -5539,7 +5999,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, f"unknown endpoint: {path}")
             return
 
-        channels = self.server.wallet.list_channels(active_only=True)
+        channels = [c for c in self.server.wallet.list_channels(active_only=True) if self.server.is_configured(c)]
         seen: set[str] = set()
         models: list[dict[str, Any]] = []
         now = int(time.time())
@@ -5699,9 +6159,15 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 voucher_sig = existing.voucher_sig
 
         # 1. Select funded channel and authorize a fresh voucher if not resuming an idempotent job.
+        newly_signed = False
         if voucher is None:
+            newly_signed = True
             now = int(time.time())
-            candidates = self.server.wallet.list_channels(model=model, active_only=True, now=now)
+            candidates = [
+                c
+                for c in self.server.wallet.list_channels(model=model, active_only=True, now=now)
+                if self.server.is_configured(c)
+            ]
             if not candidates:
                 self._send_error_json(402, f"no active funded channel for model {model!r}", "insufficient_quota")
                 return
@@ -5777,6 +6243,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     self._send_error_json(400, str(exc))
                     return
 
+                newly_signed = created
                 if not created:
                     if idem_rec.status == "delivered" and idem_rec.response_json is not None:
                         cached_completion = json.loads(idem_rec.response_json)
@@ -5805,6 +6272,15 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     return
 
         assert selected is not None and request_salt is not None and voucher is not None and voucher_sig is not None
+
+        if not self.server.is_configured(selected):  # A retry of a job that was sent under other settings.
+            self._send_error_json(
+                502,
+                f"this Idempotency-Key's job was sent to {selected.provider_url!r} on chain {selected.chain_id}, "
+                "which is not configured now",
+                "upstream_error",
+            )
+            return
 
         if pinned_spki is None:
             try:
@@ -5878,7 +6354,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                         idempotency_key=idempotency_key,
                     )
             except Exception as exc:
-                self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+                if newly_signed and isinstance(exc, ProviderRestartedError):
+                    self.server.wallet.release_unsent_job(voucher.job)
+                self._send_inference_error(exc)
                 return
 
             self.close_connection = True
@@ -6021,7 +6499,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     timeout=self.server.provider_timeout,
                 )
         except Exception as exc:
-            self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+            if newly_signed and isinstance(exc, ProviderRestartedError):
+                self.server.wallet.release_unsent_job(voucher.job)
+            self._send_inference_error(exc)
             return
 
         # 4. Verify ClaimEnvelope off-chain (ZERO chain writes!) and decrypt.
@@ -6062,6 +6542,10 @@ class BuyerProxyServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128  # The default of 5 resets connections when requests arrive together.
+
+    def is_configured(self, channel: ChannelRecord) -> bool:
+        return channel_is_configured(channel, self.chain_id, self.contract, self.provider_urls)
 
     def __init__(
         self,
@@ -6070,7 +6554,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         api_key: str,
         *,
         default_max_tokens: int = 256,
-        voucher_ttl: int = 300,
+        voucher_ttl: int = 7200,
         provider_timeout: float = 120.0,
         provider_caller: Callable[..., dict[str, Any]] = default_provider_infer,
         prompt_estimator: Callable[[Sequence[Mapping[str, Any]]], int] = estimate_prompt_tokens,
@@ -6085,6 +6569,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
         reconcile_confirmations: int | None = None,
         reconcile_from_block: int = 0,
         reconcile_on_startup: bool = True,
+        chain_id: int | None = None,
+        contract: str | None = None,
+        provider_urls: Sequence[str] = (),
     ) -> None:
         if not api_key:
             raise ValueError("api_key must be non-empty")
@@ -6113,6 +6600,9 @@ class BuyerProxyServer(ThreadingHTTPServer):
                 )
 
         self.wallet = wallet
+        self.chain_id = chain_id
+        self.contract = contract
+        self.provider_urls = tuple(provider_urls)
         self.api_key = api_key
         self.default_max_tokens = default_max_tokens
         self.voucher_ttl = voucher_ttl
@@ -6433,8 +6923,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_open.add_argument(
         "--deadline-seconds",
         type=int,
-        default=3600,
-        help="Channel lifetime in seconds from now (default: 3600).",
+        default=7200,
+        help="Channel lifetime in seconds from now (default: 7200).",
     )
     p_open.add_argument(
         "--rates",
@@ -6493,6 +6983,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "proxy",
         parents=[common_parent],
         help="Run the OpenAI-compatible BuyerProxyServer.",
+    )
+    p_proxy.add_argument("--chain-id", type=int, required=True, help="Chain of the deposits to use.")
+    p_proxy.add_argument("--contract", required=True, help="DeliveryChannel contract of the deposits to use.")
+    p_proxy.add_argument(
+        "--provider-url",
+        action="append",
+        required=True,
+        help="Provider whose deposits may be used. Repeat for several.",
     )
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
@@ -6690,6 +7188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     allow_unverified_dev_attestation=bool(args.allow_unverified_dev_attestation),
                     reconcile_rpc=args.reconcile_rpc,
                     reconcile_chain_id=args.reconcile_chain_id,
+                    chain_id=args.chain_id,
+                    contract=args.contract,
+                    provider_urls=args.provider_url,
                 )
                 stop_event = threading.Event()
 

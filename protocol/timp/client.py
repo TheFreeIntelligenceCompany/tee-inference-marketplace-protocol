@@ -12,15 +12,16 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import http.client
 import json
 import logging
 import os
 import re
+import sqlite3
 import secrets
 import ssl
 import threading
@@ -34,17 +35,28 @@ import uuid
 
 from eth_utils import to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
+from requests.exceptions import RequestException
 from web3 import Web3
+from web3.exceptions import TimeExhausted, Web3Exception
 
 from timp.buyer import (
     AttestationVerifier,
     BuyerWallet,
+    ChannelFundingError,
     ChannelRecord,
+    BlockedSoftwareError,
+    CollateralError,
+    DailyLimitError,
     IdempotencyConflictError,
+    InsufficientBudgetError,
     InsufficientChannelCapacityError,
     MAX_ERROR_RESPONSE_BYTES,
     MAX_INFER_RESPONSE_BYTES,
+    ProviderHTTPError,
+    ProviderRestartedError,
+    ShownText,
     TLSPinMismatchError,
+    TimpClientError,
     _build_pinned_ssl_context,
     _normalize_bytes32,
     _completion_to_sse_chunk_dicts,
@@ -53,26 +65,34 @@ from timp.buyer import (
     _read_bounded,
     _resolve_reader_private_key,
     bind_request_fingerprint_to_gpu_policy,
+    channel_is_configured,
+    is_busy,
     compute_request_fingerprint,
     compute_worst_case_ceiling,
     default_provider_infer,
+    default_provider_infer_stream,
+    guard_connection,
     extract_cert_spki_sha256,
+    read_live_answer,
     verify_dcap_tdx_attestation,
     verify_provider_tls_attestation,
 )
+from timp.e2ee import is_e2ee_messages
 from timp.execution_evidence import (
     create_job_commitment,
     decode_execution_package,
     verify_execution_statement,
 )
 from timp.gpu_verification import verify_gpu_evidence
-from timp.settings import normalize_settings
+from timp.keeper import KeeperWalError, _ReentrantTxLock
+from timp.settings import STRICT_PROFILE_MAX_TOKENS, SettingsValidationError, normalize_settings
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
     ERC20_ABI,
     RecoveredDelivery,
     RecoveryReader,
+    get_logs_chunked,
 )
 from timp.registry import (
     FULL_MEASUREMENT_CHAIN_IDS,
@@ -94,8 +114,12 @@ from timp.wire import (
 
 _LOG = logging.getLogger(__name__)
 
-_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 180
+# A provider ends an answer at its own limit and signs it. Wait a little longer than that.
+_ANSWER_EXTRA_SEC = 30.0
+_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 240  # A provider asks for 210: the longest answer, then settlement.
 _EXPIRING_SOON_SEC = 600
+# Below this, taking a deposit back costs about as much gas as it returns.
+WORTH_RECLAIMING_MICRO_USDC = 10_000
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _HTTP_5XX_RE = re.compile(r"\bHTTP\s+(5\d{2})\b")
 _ENTRY_NOT_PROVIDED = object()
@@ -104,14 +128,6 @@ _ENTRY_NOT_PROVIDED = object()
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
-
-
-class TimpClientError(RuntimeError):
-    """Base error raised by `TimpClient`."""
-
-
-class InsufficientBudgetError(TimpClientError):
-    """Raised when a job's worst-case ceiling exceeds `TimpConfig.budget_micro_usdc`."""
 
 
 class InsufficientBalanceError(TimpClientError):
@@ -124,6 +140,10 @@ class QuotePriceError(ValueError):
 
 class ProviderNotFoundError(TimpClientError):
     """Raised when no configured provider advertises the requested model."""
+
+
+class ExpiredAuthorizationError(TimpClientError):
+    """This Idempotency-Key's authorization expired unpaid, as far as the blockchain node says."""
 
 
 class ProviderInferenceError(TimpClientError):
@@ -143,6 +163,10 @@ class ProviderInferenceError(TimpClientError):
         self.ambiguous_commitment = ambiguous_commitment
 
 
+class ProviderBusyError(ProviderInferenceError):
+    """The provider could not start the job in time. A retry with the same Idempotency-Key sends it again."""
+
+
 # ---------------------------------------------------------------------------
 # Config & Result Data Types
 # ---------------------------------------------------------------------------
@@ -160,15 +184,18 @@ class TimpConfig:
     reader_key_path: str | Path | None = None
     reader_private_key: bytes | None = field(default=None, repr=False)
     expected_chain_id: int | None = None
+    # Most money locked in channels at one time.
     budget_micro_usdc: int = 1_000_000
-    channel_deadline_sec: int = 3600
+    # Most spent on answers in any 24 hours. None means the same as budget_micro_usdc.
+    daily_micro_usdc: int | None = None
+    channel_deadline_sec: int = 7200
     confirmations: int = 2
     attestation_verifier: AttestationVerifier | None = None
     allow_unverified_dev_attestation: bool = False
     allow_insecure_http: bool = False
     auto_recover_timeout_sec: float = 15.0
     auto_recover_poll_sec: float = 1.0
-    voucher_ttl_sec: int = 300
+    voucher_ttl_sec: int = 7200  # Never beyond the channel deadline.
     provider_timeout_sec: float = 120.0
     quote_cache_ttl_sec: float = 30.0
     tx_timeout_sec: int = 120
@@ -179,6 +206,12 @@ class TimpConfig:
     require_gpu_attestation: bool = False
     # Highest rate this buyer will fund on any token class (micro-USDC per 1M tokens).
     max_price_per_1m_micro_usdc: int = 100_000_000
+    # Gas limits for every transaction. None means TIMP_MAX_FEE_PER_GAS_GWEI and TIMP_MAX_TX_FEE_ETH.
+    max_fee_per_gas_wei: Optional[int] = None
+    max_tx_fee_wei: Optional[int] = None
+    # Find providers in the open market (timp/market.py) instead of a fixed list.
+    market_address: Optional[str] = None
+    market_policy: Any = None  # MarketPolicy, or the path of its JSON file
 
     def __post_init__(self) -> None:
         if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
@@ -204,18 +237,26 @@ class TimpConfig:
             or self.budget_micro_usdc <= 0
         ):
             raise ValueError("budget_micro_usdc must be a positive integer")
+        daily = self.daily_micro_usdc
+        if daily is not None and (isinstance(daily, bool) or not isinstance(daily, int) or daily <= 0):
+            raise ValueError("daily_micro_usdc must be a positive integer or None")
         if (
             isinstance(self.max_price_per_1m_micro_usdc, bool)
             or not isinstance(self.max_price_per_1m_micro_usdc, int)
             or self.max_price_per_1m_micro_usdc <= 0
         ):
             raise ValueError("max_price_per_1m_micro_usdc must be a positive integer")
+        for name in ("max_fee_per_gas_wei", "max_tx_fee_wei"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+                raise ValueError(f"{name} must be a positive integer or None")
         if (
             isinstance(self.channel_deadline_sec, bool)
             or not isinstance(self.channel_deadline_sec, int)
-            or self.channel_deadline_sec <= 0
+            # The payment contract allows 30 days from its own clock, which can be behind this one.
+            or not 0 < self.channel_deadline_sec <= 29 * 86_400
         ):
-            raise ValueError("channel_deadline_sec must be a positive integer")
+            raise ValueError("channel_deadline_sec must be a positive integer of at most 29 days (2505600)")
         if (
             isinstance(self.confirmations, bool)
             or not isinstance(self.confirmations, int)
@@ -285,6 +326,20 @@ class TimpConfig:
         object.__setattr__(self, "registry_url", reg_url)
         object.__setattr__(self, "registry_signer", reg_signer)
 
+        if (self.market_address is None) != (self.market_policy is None):
+            raise ValueError("market_address and market_policy must be set together")
+        if self.market_address is not None and (
+            urls
+            or self.registry is not None
+            or reg_path
+            or reg_url
+            or self.attestation_verifier is not None
+            or self.allow_unverified_dev_attestation
+            or self.allow_insecure_http
+            or self.require_gpu_attestation
+        ):
+            raise ValueError("the open market cannot be combined with other provider or attestation settings")
+
         if self.require_gpu_attestation:
             if self.allow_unverified_dev_attestation:
                 raise ValueError("require_gpu_attestation refuses dev attestation")
@@ -350,6 +405,8 @@ class ReclaimResult:
     withdrawn_micro_usdc: int
     withdraw_tx_hash: str | None
     errors: list[str]
+    # Deposits found on the chain that cannot be taken back yet: channel, micro-USDC, and the time when they can.
+    waiting: list[tuple[str, int, int]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +464,100 @@ def _is_failover_error(exc: BaseException) -> bool:
     return False
 
 
+# A provider can sign at most a 32 KiB reply, which it counts as 8 bytes a token less some overhead
+# (4,034 for our model name). Refuse more here, before any money is reserved.
+_MAX_OUTPUT_TOKENS = 4_000
+
+
+# Answers from `/v1/infer` that depend only on the buyer's request. Everything else a provider can
+# answer may depend on its own blockchain connection, model server or network.
+_REQUEST_ERROR_CODES = frozenset(
+    {
+        "ceiling_insufficient_for_output",
+        "ceiling_insufficient_for_prompt",
+        "execution_profile_stream_unsupported",
+        "idempotency_conflict",
+        "invalid_cache_salt",
+        "invalid_ceiling",
+        "invalid_max_tokens",
+        "invalid_messages",
+        "invalid_parallel_tool_calls",
+        "invalid_temperature",
+        "invalid_tool_choice",
+        "invalid_tools",
+        "model_refused_request",
+        "package_size_out_of_bounds",
+        "payload_too_large",
+        "strict_settings_invalid",
+        "strict_settings_mismatch",
+        "strict_settings_unavailable",
+        "voucher_expired_or_short_window",
+    }
+)
+
+
+def _is_market_provider_fault(exc: BaseException) -> bool:
+    """Return False only when the buyer's own request, wallet or blockchain connection caused `exc`."""
+    if type(exc) is TimpClientError or isinstance(
+        exc,
+        (
+            SettingsValidationError,
+            IdempotencyConflictError,
+            InsufficientBudgetError,
+            InsufficientBalanceError,
+            InsufficientChannelCapacityError,
+            KeeperWalError,  # The lock file next to the wallet cannot be used.
+        ),
+    ):
+        return False
+    # Decide by type, never by text: anyone on the provider's network can write the text.
+    cur: BaseException | None = exc
+    while cur is not None:
+        # Provider connections use `http.client`, so `requests` errors come from the buyer's RPC.
+        if isinstance(cur, (RequestException, Web3Exception, sqlite3.Error, ChannelFundingError)):
+            return False
+        if isinstance(cur, ProviderHTTPError):
+            if cur.code == "channel_busy":
+                return False  # The buyer's own requests fill the channel.
+            return not (400 <= cur.status < 500 and cur.code in _REQUEST_ERROR_CODES)
+        cur = cur.__cause__
+    return True
+
+
+def _is_unjudged(exc: BaseException | None) -> bool:
+    """Whether this says nothing about the provider: Intel's certificates were missing, or its software was blocked."""
+    while exc is not None:
+        if isinstance(exc, (CollateralError, BlockedSoftwareError)):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def error_text(exc: BaseException) -> str:
+    """Return the text of an error, without the RPC URL: it often holds an API key."""
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, RequestException):
+            return f"the connection to the blockchain node failed ({type(cur).__name__})"
+        cur = cur.__cause__
+    return str(exc)
+
+
+def _is_draining(exc: ProviderHTTPError) -> bool:
+    """The machine is about to restart. Anyone on its network can say so, as anyone there can show another key."""
+    return exc.status == 503 and exc.code == "draining"
+
+
+def _has_new_keys(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, (TLSPinMismatchError, ProviderRestartedError)):
+            return True
+        if isinstance(exc, ProviderHTTPError) and _is_draining(exc):
+            return True
+        exc = exc.__cause__
+    return False
+
+
 def _load_or_create_reader_key(
     db_path: str | Path,
     reader_key_path: str | Path | None,
@@ -430,6 +581,54 @@ def _load_or_create_reader_key(
     except FileExistsError:
         # Another process created the key concurrently; read the existing file.
         return _resolve_reader_private_key(str(resolved_path))
+
+
+def _busy_error(voucher: JobVoucher, channel: ChannelRecord, exc: BaseException) -> ProviderBusyError:
+    return ProviderBusyError(
+        f"the provider is busy and has not started job 0x{voucher.job.hex()}: {exc}",
+        job_id_hex="0x" + voucher.job.hex(),
+        channel_id_hex="0x" + channel.channel_id.hex(),
+        ambiguous_commitment=True,  # The provider holds the signed voucher.
+    )
+
+
+def _drain(run: Generator[Any, None, ChatResult]) -> ChatResult:
+    """Return the result of a request that shows nothing before it is complete."""
+    try:
+        next(run)
+    except StopIteration as done:
+        return done.value
+    raise AssertionError("a request that is not live yielded text")
+
+
+def _live_chunks(
+    stream: Iterator[dict[str, Any]], shown: ShownText, channel: ChannelRecord, job: bytes, model: str
+) -> Generator[dict[str, Any], None, Mapping[str, Any]]:
+    """Yield OpenAI chunks for the text of `stream`, and return the envelope at its end."""
+    head = {
+        "id": f"chatcmpl-{job.hex()}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+    }
+
+    def chunk(delta: dict[str, Any]) -> dict[str, Any]:
+        return {**head, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+    deltas = read_live_answer(stream, shown)
+    started = False
+    try:
+        while True:
+            delta = next(deltas)
+            if not started:  # Not earlier, so that a request that fails before its first word is a plain error.
+                started = True
+                ids = {"channel_id": "0x" + channel.channel_id.hex(), "job_id": "0x" + job.hex()}
+                yield {**chunk({"role": "assistant", "content": ""}), "timp": ids}
+            yield chunk(delta)
+    except StopIteration as done:
+        return done.value
+    finally:
+        stream.close()  # type: ignore[attr-defined]
 
 
 def _open_execution_package(
@@ -501,6 +700,36 @@ class TimpClient:
                 f"rpc_chain_id_mismatch: expected {int(config.expected_chain_id)}, got {self.chain_id}"
             )
 
+        if str(config.db_path) != ":memory:":
+            # Before anything is created in it. An existing folder is left as the user made it.
+            Path(config.db_path).expanduser().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        if config.market_address is not None:
+            from timp.market import MarketPolicy, MarketRegistry
+
+            policy = config.market_policy
+            if not isinstance(policy, MarketPolicy):
+                policy = MarketPolicy.load(policy)
+            if policy.chain_id != self.chain_id or policy.contract != config.contract_address:
+                raise ValueError("the market policy is for a different chain or payment contract")
+            if str(config.db_path) != ":memory:":
+                history = f"{Path(config.db_path).expanduser()}.market"
+                os.close(os.open(history, os.O_CREAT, 0o600))  # SQLite gives its side files the same mode.
+                os.chmod(history, 0o600)
+            market = MarketRegistry(
+                self._w3,
+                config.market_address,
+                policy,
+                history_path=(
+                    ":memory:"
+                    if str(config.db_path) == ":memory:"
+                    else f"{Path(config.db_path).expanduser()}.market"
+                ),
+                max_price=config.max_price_per_1m_micro_usdc,
+            )
+            object.__setattr__(config, "registry", market)
+            object.__setattr__(config, "attestation_verifier", policy.verifier(self._w3))
+
         pinned = getattr(config.attestation_verifier, "pinned_registers", None)
         if self.chain_id in FULL_MEASUREMENT_CHAIN_IDS and pinned is not None:
             missing = [r for r in TDX_REGISTERS if r not in pinned]
@@ -518,7 +747,6 @@ class TimpClient:
         db_path_str = str(config.db_path)
         if db_path_str != ":memory:":
             expanded_db = Path(config.db_path).expanduser()
-            expanded_db.parent.mkdir(parents=True, exist_ok=True)
             db_arg: str | Path = expanded_db
         else:
             db_arg = ":memory:"
@@ -537,16 +765,29 @@ class TimpClient:
             attestation_verifier=config.attestation_verifier,
             allow_unverified_dev_attestation=config.allow_unverified_dev_attestation,
         )
+        if config.max_fee_per_gas_wei is not None:
+            self._wallet.max_fee_per_gas_wei = config.max_fee_per_gas_wei
+        if config.max_tx_fee_wei is not None:
+            self._wallet.max_tx_fee_wei = config.max_tx_fee_wei
+        self._wallet.daily_micro_usdc = (
+            config.budget_micro_usdc if config.daily_micro_usdc is None else config.daily_micro_usdc
+        )
 
         self._quote_lock = threading.Lock()
         self._quote_cache: list[ProviderQuote] = []
+        # Meters of providers that have a deposit and are not in provider_urls: url -> (read at, meter).
+        self._deposit_meters: dict[str, tuple[float, str]] = {}
+        self._left_behind: set[bytes] = set()  # Deposits whose provider showed another meter.
         self._quote_cache_at: float = 0.0
 
         self._open_locks_guard = threading.Lock()
         self._open_locks: dict[tuple[str, str], threading.Lock] = {}
-        # ponytail: in-process only; two processes sharing one wallet.db can each spend the
-        # remaining budget. Reserve it in SQLite if that becomes a real setup.
-        self._funding_lock = threading.Lock()
+        # Also an flock on `<db_path>.lock`: processes sharing one wallet fund one at a time.
+        self._funding_lock = _ReentrantTxLock(
+            lambda: None if db_arg == ":memory:" else Path(db_arg)
+        )
+
+        self._reconcile_failure = ""
 
         self._token_lock = threading.Lock()
         self._token_address: str | None = None
@@ -615,13 +856,65 @@ class TimpClient:
     def close(self) -> None:
         """Close the underlying SQLite wallet database cleanly."""
         self._wallet.close()
+        if self._registry is not None and self._registry.open_market:
+            self._registry.close()
 
     # ------------------------------------------------------------------
     # Provider Discovery & Model Listing
     # ------------------------------------------------------------------
 
+    @property
+    def _appraises(self) -> bool:
+        """Whether fixed providers are verified against a measurement policy (not the open market or dev mode)."""
+        return (
+            self.config.attestation_verifier is not None
+            and not self.config.allow_unverified_dev_attestation
+            and not (self._registry is not None and self._registry.open_market)
+        )
+
+    def _current_identity(self, provider_url: str) -> tuple[str, bytes] | None:
+        """Return the (meter, TLS key) that an open-market check just proved for this address."""
+        if self._registry is None or not self._registry.open_market:
+            return None
+        for entry in self._registry.entries:
+            if entry.url == provider_url.rstrip("/"):
+                return entry.expected_meter_address, _normalize_bytes32(  # type: ignore[return-value]
+                    entry.expected_tls_pubkey_sha256, "entry.expected_tls_pubkey_sha256"
+                )
+        return None
+
+    def _is_stale_channel(self, channel: ChannelRecord) -> bool:
+        """A market provider gets new keys at each start and refuses channels made with the old ones."""
+        if channel.channel_id in self._left_behind:
+            return True
+        current = self._current_identity(channel.provider_url)
+        if current is not None:
+            return channel.meter_addr != current[0]
+        if not self._appraises:
+            return False
+        url = channel.provider_url.rstrip("/")
+        meters = {q.meter_address for q in self._quote_cache if q.provider_url == url}
+        if url in self._deposit_meters:
+            meters.add(self._deposit_meters[url][1])
+        return bool(meters) and channel.meter_addr not in meters
+
+    def _read_deposit_meters(self, channels: Sequence[ChannelRecord]) -> None:
+        listed = {u.rstrip("/") for u in self.config.provider_urls}
+        for url in {c.provider_url.rstrip("/") for c in channels} - listed:
+            read = self._deposit_meters.get(url)
+            if read is not None and time.monotonic() - read[0] < self.config.quote_cache_ttl_sec:
+                continue
+            try:
+                self._deposit_meters[url] = (time.monotonic(), self._fetch_provider_quote(url).meter_address)
+            except Exception as exc:
+                self._deposit_meters.pop(url, None)
+                _LOG.warning("Failed to fetch quote from %s: %s", url, exc)
+
     def _find_pinned_spki_for_url(self, provider_url: str) -> bytes | None:
         normalized = provider_url.rstrip("/")
+        current = self._current_identity(provider_url)
+        if current is not None:
+            return current[1]
         for ch in self._wallet.list_channels(active_only=False):
             if ch.provider_url.rstrip("/") != normalized:
                 continue
@@ -869,6 +1162,13 @@ class TimpClient:
             else:
                 verify_measurement_allowlist(entry, report)
 
+        _entry_verifier._timp_policy = (  # type: ignore[attr-defined]
+            getattr(base_verifier, "_timp_policy", None),
+            self._entry_cache_key(entry),
+        )
+        if hasattr(base_verifier, "shared_nonce"):
+            _entry_verifier.shared_nonce = base_verifier.shared_nonce  # type: ignore[attr-defined]
+            _entry_verifier.dial = base_verifier.dial  # type: ignore[attr-defined]
         if entry.require_gpu_attestation:
             _entry_verifier._timp_require_fresh_gpu_attestation = True  # type: ignore[attr-defined]
             if model is not None and channel is not None:
@@ -1094,6 +1394,7 @@ class TimpClient:
         scheme = parsed.scheme.lower()
         timeout = min(self.config.provider_timeout_sec, 15.0)
         peer_spki: bytes | None = None
+        appraise = scheme == "https" and self._appraises
 
         if scheme == "http":
             if not self.config.allow_insecure_http:
@@ -1119,7 +1420,8 @@ class TimpClient:
         elif scheme == "https":
             if not parsed.hostname:
                 raise ValueError(f"invalid provider URL: {provider_url!r}")
-            pinned_spki = self._find_pinned_spki_for_url(base)
+            # A verified provider gets a new TLS key at a restart. It is checked below, not refused here.
+            pinned_spki = None if appraise else self._find_pinned_spki_for_url(base)
             quote_path = parsed.path.rstrip("/") + "/v1/quote"
             ctx = _build_pinned_ssl_context()
             conn = http.client.HTTPSConnection(
@@ -1128,6 +1430,7 @@ class TimpClient:
                 timeout=timeout,
                 context=ctx,
             )
+            dial = guard_connection(conn, self.config.attestation_verifier, timeout)
             try:
                 conn.connect()
                 if conn.sock is None:
@@ -1146,12 +1449,14 @@ class TimpClient:
                     detail = _read_bounded(
                         resp, MAX_ERROR_RESPONSE_BYTES, label="quote error"
                     ).decode("utf-8", errors="replace")
-                    raise RuntimeError(f"provider quote HTTP {resp.status}: {detail}")
+                    kind = ProviderRestartedError if _is_draining(ProviderHTTPError(resp.status, detail)) else RuntimeError
+                    raise kind(f"provider quote HTTP {resp.status}: {detail}")
                 raw_bytes = _read_bounded(resp, MAX_INFER_RESPONSE_BYTES, label="quote response")
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 raise RuntimeError(f"provider quote connection error: {exc}") from exc
             finally:
                 conn.close()
+                dial.close()
         else:
             raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
@@ -1192,6 +1497,9 @@ class TimpClient:
         else:
             tls_spki_hex = None
 
+        if appraise:
+            self._appraise_quoted(base, to_checksum_address(str(data["meter"])), peer_spki, entry)
+
         model = str(data.get("model_id") or data.get("model") or "")
         if not model:
             raise ValueError("provider quote missing 'model_id'")
@@ -1230,6 +1538,24 @@ class TimpClient:
                     )
 
         return quote
+
+    def _appraise_quoted(self, url: str, meter: str, peer_spki: bytes, entry: ProviderEntry | None) -> None:
+        """Verify the machine behind a quote before anything is paid to it, unless that was done recently."""
+        if entry is None and self._registry is not None:
+            listed = [e for e in self._registry.entries if e.url.rstrip("/") == url]
+            if any(e.require_gpu_attestation for e in listed):
+                return  # Verified afresh on every request, before the prompt is sent.
+            entry = self._entry_for_url(url)
+        if entry is not None and entry.require_gpu_attestation:
+            return
+        verifier = self._attestation_verifier_for_entry(entry)
+        pin = self._wallet.verified_tls_pin(url, meter, verifier)
+        if pin != peer_spki:
+            pin, _ = self._enroll_pin_for_entry(
+                url, expected_meter_addr=meter, timeout=self.config.provider_timeout_sec, entry=entry
+            )
+        if pin != peer_spki:
+            raise TLSPinMismatchError(f"provider {url!r} showed another TLS key for its quote than the verified one")
 
     def discover_providers(self, force_refresh: bool = False) -> list[ProviderQuote]:
         """Query `GET /v1/quote` across `config.provider_urls` (cached for `quote_cache_ttl_sec`)."""
@@ -1332,6 +1658,21 @@ class TimpClient:
                     if reg_entry.url not in entry["providers"]:
                         entry["providers"].append(reg_entry.url)
 
+            if self._registry.open_market:
+                # The market is only searched when a model is asked for, so name what can be asked for.
+                for model_id in self._registry.policy.models:
+                    models.setdefault(
+                        model_id,
+                        {
+                            "id": model_id,
+                            "object": "model",
+                            "owned_by": "timp-provider",
+                            "rates": [],
+                            "providers": [],
+                            "has_active_channel": model_id in active_models,
+                        },
+                    )
+
         return list(models.values())
 
     # ------------------------------------------------------------------
@@ -1362,49 +1703,50 @@ class TimpClient:
         )
         return int(token_contract.functions.balanceOf(self.buyer_address).call())
 
+    def _reuse_margin_sec(self) -> int:
+        """Stop using a channel in the last half of its life, so that a keeper has time to settle each job."""
+        return max(_MIN_CHANNEL_DEADLINE_MARGIN_SEC, self.config.channel_deadline_sec // 2)
+
     def _find_usable_channel(
         self,
         model: str,
         min_capacity: int,
         *,
-        min_margin_sec: int = _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+        min_margin_sec: int | None = None,
         provider_url: str | None = None,
     ) -> ChannelRecord | None:
         now = int(time.time())
-        cutoff = now + min_margin_sec
-        if provider_url is not None:
-            normalized = provider_url.rstrip("/")
-            candidates = [
-                ch
-                for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
-                if ch.provider_url.rstrip("/") == normalized
-                and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
-            ]
-            if not candidates:
-                return None
-            candidates.sort(key=lambda c: -self._wallet.channel_capacity(c.channel_id))
-            return candidates[0]
-
-        if self._registry is not None:
-            candidates = [
-                ch
-                for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
-                if self._registry.is_healthy(ch.provider_url)
-                and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
-            ]
-            if candidates:
-                candidates.sort(key=lambda c: -self._wallet.channel_capacity(c.channel_id))
-                return candidates[0]
+        cutoff = now + (self._reuse_margin_sec() if min_margin_sec is None else min_margin_sec)
+        candidates = [
+            ch
+            for ch in self._usable_channels(model, cutoff, provider_url)
+            if (provider_url is not None or self._registry is None or self._registry.is_healthy(ch.provider_url))
+            and self._wallet.channel_capacity(ch.channel_id) >= min_capacity
+        ]
+        if not candidates:
             return None
+        # Exact model matches before wildcard channels.
+        return min(candidates, key=lambda c: (c.model != model, -self._wallet.channel_capacity(c.channel_id)))
 
-        try:
-            return self._wallet.select_channel(
-                model,
-                min_capacity,
-                now=cutoff,
-            )
-        except InsufficientChannelCapacityError:
-            return None
+    def _is_configured(self, channel: ChannelRecord, named_url: str | None) -> bool:
+        """Whether a prompt and a voucher may go to this deposit's provider now.
+
+        One wallet file serves all chains and keeps deposits of providers that the user has removed.
+        `named_url` is a provider that this request names; without it, `provider_urls` decides.
+        """
+        urls = (named_url,) if named_url is not None else self.config.provider_urls
+        return channel_is_configured(channel, self.chain_id, self.config.contract_address, urls)
+
+    def _usable_channels(self, model: str, cutoff: int, provider_url: str | None) -> list[ChannelRecord]:
+        channels = [
+            ch
+            for ch in self._wallet.list_channels(model=model, active_only=True, now=cutoff)
+            if self._is_configured(ch, provider_url) and max(ch.rates) <= self.config.max_price_per_1m_micro_usdc
+        ]
+        if self._appraises:  # Cached briefly. Shows which deposits a restarted provider left behind.
+            self.discover_providers()
+            self._read_deposit_meters(channels)
+        return [ch for ch in channels if not self._is_stale_channel(ch)]
 
     def _find_provider_quote(self, model: str) -> ProviderQuote:
         quotes = self.discover_providers(force_refresh=False)
@@ -1466,7 +1808,9 @@ class TimpClient:
                 self._wallet.reconcile_expired(self._w3, expected_chain_id=self.chain_id)
         except Exception as exc:
             # Unresolved vouchers stay counted at their full amount below.
-            _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
+            if str(exc) != self._reconcile_failure:  # Automatic reclaim comes here every 10 minutes.
+                _LOG.warning("Could not reconcile earlier channels before funding: %s", exc)
+            self._reconcile_failure = str(exc)
         return min((int(i.open_nonce) for i in unfinished), default=None)
 
     def _unfinished_opens(self) -> list[Any]:
@@ -1480,25 +1824,103 @@ class TimpClient:
         ]
 
     def _committed_budget(self) -> int:
-        """Micro-USDC counted against the budget: live deposits, unconfirmed opens, past spending."""
+        """Micro-USDC locked now: unconfirmed opens, live deposits, and what expired channels still hold.
+
+        Expired amounts that are too small to be worth their gas are left out. Otherwise they would
+        add up and use the whole budget.
+        """
         now = int(time.time())
         total = sum(
             int(intent.deposit)
             for intent in self._unfinished_opens()
             if intent.status != "needs_rebroadcast"
         )
+        total += self._given_up_but_possibly_locked(now)
         for ch in self._wallet.list_channels(active_only=False):
             if (
                 ch.chain_id != self.chain_id
                 or to_checksum_address(ch.contract) != self.config.contract_address
             ):
                 continue
-            if not ch.closed and ch.deadline > now:
-                total += int(ch.deposit)
-            else:
-                # The unspent remainder is refundable to the buyer, so only vouchers count.
-                total += int(ch.deposit) - self._wallet.channel_capacity(ch.channel_id)
+            if ch.closed:
+                continue
+            held = int(ch.deposit)
+            if ch.deadline <= now:
+                if self._most_unused(ch) < WORTH_RECLAIMING_MICRO_USDC:
+                    continue
+                try:
+                    state = self._contract.functions.state(ch.channel_id).call()
+                except Exception as exc:
+                    _LOG.warning("Could not read expired channel 0x%s: %s", ch.channel_id.hex(), exc)
+                else:
+                    held = self._unused_deposit(state)
+                    if state[4]:
+                        self._wallet.mark_closed(ch.channel_id)
+                if held < WORTH_RECLAIMING_MICRO_USDC:
+                    continue
+            total += held
         return total
+
+    def _given_up_but_possibly_locked(self, now: int) -> int:
+        """Deposits that were sent and then given up on the node's word. They count until their deadline."""
+        intents = [
+            i
+            for i in self._wallet.list_open_intents()
+            if i.chain_id == self.chain_id
+            and to_checksum_address(i.contract) == self.config.contract_address
+            and (i.open_tx_hash or i.open_tx_hashes)
+        ]
+        # Only one transaction of a nonce can be mined, so a confirmed open covers one that it replaced.
+        mined = {i.open_nonce: i.deposit for i in intents if i.status == "confirmed"}
+        by_nonce: dict[int | None, int] = {}
+        for i in intents:
+            if i.status in ("abandoned", "failed") and i.terms.deadline > now and i.deposit > mined.get(i.open_nonce, 0):
+                by_nonce[i.open_nonce] = max(by_nonce.get(i.open_nonce, 0), int(i.deposit))
+        return sum(by_nonce.values())
+
+    def _has_expired_deposit(self) -> bool:
+        now = int(time.time())
+        return any(
+            not ch.closed
+            and ch.deadline <= now
+            and ch.chain_id == self.chain_id
+            and to_checksum_address(ch.contract) == self.config.contract_address
+            and self._most_unused(ch) >= WORTH_RECLAIMING_MICRO_USDC
+            for ch in self._wallet.list_channels(active_only=False)
+        )
+
+    def _refuse_if_transaction_pending(self) -> None:
+        """A stuck transaction blocks all later ones, and repeating it would pay gas for each copy."""
+        count = self._w3.eth.get_transaction_count
+        if count(self.buyer_address, "pending") > count(self.buyer_address, "latest"):
+            raise TimpClientError("an earlier transaction of this wallet is still pending; retry once it is mined")
+
+    def _most_unused(self, channel: ChannelRecord) -> int:
+        """Return the deposit minus jobs known to be settled. The contract can only hold as much or less."""
+        return self._wallet.channel_capacity(channel.channel_id) + self._wallet.outstanding_ceiling(
+            channel.channel_id
+        )
+
+    @staticmethod
+    def _unused_deposit(state: Any) -> int:
+        """Return what a channel still holds, from the contract's `state(channel)`."""
+        _terms, _buyer, deposited, spent, closed = state
+        return 0 if closed else int(deposited) - int(spent)
+
+    def _check_daily_limit(self, ceiling: int) -> None:
+        try:
+            self._wallet.check_daily_limit(self.chain_id, ceiling)
+        except DailyLimitError:
+            if not self._wallet.has_lapsed_jobs(self.chain_id):
+                raise
+            try:
+                # Jobs that expired unpaid stop counting.
+                self._wallet.reconcile_expired(
+                    self._w3, expected_chain_id=self.chain_id, confirmations=self.config.confirmations
+                )
+            except Exception as exc:
+                _LOG.warning("Could not reconcile earlier jobs: %s", exc)
+            self._wallet.check_daily_limit(self.chain_id, ceiling)
 
     def ensure_channel(
         self,
@@ -1547,6 +1969,7 @@ class TimpClient:
 
         existing = self._find_usable_channel(model, min_capacity, provider_url=provider_url)
         if existing is not None:
+            self._check_daily_limit(min_capacity)
             return existing
 
         if min_capacity > self.config.budget_micro_usdc:
@@ -1554,6 +1977,7 @@ class TimpClient:
                 f"required capacity {min_capacity} micro-USDC exceeds configured "
                 f"budget_micro_usdc ({self.config.budget_micro_usdc})"
             )
+        self._check_daily_limit(min_capacity)  # Before the deposit, so that a refusal costs nothing.
 
         if provider_url is not None:
             quote = self._fetch_provider_quote(provider_url, entry=entry)
@@ -1565,6 +1989,8 @@ class TimpClient:
             entry = self._entry_for_url(quote.provider_url, model=model)
             if entry is not None:
                 self._verify_entry_allowlist(entry)
+        if entry is None and self._registry is not None and self._registry.open_market:
+            raise ProviderNotFoundError(f"{quote.provider_url!r} has not been checked against its market listing")
         self._check_quote_price(quote, entry)
 
         with open_lock, self._funding_lock:
@@ -1577,24 +2003,49 @@ class TimpClient:
 
             already_committed = self._committed_budget()
             remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
+            if min_capacity > remaining_budget and self._has_expired_deposit():
+                # Expired deposits use up the budget. Take them back now instead of refusing.
+                self.reclaim(
+                    min_unused_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
+                    min_withdraw_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
+                )
+                max_nonce = self._settle_earlier_opens()
+                already_committed = self._committed_budget()
+                remaining_budget = max(0, int(self.config.budget_micro_usdc) - already_committed)
+            usdc_balance = self._get_usdc_balance()
+            if min_capacity > min(remaining_budget, usdc_balance):
+                # The older deposit still counts against the budget. Using it is better than no answer.
+                older = self._find_usable_channel(
+                    model,
+                    min_capacity,
+                    min_margin_sec=_MIN_CHANNEL_DEADLINE_MARGIN_SEC,
+                    provider_url=quote.provider_url,
+                )
+                if older is not None:
+                    return older
             if min_capacity > remaining_budget:
                 raise InsufficientBudgetError(
-                    f"required capacity {min_capacity} micro-USDC exceeds remaining cumulative "
-                    f"budget ({remaining_budget} of {self.config.budget_micro_usdc} micro-USDC); "
-                    "past spending counts, so raise the budget to continue"
+                    f"required capacity {min_capacity} micro-USDC exceeds what may still be locked "
+                    f"({remaining_budget} of budget {self.config.budget_micro_usdc} micro-USDC); "
+                    "raise the budget, or wait until a deposit expires and take it back with `timp reclaim`"
                 )
 
             target_deposit = min(
                 remaining_budget,
                 max(min_capacity * 10, min_capacity),
             )
-            usdc_balance = self._get_usdc_balance()
             if usdc_balance < min_capacity:
                 raise InsufficientBalanceError(
                     f"insufficient USDC balance for {self.buyer_address}: "
                     f"have {usdc_balance} micro-USDC, need at least {min_capacity} micro-USDC"
                 )
+            if not self._w3.eth.get_balance(self.buyer_address):
+                raise InsufficientBalanceError(
+                    f"{self.buyer_address} has no ETH on chain {self.chain_id}, which pays the gas of a deposit"
+                )
             deposit = min(target_deposit, usdc_balance)
+            self._check_daily_limit(min_capacity)  # Others may have spent while this waited for the lock.
+            self._refuse_blocked(quote.provider_url, quote.meter_address)
             deadline = int(time.time()) + self.config.channel_deadline_sec
 
             ch_id = self._wallet.open_channel(
@@ -1618,6 +2069,10 @@ class TimpClient:
     # ------------------------------------------------------------------
     # Transport Pinning & On-Chain Auto-Recovery
     # ------------------------------------------------------------------
+
+    def _refuse_blocked(self, provider_url: str, meter: str) -> None:
+        if self._registry is not None and self._registry.open_market:
+            self._registry.require_not_blocked(provider_url, meter)
 
     def _ensure_provider_transport_pinned(
         self,
@@ -1659,18 +2114,10 @@ class TimpClient:
             return None
         if scheme == "https":
             allow_dev = self.config.allow_unverified_dev_attestation
-            pin_record = self._wallet.get_pinned_spki_record(
-                channel.provider_url, channel.meter_addr
+            pin = self._wallet.usable_tls_pin(
+                channel, self._attestation_verifier_for_entry(resolved_entry), allow_dev
             )
-            pin: bytes | None = None
-            appraisal_mode: str | None = None
-            if pin_record is not None:
-                pin, appraisal_mode = pin_record
-            elif channel.tls_spki_sha256 is not None:
-                pin = channel.tls_spki_sha256
-                appraisal_mode = "legacy_unverified"
-
-            if pin is None or (not allow_dev and appraisal_mode != "verified_dcap_v4"):
+            if pin is None:
                 pin, _ = self._enroll_pin_for_entry(
                     channel.provider_url,
                     expected_meter_addr=channel.meter_addr,
@@ -1708,12 +2155,17 @@ class TimpClient:
             if not is_paid:
                 return None
             from_block = max(0, channel.opened_block) if channel.opened_block is not None else 0
-            return reader.recover(
+            recovered = reader.recover(
                 channel.channel_id,
                 job_id,
                 self._wallet.reader_sk,
                 from_block=from_block,
             )
+            # Logs prove nothing: take the answer and its price only with the meter's signature.
+            amount = self._wallet.signed_charge(
+                self._w3, channel.channel_id, job_id, recovered.tx_hash, package_hash=recovered.package_hash
+            )
+            return replace(recovered, amount=amount)
         except Exception as exc:
             _LOG.debug(
                 "On-chain recovery probe for channel=0x%s job=0x%s returned no delivery: %s",
@@ -1871,11 +2323,17 @@ class TimpClient:
         *,
         provider_url: str | None = None,
     ) -> list[tuple[str | None, ProviderEntry | None]]:
+        if self._registry is not None and self._registry.open_market:
+            self._registry.drop_blocked()
         if provider_url is not None:
             cleaned = provider_url.strip().rstrip("/")
             if not cleaned:
                 raise ValueError("provider_url must be a non-empty string when provided")
-            return [(cleaned, self._entry_for_url(cleaned, model=model))]
+            entry = self._entry_for_url(cleaned, model=model)
+            if entry is None and self._registry is not None and self._registry.open_market:
+                entry = self._registry.check_url(model, cleaned)
+                cleaned = entry.url
+            return [(cleaned, entry)]
 
         if self.config.require_gpu_attestation:
             candidates = self._select_strict_gpu_candidates(model)
@@ -1885,7 +2343,7 @@ class TimpClient:
             reg_candidates = self._select_registry_candidates(model)
             if not reg_candidates:
                 raise ProviderNotFoundError(
-                    f"no registry provider offers model {model!r} on chain {self.chain_id}"
+                    f"no registry provider offers model {model!r} on chain {self.chain_id}{self._why_none(model)}"
                 )
             return [(entry.url, entry) for entry in reg_candidates]
 
@@ -1905,6 +2363,14 @@ class TimpClient:
 
         return [(None, None)]
 
+    def _why_none(self, model: str) -> str:
+        if self._registry is None or not self._registry.open_market:
+            return ""
+        if model not in self._registry.policy.models:
+            return f": the policy approves only {', '.join(self._registry.policy.models)}"
+        found = self._registry.last_search.get(model)
+        return f": {found}" if found else ""
+
     def _rates_for_candidate(
         self,
         model: str,
@@ -1912,26 +2378,33 @@ class TimpClient:
         cand_url: str | None,
         cand_entry: ProviderEntry | None,
     ) -> tuple[int, int, int, int]:
-        now = int(time.time())
-        active_for_model = self._wallet.list_channels(
-            model=model,
-            active_only=True,
-            now=now + _MIN_CHANNEL_DEADLINE_MARGIN_SEC,
-        )
+        usable = self._usable_channels(model, int(time.time()) + self._reuse_margin_sec(), cand_url)
+        if usable:
+            return usable[0].rates
         if cand_url is not None:
-            normalized = cand_url.rstrip("/")
-            matching = [
-                ch for ch in active_for_model if ch.provider_url.rstrip("/") == normalized
-            ]
-            if matching:
-                return matching[0].rates
             return self._fetch_provider_quote(cand_url, entry=cand_entry).rates
-
-        if active_for_model:
-            return active_for_model[0].rates
         return self._find_provider_quote(model).rates
 
-    def _chat_single(
+    def _chat_single(self, *args: Any, **options: Any) -> ChatResult:
+        return _drain(self._attempt(*args, **options))
+
+    def _leave_deposit(self, channel: ChannelRecord) -> None:
+        self._left_behind.add(channel.channel_id)
+        self._deposit_meters.pop(channel.provider_url.rstrip("/"), None)
+        self._quote_cache_at = 0.0
+
+    def _require_configured(self, channel: ChannelRecord, named_url: str | None, job: bytes) -> None:
+        if self._is_configured(channel, None) or (named_url is not None and self._is_configured(channel, named_url)):
+            return
+        raise ProviderInferenceError(
+            f"job 0x{job.hex()} of this Idempotency-Key was sent to {channel.provider_url!r} on chain "
+            f"{channel.chain_id}, which is not configured now; configure it again to finish the job",
+            job_id_hex="0x" + job.hex(),
+            channel_id_hex="0x" + channel.channel_id.hex(),
+            ambiguous_commitment=True,
+        )
+
+    def _attempt(
         self,
         model: str,
         messages: list[dict[str, Any]],
@@ -1946,7 +2419,11 @@ class TimpClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
-    ) -> ChatResult:
+        live: bool = False,
+        named_url: str | None = None,
+    ) -> Generator[dict[str, Any], None, ChatResult]:
+        """Ask one provider. With `live`, yield the text as chunks while the provider writes it."""
+        shown = ShownText()
         cand_entry = self._snapshot_provider_entry(cand_entry)
         channel: ChannelRecord | None = None
         resolved_entry: ProviderEntry | None = None
@@ -1958,7 +2435,7 @@ class TimpClient:
         exec_profile: dict[str, Any] | None = None
         exec_settings_digest: bytes | None = None
 
-        def settings_id() -> bytes:
+        def settings_id(limit: int = STRICT_PROFILE_MAX_TOKENS) -> bytes:
             request: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
@@ -1971,7 +2448,8 @@ class TimpClient:
                 request["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 request["parallel_tool_calls"] = parallel_tool_calls
-            return bytes.fromhex(normalize_settings(request, tools=tools).digest)
+            settings = normalize_settings(request, max_token_limit=limit, tools=tools)
+            return bytes.fromhex(settings.digest)
 
         def private_job(salt: bytes) -> bytes:
             return canonical_request_job_id(
@@ -2025,7 +2503,6 @@ class TimpClient:
                 return res
             recovered = self._try_recover_once(channel, existing.job_id)
             if recovered is not None:
-                self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
                 completion = _normalize_completion_payload(
                     _open_execution_package(
                         recovered.plaintext,
@@ -2037,6 +2514,7 @@ class TimpClient:
                     model=model,
                     job_id=existing.job_id,
                 )
+                self._wallet.mark_settled(channel.channel_id, existing.job_id, recovered.amount)
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
                     completion,
@@ -2053,6 +2531,7 @@ class TimpClient:
                     actual_charge_micro_usdc=res.charge_micro_usdc,
                 )
                 return res
+            self._require_configured(channel, named_url, existing.job_id)
             request_salt = existing.request_salt
             voucher = existing.voucher
             voucher_sig = existing.voucher_sig
@@ -2065,6 +2544,11 @@ class TimpClient:
                 model, cand_url=cand_url, cand_entry=cand_entry
             )
             ceiling = compute_worst_case_ceiling(messages, max_tokens, rates, tools=tools)
+            if cand_url is not None:
+                # Before the deposit, so that a refusal here costs nothing.
+                exec_profile = self._resolve_execution_profile(cand_url)
+                if exec_profile is not None:
+                    exec_settings_digest = settings_id(_MAX_OUTPUT_TOKENS)
             channel = self.ensure_channel(
                 model, ceiling, provider_url=cand_url, entry=cand_entry
             )
@@ -2083,9 +2567,13 @@ class TimpClient:
             )
 
             # Enforce HTTPS + SPKI attestation pinning BEFORE reserving a voucher or sending prompts.
-            pinned_spki = self._ensure_provider_transport_pinned(
-                channel, entry=resolved_entry, model=model
-            )
+            try:
+                pinned_spki = self._ensure_provider_transport_pinned(
+                    channel, entry=resolved_entry, model=model
+                )
+            except ProviderRestartedError:
+                self._leave_deposit(channel)
+                raise
 
             valid_until = min(int(time.time()) + self.config.voucher_ttl_sec, channel.deadline)
             if valid_until <= int(time.time()):
@@ -2104,9 +2592,10 @@ class TimpClient:
 
             request_salt = secrets.token_bytes(32)
             req_job_id = private_job(request_salt)
-            exec_profile = self._resolve_execution_profile(channel.provider_url)
+            if cand_url is None:
+                exec_profile = self._resolve_execution_profile(channel.provider_url)
             if exec_profile is not None:
-                exec_settings_digest = settings_id()
+                exec_settings_digest = settings_id(_MAX_OUTPUT_TOKENS)
                 bound_job_id = create_job_commitment(
                     req_job_id,
                     model_id=exec_profile["model_id"],
@@ -2116,6 +2605,8 @@ class TimpClient:
                 ).job_id
             else:
                 bound_job_id = req_job_id
+            # Now another provider can still take the request. After the authorization, none can.
+            self._refuse_blocked(channel.provider_url, channel.meter_addr)
             idem_rec, created = self._wallet.authorize_or_resume_job(
                 idempotency_key=idem_key,
                 request_fingerprint=self._fingerprint_for_entry(
@@ -2198,48 +2689,66 @@ class TimpClient:
         if parallel_tool_calls is not None:
             infer_payload["parallel_tool_calls"] = parallel_tool_calls
 
+        def send(pin: bytes | None, verifier: AttestationVerifier | None, allow_dev: bool) -> Any:
+            options: dict[str, Any] = {
+                "timeout": self.config.provider_timeout_sec,
+                "expected_spki_sha256": pin,
+                "expected_meter_addr": channel.meter_addr,
+                "allow_insecure_http": self.config.allow_insecure_http,
+                "attestation_verifier": verifier,
+                "allow_unverified_dev_attestation": allow_dev,
+            }
+            options["timeout"] += _ANSWER_EXTRA_SEC
+            if not live:
+                return default_provider_infer(channel.provider_url, infer_payload, **options)
+            # Not the caller's key: a header cannot hold every text, and it is not the provider's business.
+            return default_provider_infer_stream(
+                channel.provider_url, infer_payload, idempotency_key=voucher.job.hex(), read_ahead=True, **options
+            )
+
         try:
+            self._refuse_blocked(channel.provider_url, channel.meter_addr)
             try:
-                provider_resp = default_provider_infer(
-                    channel.provider_url,
-                    infer_payload,
-                    timeout=self.config.provider_timeout_sec,
-                    expected_spki_sha256=pinned_spki,
-                    expected_meter_addr=channel.meter_addr,
-                    allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=eff_verifier,
-                    allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
-                )
-            except TLSPinMismatchError:
+                provider_resp = send(pinned_spki, eff_verifier, self.config.allow_unverified_dev_attestation)
+            except TLSPinMismatchError as pin_error:
                 rot_verifier = self._attestation_verifier_for_entry(
                     resolved_entry, model=model, channel=channel
                 )
                 if self.config.attestation_verifier is None or rot_verifier is None:
                     raise
-                rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
-                    channel.provider_url,
-                    expected_meter_addr=channel.meter_addr,
-                    timeout=self.config.provider_timeout_sec,
-                    attestation_verifier=rot_verifier,
-                    allow_unverified_dev_attestation=False,
-                )
-                provider_resp = default_provider_infer(
-                    channel.provider_url,
-                    infer_payload,
-                    timeout=self.config.provider_timeout_sec,
-                    expected_spki_sha256=rotated_pin,
-                    expected_meter_addr=channel.meter_addr,
-                    allow_insecure_http=self.config.allow_insecure_http,
-                    attestation_verifier=rot_verifier,
-                    allow_unverified_dev_attestation=False,
-                )
+                try:
+                    rotated_pin, _ = self._wallet.enroll_provider_tls_pin(
+                        channel.provider_url,
+                        expected_meter_addr=channel.meter_addr,
+                        timeout=self.config.provider_timeout_sec,
+                        attestation_verifier=rot_verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
+                except TLSPinMismatchError:
+                    raise
+                except Exception as exc:
+                    self._quote_cache_at = 0.0  # Read the provider's keys again before the next request.
+                    if isinstance(exc, ProviderRestartedError) and not resumed_existing_voucher:
+                        # The connection was refused, so the voucher never left.
+                        self._wallet.release_unsent_job(voucher.job)
+                        self._leave_deposit(channel)
+                        raise
+                    # Keep the cause: a restarted market machine has new keys and is not at fault.
+                    raise RuntimeError(str(exc)) from pin_error
+                provider_resp = send(rotated_pin, rot_verifier, False)
+            if live:
+                provider_resp = yield from _live_chunks(provider_resp, shown, channel, voucher.job, model)
         except TLSPinMismatchError:
             raise
         except Exception as exc:
-            # Ambiguous failure after voucher reservation: poll RecoveryReader.
-            recovered = self._poll_onchain_recovery(channel, voucher.job)
+            if not resumed_existing_voucher and self._wallet.get_idempotency_record(idem_key) is None:
+                raise  # Released above: nothing is pending.
+            if is_busy(exc) and not shown:
+                raise _busy_error(voucher, channel, exc) from exc
+            # Ambiguous failure after voucher reservation: poll RecoveryReader. A buyer who has seen a part
+            # of the answer learns at once that it is not complete.
+            recovered = None if shown else self._poll_onchain_recovery(channel, voucher.job)
             if recovered is not None:
-                self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 completion = _normalize_completion_payload(
                     _open_execution_package(
                         recovered.plaintext,
@@ -2251,6 +2760,7 @@ class TimpClient:
                     model=model,
                     job_id=voucher.job,
                 )
+                self._wallet.mark_settled(channel.channel_id, voucher.job, recovered.amount)
                 self._wallet.record_idempotent_delivery(idem_key, completion, recovered.amount)
                 res = self._build_chat_result(
                     completion,
@@ -2272,6 +2782,14 @@ class TimpClient:
             # Voucher has already been persisted and POST /v1/infer attempted;
             # never mark post-voucher failures (including HTTP 500/502/503/504)
             # as failover-eligible, or a secondary provider could double-charge.
+            if shown:
+                raise ProviderInferenceError(
+                    f"the answer of job {job_id_hex} is not complete: {exc}",
+                    job_id_hex=job_id_hex,
+                    channel_id_hex=channel_id_hex,
+                    ambiguous_commitment=True,
+                    # After the first word, no error code of the provider makes this the buyer's fault.
+                ) from RuntimeError(str(exc))
             raise ProviderInferenceError(
                 f"provider inference failed for job {job_id_hex} (channel {channel_id_hex}) "
                 f"and no on-chain settlement was found within "
@@ -2282,41 +2800,52 @@ class TimpClient:
             ) from exc
 
         # 4. Verify ClaimEnvelope off-chain (ZERO chain writes!) and decrypt.
-        env_data = (
-            provider_resp["envelope"]
-            if isinstance(provider_resp.get("envelope"), dict)
-            else provider_resp
-        )
-        envelope = envelope_from_dict(env_data)
-        plaintext, charge = self._wallet.verify_and_decrypt(channel.channel_id, voucher, envelope)
-        if exec_profile is not None and exec_settings_digest is not None:
-            stmt = decode_execution_package(plaintext)
-            verified_result = verify_execution_statement(
-                stmt,
-                expected_context={
-                    "channel": channel.channel_id,
-                    "job_id": voucher.job,
-                    "generation": exec_profile["generation"],
-                    "model_id": exec_profile["model_id"],
-                    "runtime_id": exec_profile["runtime_id"],
-                    "settings_id": exec_settings_digest,
-                    "policy_id": exec_profile["policy_id"],
-                    "attestation_ref": exec_profile["attestation_ref"],
-                },
-                approved_signer=channel.meter_addr,
-                receipt_usage=envelope.receipt.counters,
+        try:
+            env_data = (
+                provider_resp["envelope"]
+                if isinstance(provider_resp.get("envelope"), dict)
+                else provider_resp
             )
-            plaintext = json.dumps(verified_result).encode("utf-8")
-        else:
-            plaintext = _open_execution_package(
-                plaintext,
-                channel,
-                voucher.job,
-                private_job=private_job(request_salt),
-                settings_id=settings_id,
-                receipt_usage=envelope.receipt.counters,
-            )
-        completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
+            envelope = envelope_from_dict(env_data)
+            plaintext, charge = self._wallet.verify_and_decrypt(channel.channel_id, voucher, envelope)
+            if exec_profile is not None and exec_settings_digest is not None:
+                stmt = decode_execution_package(plaintext)
+                verified_result = verify_execution_statement(
+                    stmt,
+                    expected_context={
+                        "channel": channel.channel_id,
+                        "job_id": voucher.job,
+                        "generation": exec_profile["generation"],
+                        "model_id": exec_profile["model_id"],
+                        "runtime_id": exec_profile["runtime_id"],
+                        "settings_id": exec_settings_digest,
+                        "policy_id": exec_profile["policy_id"],
+                        "attestation_ref": exec_profile["attestation_ref"],
+                    },
+                    approved_signer=channel.meter_addr,
+                    receipt_usage=envelope.receipt.counters,
+                )
+                plaintext = json.dumps(verified_result).encode("utf-8")
+            else:
+                plaintext = _open_execution_package(
+                    plaintext,
+                    channel,
+                    voucher.job,
+                    private_job=private_job(request_salt),
+                    settings_id=settings_id,
+                    receipt_usage=envelope.receipt.counters,
+                )
+            completion = _normalize_completion_payload(plaintext, model=model, job_id=voucher.job)
+            shown.require_same(completion)
+        except Exception as exc:
+            if not live or isinstance(exc, sqlite3.Error):
+                raise
+            raise ProviderInferenceError(
+                f"do not use the text of job 0x{voucher.job.hex()}: the provider did not sign this answer ({exc})",
+                job_id_hex="0x" + voucher.job.hex(),
+                channel_id_hex="0x" + channel.channel_id.hex(),
+                ambiguous_commitment=True,
+            ) from exc
         self._wallet.record_idempotent_delivery(idem_key, completion, charge)
 
         res = self._build_chat_result(
@@ -2360,6 +2889,9 @@ class TimpClient:
             if q.provider_url.rstrip("/") == norm_url and isinstance(q.raw.get("execution_profile"), Mapping):
                 raw_ep = q.raw["execution_profile"]
                 break
+        if raw_ep is None and self._registry is not None and not self.config.provider_urls:
+            # Discovery only covers `provider_urls`, so ask this provider directly.
+            raw_ep = self._fetch_provider_quote(provider_url).raw.get("execution_profile")
         if raw_ep is None:
             env_mid = os.environ.get("TIMP_EXECUTION_MODEL_ID", "").strip()
             env_rid = os.environ.get("TIMP_EXECUTION_RUNTIME_ID", "").strip()
@@ -2398,6 +2930,37 @@ class TimpClient:
         parallel_tool_calls: bool | None = None,
     ) -> ChatResult:
         """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
+        return _drain(
+            self._answer(
+                model,
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                idempotency_key=idempotency_key,
+                cache_salt=cache_salt,
+                provider_url=provider_url,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+        )
+
+    def _answer(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int,
+        temperature: float,
+        idempotency_key: str | None,
+        cache_salt: str | None,
+        provider_url: str | None,
+        tools: Sequence[Mapping[str, Any]] | None,
+        tool_choice: Any,
+        parallel_tool_calls: bool | None,
+        live: bool = False,
+    ) -> Generator[dict[str, Any], None, ChatResult]:
+        """Find a provider and ask it. With `live`, yield the text as chunks while it is written."""
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty string")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
@@ -2421,6 +2984,8 @@ class TimpClient:
             raise ValueError("tool_choice must be a string or mapping")
         if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
             raise ValueError("parallel_tool_calls must be a boolean")
+        # Broken text (a lone surrogate) cannot be sealed. Refuse it before any money moves.
+        json.dumps([messages, normalized_tools, tool_choice, cache_salt], ensure_ascii=False).encode("utf-8")
 
         caller_idem = (
             idempotency_key.strip()
@@ -2438,6 +3003,8 @@ class TimpClient:
             parallel_tool_calls=parallel_tool_calls,
         )
 
+        if caller_idem is not None:
+            self._refuse_lapsed_key(caller_idem, request_fingerprint, model)
         existing_caller_idem = (
             self._wallet.get_idempotency_record(caller_idem)
             if caller_idem is not None
@@ -2456,17 +3023,23 @@ class TimpClient:
             ]
         else:
             candidates = self._resolve_candidates(model, provider_url=provider_url)
-        for idx, (cand_url, cand_entry) in enumerate(candidates):
+        rechecked = False
+        crowded = 0
+        restarted = 0
+        idx = -1
+        while (idx := idx + 1) < len(candidates):
+            cand_url, cand_entry = candidates[idx]
             is_last = idx == len(candidates) - 1
             # Failover ONLY occurs before any voucher is persisted in BuyerWallet,
             # so pass the caller's exact idempotency_key to every candidate attempt.
             attempt_idem = (
                 caller_idem if caller_idem is not None else f"timp-{uuid.uuid4().hex}"
             )
+            left_before = len(self._left_behind)
             try:
                 cand_entry = self._snapshot_provider_entry(cand_entry)
                 self._require_gpu_candidate(cand_entry, cand_url, model)
-                result = self._chat_single(
+                request: dict[str, Any] = dict(
                     model=model,
                     messages=messages,
                     max_tokens=max_tokens,
@@ -2479,20 +3052,60 @@ class TimpClient:
                     tools=normalized_tools,
                     tool_choice=tool_choice,
                     parallel_tool_calls=parallel_tool_calls,
+                    named_url=provider_url,
                 )
+                result = (yield from self._attempt(**request, live=True)) if live else self._chat_single(**request)
             except Exception as exc:
                 voucher_persisted = (
                     self._wallet.get_idempotency_record(attempt_idem) is not None
                 )
+                if isinstance(exc, InsufficientChannelCapacityError) and not voucher_persisted and crowded < 10:
+                    # Parallel requests took the rest of this channel first. Look for another one, or open it.
+                    crowded += 1
+                    idx -= 1
+                    continue
+                if (
+                    isinstance(exc, ProviderRestartedError)
+                    and not (voucher_persisted or resumed_existing_voucher)
+                    and len(self._left_behind) > left_before  # A market machine is checked again below.
+                    and not (self._registry is not None and self._registry.open_market)
+                    and restarted < 2
+                ):
+                    restarted += 1  # Nothing was sent: take a deposit for the new keys.
+                    idx -= 1
+                    continue
+                provider_fault = (
+                    _is_market_provider_fault(exc)
+                    if self._registry is not None and self._registry.open_market
+                    else _is_failover_error(exc)
+                )
+                if resumed_existing_voucher and getattr(exc.__cause__, "code", None) == "duplicate_job":
+                    provider_fault = False  # The first try still runs, or it failed and was counted then.
+                if (
+                    voucher_persisted
+                    and provider_fault
+                    and not _is_unjudged(exc)
+                    and cand_entry is not None
+                    and self._registry is not None
+                    and self._registry.open_market
+                ):
+                    # This request is committed to one provider, but the next one should avoid it.
+                    self._registry.provider_failed(cand_entry, _has_new_keys(exc))
                 if (
                     not resumed_existing_voucher
                     and not voucher_persisted
                     and cand_entry is not None
                     and self._registry is not None
-                    and _is_failover_error(exc)
+                    and provider_fault
                 ):
-                    self._registry.mark_unhealthy(cand_entry.url)
+                    if not _is_unjudged(exc):
+                        self._registry.provider_failed(cand_entry, _has_new_keys(exc))
                     self._clear_verified_entry(cand_entry.url)
+                    if is_last and self._registry.open_market and _has_new_keys(exc) and not rechecked:
+                        # It restarted. Check it again under its new keys instead of failing.
+                        rechecked = True
+                        candidates += self._resolve_candidates(model, provider_url=provider_url)
+                        is_last = idx == len(candidates) - 1
                     if not is_last:
                         _LOG.warning(
                             "Registry provider %s failed before voucher creation (%s); failing over to next candidate",
@@ -2508,8 +3121,73 @@ class TimpClient:
 
         raise ProviderNotFoundError(f"no healthy provider available for model {model!r}")
 
+    def _refuse_lapsed_key(self, key: str, request_fingerprint: str, model: str) -> None:
+        """Say so when the job of this key expired unpaid.
+
+        No new voucher is signed for the key: only the node says that the old one was not paid, and if
+        that is false, one request would be paid twice. A new key is the caller's decision to pay again.
+        """
+        record = self._wallet.get_idempotency_record(key)
+        if record is None or record.status != "pending" or record.voucher.valid_until > int(time.time()):
+            return
+        channel = self._wallet.get_channel(record.channel_id)
+        if not (channel.chain_id == self.chain_id and channel.contract == self.config.contract_address):
+            return
+        entry = (
+            self._entry_for_url(channel.provider_url, model=model, channel=channel)
+            if self._registry is not None
+            else None
+        )
+        if record.request_fingerprint != self._fingerprint_for_entry(request_fingerprint, entry, model, channel):
+            return  # Another request: the normal path refuses the key.
+        try:
+            block = self._w3.eth.get_block("finalized")
+            if int(block["timestamp"]) < record.voucher.valid_until:
+                return
+            paid = self._contract.functions.paidJob(channel.channel_id, record.job_id).call(
+                block_identifier=int(block["number"])
+            )
+        except Exception as exc:
+            _LOG.warning("Could not check whether job 0x%s was paid: %s", record.job_id.hex(), exc)
+            return
+        if not paid:
+            raise ExpiredAuthorizationError(
+                f"the earlier authorization for this Idempotency-Key (job 0x{record.job_id.hex()}) has expired "
+                "unpaid according to the blockchain node. A new Idempotency-Key makes a new paid request."
+            )
+
+    def _live_answer(self, **request: Any) -> Iterator[dict[str, Any]]:
+        """Stream from the open market. The last chunk comes only after the whole answer was verified.
+
+        The first chunk names the job. Only the last one has a finish reason and the cost.
+        """
+        run = self._answer(**request, live=True)
+        created: int | None = None
+        try:
+            while True:
+                chunk = next(run)
+                created = chunk["created"]
+                yield chunk
+        except StopIteration as done:
+            result: ChatResult = done.value
+        finally:
+            run.close()
+        chunks = _completion_to_sse_chunk_dicts(
+            result.raw_response,
+            channel_id=bytes.fromhex(result.channel_id_hex.removeprefix("0x")),
+            job_id=bytes.fromhex(result.job_id_hex.removeprefix("0x")),
+            actual_charge=result.charge_micro_usdc,
+        )
+        if created is None:  # Nothing was shown yet: this is a stored answer.
+            chunks[0]["timp"] = chunks[-1]["timp"]
+        else:
+            chunks = chunks[-1:]
+            chunks[0]["created"] = created
+            chunks[0]["timp"].pop("replayed")
+        yield from chunks
+
     def _must_buffer_stream(self, existing: Any, model: str, provider_url: str | None) -> bool:
-        """An execution profile signs the whole reply, so its provider refuses to stream.
+        """The provider of a fixed address may be of a version that signs only whole replies.
 
         With no provider reachable, a pending job can only be answered by `chat()`'s chain recovery.
         """
@@ -2572,25 +3250,50 @@ class TimpClient:
             if isinstance(idempotency_key, str) and idempotency_key.strip()
             else None
         )
+        if caller_idem is not None:
+            self._refuse_lapsed_key(
+                caller_idem,
+                compute_request_fingerprint(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=float(temperature),
+                    cache_salt=cache_salt,
+                    tools=normalized_tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                ),
+                model,
+            )
         existing_caller_idem = (
             self._wallet.get_idempotency_record(caller_idem)
             if caller_idem is not None
             else None
         )
         resumed_existing_voucher = existing_caller_idem is not None
-        if self._must_buffer_stream(existing_caller_idem, model, provider_url):
-            result = self.chat(
-                model,
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                idempotency_key=idempotency_key,
-                cache_salt=cache_salt,
-                provider_url=provider_url,
-                tools=normalized_tools,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
-            )
+        request: dict[str, Any] = dict(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            idempotency_key=idempotency_key,
+            cache_salt=cache_salt,
+            provider_url=provider_url,
+            tools=normalized_tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+        )
+        open_market = self._registry is not None and self._registry.open_market
+        # Whoever pays for a sealed request cannot compare its sealed pieces with the signed answer.
+        sealed = is_e2ee_messages(messages)
+        # The loop below does not commit to a provider's execution profile, so it serves only fixed URLs,
+        # whose profile `_must_buffer_stream` reads first.
+        if (open_market or (self._registry is not None and not self.config.provider_urls)) and not sealed:
+            yield from self._live_answer(**request)
+            return
+        # So every sealed request is answered in one piece, which the user's own client opens and checks.
+        if open_market or sealed or self._must_buffer_stream(existing_caller_idem, model, provider_url):
+            result = self.chat(**request)
             yield from _completion_to_sse_chunk_dicts(
                 result.raw_response,
                 channel_id=bytes.fromhex(result.channel_id_hex.removeprefix("0x")),
@@ -2611,6 +3314,7 @@ class TimpClient:
         else:
             candidates = self._resolve_candidates(model, provider_url=provider_url)
 
+        restarted = 0
         for idx, (cand_url, cand_entry) in enumerate(candidates):
             is_last = idx == len(candidates) - 1
             yielded_any = False
@@ -2628,6 +3332,8 @@ class TimpClient:
                 self._require_gpu_candidate(cand_entry, cand_url, model)
                 if existing_caller_idem is not None:
                     channel = self._wallet.get_channel(existing_caller_idem.channel_id)
+                    if existing_caller_idem.status != "delivered":
+                        self._require_configured(channel, provider_url, existing_caller_idem.job_id)
                     ceiling = int(existing_caller_idem.voucher.ceiling)
                     resolved_entry = (
                         self._entry_for_url(
@@ -2689,7 +3395,7 @@ class TimpClient:
                     idempotency_key=attempt_idem,
                     ceiling=ceiling,
                     voucher_ttl=self.config.voucher_ttl_sec,
-                    timeout=self.config.provider_timeout_sec,
+                    timeout=self.config.provider_timeout_sec + _ANSWER_EXTRA_SEC,
                     allow_insecure_http=self.config.allow_insecure_http,
                     attestation_verifier=eff_verifier,
                     allow_unverified_dev_attestation=self.config.allow_unverified_dev_attestation,
@@ -2753,6 +3459,17 @@ class TimpClient:
                     and _is_failover_error(exc)
                 )
                 if (
+                    isinstance(exc, ProviderRestartedError)
+                    and not (resumed_existing_voucher or voucher_persisted or yielded_any)
+                    and channel is not None
+                    and channel.channel_id not in self._left_behind
+                    and restarted < 2
+                ):
+                    restarted += 1  # Nothing was sent: take a deposit for the new keys.
+                    self._leave_deposit(channel)
+                    candidates.insert(idx + 1, (cand_url, cand_entry))
+                    continue
+                if (
                     can_failover
                     and cand_entry is not None
                     and self._registry is not None
@@ -2780,6 +3497,10 @@ class TimpClient:
                     ),
                 ):
                     raise
+                if is_busy(exc) and not yielded_any:
+                    held = self._wallet.get_idempotency_record(attempt_idem)
+                    if held is not None:
+                        raise _busy_error(held.voucher, self._wallet.get_channel(held.channel_id), exc) from exc
                 job_id_hex: str | None = None
                 channel_id_hex: str | None = (
                     "0x" + channel.channel_id.hex() if channel is not None else None
@@ -2956,11 +3677,22 @@ class TimpClient:
             pin_url = str(pin["provider_url"]).rstrip("/")
             seen_urls.add(pin_url)
             reg_entry = registry_by_url.get(pin_url)
+            trust_level = pin.get("appraisal_mode")
+            policy_current = (
+                self._wallet.verified_tls_pin(
+                    pin_url, pin["meter_addr"], self._attestation_verifier_for_entry(reg_entry)
+                )
+                is not None
+            )
+            if trust_level == "verified_dcap_v4" and not policy_current:
+                trust_level = "verification_stale"
             pinned_out.append(
                 {
                     "url": pin_url,
                     "tls_pubkey_sha256": pin.get("tls_spki_sha256"),
-                    "trust_level": pin.get("appraisal_mode"),
+                    "trust_level": trust_level,
+                    "verified_at": pin.get("verified_at"),
+                    "policy_current": policy_current,
                     "provider_id": reg_entry.provider_id if reg_entry is not None else None,
                     "expected_mrtd": reg_entry.expected_mrtd if reg_entry is not None else None,
                     "expected_rtmr3": reg_entry.expected_rtmr3 if reg_entry is not None else None,
@@ -2980,6 +3712,8 @@ class TimpClient:
                     "url": reg_url,
                     "tls_pubkey_sha256": reg_entry.expected_tls_pubkey_sha256,
                     "trust_level": "registry_allowlist",
+                    "verified_at": None,
+                    "policy_current": False,
                     "provider_id": reg_entry.provider_id,
                     "expected_mrtd": reg_entry.expected_mrtd,
                     "expected_rtmr3": reg_entry.expected_rtmr3,
@@ -3013,8 +3747,88 @@ class TimpClient:
             "last_receipt": last_receipt,
         }
 
-    def reclaim(self) -> ReclaimResult:
-        """Close all expired channels on-chain and withdraw any accrued buyer credit."""
+    def locked_funds(self) -> tuple[int, int]:
+        """Return (most that open deposits of this wallet file still hold, withdrawable credit)."""
+        deposits = sum(
+            self._most_unused(ch)
+            for ch in self._wallet.list_channels(active_only=False)
+            if not ch.closed
+            and ch.chain_id == self.chain_id
+            and to_checksum_address(ch.contract) == self.config.contract_address
+        )
+        return deposits, int(self._contract.functions.credit(self.buyer_address).call())
+
+    def send_usdc(self, recipient: str, amount: int | None = None, *, dry_run: bool = False) -> tuple[int, str | None]:
+        """Send `amount` micro-USDC (default: all) from this wallet. Return (amount, transaction hash)."""
+        body = recipient[2:]
+        if not (recipient.startswith("0x") and Web3.is_address(recipient)):
+            raise ValueError("the recipient is not an address (0x and 40 hex characters)")
+        if body not in (body.lower(), body.upper()) and not Web3.is_checksum_address(recipient):
+            raise ValueError("the recipient address has a wrong checksum; copy it again")
+        to = to_checksum_address(recipient)
+        token = self._get_token_address()
+        if int(to, 16) == 0 or to in (token, self.config.contract_address, self.buyer_address):
+            raise ValueError("refusing to send to the zero address, USDC, the payment contract or this wallet")
+        usdc = self._w3.eth.contract(address=token, abi=ERC20_ABI)
+        with self._funding_lock:  # One transaction at a time per wallet, across processes.
+            self._refuse_if_transaction_pending()
+            balance = self._get_usdc_balance()
+            amount = balance if amount is None else amount
+            if amount <= 0 or amount > balance:
+                raise ValueError(f"cannot send {amount / 1e6:.6f} USDC: the wallet holds {balance / 1e6:.6f} USDC")
+            call = usdc.functions.transfer(to, amount)
+            gas = call.estimate_gas({"from": self.buyer_address})
+            fees = self._wallet._build_tx_fee_params(self._w3)
+            price = fees.get("maxFeePerGas", fees.get("gasPrice", 0))
+            have = int(self._w3.eth.get_balance(self.buyer_address))
+            if have < gas * price or not have:
+                raise ValueError(
+                    f"not enough ETH for gas: this transfer needs up to {gas * price / 1e18:.8f} ETH, "
+                    f"{self.buyer_address} holds {have / 1e18:.8f} ETH. Send it some ETH and run this again."
+                )
+            if dry_run:
+                return amount, None
+            sent: list[str] = []
+            try:
+                receipt, tx_hash = self._wallet._send_and_wait_tx(
+                    self._w3,
+                    call,
+                    nonce=int(self._w3.eth.get_transaction_count(self.buyer_address, "pending")),
+                    chain_id=self.chain_id,
+                    tx_timeout=self.config.tx_timeout_sec,
+                    on_signed=lambda _nonce, tx: sent.append(tx),
+                    max_replacements=0,
+                )
+            except TimeExhausted:
+                raise TimpClientError(
+                    f"transaction {sent[-1]} is still pending. Do not send it again: check it on a block explorer, "
+                    "or run `status` later."
+                ) from None
+            except Exception as exc:
+                if not sent:
+                    raise
+                # Signed, and perhaps sent: an error of the node does not tell.
+                raise TimpClientError(
+                    f"transaction {sent[-1]} may have been sent ({type(exc).__name__}). Check it on a block explorer "
+                    "before you send again."
+                ) from exc
+            if receipt["status"] != 1:
+                raise TimpClientError(f"transaction {tx_hash} failed on the chain; no USDC was sent")
+            return amount, tx_hash
+
+    def reclaim(
+        self,
+        from_block: int | None = None,
+        *,
+        min_unused_micro_usdc: int = 0,
+        min_withdraw_micro_usdc: int = 1,
+    ) -> ReclaimResult:
+        """Close expired channels on-chain and withdraw any accrued buyer credit.
+
+        `from_block` also searches the chain from that block for deposits of this key that the wallet
+        file does not know, for example after the file was lost. The two minimums leave amounts that
+        are not worth their gas.
+        """
         try:
             now = int(self._w3.eth.get_block("latest")["timestamp"])
         except Exception:
@@ -3029,47 +3843,82 @@ class TimpClient:
                 self._settle_earlier_opens()
         except Exception as exc:
             # A deposit still in flight must not stop refunds from other channels.
-            errors.append(f"earlier opens: {exc}")
-        all_channels = self._wallet.list_channels(active_only=False)
-        for ch in all_channels:
-            if ch.closed or ch.deadline > now:
-                continue
-            if ch.chain_id != self.chain_id:
-                continue
-            if to_checksum_address(ch.contract) != self.config.contract_address:
-                continue
-            ch_hex = "0x" + ch.channel_id.hex()
+            errors.append(f"earlier opens: {error_text(exc)}")
+
+        waiting: list[tuple[str, int, int]] = []
+
+        def close(channel_id: bytes) -> None:
+            ch_hex = "0x" + channel_id.hex()
             try:
-                self._wallet.close_channel(
-                    self._w3,
-                    self.config.contract_address,
-                    ch.channel_id,
-                    tx_timeout=self.config.tx_timeout_sec,
-                    expected_chain_id=self.chain_id,
-                )
+                with self._funding_lock:  # One transaction at a time per wallet, across processes.
+                    state = self._contract.functions.state(channel_id).call()
+                    if state[4]:  # Anyone may close an expired channel.
+                        self._wallet.mark_closed(channel_id)
+                        return
+                    if state[0][3] > now:
+                        waiting.append((ch_hex, self._unused_deposit(state), int(state[0][3])))
+                        return
+                    if self._unused_deposit(state) < min_unused_micro_usdc:
+                        return
+                    self._refuse_if_transaction_pending()
+                    self._wallet.close_channel(
+                        self._w3,
+                        self.config.contract_address,
+                        channel_id,
+                        tx_timeout=self.config.tx_timeout_sec,
+                        expected_chain_id=self.chain_id,
+                    )
                 closed_channels.append(ch_hex)
             except Exception as exc:
-                errors.append(f"close {ch_hex}: {exc}")
+                errors.append(f"close {ch_hex}: {error_text(exc)}")
+
+        local = self._wallet.list_channels(active_only=False)
+        for ch in local:
+            if (
+                not ch.closed
+                and ch.deadline <= now
+                and ch.chain_id == self.chain_id
+                and to_checksum_address(ch.contract) == self.config.contract_address
+                and self._most_unused(ch) >= min_unused_micro_usdc
+            ):
+                close(ch.channel_id)
+        if from_block is not None:
+            # The file can be wrong about a closed one, after a reorganization or a false answer of a node.
+            known = {ch.channel_id for ch in local if not ch.closed}
+            try:
+                logs = get_logs_chunked(
+                    self._contract.events.Funded,
+                    int(from_block),
+                    int(self._w3.eth.block_number),
+                    argument_filters={"buyer": self.buyer_address},
+                )
+            except Exception as exc:
+                errors.append(f"search for deposits from block {from_block}: {error_text(exc)}")
+                logs = []
+            for channel_id in (bytes(log["args"]["channel"]) for log in logs):
+                if channel_id not in known:
+                    close(channel_id)
 
         try:
-            credit = int(self._contract.functions.credit(self.buyer_address).call())
-            if credit > 0:
-                tx_hash, amount = self._wallet.withdraw(
-                    self._w3,
-                    self.config.contract_address,
-                    tx_timeout=self.config.tx_timeout_sec,
-                    expected_chain_id=self.chain_id,
-                )
-                withdraw_tx_hash = tx_hash
-                withdrawn_micro_usdc = amount
+            with self._funding_lock:
+                credit = int(self._contract.functions.credit(self.buyer_address).call())
+                if credit >= max(1, min_withdraw_micro_usdc):
+                    self._refuse_if_transaction_pending()
+                    withdraw_tx_hash, withdrawn_micro_usdc = self._wallet.withdraw(
+                        self._w3,
+                        self.config.contract_address,
+                        tx_timeout=self.config.tx_timeout_sec,
+                        expected_chain_id=self.chain_id,
+                    )
         except Exception as exc:
-            errors.append(f"withdraw: {exc}")
+            errors.append(f"withdraw: {error_text(exc)}")
 
         return ReclaimResult(
             closed_channels=closed_channels,
             withdrawn_micro_usdc=withdrawn_micro_usdc,
             withdraw_tx_hash=withdraw_tx_hash,
             errors=errors,
+            waiting=waiting,
         )
 
 
@@ -3078,11 +3927,14 @@ __all__ = [
     "BalanceStatus",
     "ChannelRecord",
     "ChatResult",
+    "DailyLimitError",
+    "ExpiredAuthorizationError",
     "IdempotencyConflictError",
     "InsufficientBalanceError",
     "InsufficientBudgetError",
     "InsufficientChannelCapacityError",
     "ProviderEntry",
+    "ProviderBusyError",
     "ProviderInferenceError",
     "ProviderNotFoundError",
     "ProviderQuote",

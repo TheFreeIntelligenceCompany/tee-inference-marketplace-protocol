@@ -16,14 +16,16 @@ hardware qualification.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any
+
+from timp.enclave import compute_report_data
 
 _POLICY_FIELDS = ("ueid", "hwmodel", "driver_version", "vbios_version")
 _VERIFIED_CLAIMS = (
@@ -53,8 +55,10 @@ def _decode_hex(value: Any, name: str, expected_length: int) -> bytes:
     return raw
 
 
-def gpu_report_data(meter_address: str, tls_spki_sha256: bytes, challenge: bytes) -> bytes:
-    """Recompute the nonce NVIDIA evidence must carry, bound to TIMP v1 TDX data."""
+def gpu_report_data(
+    meter_address: str, tls_spki_sha256: bytes, e2ee_pubkey: bytes, challenge: bytes
+) -> bytes:
+    """Recompute the nonce NVIDIA evidence must carry: the `timp.attest.v2` TDX report data."""
     if not isinstance(meter_address, str) or not meter_address.startswith("0x"):
         raise ValueError("GPU attestation meter address is invalid")
     try:
@@ -67,9 +71,11 @@ def gpu_report_data(meter_address: str, tls_spki_sha256: bytes, challenge: bytes
         raise ValueError("GPU attestation TLS SPKI must be 32 bytes")
     if not isinstance(challenge, bytes) or not 1 <= len(challenge) <= 64:
         raise ValueError("GPU attestation challenge must be 1 to 64 bytes")
-    return hashlib.sha256(
-        b"timp.attest.v1\x00" + meter + tls_spki_sha256 + challenge
-    ).digest()
+    if not isinstance(e2ee_pubkey, bytes) or len(e2ee_pubkey) != 32:
+        raise ValueError("GPU attestation E2EE key must be 32 bytes")
+    return compute_report_data(
+        meter_address, challenge, tls_pubkey_sha256=tls_spki_sha256, e2ee_pubkey=e2ee_pubkey
+    )
 
 
 def _claim(claims: Mapping[str, Any], suffix: str) -> Any:
@@ -79,6 +85,13 @@ def _claim(claims: Mapping[str, Any], suffix: str) -> Any:
 def _require(condition: bool, detail: str) -> None:
     if not condition:
         raise ValueError(f"NVIDIA GPU evidence rejected: {detail}")
+
+
+# nvattest reads evidence from a stranger, so it gets none of the caller's keys, addresses or tokens.
+_VERIFIER_ENV = (
+    "PATH", "HOME", "TMPDIR", "LANG", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+)  # fmt: skip
 
 
 def _appraise_with_nvattest(
@@ -115,6 +128,7 @@ def _appraise_with_nvattest(
                 text=True,
                 timeout=180,
                 check=False,
+                env={name: os.environ[name] for name in _VERIFIER_ENV if name in os.environ},
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"buyer-local nvattest execution failed: {exc}") from exc
@@ -144,6 +158,10 @@ def _verify_appraised_claims(
         "x-nvidia-gpu-driver-version": policy["driver_version"],
         "x-nvidia-gpu-vbios-version": policy["vbios_version"],
     }
+    # A policy may accept any unit of an approved model. The unit must still identify itself.
+    if policy["ueid"] == "*":
+        _require(isinstance(claims.get("ueid"), str) and bool(claims["ueid"]), "ueid")
+        del expected["ueid"]
     for name, value in expected.items():
         _require(type(claims.get(name)) is type(value) and claims.get(name) == value, name)
     _require(claims.get("secboot") is True, "GPU secure boot is not enabled")
@@ -228,7 +246,7 @@ def verify_gpu_evidence(
     """Locally appraise one GPU evidence item against an explicit buyer policy.
 
     The caller must run this only after authenticating the TDX quote which binds
-    the same fresh challenge, meter address and live TLS SPKI.
+    the same fresh challenge, meter address, live TLS SPKI and E2EE key.
     """
     if not isinstance(report, Mapping):
         raise ValueError("GPU attestation report must be a mapping")
@@ -238,7 +256,12 @@ def verify_gpu_evidence(
     if not isinstance(challenge, bytes):
         raise ValueError("GPU attestation challenge must be bytes")
     challenge_b = challenge
-    expected_nonce = gpu_report_data(meter_address, tls_spki_sha256, challenge_b)
+    expected_nonce = gpu_report_data(
+        meter_address,
+        tls_spki_sha256,
+        _decode_hex(report.get("e2ee_x25519_pubkey"), "E2EE key", 32),
+        challenge_b,
+    )
     if _decode_hex(report.get("nonce"), "challenge", len(challenge_b)) != challenge_b:
         raise ValueError("GPU evidence is not bound to the fresh buyer challenge")
     try:

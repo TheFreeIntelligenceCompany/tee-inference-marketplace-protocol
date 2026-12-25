@@ -34,7 +34,7 @@ npx phala deploy --name timp-mainnet --compose compose.rendered.yml --env /path/
   --no-dev-os --no-public-logs --public-tcbinfo --secure-time --wait
 ```
 
-`--no-public-logs` matters: Phala publishes container logs by default. A new app gets a new URL, meter key and TLS key.
+`--no-public-logs` matters: Phala publishes container logs by default. A new app gets a new URL. The meter, TLS and E2EE keys change at every start; clients take them from the hardware quote.
 
 ## 4. Record and apply the measurements
 
@@ -49,19 +49,45 @@ uv run --extra dcap python scripts/dump_enclave_pins.py \
 python3 scripts/apply_mainnet_pins.py --config deployments/base-mainnet-release.json
 ```
 
-`dump_enclave_pins.py` checks the quote with Intel, and checks that the machine runs exactly `compose.rendered.yml`, before it writes anything. `apply_mainnet_pins.py` updates the SDK, installers, web chat, relay, Mac app and skill. Until it runs, those clients refuse to connect to mainnet because `RTMR0` to `RTMR2` are not set. Commit the result.
+`dump_enclave_pins.py` checks the quote with Intel, and checks that the machine runs exactly `compose.rendered.yml`, before it writes anything. `apply_mainnet_pins.py` updates the SDK, installers, web chat, relay, Mac app and skill. Until it runs, those clients refuse to connect to mainnet because `RTMR0` to `RTMR3` are not set. Commit the result.
 
 ## 5. Publish the client package
 
-The installers download `timp-protocol-v0.2.0.tar.gz`. Build it from the commit that has the measurements, from the repository root:
+The installers download `timp-protocol-v0.2.0.tar.gz` and refuse to install until `demo/setup.sh` carries its SHA-256. Do this in order, from the repository root.
 
-```bash
-git archive --format=tar.gz -o timp-protocol-v0.2.0.tar.gz HEAD protocol
-gh release create v0.2.0-timp timp-protocol-v0.2.0.tar.gz -R TheFreeIntelligenceCompany/nanocode-timp --latest=false --title "TIMP client v0.2.0"
-```
+1. Commit the measurements from step 4. Build the package from that commit. It must contain `protocol/uv.lock`, because setup runs `uv sync --locked`:
 
-`v0.1.0` has none of the mainnet checks, so publish this before the new `setup.sh` goes live.
+   ```bash
+   (cd protocol && uv lock --check)
+   git archive --format=tar.gz -o timp-protocol-v0.2.0.tar.gz HEAD protocol
+   tar -tzf timp-protocol-v0.2.0.tar.gz | grep -x protocol/uv.lock
+   shasum -a 256 timp-protocol-v0.2.0.tar.gz
+   ```
+
+2. Put the digest in `PROTOCOL_SHA256=""` in `demo/setup.sh`, copy that file over `skills/timp/scripts/setup.sh`, and commit both. A test checks that the two files are identical.
+
+3. Upload the same tarball file:
+
+   ```bash
+   gh release create v0.2.0-timp timp-protocol-v0.2.0.tar.gz -R TheFreeIntelligenceCompany/nanocode-timp --latest=false --title "TIMP client v0.2.0"
+   ```
+
+4. Publish the `setup.sh` from step 2 only after the release exists. `v0.1.0` has none of the mainnet checks.
 
 ## 6. Start the keeper, then the relay and site
 
-`dump_enclave_pins.py` prints the keeper's environment variables. Fund the keeper address with Base ETH first. It refuses to start with none and reports `low_gas` below 0.001 ETH. Run one paid request and confirm its settlement before publishing `demo/` to GitHub Pages.
+`dump_enclave_pins.py` prints the machine's `keeper.json` entry. Run the keeper with that file (`spec/MARKET.md`, "Getting paid"). Its environment needs `TIMP_RPC_URL`, `TIMP_CONTRACT_ADDRESS`, `TIMP_EXPECTED_CHAIN_ID=8453` and `TIMP_KEEPER_PRIVATE_KEY`.
+
+The meter key and the TLS key are new at each start of the machine, so no client, release file or `keeper.json` holds them. The keeper follows restarts by itself. The deployment in section 3 has a key service and encrypted variables, so no market policy can approve it (a policy approves only a machine that starts empty). Its entry therefore holds `payee` and the five `measurements` from step 4:
+
+```json
+{"https://<app-id>-8788s.<gateway>": {
+  "outbox_token": "<TIMP_OUTBOX_TOKEN>",
+  "payee": "0xYourProviderAddress",
+  "measurements": {"mrtd": "…", "rtmr0": "…", "rtmr1": "…", "rtmr2": "…", "rtmr3": "…"}
+}}
+```
+
+At its start, and when the machine shows another TLS key (at most once a minute), the keeper has Intel verify the machine against these values, takes the meter and TLS key from the verified report, and sends the outbox token only to that machine. Jobs that the meter of an earlier start signed are still settled, if the machine kept its disk. Run step 4 again and replace `measurements` only when you deploy another image, compose file or instance type. A list of values per register accepts the old and the new machine during such a change. The keeper needs the extra `dcap`.
+
+Fund the keeper address with Base ETH first. It refuses to start with none and reports `low_gas` below 0.001 ETH. Run one paid request and confirm its settlement before publishing `demo/` to GitHub Pages.

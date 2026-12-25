@@ -14,7 +14,8 @@ read_token() {
   elif [ -f "$HOME/.typo/timp/proxy.token" ]; then
     tr -d ' \r\n' < "$HOME/.typo/timp/proxy.token"
   else
-    printf 'timp-local'
+    echo "timp-helper: no proxy token. Start the proxy with protocol/scripts/timp-up-sepolia.sh, or set TIMP_API_KEY to its token." >&2
+    return 1
   fi
 }
 

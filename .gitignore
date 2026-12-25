@@ -3,3 +3,10 @@ __pycache__/
 *.py[cod]
 .venv*/
 .DS_Store
+protocol/contracts/cache/
+protocol/contracts/out/
+protocol/contracts/broadcast/
+.hypothesis/
+*.egg-info/
+protocol/keeper/config/
+protocol/keeper/keeper.env

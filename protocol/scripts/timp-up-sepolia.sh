@@ -2,7 +2,16 @@
 set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${TIMP_PORT:-18799}"
-export TIMP_PROXY_TOKEN="${TIMP_PROXY_TOKEN:-timp-local}"
+# A random token of this user, shared with the helpers. Only this user can read the file.
+if [[ -z "${TIMP_PROXY_TOKEN:-}" ]]; then
+  TOKEN_FILE="$HOME/.typo/timp/proxy.token"
+  if [[ ! -s "$TOKEN_FILE" ]]; then
+    (umask 077; mkdir -p "$HOME/.typo/timp"; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$TOKEN_FILE")
+  fi
+  chmod 600 "$TOKEN_FILE"
+  TIMP_PROXY_TOKEN="$(cat "$TOKEN_FILE")"
+fi
+export TIMP_PROXY_TOKEN
 
 EXTRA_ARGS=()
 if [[ "${TIMP_DEV_ATTESTATION:-0}" == "1" ]]; then

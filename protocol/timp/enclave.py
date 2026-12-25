@@ -23,7 +23,6 @@ import secrets
 import shutil
 import socket
 import subprocess
-import threading
 import time
 from typing import Any
 
@@ -32,15 +31,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from eth_utils import keccak, to_checksum_address
 
-from timp.wire import HALF_ORDER, address_from_privkey, sign_digest
+from timp.wire import address_from_privkey, sign_digest
 
 DEFAULT_DSTACK_SOCKET = "/var/run/dstack.sock"
 DEFAULT_ATTESTATION_TTL_SECONDS = 300
-DEFAULT_DSTACK_TLS_KEY_PATH = "timp/v1/tls-key"
-REPORT_DATA_SCHEME_V0 = "timp.attest.v0"
-REPORT_DATA_SCHEME_V1 = "timp.attest.v1"
-_REPORT_DATA_PREFIX_V1 = b"timp.attest.v1\x00"
-_SECP256R1_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+REPORT_DATA_SCHEME = "timp.attest.v2"
+_REPORT_DATA_PREFIX = b"timp.attest.v2\x00"
 _GPU_POLICY_FIELDS = ("ueid", "hwmodel", "driver_version", "vbios_version")
 
 
@@ -68,12 +64,13 @@ def _require_nonce(nonce: bytes) -> bytes:
     return bytes(nonce)
 
 
-def _require_tls_pubkey_sha256(tls_pubkey_sha256: bytes | None) -> bytes | None:
-    if tls_pubkey_sha256 is None:
-        return None
-    if not isinstance(tls_pubkey_sha256, (bytes, bytearray)) or len(tls_pubkey_sha256) != 32:
-        raise ValueError("tls_pubkey_sha256 must be exactly 32 bytes")
-    return bytes(tls_pubkey_sha256)
+def _key_32(value: bytes | None, name: str) -> bytes:
+    """A 32-byte key or key hash. `None` is 32 zero bytes, which only local development uses."""
+    if value is None:
+        return bytes(32)
+    if not isinstance(value, (bytes, bytearray)) or len(value) != 32:
+        raise ValueError(f"{name} must be exactly 32 bytes")
+    return bytes(value)
 
 
 def _address_bytes(address: str) -> bytes:
@@ -86,19 +83,19 @@ def compute_report_data(
     nonce: bytes,
     *,
     tls_pubkey_sha256: bytes | None = None,
+    e2ee_pubkey: bytes | None = None,
 ) -> bytes:
-    """Compute the 32-byte attestation binding.
+    """Compute the 32-byte `timp.attest.v2` binding that the hardware quote carries.
 
-    - Without `tls_pubkey_sha256` (`timp.attest.v0`): `sha256(address_bytes || nonce)`.
-    - With `tls_pubkey_sha256` (`timp.attest.v1`):
-      `sha256(b"timp.attest.v1\\x00" || address_bytes || tls_pubkey_sha256 || nonce)`.
+    `sha256(b"timp.attest.v2\\x00" || meter || tls_spki_sha256 || e2ee_x25519_pubkey || nonce)`.
     """
-    addr_b = _address_bytes(address)
-    nonce_b = _require_nonce(nonce)
-    tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
-    if tls_fp is not None:
-        return hashlib.sha256(_REPORT_DATA_PREFIX_V1 + addr_b + tls_fp + nonce_b).digest()
-    return hashlib.sha256(addr_b + nonce_b).digest()
+    return hashlib.sha256(
+        _REPORT_DATA_PREFIX
+        + _address_bytes(address)
+        + _key_32(tls_pubkey_sha256, "tls_pubkey_sha256")
+        + _key_32(e2ee_pubkey, "e2ee_pubkey")
+        + _require_nonce(nonce)
+    ).digest()
 
 
 def _parse_quote_payload(raw_quote: Any) -> bytes | None:
@@ -166,8 +163,9 @@ class MeterSigner(ABC):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
-        """Produce an attestation report binding `self.address`, optional TLS key, and `nonce`."""
+        """Produce an attestation report binding `self.address`, the TLS and E2EE keys, and `nonce`."""
 
 
 class LocalDevSigner(MeterSigner):
@@ -213,11 +211,12 @@ class LocalDevSigner(MeterSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
         nonce_b = _require_nonce(nonce)
-        tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
-        scheme = REPORT_DATA_SCHEME_V1 if tls_fp is not None else REPORT_DATA_SCHEME_V0
-        report_data = compute_report_data(self._address, nonce_b, tls_pubkey_sha256=tls_fp)
+        report_data = compute_report_data(
+            self._address, nonce_b, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey
+        )
         now = int(time.time())
         body = {
             "mode": "dev-software",
@@ -229,8 +228,9 @@ class LocalDevSigner(MeterSigner):
             "model_id": self.model_id,
             "measurement": self.measurement,
             "nonce": "0x" + nonce_b.hex(),
-            "report_data_scheme": scheme,
-            "tls_pubkey_sha256": ("0x" + tls_fp.hex()) if tls_fp is not None else None,
+            "report_data_scheme": REPORT_DATA_SCHEME,
+            "tls_pubkey_sha256": ("0x" + bytes(tls_pubkey_sha256).hex()) if tls_pubkey_sha256 is not None else None,
+            "e2ee_x25519_pubkey": "0x" + _key_32(e2ee_pubkey, "e2ee_pubkey").hex(),
             "report_data": "0x" + report_data.hex(),
             "issued_at": now,
             "expires_at": now + self.ttl_seconds,
@@ -260,72 +260,14 @@ class _UnixSocketHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def _derive_secp256k1_from_seed(seed: bytes, context: bytes) -> SigningKey:
-    """Deterministically derive a valid secp256k1 private key from enclave root seed."""
-    counter = 0
-    while True:
-        candidate = hashlib.sha256(
-            b"TIMP/DstackMeterKey/v1/" + context + counter.to_bytes(4, "big") + seed
-        ).digest()
-        scalar = int.from_bytes(candidate, "big")
-        if 0 < scalar < HALF_ORDER * 2:
-            try:
-                return SigningKey(candidate)
-            except Exception:
-                pass
-        counter += 1
-        if counter > 64:
-            raise RuntimeError("failed to derive valid secp256k1 key from dstack seed")
-
-
-def _derive_p256_pem_from_seed(seed: bytes, context: bytes) -> bytes:
-    """Deterministically derive a valid ECDSA P-256 private key PEM from enclave root seed."""
-    counter = 0
-    while True:
-        candidate = hashlib.sha256(
-            b"TIMP/DstackTlsKey/v1/" + context + counter.to_bytes(4, "big") + seed
-        ).digest()
-        scalar = int.from_bytes(candidate, "big")
-        if 0 < scalar < _SECP256R1_ORDER:
-            try:
-                priv_key = ec.derive_private_key(scalar, ec.SECP256R1())
-                return priv_key.private_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PrivateFormat.PKCS8,
-                    encryption_algorithm=serialization.NoEncryption(),
-                )
-            except Exception:
-                pass
-        counter += 1
-        if counter > 64:
-            raise RuntimeError("failed to derive valid P-256 TLS key from dstack seed")
-
-
-def _extract_dstack_seed(resp: dict[str, Any]) -> bytes:
-    """Extract raw key derivation seed bytes from a dstack GetKey / DeriveKey response."""
-    raw_key = resp.get("key") or resp.get("derived_key") or resp.get("asUint8Array")
-    if isinstance(raw_key, str):
-        raw_clean = raw_key[2:] if raw_key.startswith(("0x", "0X")) else raw_key
-        try:
-            seed = bytes.fromhex(raw_clean)
-        except ValueError:
-            seed = base64.b64decode(raw_key)
-    elif isinstance(raw_key, list):
-        seed = bytes(raw_key)
-    else:
-        raise RuntimeError("dstack key derivation response missing key material")
-    if len(seed) < 32:
-        raise RuntimeError(f"dstack derived key too short ({len(seed)} bytes)")
-    return seed
-
-
 class DstackTdxSigner(MeterSigner):
     """Production Intel TDX CVM signer adapter for Phala dstack.
 
     Connects to the dstack guest agent Unix socket (`/var/run/dstack.sock` or
     `DSTACK_SOCKET`) to:
-    1. Derive a deterministic secp256k1 meter key held in CVM process memory
-       from the TDX CVM root key (`/GetKey` with fallback to `/prpc/Tappd.DeriveKey`).
+    1. Make a new random secp256k1 meter key, and a new TLS key, at each start. They exist only in this
+       process. Keys derived by dstack belong to the app, whose owner can later run other software under
+       it and ask for them again.
     2. Fetch a live Intel TDX quote (`/GetQuote` with fallback to `/prpc/Tappd.TdxQuote`)
        with 64-byte `report_data = report_data_32 || 0x00*32`.
     3. Optionally collect NVIDIA Confidential Computing GPU attestation evidence
@@ -336,21 +278,20 @@ class DstackTdxSigner(MeterSigner):
     replace buyer verification.
     """
 
+    ephemeral_keys = True  # Every start has its own keys: see the docstring.
+
     def __init__(
         self,
         *,
         socket_path: str | None = None,
-        key_path: str = "timp/v1/meter",
-        key_subject: str = "timp-meter-secp256k1",
         model_id: str = "",
         enable_gpu_attestation: bool = True,
         nvattest_bin: str = "nvattest",
         gpu_verifier: str | None = None,
         timeout: float = 15.0,
     ) -> None:
+        self._app_compose: str | None = None
         self.socket_path = socket_path or os.environ.get("DSTACK_SOCKET", DEFAULT_DSTACK_SOCKET)
-        self.key_path = key_path
-        self.key_subject = key_subject
         self.model_id = model_id
         self.enable_gpu_attestation = enable_gpu_attestation
         self.nvattest_bin = nvattest_bin
@@ -365,10 +306,8 @@ class DstackTdxSigner(MeterSigner):
             else None
         )
         self.timeout = timeout
-        self._key: SigningKey | None = None
-        self._address: str | None = None
-        self._key_chain: list[str] = []
-        self._key_lock = threading.Lock()
+        self._key = SigningKey()
+        self._address = address_from_privkey(self._key)
 
     def _dstack_post(self, endpoints: tuple[str, ...], payload: dict[str, Any]) -> dict[str, Any]:
         if not os.path.exists(self.socket_path):
@@ -406,56 +345,32 @@ class DstackTdxSigner(MeterSigner):
                 conn.close()
         raise RuntimeError(f"dstack request failed on {endpoints}: {last_error}")
 
-    def _ensure_key(self) -> SigningKey:
-        if self._key is not None:
-            return self._key
-        with self._key_lock:
-            if self._key is not None:
-                return self._key
-            resp = self._dstack_post(
-                ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
-                {"path": self.key_path, "purpose": self.key_subject, "subject": self.key_subject},
-            )
-            seed = _extract_dstack_seed(resp)
-
-            context = f"{self.key_path}:{self.key_subject}".encode("utf-8")
-            key = _derive_secp256k1_from_seed(seed, context)
-            address = address_from_privkey(key)
-            chain = resp.get("signature_chain") or resp.get("certificate_chain") or []
-            if isinstance(chain, list):
-                self._key_chain = [str(item) for item in chain]
-            self._address = address
-            self._key = key
-            return key
-
-    def derive_tls_key_pem(
-        self,
-        *,
-        key_path: str = DEFAULT_DSTACK_TLS_KEY_PATH,
-        key_subject: str = "timp-tls-p256",
-    ) -> bytes:
-        """Deterministically derive an ECDSA P-256 TLS private key PEM via dstack GetKey.
-
-        Using a stable dstack root-derived key ensures the enclave's TLS SPKI pin
-        survives container restarts without invalidating buyer-pinned channels.
-        """
-        resp = self._dstack_post(
-            ("/GetKey", "/prpc/Dstack.GetKey", "/prpc/Tappd.DeriveKey"),
-            {"path": key_path, "purpose": key_subject, "subject": key_subject},
+    def new_tls_key_pem(self) -> bytes:
+        """Return a new random ECDSA P-256 TLS private key, for the reason given in the class docstring."""
+        return ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
         )
-        seed = _extract_dstack_seed(resp)
-        context = f"{key_path}:{key_subject}".encode("utf-8")
-        return _derive_p256_pem_from_seed(seed, context)
 
     @property
     def address(self) -> str:
-        self._ensure_key()
-        assert self._address is not None
         return self._address
 
     def sign_digest(self, digest: bytes) -> bytes:
-        key = self._ensure_key()
-        return sign_digest(key, digest)
+        return sign_digest(self._key, digest)
+
+    def app_compose(self) -> str | None:
+        """Return the deployed configuration document. Buyers compare it with the hash in RTMR3."""
+        if self._app_compose is None:
+            try:
+                info = self._dstack_post(("/Info", "/prpc/Dstack.Info", "/prpc/Tappd.Info"), {})
+                tcb = info.get("tcb_info")
+                tcb = json.loads(tcb) if isinstance(tcb, str) and tcb else tcb or {}
+                self._app_compose = info.get("app_compose") or tcb.get("app_compose")
+            except (RuntimeError, ValueError, AttributeError):
+                return None
+        return self._app_compose
 
     def _collect_gpu_evidence(self, report_data_hex: str) -> dict[str, Any] | None:
         if not self.enable_gpu_attestation:
@@ -589,13 +504,12 @@ class DstackTdxSigner(MeterSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
-        self._ensure_key()
-        assert self._address is not None
         nonce_b = _require_nonce(nonce)
-        tls_fp = _require_tls_pubkey_sha256(tls_pubkey_sha256)
-        scheme = REPORT_DATA_SCHEME_V1 if tls_fp is not None else REPORT_DATA_SCHEME_V0
-        report_data_32 = compute_report_data(self._address, nonce_b, tls_pubkey_sha256=tls_fp)
+        report_data_32 = compute_report_data(
+            self._address, nonce_b, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey
+        )
         # Intel TDX report_data is 64 bytes: place SHA-256 binding in the first 32 bytes.
         report_data_64 = report_data_32 + b"\x00" * 32
         quote_resp = self._dstack_post(
@@ -620,17 +534,17 @@ class DstackTdxSigner(MeterSigner):
             ),
             "meter_address": self._address,
             "model_id": self.model_id,
-            "key_path": self.key_path,
             "nonce": "0x" + nonce_b.hex(),
-            "report_data_scheme": scheme,
-            "tls_pubkey_sha256": ("0x" + tls_fp.hex()) if tls_fp is not None else None,
+            "report_data_scheme": REPORT_DATA_SCHEME,
+            "tls_pubkey_sha256": ("0x" + bytes(tls_pubkey_sha256).hex()) if tls_pubkey_sha256 is not None else None,
+            "e2ee_x25519_pubkey": "0x" + _key_32(e2ee_pubkey, "e2ee_pubkey").hex(),
             "report_data": "0x" + report_data_32.hex(),
             "report_data_64": "0x" + report_data_64.hex(),
             "issued_at": int(time.time()),
             "tdx_quote": raw_quote if quote_collected else None,
             "tdx_quote_bytes": len(parsed_quote) if parsed_quote is not None else 0,
             "event_log": quote_resp.get("event_log"),
-            "key_certificate_chain": list(self._key_chain),
+            "app_compose": self.app_compose(),
             "gpu_evidence": gpu_evidence,
         }
 
@@ -638,11 +552,9 @@ class DstackTdxSigner(MeterSigner):
 __all__ = [
     "DEFAULT_ATTESTATION_TTL_SECONDS",
     "DEFAULT_DSTACK_SOCKET",
-    "DEFAULT_DSTACK_TLS_KEY_PATH",
     "DstackTdxSigner",
     "LocalDevSigner",
     "MeterSigner",
-    "REPORT_DATA_SCHEME_V0",
-    "REPORT_DATA_SCHEME_V1",
+    "REPORT_DATA_SCHEME",
     "compute_report_data",
 ]

@@ -2,7 +2,7 @@
 #
 # Serves TWO verified confidential models side-by-side on a single H200 with:
 #   - Per-buyer isolated vLLM prefix caching (`TIMP_PREFIX_CACHING_ENABLED=1` + `TIMP_SEND_CACHE_SALT=1`)
-#   - `TIMP-E2EE-v1` blind-proxy end-to-end encryption
+#   - `TIMP-E2EE-v2` blind-proxy end-to-end encryption
 #   - Joint Intel TDX v4 + NVIDIA H200 CC attestation
 #
 # Ports (Phala L4 SNI TLS passthrough):
@@ -191,7 +191,7 @@ services:
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_EPHEMERAL_KEYS: "1"
       TIMP_REQUIRE_GPU_ATTESTATION: "0"
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
@@ -260,7 +260,7 @@ services:
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_EPHEMERAL_KEYS: "1"
       TIMP_REQUIRE_GPU_ATTESTATION: "0"
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"

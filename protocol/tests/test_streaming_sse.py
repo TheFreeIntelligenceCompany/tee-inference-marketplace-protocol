@@ -198,7 +198,7 @@ class TestStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=32,
+                    channel_id=fx["channel_id"], max_tokens=32,
                     temperature=0.0,
                 )
             )
@@ -258,7 +258,7 @@ class TestStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=24,
+                    channel_id=fx["channel_id"], max_tokens=24,
                     idempotency_key=idem_key,
                 )
             )
@@ -270,7 +270,7 @@ class TestStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     messages,
-                    max_tokens=24,
+                    channel_id=fx["channel_id"], max_tokens=24,
                     idempotency_key=idem_key,
                 )
             )
@@ -414,7 +414,7 @@ class TestStreamingSSE(unittest.TestCase):
             reader_sk: X25519PrivateKey = fx["reader_sk"]
             messages = [{"role": "user", "content": "Verify outbox recovery payload for stream"}]
 
-            chunks = list(wallet.chat_completions_stream(MODEL_ID, messages, max_tokens=28))
+            chunks = list(wallet.chat_completions_stream(MODEL_ID, messages, channel_id=fx["channel_id"], max_tokens=28))
             streamed_text = "".join(
                 c["choices"][0]["delta"].get("content", "")
                 for c in chunks
@@ -469,7 +469,7 @@ class TestStreamingSSE(unittest.TestCase):
                     wallet.chat_completions_stream(
                         MODEL_ID,
                         messages,
-                        max_tokens=16,
+                        channel_id=fx["channel_id"], max_tokens=16,
                         provider_stream_caller=_truncated_stream,
                     )
                 )
@@ -565,7 +565,7 @@ class TestStreamingSSE(unittest.TestCase):
                 wallet.chat_completions_stream(
                     MODEL_ID,
                     [{"role": "user", "content": secret_marker}],
-                    max_tokens=24,
+                    channel_id=fx["channel_id"], max_tokens=24,
                     idempotency_key="no-plaintext-on-disk-1",
                 )
             )
@@ -616,7 +616,7 @@ class TestStreamingSSE(unittest.TestCase):
                     wallet.chat_completions_stream(
                         MODEL_ID,
                         messages,
-                        max_tokens=16,
+                        channel_id=fx["channel_id"], max_tokens=16,
                         provider_stream_caller=_inject_trailing_chunk,
                     )
                 )
@@ -648,7 +648,7 @@ class TestStreamingSSE(unittest.TestCase):
                     wallet.chat_completions_stream(
                         MODEL_ID,
                         messages,
-                        max_tokens=16,
+                        channel_id=fx["channel_id"], max_tokens=16,
                         provider_stream_caller=_inject_spoofed_reasoning,
                     )
                 )
@@ -1043,8 +1043,9 @@ class TestStreamingSSE(unittest.TestCase):
                     nonce: bytes,
                     *,
                     tls_pubkey_sha256: bytes | None = None,
+                    e2ee_pubkey: bytes | None = None,
                 ) -> dict[str, Any]:
-                    report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                    report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                     report["gpu_evidence"] = dict(self._gpu_evidence)
                     return report
 
