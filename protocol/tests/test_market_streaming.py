@@ -169,6 +169,29 @@ def test_sealed_request_is_answered_in_one_piece(market: LocalMarket, item: Prov
     assert opened["content"] == ANSWER
 
 
+def test_sealed_stream_from_a_fixed_provider_is_answered_in_one_piece_too(
+    market: LocalMarket, item: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read live, its pieces never equal the signed answer: it would fail after it was paid."""
+    client = market.buyer()
+    user, enclave = X25519PrivateKey.generate(), item.service._e2ee_privkey.public_key
+    sealed = seal_e2ee_request(enclave_pubkey=enclave, client_privkey=user, messages=ASK, request_id="r")
+    result = client.chat(market.model, sealed, max_tokens=64)
+    monkeypatch.setattr(client, "_registry", None)  # as with fixed addresses and no execution profile
+    monkeypatch.setattr(client, "chat", lambda **_request: result)
+    seen, error = read(client.chat_stream(market.model, sealed, max_tokens=64))
+    assert error is None and text_of(seen) == result.content
+    opened = open_e2ee_payload(
+        client_privkey=user, expected_enclave_pubkey=enclave, wire_text=text_of(seen), expected_request_id="r"
+    )
+    assert opened["content"] == ANSWER
+
+    before = len(jobs_of(item, client))
+    with pytest.raises(ValueError, match="cannot be streamed"):
+        next(client._wallet.chat_completions_stream(market.model, sealed, max_tokens=64, channel_id=bytes(32)))
+    assert len(jobs_of(item, client)) == before
+
+
 def test_longest_live_answer_arrives(market: LocalMarket, item: Provider) -> None:
     seen, error = read(
         market.buyer().chat_stream(market.model, [{"role": "user", "content": "word " * 5_000}], max_tokens=4_000)

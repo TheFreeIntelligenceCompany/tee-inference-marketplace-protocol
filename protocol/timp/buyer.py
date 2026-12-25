@@ -49,6 +49,7 @@ from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound
 
+from timp.e2ee import is_e2ee_messages
 from timp.enclave import REPORT_DATA_SCHEME, compute_report_data
 from timp.execution_recovery import _settlement_entry
 from timp.recovery import (
@@ -4644,6 +4645,8 @@ class BuyerWallet:
             raise ValueError("model must be a non-empty string")
         if not isinstance(messages, Sequence) or not messages or not all(isinstance(m, Mapping) for m in messages):
             raise ValueError("messages must be a non-empty sequence of message mappings")
+        if is_e2ee_messages(messages):
+            raise ValueError("a sealed request cannot be streamed: its pieces cannot be compared with the signed answer")
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer")
         if temperature is not None and (isinstance(temperature, bool) or not isinstance(temperature, (int, float))):

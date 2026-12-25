@@ -3291,7 +3291,8 @@ class TimpClient:
         if (open_market or (self._registry is not None and not self.config.provider_urls)) and not sealed:
             yield from self._live_answer(**request)
             return
-        if open_market or self._must_buffer_stream(existing_caller_idem, model, provider_url):
+        # So every sealed request is answered in one piece, which the user's own client opens and checks.
+        if open_market or sealed or self._must_buffer_stream(existing_caller_idem, model, provider_url):
             result = self.chat(**request)
             yield from _completion_to_sse_chunk_dicts(
                 result.raw_response,

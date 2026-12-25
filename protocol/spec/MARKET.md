@@ -164,6 +164,8 @@ These ship in the provider image, so a market launch needs a new image build.
   request, the finish reason outside the box is `stop` where the one inside is `tool_calls`, and an invalid
   setting inside the box gets the same error as a box that cannot be opened. With strict settings the model
   server gets the settings of the sealed part.
+  `timp up` answers a sealed streaming request in one piece: one delta holds the whole sealed `response`,
+  because the payer cannot compare sealed chunks with the signed answer. Clients must accept that form.
 - **Text only.** Images, video, audio and files are refused before any money is held. Of each message only
   `role`, `content`, `name`, `tool_calls`, `tool_call_id` and the reasoning fields reach the model server.
 - **Time limit.** A request that takes longer than the time limit of the model server ends there, and what
