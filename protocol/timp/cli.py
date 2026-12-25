@@ -40,6 +40,7 @@ from timp.buyer import (
 from timp.client import (
     _MAX_OUTPUT_TOKENS,
     ExpiredAuthorizationError,
+    ProviderBusyError,
     IdempotencyConflictError,
     InsufficientBalanceError,
     InsufficientBudgetError,
@@ -426,6 +427,10 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         elif isinstance(exc, ExpiredAuthorizationError):
             # OpenAI's libraries repeat a 409 by themselves.
             self._send_error_json(409, text, "authorization_expired", {"x-should-retry": "false"})
+        elif isinstance(exc, ProviderBusyError):
+            # A retry is the same job only with the same key. Without one it would be a new, second job.
+            retry = "true" if self._idempotency_key() else "false"
+            self._send_error_json(429, text, "provider_busy", {"x-should-retry": retry})
         elif isinstance(exc, ProviderNotFoundError):
             self._send_error_json(404, text, "model_not_found")
         elif isinstance(exc, InsufficientBudgetError):

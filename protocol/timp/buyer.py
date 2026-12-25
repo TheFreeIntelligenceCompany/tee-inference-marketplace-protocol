@@ -17,6 +17,7 @@ import asyncio
 import base64
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import functools
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -559,6 +560,48 @@ class ProviderHTTPError(RuntimeError):
             body = None
         code = body.get("error") if isinstance(body, dict) else None
         self.code = code if isinstance(code, str) else None
+
+
+# The provider refused before it started the work, for a reason that passes. Sending the same voucher
+# and job again is safe, and it is the only way to finish the job without paying for a second one.
+_NOT_STARTED_CODES = frozenset(
+    {
+        "channel_busy",
+        "server_busy",
+        "stale_channel_snapshot",
+        "reorg_detected",
+        "anchor_mismatch",
+        "insufficient_confirmations",
+        "missing_anchor_hash",
+    }
+)
+
+
+def is_busy(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, ProviderHTTPError):
+            return exc.status in (409, 429, 503) and exc.code in _NOT_STARTED_CODES
+        exc = exc.__cause__
+    return False
+
+
+def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
+    """Send the same request again, with growing pauses, while the provider cannot start it."""
+
+    @functools.wraps(send)
+    def resend(*args: Any, timeout: float = 120.0, **kwargs: Any) -> Any:
+        give_up = time.monotonic() + timeout
+        pause = 0.25
+        while True:
+            try:
+                return send(*args, timeout=timeout, **kwargs)
+            except ProviderHTTPError as exc:
+                if not is_busy(exc) or time.monotonic() + pause >= give_up:
+                    raise
+            time.sleep(pause)
+            pause = min(pause * 2, 5.0)
+
+    return resend
 
 
 class ChannelFundingError(RuntimeError):
@@ -3841,6 +3884,18 @@ class BuyerWallet:
                 self._db.execute("ROLLBACK")
                 raise
 
+    def release_unsent_job(self, job_id: bytes) -> None:
+        """Forget a voucher that never left this machine. Nobody else has its signature."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("DELETE FROM idempotency_records WHERE job_id = ? AND status = 'pending'", (job_id,))
+                self._db.execute("UPDATE vouchers SET status = 'expired' WHERE job_id = ? AND status = 'pending'", (job_id,))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
     def record_idempotent_delivery(
         self,
         idempotency_key: str,
@@ -4555,7 +4610,7 @@ class BuyerWallet:
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
-        channel_id: bytes | str | None = None,
+        channel_id: bytes | str,
         idempotency_key: str | None = None,
         ceiling: int | None = None,
         voucher_ttl: int = 7200,
@@ -4648,51 +4703,24 @@ class BuyerWallet:
                 voucher = existing.voucher
                 voucher_sig = existing.voucher_sig
 
+        newly_signed = False
         if voucher is None:
+            newly_signed = True
             now = int(time.time())
-            if channel_id is not None:
-                selected = self.get_channel(channel_id)
-                if selected.closed or selected.deadline <= now:
-                    raise ValueError("specified channel is closed or expired")
-                eff_ceiling = (
-                    int(ceiling)
-                    if ceiling is not None
-                    else compute_worst_case_ceiling(
-                        normalized_messages,
-                        max_tokens,
-                        selected.rates,
-                        prompt_estimator=estimator,
-                        tools=normalized_tools,
-                    )
+            selected = self.get_channel(channel_id)
+            if selected.closed or selected.deadline <= now:
+                raise ValueError("specified channel is closed or expired")
+            eff_ceiling = (
+                int(ceiling)
+                if ceiling is not None
+                else compute_worst_case_ceiling(
+                    normalized_messages,
+                    max_tokens,
+                    selected.rates,
+                    prompt_estimator=estimator,
+                    tools=normalized_tools,
                 )
-            else:
-                candidates = self.list_channels(model=model, active_only=True, now=now)
-                if not candidates:
-                    raise InsufficientChannelCapacityError(f"no active funded channel for model {model!r}")
-                candidates.sort(
-                    key=lambda c: (0 if c.model == model else 1, -self.channel_capacity(c.channel_id))
-                )
-                eff_ceiling = 0
-                for ch in candidates:
-                    est = (
-                        int(ceiling)
-                        if ceiling is not None
-                        else compute_worst_case_ceiling(
-                            normalized_messages,
-                            max_tokens,
-                            ch.rates,
-                            prompt_estimator=estimator,
-                            tools=normalized_tools,
-                        )
-                    )
-                    if self.channel_capacity(ch.channel_id) >= est:
-                        selected = ch
-                        eff_ceiling = est
-                        break
-                if selected is None:
-                    raise InsufficientChannelCapacityError(
-                        f"insufficient channel capacity for model {model!r}"
-                    )
+            )
 
             valid_until = min(now + voucher_ttl, selected.deadline)
             if valid_until <= now:
@@ -4731,6 +4759,7 @@ class BuyerWallet:
                     request_salt=request_salt,
                     job_id=bound_job_id,
                 )
+                newly_signed = created
                 if not created:
                     if idem_rec.status == "delivered" and idem_rec.response_json is not None:
                         cached_completion = json.loads(idem_rec.response_json)
@@ -4819,14 +4848,19 @@ class BuyerWallet:
             except TLSPinMismatchError:
                 if eff_verifier is None:
                     raise
-                rotated_pin, _ = self.enroll_provider_tls_pin(
-                    selected.provider_url,
-                    expected_meter_addr=selected.meter_addr,
-                    timeout=timeout,
-                    cafile=cafile,
-                    attestation_verifier=eff_verifier,
-                    allow_unverified_dev_attestation=False,
-                )
+                try:
+                    rotated_pin, _ = self.enroll_provider_tls_pin(
+                        selected.provider_url,
+                        expected_meter_addr=selected.meter_addr,
+                        timeout=timeout,
+                        cafile=cafile,
+                        attestation_verifier=eff_verifier,
+                        allow_unverified_dev_attestation=False,
+                    )
+                except ProviderRestartedError:
+                    if newly_signed:  # The connection was refused, so the voucher never left.
+                        self.release_unsent_job(voucher.job)
+                    raise
                 stream_iter = default_provider_infer_stream(
                     selected.provider_url,
                     infer_payload,
@@ -4910,6 +4944,7 @@ class BuyerWallet:
 # ---------------------------------------------------------------------------
 
 
+@_resend_while_busy
 def default_provider_infer(
     provider_url: str,
     payload: Mapping[str, Any],
@@ -5028,6 +5063,7 @@ def default_provider_infer(
     return parsed
 
 
+@_resend_while_busy
 def default_provider_infer_stream(
     provider_url: str,
     payload: Mapping[str, Any],
@@ -5792,8 +5828,22 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_error_json(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
-        self._send_json(status, {"error": {"message": message, "type": err_type}})
+    def _send_error_json(
+        self,
+        status: int,
+        message: str,
+        err_type: str = "invalid_request_error",
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self._send_json(status, {"error": {"message": message, "type": err_type}}, extra_headers=extra_headers)
+
+    def _send_inference_error(self, exc: Exception) -> None:
+        if not is_busy(exc):
+            self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+            return
+        # A retry is the same job only with the same key. Without one it would be a new, second job.
+        retry = "true" if self.headers.get("Idempotency-Key", "").strip() else "false"
+        self._send_error_json(429, f"the provider is busy: {exc}", "provider_busy", {"x-should-retry": retry})
 
     def _send_completion(
         self,
@@ -6098,7 +6148,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                 voucher_sig = existing.voucher_sig
 
         # 1. Select funded channel and authorize a fresh voucher if not resuming an idempotent job.
+        newly_signed = False
         if voucher is None:
+            newly_signed = True
             now = int(time.time())
             candidates = [
                 c
@@ -6180,6 +6232,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     self._send_error_json(400, str(exc))
                     return
 
+                newly_signed = created
                 if not created:
                     if idem_rec.status == "delivered" and idem_rec.response_json is not None:
                         cached_completion = json.loads(idem_rec.response_json)
@@ -6290,7 +6343,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                         idempotency_key=idempotency_key,
                     )
             except Exception as exc:
-                self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+                if newly_signed and isinstance(exc, ProviderRestartedError):
+                    self.server.wallet.release_unsent_job(voucher.job)
+                self._send_inference_error(exc)
                 return
 
             self.close_connection = True
@@ -6433,7 +6488,9 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
                     timeout=self.server.provider_timeout,
                 )
         except Exception as exc:
-            self._send_error_json(502, f"provider inference failed: {exc}", "upstream_error")
+            if newly_signed and isinstance(exc, ProviderRestartedError):
+                self.server.wallet.release_unsent_job(voucher.job)
+            self._send_inference_error(exc)
             return
 
         # 4. Verify ClaimEnvelope off-chain (ZERO chain writes!) and decrypt.
