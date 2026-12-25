@@ -1586,11 +1586,11 @@ contract DeliveryChannelTest {
         channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
         require(channel.credit(PROVIDER) == actual, "fuzz credit accrued");
 
-        if (recipient == address(0)) {
+        if (recipient == address(0) || recipient == address(channel)) {
             vm.prank(PROVIDER);
             vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
             channel.withdrawTo(recipient);
-            require(channel.credit(PROVIDER) == actual, "fuzz credit preserved on zero recipient");
+            require(channel.credit(PROVIDER) == actual, "fuzz credit preserved on refused recipient");
             return;
         }
 
