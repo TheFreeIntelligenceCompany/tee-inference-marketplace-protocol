@@ -392,11 +392,13 @@ class TimpConfig:
             )
         if self.market_address is not None:
             needed = math.ceil(_KEEPER_OUTAGE_SEC + self.provider_timeout_sec + _KEEPER_POLL_SEC)
-            if self.channel_deadline_sec <= needed:
-                raise ValueError(
-                    f"channel_deadline_sec must be more than {needed} in the open market, so that a keeper "
-                    "can be down for an hour and still be paid"
-                )
+            # A job ends with its voucher or its channel, whichever is first.
+            for name in ("channel_deadline_sec", "voucher_ttl_sec"):
+                if getattr(self, name) <= needed:
+                    raise ValueError(
+                        f"{name} must be more than {needed} in the open market, so that a keeper "
+                        "can be down for an hour and still be paid"
+                    )
         if self.market_address is not None and (
             urls
             or self.registry is not None

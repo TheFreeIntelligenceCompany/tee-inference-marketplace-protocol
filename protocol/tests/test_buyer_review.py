@@ -240,6 +240,17 @@ def test_amounts_that_cannot_be_read_are_not_shown_as_exact(capsys: pytest.Captu
     assert "Expired Deposits: up to " in out and f"{OTHER}: up to " in out and "unknown credit" in out
 
 
+def test_an_open_market_voucher_must_outlast_a_keeper_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(TimpConfig, "_take_from_policy", lambda _: None)
+    settings: dict[str, Any] = {
+        "rpc_url": "http://127.0.0.1:1", "contract_address": CONTRACT, "provider_urls": (), "private_key": "0x" + "11" * 32,
+        "market_address": OTHER, "market_policy": "policy.json",
+    }  # fmt: skip
+    TimpConfig(**settings)  # The default passes.
+    with pytest.raises(ValueError, match="voucher_ttl_sec must be more than 3780"):
+        TimpConfig(**settings, voucher_ttl_sec=3780)
+
+
 # --- The open market on a local chain ------------------------------------------------------------
 
 
