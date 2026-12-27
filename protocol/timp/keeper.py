@@ -108,6 +108,9 @@ DRAINING_HONOUR_SEC = 1_800.0
 DRAINING_PERIOD_SEC = 21_600.0
 # A cycle that has not ended after this time hangs. A stuck transaction can hold a normal cycle for over 8 minutes.
 CYCLE_STALL_SEC = 900.0
+# A transaction without a receipt, whose jobs are paid all the same, is remembered this long: the node can lag,
+# or another keeper paid them.
+_UNMINED_BOOK_SEC = 3_600.0
 # Acknowledgements: a request stays small enough for the provider to answer in time and in 65,536 bytes.
 _ACK_ITEMS = 50
 _ACK_REQUESTS = 4  # For each provider in one call; more jobs are told when its outbox lists them again.
@@ -2246,7 +2249,19 @@ class KeeperService:
             # Never mined: final blocks used its number for another transaction.
             if not absent or anchor is None or book["chain_id"] != self._get_chain_id():
                 return False
-            return int(self.w3.eth.get_transaction_count(book["sender"], anchor)) > book["nonce"]
+            if int(self.w3.eth.get_transaction_count(book["sender"], anchor)) <= book["nonce"]:
+                return False
+            paid = any(
+                self.contract.functions.paidJob(*(bytes.fromhex(job[k][2:]) for k in ("channel", "job"))).call(
+                    block_identifier=anchor
+                )
+                for job in book["jobs"]
+            )
+            if paid:
+                if time.time() - book.setdefault("paid_without_receipt_since", int(time.time())) < _UNMINED_BOOK_SEC:
+                    return False
+                logger.warning("No receipt for transaction %s, and its jobs are paid; forgetting it", book["tx_hashes"][-1])
+            return True
         # The gas file remembers only the latest transactions, so the book itself says that it is in the count.
         counted = book.get("gas_counted") == tx
         if not counted:

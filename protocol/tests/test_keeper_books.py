@@ -6,6 +6,7 @@ import csv
 import io
 import json
 from pathlib import Path
+import time
 import sys
 from typing import Any
 from unittest import mock
@@ -484,3 +485,19 @@ def test_an_unreadable_state_holds_the_acknowledgements_and_alerts(tmp_path: Pat
     assert "ledger" in watch.problems
     (tmp_path / "tx.json").write_text(saved)  # The next cycle repairs it.
     assert len(keeper.reconcile_pending()) == 1 and len(_lines(tmp_path)) == 1
+
+
+def test_a_paid_job_keeps_the_record_of_a_transaction_without_a_receipt_for_a_while(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = _Chain()
+    keeper, job = chain.keeper(tmp_path), chain.make_envelope()
+    chain.fail = "slow"  # The node lags: the transaction is mined, but it shows no receipt.
+    keeper.settle_envelopes([job], provider_url=A)
+    keeper.reconcile_pending()
+    assert keeper._books and _lines(tmp_path) == []
+    later = time.time() + keeper_module._UNMINED_BOOK_SEC + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(keeper_module.time, "time", lambda: later)
+        keeper.reconcile_pending()
+    assert not keeper._books  # Another keeper paid it, for all that this one can see.
