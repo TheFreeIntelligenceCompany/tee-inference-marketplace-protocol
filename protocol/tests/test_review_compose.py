@@ -2,11 +2,106 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import sys
 
 import pytest
 
 ENCLAVE = Path(__file__).resolve().parents[1] / "enclave"
+sys.path.insert(0, str(ENCLAVE))
+
+import render_compose  # noqa: E402
+
+TEMPLATE = str(ENCLAVE / "docker-compose.gpu-tdx.yml")
+RECORD = {
+    "chain_id": 8453,
+    "provider_market": "0x" + "aa" * 20,
+    "market_channel": "0x" + "bb" * 20,
+    "software_blocklist": "0x" + "cc" * 20,
+    "provider_market_confirmed": True,
+    "market_channel_confirmed": True,
+    "software_blocklist_confirmed": True,
+}
+PAYEE = "0x" + "12" * 20
+
+
+def _environment(monkeypatch: pytest.MonkeyPatch, *, filled: bool = True) -> None:
+    """The example env file, as a provider would use it."""
+    for name in ("TIMP_CHAIN_ID", "TIMP_CONTRACT_ADDRESS", "TIMP_RATES"):
+        monkeypatch.delenv(name, raising=False)
+    for line in (ENCLAVE / "market.env.example").read_text("utf-8").splitlines():
+        if line and not line.startswith("#"):
+            name, value = line.split("=", 1)
+            if filled:
+                value = value.replace("0" * 64, "ab" * 32)
+                value = PAYEE if name == "TIMP_PROVIDER_ADDRESS" else value
+            monkeypatch.setenv(name, value)
+
+
+def _record(tmp_path: Path, **change: object) -> str:
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps({**RECORD, **change}))
+    return str(path)
+
+
+def test_record_and_policy_agree(  # TEST-001
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _environment(monkeypatch)
+    args = ["--market-policy", "--deployment", _record(tmp_path), TEMPLATE]
+    for environment in ({}, {"TIMP_CHAIN_ID": "8453", "TIMP_CONTRACT_ADDRESS": "0x" + "BB" * 20}):
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
+        render_compose.main(args)
+        policy = json.loads(capsys.readouterr().out)
+        assert (policy["chain_id"], policy["contract"].lower(), policy["market"], policy["blocklist"]) == (
+            8453, RECORD["market_channel"], RECORD["provider_market"], RECORD["software_blocklist"],
+        )  # fmt: skip
+
+    render_compose.main(["--market", "--deployment", _record(tmp_path), TEMPLATE])
+    printed = capsys.readouterr()
+    assert RECORD["market_channel"] in json.loads(printed.out)["docker_compose_file"]
+    assert printed.err == (
+        "Prices per million tokens: input 0.30 USDC, cached input 0.06 USDC, output 1.20 USDC, reasoning 1.20 USDC\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("record", "environment", "message"),
+    [
+        ({}, {"TIMP_CONTRACT_ADDRESS": "0x" + "dd" * 20}, "0x" + "dd" * 20 + ".*0x" + "bb" * 20),
+        ({}, {"TIMP_CHAIN_ID": "84532"}, "84532.*8453"),
+        ({"software_blocklist_confirmed": False}, {}, "no confirmed software_blocklist"),
+        ({"provider_market": None}, {}, "no confirmed provider_market"),
+        (None, {"TIMP_CHAIN_ID": "8453", "TIMP_CONTRACT_ADDRESS": "0x" + "bb" * 20}, "needs --deployment"),
+    ],
+)
+def test_record_that_disagrees_or_is_missing(  # TEST-001
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    record: dict | None, environment: dict[str, str], message: str,
+) -> None:  # fmt: skip
+    _environment(monkeypatch)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    deployment = [] if record is None else ["--deployment", _record(tmp_path, **record)]
+    with pytest.raises(SystemExit, match=message):  # A message as the code means exit status 1.
+        render_compose.main(["--market-policy", *deployment, TEMPLATE])
+    assert capsys.readouterr().out == ""
+
+
+def test_untouched_example_and_zero_digests_fail(  # TEST-002
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _environment(monkeypatch, filled=False)
+    args = ["--market", "--deployment", _record(tmp_path), TEMPLATE]
+    with pytest.raises(SystemExit, match="TIMP_PROVIDER_ADDRESS"):
+        render_compose.main(args)
+    monkeypatch.setenv("TIMP_PROVIDER_ADDRESS", PAYEE)
+    for kind in ("--market", "--market-policy"):
+        with pytest.raises(SystemExit, match="all zeros"):
+            render_compose.main([kind, *args[1:]])
+    assert "TIMP_CONTRACT_ADDRESS" not in (ENCLAVE / "market.env.example").read_text("utf-8")
 
 
 @pytest.mark.parametrize("name", ["docker-compose.gpu-tdx.yml", "docker-compose.gpu-tdx-dual.yml", "docker-compose.dstack.yml"])

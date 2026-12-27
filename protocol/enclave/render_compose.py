@@ -10,10 +10,13 @@ only the secrets below as placeholders for Phala's encrypted environment.
 
 With `--market` it writes the whole dstack app-compose document for an open-market provider.
 With `--market-policy` it writes the matching buyer policy, with empty `platforms` and `gpus`.
+With `--deployment FILE`, both take the chain and the contract addresses from a record of
+`scripts/deploy_market.sh`. A policy for Base mainnet needs one.
 """
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Mapping
 import json
 import os
@@ -59,6 +62,12 @@ def market_app_compose(template: str, env: Mapping[str, str]) -> dict[str, Any]:
             raise ValueError(f"{name} must be {example}")
     market = {"TIMP_OPERATOR_CONFIG": "/dstack/.host-shared/.user-config"}
     compose = render(template, {**env, **market}, keep_secrets=False)
+    # Last, so that the untouched example first names what is still missing.
+    if re.search(r"(sha256:|0x)0{64}\b", compose):
+        raise ValueError(
+            "a digest is still all zeros; copy the digests of the release that the policy approves into "
+            "the image and TIMP_EXECUTION_ variables"
+        )
     return {**MARKET_APP_COMPOSE, "name": "timp-provider", "docker_compose_file": compose}
 
 
@@ -77,6 +86,69 @@ def market_policy(template: str, env: Mapping[str, str]) -> dict[str, Any]:
         "platforms": [],
         "gpus": [],
     }
+
+
+def read_deployment(path: str, env: Mapping[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Read a record of deploy_market.sh into variables for the compose file and into fields of the policy."""
+    try:
+        record = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError(f"cannot read {path}; give the record that deploy_market.sh wrote") from None
+    if not isinstance(record, dict) or type(record.get("chain_id")) is not int:
+        raise ValueError(f"{path} has no chain_id; give the record that deploy_market.sh wrote")
+    for key in ("provider_market", "market_channel", "software_blocklist"):
+        if record.get(f"{key}_confirmed") is not True or not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(record.get(key))):
+            raise ValueError(f"the record has no confirmed {key}; check the deployment before you use its record")
+    values = {"TIMP_CHAIN_ID": str(record["chain_id"]), "TIMP_CONTRACT_ADDRESS": record["market_channel"]}
+    for name, value in values.items():
+        if env.get(name) and env[name].lower() != value.lower():
+            raise ValueError(f"{name} is {env[name]}, but the record has {value}; unset it or give another record")
+    return values, {"market": record["provider_market"], "blocklist": record["software_blocklist"]}
+
+
+def _prices(compose: str) -> str | None:
+    """The four prices of a compose file for people: it holds micro-USDC per million tokens."""
+    rates = re.search(r'^\s*TIMP_RATES: "(\d+),(\d+),(\d+),(\d+)"', compose, re.MULTILINE)
+    if rates is None:
+        return None
+    parts = []
+    for name, micro in zip(("input", "cached input", "output", "reasoning"), rates.groups()):
+        whole, fraction = divmod(int(micro), 1_000_000)
+        parts.append(f"{name} {whole}.{f'{fraction:06d}'.rstrip('0').ljust(2, '0')} USDC")
+    return "Prices per million tokens: " + ", ".join(parts)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("template", help="compose template")
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--market", action="store_true", help="write the app-compose of an open-market provider")
+    kind.add_argument("--market-policy", action="store_true", help="write the matching buyer policy")
+    parser.add_argument("--deployment", metavar="FILE", help="record of deploy_market.sh")
+    args = parser.parse_args(argv)
+    if args.deployment and not (args.market or args.market_policy):
+        parser.error("--deployment needs --market or --market-policy")
+    try:
+        text = Path(args.template).read_text(encoding="utf-8")
+        env: Mapping[str, str] = os.environ
+        fields: dict[str, str] = {}
+        if args.deployment:
+            values, fields = read_deployment(args.deployment, env)
+            env = {**env, **values}
+        if args.market_policy:
+            policy = market_policy(text, env)
+            if policy["chain_id"] == 8453 and not args.deployment:
+                raise ValueError("a policy for Base mainnet needs --deployment with the record of the market")
+            sys.stdout.write(json.dumps({**policy, **fields}, indent=2))
+        elif args.market:
+            document = market_app_compose(text, env)
+            sys.stdout.write(json.dumps(document, indent=2))
+            if prices := _prices(document["docker_compose_file"]):
+                print(prices, file=sys.stderr)
+        else:
+            sys.stdout.write(render(text, env))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from None
 
 
 def render(template: str, env: Mapping[str, str], *, keep_secrets: bool = True) -> str:
@@ -110,16 +182,4 @@ def render(template: str, env: Mapping[str, str], *, keep_secrets: bool = True) 
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if a not in ("--market", "--market-policy")]
-    if len(args) != 1:
-        raise SystemExit(__doc__)
-    try:
-        text = Path(args[0]).read_text(encoding="utf-8")
-        if "--market-policy" in sys.argv:
-            sys.stdout.write(json.dumps(market_policy(text, os.environ), indent=2))
-        elif "--market" in sys.argv:
-            sys.stdout.write(json.dumps(market_app_compose(text, os.environ), indent=2))
-        else:
-            sys.stdout.write(render(text, os.environ))
-    except ValueError as exc:
-        raise SystemExit(f"error: {exc}") from None
+    main()

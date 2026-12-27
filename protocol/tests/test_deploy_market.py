@@ -51,11 +51,11 @@ def chain(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Any, dict[
         devnet._stop_anvil(anvil)
 
 
-def _run(root: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+def _run(root: Path, env: dict[str, str], *args: str, typed: str = "") -> subprocess.CompletedProcess[str]:
     clean = {name: value for name, value in os.environ.items() if name not in ("BASESCAN_API_KEY", "DEPLOYMENT_OUT")}
     script = str(root / "scripts/deploy_market.sh")
-    return subprocess.run([script, *args], env={**clean, **env}, capture_output=True, text=True, timeout=300,
-                          start_new_session=True)  # fmt: skip
+    return subprocess.run([script, *args], env={**clean, **env}, input=typed, capture_output=True, text=True,
+                          timeout=300, start_new_session=True)  # fmt: skip
 
 
 def test_all_contracts_are_deployed_and_recorded(chain: Any) -> None:
@@ -84,6 +84,9 @@ def test_all_contracts_are_deployed_and_recorded(chain: Any) -> None:
     blocklist = w3.eth.contract(address=w3.to_checksum_address(record["software_blocklist"]), abi=abi)
     assert blocklist.functions.owner().call() == SAFE
     assert record["min_bond_micro_usdc"] == 25_000_000
+    assert "Minimum bond 25.00 USDC" in done.stdout and "Answer fee 0.00%" in done.stdout
+    assert "1.00% of the bond for each 30 days: 0.25 USDC" in done.stdout
+    assert f"--market-policy --deployment {file}" in done.stdout and f"timp.indexer --rpc-url \"$RPC_URL\" --deployment {file}" in done.stdout
 
     again = _run(root, {**env, "DEPLOYMENT_OUT": str(existing)})
     assert again.returncode == 1 and "never overwritten" in again.stderr and existing.read_text() == "keep"
@@ -158,6 +161,23 @@ def test_mainnet_needs_native_usdc_and_two_safes_of_the_expected_owner(chain: An
         for name in ("FEE_RECIPIENT", "BLOCKLIST_OWNER"):
             assert f"{name} {good} is a Safe: 2 of 2 owners, [{other}, {owner}]" in passed.stdout
         assert w3.eth.block_number == block
+
+        # TEST-003: nothing is sent without the chain ID, typed, or --yes.
+        out = root / "confirmed.json"
+        alone = safe([owner], 1)
+        real = {**base, "BLOCKLIST_OWNER": alone, "MIN_BOND_MICRO_USDC": "999999", "DEPLOYMENT_OUT": str(out)}
+        block = w3.eth.block_number
+        for typed in ("", "\n", "84532\n", "yes\n"):
+            result = _run(root, real, typed=typed)
+            assert result.returncode == 1 and "nothing was sent" in result.stderr, result.stderr
+            assert not out.exists() and w3.eth.block_number == block
+        assert "threshold is 1" in result.stderr and "under 1 USDC" in result.stderr
+        for args, typed in ((("--yes",), ""), ((), "8453\n")):
+            result = _run(root, real, *args, typed=typed)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert json.loads(out.read_text())["market_channel_confirmed"]
+            out.unlink()
+
         w3.provider.make_request("anvil_setChainId", [84532])
         result = _run(root, {**env, "EXPECTED_CHAIN_ID": "84532"})
         assert "must be 0x036CbD53842c5426634e7929541eC2318f3dCF7e" in result.stderr

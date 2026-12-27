@@ -5,7 +5,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: ./protocol/scripts/deploy_market.sh [--dry-run]
+Usage: ./protocol/scripts/deploy_market.sh [--dry-run] [--yes]
 
 Required environment variables. None has a default, because no value can be changed after deployment:
   RPC_URL              JSON-RPC URL of the chain
@@ -31,14 +31,17 @@ Optional environment variables:
 
 Options:
   --dry-run            Simulate without sending a transaction or writing a record
+  --yes                On Base mainnet, send without asking to type the chain ID
   -h, --help           Show this help text
 USAGE
 }
 
 DRY_RUN=0
+YES=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
+    --yes) YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -119,6 +122,7 @@ require_safe() {
   grep -qF -- "${EXPECTED_SAFE_OWNER}" <<<"${owners}" \
     || fail "EXPECTED_SAFE_OWNER ${EXPECTED_SAFE_OWNER} is not an owner of the Safe at ${name} ${address}."
   echo "[deploy-market] ${name} ${address} is a Safe: ${threshold} of ${count} owners, ${owners}"
+  [[ "${threshold}" -gt 1 ]] || echo "Warning: one owner alone controls the Safe at ${name}. Its threshold is 1." >&2
 }
 if [[ "${CHAIN_ID}" == "8453" ]]; then
   require_safe FEE_RECIPIENT
@@ -130,9 +134,36 @@ OUT="${DEPLOYMENT_OUT:-${PROTOCOL_DIR}/deployments/market-${CHAIN_ID}-$(date -u 
 [[ "${OUT}" == /* ]] || OUT="${PWD}/${OUT}"
 [[ ! -e "${OUT}" ]] || fail "${OUT} exists. A record is never overwritten."
 
-echo "[deploy-market] Chain ${CHAIN_ID}, token ${TOKEN_ADDRESS}, minimum bond ${MIN_BOND_MICRO_USDC} micro-USDC"
-echo "[deploy-market] Listing fee ${LISTING_FEE_BPS} bps, answer fee ${ANSWER_FEE_BPS} bps, both to ${FEE_RECIPIENT}"
+echo "[deploy-market] Chain ${CHAIN_ID}, token ${TOKEN_ADDRESS}"
+# In Python, because a large bond times the fee does not fit the shell's numbers. The fee rounds up, as on the chain.
+python3 - "${MIN_BOND_MICRO_USDC}" "${LISTING_FEE_BPS}" "${ANSWER_FEE_BPS}" <<'PY'
+import sys
+
+bond, listing, answer = map(int, sys.argv[1:])
+
+
+def usdc(micro):
+    whole, fraction = divmod(micro, 1_000_000)
+    return f"{whole}.{f'{fraction:06d}'.rstrip('0').ljust(2, '0')} USDC"
+
+
+def percent(bps):
+    return f"{bps // 100}.{bps % 100:02d}%"
+
+
+print(f"[deploy-market] Minimum bond {usdc(bond)}")
+print(f"[deploy-market] Listing fee {percent(listing)} of the bond for each 30 days: {usdc((bond * listing + 9999) // 10000)} at the minimum bond")
+print(f"[deploy-market] Answer fee {percent(answer)} of each answer")
+PY
+echo "[deploy-market] Both fees go to ${FEE_RECIPIENT}"
 echo "[deploy-market] Software can be blocked by ${BLOCKLIST_OWNER}"
+[[ "${MIN_BOND_MICRO_USDC}" -ge 1000000 ]] || echo "Warning: the minimum bond is under 1 USDC." >&2
+
+if [[ "${CHAIN_ID}" == "8453" && "${DRY_RUN}" -ne 1 && "${YES}" -ne 1 ]]; then
+  echo "These values can never be changed. Type the chain ID ${CHAIN_ID} to deploy:" >&2
+  answer=""
+  read -r answer && [[ "${answer}" == "${CHAIN_ID}" ]] || fail "not confirmed, so nothing was sent."
+fi
 
 FORGE_ARGS=(script "script/DeployMarket.s.sol:DeployMarket" --rpc-url "${RPC_URL}")
 if [[ "${DRY_RUN}" -ne 1 ]]; then
@@ -170,6 +201,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import time
@@ -244,6 +276,11 @@ print(f"[deploy-market] Wrote {out}")
 print(json.dumps(record, indent=2))
 if confirmed != 3:
     raise SystemExit(f"Error: {sent} of 3 contracts were sent and {confirmed} confirmed. Check the record before you run this again.")
+record_path = shlex.quote(str(out))
+print("[deploy-market] Next, in protocol/, with your copy of enclave/market.env.example as enclave/market.env:")
+print(f"(set -a; . enclave/market.env; python3 enclave/render_compose.py --market-policy --deployment {record_path} "
+      "enclave/docker-compose.gpu-tdx.yml) > policy.json")
+print(f'python3 -m timp.indexer --rpc-url "$RPC_URL" --deployment {record_path} --db market.db --out market.json')
 PY
   [[ -s "${OUT}" ]] || rm -f "${OUT}"
   exit "${status}"
