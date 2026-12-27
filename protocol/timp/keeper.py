@@ -108,6 +108,9 @@ DRAINING_HONOUR_SEC = 1_800.0
 DRAINING_PERIOD_SEC = 21_600.0
 # A cycle that has not ended after this time hangs. A stuck transaction can hold a normal cycle for over 8 minutes.
 CYCLE_STALL_SEC = 900.0
+# Acknowledgements: a request stays small enough for the provider to answer in time and in 65,536 bytes.
+_ACK_ITEMS = 50
+_ACK_REQUESTS = 4  # For each provider in one call; more jobs are told when its outbox lists them again.
 MARKET_CHECK_INTERVAL_SEC = 60.0
 MARKET_FIRST_CHECK_SEC = 60.0
 PROBLEM_LOG_INTERVAL_SEC = 60.0
@@ -2287,6 +2290,7 @@ class KeeperService:
 
     def reconcile_pending(self) -> list[tuple[bytes, bytes]]:
         """Finalize acks for confirmed settlements and drop reorged/orphaned ones, isolated per origin."""
+        self._silent_acks = set()  # A new cycle.
         anchor_num: int | None = None
         if self._pending_acks:
             try:
@@ -2301,12 +2305,14 @@ class KeeperService:
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
         reorged_keys: list[tuple[bytes, bytes]] = []
 
+        block_hashes: dict[int, bytes | None] = {}  # Jobs of one transaction share their block.
         for key, pending in list(self._pending_acks.items()):
-            try:
-                blk = self.w3.eth.get_block(pending.block_number)
-                is_canonical = bytes(blk["hash"]) == pending.block_hash
-            except Exception:
-                is_canonical = False
+            if pending.block_number not in block_hashes:
+                try:
+                    block_hashes[pending.block_number] = bytes(self.w3.eth.get_block(pending.block_number)["hash"])
+                except Exception:
+                    block_hashes[pending.block_number] = None
+            is_canonical = block_hashes[pending.block_number] == pending.block_hash
             if not is_canonical:
                 # Reorged out: drop from pending so the next poll/cycle retries it.
                 reorged_keys.append(key)
@@ -2335,13 +2341,14 @@ class KeeperService:
             self._pending_acks.pop(key, None)
 
         for url, ack_items in to_ack.items():
+            sent = ack_items[: _ACK_ITEMS * _ACK_REQUESTS]
+            # One attempt: a job that the provider did not take stays in its outbox, and is told again from there.
+            for item in sent:
+                self._pending_acks.pop((item[0], item[1]), None)
             try:
-                acked = self.ack_outbox_items(url, ack_items)
+                confirmed_acks.extend(self.ack_outbox_items(url, sent))
             except Exception:
                 continue
-            for key in acked:
-                self._pending_acks.pop(key, None)
-            confirmed_acks.extend(acked)
         return confirmed_acks
 
     # ------------------------------------------------------------------
@@ -2648,8 +2655,23 @@ class KeeperService:
         ],
     ) -> list[tuple[bytes, bytes]]:
         """Acknowledge settled items and return only those confirmed via typed `{"results": [...]}` JSON."""
-        if not settled:
-            return []
+        silent = getattr(self, "_silent_acks", None)
+        if silent is None:
+            silent = self._silent_acks = set()
+        confirmed: list[tuple[bytes, bytes]] = []
+        for start in range(0, min(len(settled), _ACK_ITEMS * _ACK_REQUESTS), _ACK_ITEMS):
+            # A provider that did not answer is not asked again in this cycle.
+            if provider_url in silent:
+                break
+            answered = self._ack_request(provider_url, settled[start : start + _ACK_ITEMS])
+            if answered is None:
+                silent.add(provider_url)
+                break
+            confirmed.extend(answered)
+        return confirmed
+
+    def _ack_request(self, provider_url: str, settled: Sequence[tuple[Any, ...]]) -> list[tuple[bytes, bytes]] | None:
+        """Send one acknowledgement request. None if no usable answer came."""
         url = f"{provider_url.rstrip('/')}/v1/outbox/ack"
         origin = _canonical_origin(url)
         auth_hdrs = self._headers_for_url(url)
@@ -2690,19 +2712,19 @@ class KeeperService:
                 deadline=ack_deadline,
             ) as resp:
                 if not (200 <= resp.status < 300):
-                    return []
+                    return None
                 raw = _read_bounded(resp, 65_536, deadline=ack_deadline)
                 if not raw:
-                    return []
+                    return None
                 data = json.loads(raw.decode("utf-8"))
         except Exception:
-            return []
+            return None
 
         if not isinstance(data, Mapping):
-            return []
+            return None
         raw_results = data.get("results")
         if not isinstance(raw_results, list):
-            return []
+            return None
 
         confirmed: list[tuple[bytes, bytes]] = []
         seen_confirmed: set[tuple[bytes, bytes]] = set()
