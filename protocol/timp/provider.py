@@ -320,6 +320,9 @@ def validate_x25519_reader_key(reader_pk: bytes) -> None:
 # ---------------------------------------------------------------------------
 
 
+_MAX_ACK_ITEMS = 100
+
+
 class AdmissionJournal:
     """Durable SQLite WAL journal for channel capacity reservations and claim outbox.
 
@@ -1403,6 +1406,13 @@ class AdmissionJournal:
                 "UPDATE claim_envelopes SET lost = ? WHERE channel = ? AND job = ?",
                 [(int(lost), channel, job) for channel, job, lost in decisions],
             )
+
+    def has_envelope(self, channel: bytes, job: bytes) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM claim_envelopes WHERE channel = ? AND job = ?", (channel, job)
+            ).fetchone()
+        return row is not None
 
     def losses(self) -> tuple[int, int]:
         """Number and value of the jobs that ended unpaid."""
@@ -5419,6 +5429,10 @@ class ProviderService:
                 "invalid_ack_payload",
                 "provide either {channel, job} or a non-empty {items: [...]} list",
             )
+        if len(raw_items) > _MAX_ACK_ITEMS:  # Each job can cost several calls to the node.
+            raise ProviderError(
+                HTTPStatus.BAD_REQUEST, "too_many_ack_items", f"send at most {_MAX_ACK_ITEMS} items in one request"
+            )
         acked = 0
         provisional = 0
         rejected = 0
@@ -5454,6 +5468,13 @@ class ProviderService:
             block_hash: str | None = None
             if block_hash_raw is not None:
                 block_hash = "0x" + _from_hex(block_hash_raw, expected_len=32, name="block_hash").hex()
+
+            if not self.journal.has_envelope(channel, job):
+                rejected += 1
+                per_item_results.append(
+                    {"channel": ch_hex, "job": jb_hex, "status": "rejected", "reason": "unknown_job"}
+                )
+                continue
 
             try:
                 state = self.verifier.verify_channel(channel, job)

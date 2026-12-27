@@ -582,3 +582,13 @@ def test_a_machine_takes_at_most_16_tokens(fx):
     for tokens in (",", ",".join("t" * n for n in range(1, 18))):
         with pytest.raises(ValueError, match="1 to 16 tokens"):
             dataclasses.replace(config, outbox_bearer_token=tokens)
+
+
+def test_an_acknowledgement_costs_no_node_call_for_a_job_of_another_machine(fx):
+    service = fx["service"]
+    item = {"channel": "0x" + "11" * 32, "job": "0x" + "22" * 32}
+    with patch.object(service.verifier, "verify_channel") as node:
+        assert service.ack_outbox({"items": [item] * 100})["rejected"] == 100
+        with pytest.raises(ProviderError) as refused:
+            service.ack_outbox({"items": [item] * 101})
+    assert refused.value.status == 400 and not node.called
