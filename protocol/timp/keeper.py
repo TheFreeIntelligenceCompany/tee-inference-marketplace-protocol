@@ -2325,13 +2325,30 @@ class KeeperService:
         # ponytail: reads the whole file for each transaction; keep an index if ledgers get very large.
         old = path.read_bytes() if path.exists() else b""
         whole = old[: old.rfind(b"\n") + 1]  # A crash can leave half a line. It is written again below.
-        seen = set()
-        for line in whole.splitlines():
+        new = {key(row): row for row in rows if row["job"] is not None}
+        seen, kept, replaced = set(), [], False
+        for line in whole.splitlines(keepends=True):
             try:
-                seen.add(key(json.loads(line)))
+                row = json.loads(line)
+                name = key(row)
+                # After a deep reorganisation the job can be paid again, in another transaction.
+                if name in new and row["tx"] != new[name]["tx"]:
+                    replaced = True
+                    continue
+                seen.add(name)
             except (ValueError, KeyError, TypeError):
                 pass
+            kept.append(line)
         data = "".join(json.dumps(row) + "\n" for row in rows if key(row) not in seen).encode("utf-8")
+        if replaced:  # Rare, so only then is the whole file written anew, in one step.
+            temporary = path.with_name(path.name + ".new")
+            with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+                fh.write(b"".join(kept) + data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            temporary.replace(path)
+            _fsync_dir(path.parent)
+            return
         fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
         try:
             os.ftruncate(fd, len(whole))

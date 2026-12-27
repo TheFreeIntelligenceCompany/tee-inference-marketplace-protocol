@@ -515,3 +515,12 @@ def test_no_ledger_line_from_a_receipt_of_a_replaced_block(tmp_path: Path) -> No
     receipt["blockHash"] = canonical
     keeper.reconcile_pending()
     assert not keeper._books and len(_lines(tmp_path)) == 1
+
+
+def test_a_job_paid_again_in_another_transaction_replaces_its_line(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.jsonl"
+    rows = [{"channel": "0x1", "job": job, "tx": "0xa", "provider": A} for job in ("0x2", "0x3")]
+    KeeperService._append_ledger(path, rows)
+    KeeperService._append_ledger(path, [{**rows[0], "tx": "0xb"}])
+    assert [(x["job"], x["tx"]) for x in map(json.loads, path.read_text().splitlines())] == [("0x3", "0xa"), ("0x2", "0xb")]
+    assert path.stat().st_mode & 0o777 == 0o600 and list(tmp_path.iterdir()) == [path]
