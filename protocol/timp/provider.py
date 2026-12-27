@@ -3418,7 +3418,7 @@ class ProviderService:
         running, jobs, amount = self.journal.unfinished(now)
         lost, lost_amount = self.journal.losses()
         # A machine that is stopped before its ended jobs were looked at would not have told of a loss.
-        undecided = now is not None and bool(self.journal.undecided(now, 1))
+        undecided = bool(self.journal.undecided(self.clock() if now is None else now, 1))
         return {
             "draining": draining,
             "running_requests": running,
