@@ -267,6 +267,15 @@ async function send(page) {
   return text(page, "#w3-tx-status");
 }
 
+test("an amount below 0.0001 USDC is shown exactly, not as zero", async () => {
+  const source = await readFile(join(SITE, "timp-web3-chat.js"), "utf-8");
+  const formatUsdc = new Function(`return ${source.match(/^function formatUsdc[\s\S]*?^}/m)[0]}`)();
+  assert.equal(formatUsdc(1n), "0.000001");
+  assert.equal(formatUsdc(50n), "0.00005");
+  assert.equal(formatUsdc(1_500_000n), "1.5000");
+  assert.equal(formatUsdc(10n ** 24n + 1n, 2), "1000000000000000000.000001");
+});
+
 test("the page loads its libraries from itself, without errors", async () => {
   const { page, ctx, problems, external } = await openPage({ intel: true });
   await page.waitForTimeout(500);
