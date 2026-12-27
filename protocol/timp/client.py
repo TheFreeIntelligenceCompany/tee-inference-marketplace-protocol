@@ -13,6 +13,7 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+import contextlib
 import copy
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -22,8 +23,8 @@ import logging
 import math
 import os
 import re
-import sqlite3
 import secrets
+import sqlite3
 import ssl
 import threading
 import time
@@ -392,11 +393,13 @@ class TimpConfig:
             )
         if self.market_address is not None:
             needed = math.ceil(_KEEPER_OUTAGE_SEC + self.provider_timeout_sec + _KEEPER_POLL_SEC)
-            if self.channel_deadline_sec <= needed:
-                raise ValueError(
-                    f"channel_deadline_sec must be more than {needed} in the open market, so that a keeper "
-                    "can be down for an hour and still be paid"
-                )
+            # A job ends with its voucher or its channel, whichever is first.
+            for name in ("channel_deadline_sec", "voucher_ttl_sec"):
+                if getattr(self, name) <= needed:
+                    raise ValueError(
+                        f"{name} must be more than {needed} in the open market, so that a keeper "
+                        "can be down for an hour and still be paid"
+                    )
         if self.market_address is not None and (
             urls
             or self.registry is not None
@@ -487,6 +490,8 @@ class BalanceStatus:
     expired_micro_usdc: int = 0  # In expired deposits of this payment contract. It can come back now.
     credit_micro_usdc: int = 0  # In the payment contract, ready to withdraw.
     other_contracts: list[dict[str, Any]] = field(default_factory=list)
+    # A deposit could not be read, so `expired_micro_usdc` is the most that can be there.
+    expired_is_upper_bound: bool = False
 
 
 @dataclass(frozen=True)
@@ -678,6 +683,29 @@ def _load_or_create_reader_key(
         return _resolve_reader_private_key(str(resolved_path), db_path=db_path)
 
 
+def default_wallet_reader_key(db_path: str | Path) -> Path | None:
+    """The reader key file of the default wallet, the same one for `timp`, the SDK and the MCP server.
+
+    None for another wallet file, whose key lies next to it. Earlier SDK and MCP versions put the key
+    of the default wallet next to it too; that file is still used where it is the one that opens.
+    """
+    wallet = Path(db_path).expanduser()
+    if str(db_path) == ":memory:" or wallet.resolve() != _DEFAULT_DB_PATH.resolve():
+        return None
+    shared, beside = _DEFAULT_DB_PATH.with_name("reader.key"), _DEFAULT_DB_PATH.with_suffix(".reader.key")
+    if not beside.exists():
+        return shared
+    if not shared.exists():
+        return beside
+    try:  # Both exist: take the one that the open deposits name.
+        public = bytes(_resolve_reader_private_key(str(beside)).public_key)
+        with contextlib.closing(sqlite3.connect(f"{wallet.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            named = db.execute("SELECT 1 FROM channels WHERE closed = 0 AND reader_pk = ?", (public,)).fetchone()
+    except sqlite3.Error:
+        return shared
+    return beside if named else shared
+
+
 def _busy_error(voucher: JobVoucher, channel: ChannelRecord, exc: BaseException) -> ProviderBusyError:
     return ProviderBusyError(
         f"the provider is busy and has not started job 0x{voucher.job.hex()}: {exc}",
@@ -844,7 +872,7 @@ class TimpClient:
 
         reader_sk = _load_or_create_reader_key(
             db_arg,
-            config.reader_key_path,
+            config.reader_key_path or default_wallet_reader_key(db_arg),
             config.reader_private_key,
         )
 
@@ -1875,13 +1903,14 @@ class TimpClient:
                     f"above the allowed {limit}"
                 )
 
-    def _settle_earlier_opens(self) -> int | None:
+    def _settle_earlier_opens(self, *, all_contracts: bool = False) -> int | None:
         """Adopt already-broadcast opens and release expired unpaid vouchers before funding more.
 
         Raises if an earlier open may still be mined, because opening again would deposit twice.
+        With `all_contracts`, opens sent to other payment contracts of this chain are followed too.
         Returns the nonce a new open must start at to displace an unsent one, or None.
         """
-        if self._unfinished_opens():
+        if self._unfinished_opens(all_contracts=all_contracts):
             self._wallet.resume_open_intents(
                 self._w3,
                 expected_chain_id=self.chain_id,
@@ -1912,12 +1941,12 @@ class TimpClient:
             self._reconcile_failure = str(exc)
         return min((int(i.open_nonce) for i in unfinished), default=None)
 
-    def _unfinished_opens(self) -> list[Any]:
+    def _unfinished_opens(self, *, all_contracts: bool = False) -> list[Any]:
         return [
             intent
             for intent in self._wallet.list_open_intents()
             if intent.chain_id == self.chain_id
-            and to_checksum_address(intent.contract) == self.config.contract_address
+            and (all_contracts or to_checksum_address(intent.contract) == self.config.contract_address)
             and intent.status not in ("confirmed", "failed", "abandoned")
             and (intent.open_tx_hash or intent.open_tx_hashes)
         ]
@@ -3667,6 +3696,14 @@ class TimpClient:
 
     def status(self) -> BalanceStatus:
         """Return live ETH + USDC balances, active channels, remaining capacities, and voucher counts."""
+        # A deposit that was sent and never recorded, for any payment contract, is found here. Nothing is sent.
+        if self._unfinished_opens(all_contracts=True):
+            try:
+                self._wallet.resume_open_intents(
+                    self._w3, expected_chain_id=self.chain_id, tx_timeout=self.config.tx_timeout_sec, track_only=True
+                )
+            except Exception as exc:
+                _LOG.warning("Could not check earlier deposits: %s", error_text(exc))
         now = int(time.time())
         eth_balance_wei = int(self._w3.eth.get_balance(self.buyer_address))
         usdc_balance_micro = self._get_usdc_balance()
@@ -3703,6 +3740,14 @@ class TimpClient:
 
         voucher_counts = self._wallet.voucher_counts_by_status()
         pending_vouchers = voucher_counts.get("pending", 0)
+        expired = [
+            self._unused_on_chain(self._contract, ch)
+            for ch in self._wallet.list_channels(active_only=False)
+            if not ch.closed
+            and ch.deadline <= now
+            and ch.chain_id == self.chain_id
+            and to_checksum_address(ch.contract) == self.config.contract_address
+        ]
 
         return BalanceStatus(
             buyer_address=self.buyer_address,
@@ -3713,53 +3758,54 @@ class TimpClient:
             total_remaining_micro_usdc=total_remaining,
             expiring_soon_count=expiring_soon,
             pending_vouchers=pending_vouchers,
-            expired_micro_usdc=sum(
-                self._unused_on_chain(self._contract, ch)
-                for ch in self._wallet.list_channels(active_only=False)
-                if not ch.closed
-                and ch.deadline <= now
-                and ch.chain_id == self.chain_id
-                and to_checksum_address(ch.contract) == self.config.contract_address
-            ),
+            expired_micro_usdc=sum(amount for amount, _ in expired),
+            expired_is_upper_bound=not all(read for _, read in expired),
             credit_micro_usdc=int(self._contract.functions.credit(self.buyer_address).call()),
             other_contracts=self._money_in_other_contracts(),
         )
 
     def _other_contracts(self) -> list[str]:
         """Other payment contracts of this chain that the wallet file, and nothing else, names."""
+        # A sent deposit may be all that names a contract, if the program stopped before recording it.
+        sent = [i for i in self._wallet.list_open_intents() if i.open_tx_hash or i.open_tx_hashes]
         return sorted(
             {
-                to_checksum_address(ch.contract)
-                for ch in self._wallet.list_channels(active_only=False)
-                if ch.chain_id == self.chain_id
+                to_checksum_address(item.contract)
+                for item in [*self._wallet.list_channels(active_only=False), *sent]
+                if item.chain_id == self.chain_id
             }
             - {self.config.contract_address}
         )
 
-    def _unused_on_chain(self, contract: Any, channel: ChannelRecord) -> int:
+    def _unused_on_chain(self, contract: Any, channel: ChannelRecord) -> tuple[int, bool]:
+        """Return what the deposit still holds, and whether the chain said so."""
         try:
-            return self._unused_deposit(contract.functions.state(channel.channel_id).call())
+            return self._unused_deposit(contract.functions.state(channel.channel_id).call()), True
         except Exception as exc:  # Not known to be returned.
             _LOG.warning("Could not read channel 0x%s: %s", channel.channel_id.hex(), error_text(exc))
-            return self._most_unused(channel)
+            return self._most_unused(channel), False
 
     def _money_in_other_contracts(self) -> list[dict[str, Any]]:
         found = []
         channels = self._wallet.list_channels(active_only=False)
         for address in self._other_contracts():
             contract = self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
-            unused = sum(
+            deposits = [
                 self._unused_on_chain(contract, ch)
                 for ch in channels
                 if not ch.closed and ch.chain_id == self.chain_id and to_checksum_address(ch.contract) == address
-            )
+            ]
+            unused = sum(amount for amount, _ in deposits)
             try:
                 credit = int(contract.functions.credit(self.buyer_address).call())
             except Exception as exc:
                 _LOG.warning("Could not read the credit in %s: %s", address, error_text(exc))
-                credit = 0
-            if unused or credit:
-                found.append({"contract_address": address, "unused_micro_usdc": unused, "credit_micro_usdc": credit})
+                credit = None  # Unknown, which is not the same as none.
+            if unused or credit != 0:
+                item = {"contract_address": address, "unused_micro_usdc": unused, "credit_micro_usdc": credit}
+                if not all(read for _, read in deposits):
+                    item["unused_is_upper_bound"] = True
+                found.append(item)
         return found
 
     def _channel_spend_breakdown(
@@ -4034,7 +4080,7 @@ class TimpClient:
 
         try:
             with self._funding_lock:
-                self._settle_earlier_opens()
+                self._settle_earlier_opens(all_contracts=all_contracts)
         except Exception as exc:
             # A deposit still in flight must not stop refunds from other channels.
             errors.append(f"earlier opens: {error_text(exc)}")
@@ -4084,20 +4130,27 @@ class TimpClient:
                 close(ch.channel_id, to_checksum_address(ch.contract))
         if from_block is not None:
             # The file can be wrong about a closed one, after a reorganization or a false answer of a node.
-            known = {ch.channel_id for ch in local if not ch.closed}
-            try:
-                logs = get_logs_chunked(
-                    self._contract.events.Funded,
-                    int(from_block),
-                    int(self._w3.eth.block_number),
-                    argument_filters={"buyer": self.buyer_address},
-                )
-            except Exception as exc:
-                errors.append(f"search for deposits from block {from_block}: {error_text(exc)}")
-                logs = []
-            for channel_id in (bytes(log["args"]["channel"]) for log in logs):
-                if channel_id not in known:
-                    close(channel_id)
+            known = {(to_checksum_address(ch.contract), ch.channel_id) for ch in local if not ch.closed}
+            for address in addresses:
+                try:
+                    contract = (
+                        self._contract
+                        if address == self.config.contract_address
+                        else self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
+                    )
+                    logs = get_logs_chunked(
+                        contract.events.Funded,
+                        int(from_block),
+                        int(self._w3.eth.block_number),
+                        argument_filters={"buyer": self.buyer_address},
+                    )
+                except Exception as exc:
+                    where = "" if address == self.config.contract_address else f" in {address}"
+                    errors.append(f"search for deposits from block {from_block}{where}: {error_text(exc)}")
+                    continue
+                for channel_id in (bytes(log["args"]["channel"]) for log in logs):
+                    if (address, channel_id) not in known:
+                        close(channel_id, address)
 
         for address in addresses:
             try:

@@ -166,9 +166,12 @@ function showBusy() {
   else {
     const cost = server + Number(feeFor(bond, BigInt(bps))) / 1e6 / (30 * 24); // An hour.
     const income = (speed * 3600 / 1e6) * price * (1 - share / 10000); // An hour of answering.
-    result = cost <= income
-      ? `It pays if the machine is busy more than ${((100 * cost) / income).toFixed(1)}% of the time. That covers the server, the listing fee and the creator's share.`
-      : "It cannot pay at these numbers: even busy all the time, it does not cover the server, the listing fee and the creator's share.";
+    const needed = ((100 * cost) / income).toFixed(1); // Rounded first, so that "100.0" is break-even.
+    result = needed < 100
+      ? `It pays if the machine is busy more than ${needed}% of the time. That covers the server, the listing fee and the creator's share.`
+      : needed === "100.0"
+        ? "It only just breaks even, and only if the machine is busy all the time. Nothing is left over."
+        : "It cannot pay at these numbers: even busy all the time, it does not cover the server, the listing fee and the creator's share.";
   }
   $("busy").className = bad ? "bad" : "";
   $("busy").textContent = result;

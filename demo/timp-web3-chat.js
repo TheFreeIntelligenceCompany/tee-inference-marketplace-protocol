@@ -5,7 +5,6 @@ import {
   JsonRpcProvider,
   concat,
   formatEther,
-  formatUnits,
   getAddress,
   getBytes,
   hexlify,
@@ -179,9 +178,10 @@ function shortHex(hex, head = 10, tail = 6) {
 }
 
 function formatUsdc(microBigInt, decimals = 4) {
-  const num = Number(formatUnits(microBigInt, 6));
-  if (!Number.isFinite(num)) return "0.0000";
-  return num.toFixed(decimals);
+  // Exact from the integer, with at least `decimals` places: a small amount never shows as zero.
+  const micro = BigInt(microBigInt);
+  const fraction = (micro % 1000000n).toString().padStart(6, "0").replace(/0+$/, "").padEnd(decimals, "0");
+  return `${micro / 1000000n}.${fraction}`;
 }
 
 function formatDuration(seconds) {
@@ -1482,7 +1482,7 @@ async function sendChatMessage(promptText) {
     const remaining = Number(activeChannel.deposited) - committedMicro(activeChannel);
     if (remaining < ceiling) {
       throw new Error(
-        `Channel balance (${(remaining / 1e6).toFixed(4)} USDC) is below worst-case job ceiling (${(ceiling / 1e6).toFixed(4)} USDC). Open a new channel.`
+        `Channel balance (${formatUsdc(Math.max(0, remaining))} USDC) is below worst-case job ceiling (${formatUsdc(ceiling)} USDC). Open a new channel.`
       );
     }
 

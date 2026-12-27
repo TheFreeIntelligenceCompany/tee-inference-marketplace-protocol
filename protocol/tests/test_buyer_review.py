@@ -27,8 +27,8 @@ from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 from timp import buyer as buyer_module  # noqa: E402
 from timp.buyer import BuyerWallet, default_provider_infer_stream, make_dcap_tdx_attestation_verifier  # noqa: E402
 from timp import provider as provider_module  # noqa: E402
-from timp.cli import AutoPilotProxyServer  # noqa: E402
-from timp.client import ProviderBusyError, TimpClient, TimpConfig  # noqa: E402
+from timp.cli import AutoPilotProxyServer, _cmd_status  # noqa: E402
+from timp.client import ProviderBusyError, TimpClient, TimpConfig, default_wallet_reader_key  # noqa: E402
 from timp.registry import ProviderEntry, ProviderRegistry  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
@@ -87,12 +87,189 @@ def test_a_settled_amount_without_the_meter_signature_is_not_taken(
     assert (row.status, row.actual_charge, row.amount_verified) == ("settled_pending_amount", None, False)
 
 
+@pytest.mark.parametrize("confirmations", [0, None])
+def test_a_job_that_cannot_be_read_does_not_stop_the_others(tmp_path: Path, confirmations: int | None) -> None:
+    wallet, unread = wallet_with_voucher(tmp_path / "w.db")
+    other = wallet.authorize_job(CHANNEL, 66, int(time.time()) + 600)[0].job
+    wallet._db.execute("UPDATE vouchers SET valid_until = ?", (int(time.time()) - 1,))
+    node = lying_node(paid=False)
+
+    def paid(_channel: bytes, job: bytes) -> Any:
+        def call(**_: Any) -> bool:
+            if job == unread:
+                raise ValueError("missing trie node")
+            return False
+
+        return SimpleNamespace(call=call)
+
+    node.eth.contract().functions.paidJob = paid
+
+    def block(number: Any) -> Any:
+        if number == "finalized":
+            raise ValueError("unknown block")
+        return {"number": number, "hash": b"\x01" * 32, "timestamp": int(time.time())}
+
+    node.eth.get_block = block
+    assert wallet.reconcile_expired(node, confirmations=confirmations)["expired"] == 1
+    assert wallet.get_voucher(CHANNEL, unread).status == "pending"
+    assert wallet.get_voucher(CHANNEL, other).status == "expired"
+
+
 @pytest.mark.parametrize("amount", [0, 67])
 def test_mark_settled_stays_within_the_signed_ceiling(tmp_path: Path, amount: int) -> None:
     wallet, job = wallet_with_voucher(tmp_path / "w.db")
     with pytest.raises(ValueError):
         wallet.mark_settled(CHANNEL, job, amount)
     assert wallet.get_voucher(CHANNEL, job).status == "pending"
+
+
+# --- Deposits in other payment contracts ---------------------------------------------------------
+
+OTHER = "0x" + "43" * 20
+
+
+def stub_client(channels: list[Any], intents: list[Any], **wallet: Any) -> TimpClient:
+    """A client with only what status and reclaim read. `CONTRACT` is the configured payment contract."""
+    client = TimpClient.__new__(TimpClient)
+    client.config = SimpleNamespace(contract_address=CONTRACT, tx_timeout_sec=1)
+    client.chain_id = CHAIN
+    client._funding_lock = threading.Lock()
+    client._wallet = SimpleNamespace(
+        buyer_address="0x" + "cc" * 20,
+        list_channels=lambda active_only=True, **_: [] if active_only else list(channels),
+        list_open_intents=lambda: list(intents),
+        channel_capacity=lambda _id: 700,
+        outstanding_ceiling=lambda _id: 0,
+        voucher_counts_by_status=dict,
+        has_unfinal_settlements=lambda _chain: False,
+        **wallet,
+    )
+    return client
+
+
+def stub_chain(client: TimpClient, functions: Any) -> None:
+    contract = SimpleNamespace(functions=functions, events=SimpleNamespace(Funded=None))
+    client._contract = contract
+    client._w3 = SimpleNamespace(
+        eth=SimpleNamespace(
+            get_balance=lambda _a: 0,
+            get_block=lambda _n: {"timestamp": int(time.time())},
+            block_number=10,
+            contract=lambda **_: contract,
+        )
+    )
+    client._get_usdc_balance = lambda: 0
+
+
+def answer(value: Any) -> Any:
+    def call(**_: Any) -> Any:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return lambda *_: SimpleNamespace(call=call)
+
+
+def deposit_in(contract: str, deadline: int = 0, channel_id: bytes = CHANNEL) -> Any:
+    return SimpleNamespace(
+        chain_id=CHAIN, contract=contract, channel_id=channel_id, closed=False,
+        deadline=deadline or int(time.time()) - 1, deposit=900,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("how", ["status", "reclaim"])
+def test_a_deposit_that_was_sent_to_an_earlier_contract_and_not_recorded_is_found(how: str) -> None:
+    intent = SimpleNamespace(
+        chain_id=CHAIN, contract=OTHER, status="open_sent", open_tx_hash="0x1", open_tx_hashes=("0x1",),
+        open_nonce=0, deposit=900,
+    )  # fmt: skip
+    channels: list[Any] = []
+
+    def resume(*_args: Any, **_kwargs: Any) -> None:
+        intent.status = "confirmed"
+        channels.append(deposit_in(OTHER))
+
+    client = stub_client(channels, [intent])
+    client._wallet.resume_open_intents = resume
+    state = (None, None, 900, 0, False)
+    stub_chain(client, SimpleNamespace(state=answer(state), credit=answer(0)))
+    assert client._other_contracts() == [OTHER]  # Only the sent deposit names it.
+    if how == "status":
+        assert client.status().other_contracts[0]["unused_micro_usdc"] == 900
+    else:
+        client._wallet.mark_closed = lambda _id: None
+        stub_chain(client, SimpleNamespace(state=answer(state[:4] + (True,)), credit=answer(0)))
+        client.reclaim(all_contracts=True)
+        assert intent.status == "confirmed"
+
+
+def test_reclaim_from_a_block_searches_every_selected_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = stub_client([deposit_in(OTHER, deadline=int(time.time()) + 600)], [], mark_closed=lambda _id: None)
+    stub_chain(client, SimpleNamespace(credit=answer(0)))
+    client._settle_earlier_opens = lambda **_: None
+    contracts = {address: SimpleNamespace(
+        events=SimpleNamespace(Funded=address),
+        functions=SimpleNamespace(state=answer((None, None, 900, 0, True)), credit=answer(0)),
+    ) for address in (CONTRACT, OTHER)}  # fmt: skip
+    client._contract = contracts[CONTRACT]
+    client._w3.eth.contract = lambda address, **_: contracts[address]
+    searched: list[str] = []
+
+    def logs(event: str, *_args: Any, **_kwargs: Any) -> list[Any]:
+        searched.append(event)
+        return []
+
+    monkeypatch.setattr("timp.client.get_logs_chunked", logs)
+    assert client.reclaim(1, all_contracts=True).errors == [] and searched == [CONTRACT, OTHER]
+
+
+def test_amounts_that_cannot_be_read_are_not_shown_as_exact(capsys: pytest.CaptureFixture[str]) -> None:
+    client = stub_client([deposit_in(CONTRACT), deposit_in(OTHER, channel_id=b"\x08" * 32)], [])
+    client._get_token_address = lambda: CONTRACT
+    dead = answer(ValueError("node is down"))
+    stub_chain(client, SimpleNamespace(state=dead, credit=answer(0)))
+    client._w3.eth.contract = lambda **_: SimpleNamespace(functions=SimpleNamespace(state=dead, credit=dead))
+    status = client.status()
+    assert status.expired_is_upper_bound
+    assert status.other_contracts == [
+        {"contract_address": OTHER, "unused_micro_usdc": 700, "credit_micro_usdc": None, "unused_is_upper_bound": True}
+    ]
+    client.status = lambda: status
+    assert _cmd_status(client, SimpleNamespace(json=False)) == 0
+    out = capsys.readouterr().out
+    assert "Expired Deposits: up to " in out and f"{OTHER}: up to " in out and "unknown credit" in out
+
+
+def test_an_open_market_voucher_must_outlast_a_keeper_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(TimpConfig, "_take_from_policy", lambda _: None)
+    settings: dict[str, Any] = {
+        "rpc_url": "http://127.0.0.1:1", "contract_address": CONTRACT, "provider_urls": (), "private_key": "0x" + "11" * 32,
+        "market_address": OTHER, "market_policy": "policy.json",
+    }  # fmt: skip
+    TimpConfig(**settings)  # The default passes.
+    with pytest.raises(ValueError, match="voucher_ttl_sec must be more than 3780"):
+        TimpConfig(**settings, voucher_ttl_sec=3780)
+
+
+def test_the_default_wallet_has_one_reader_key_for_timp_and_the_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wallet = tmp_path / "wallet.db"
+    shared, beside = tmp_path / "reader.key", tmp_path / "wallet.reader.key"
+    monkeypatch.setattr("timp.client._DEFAULT_DB_PATH", wallet)
+    assert default_wallet_reader_key(wallet) == shared
+    assert default_wallet_reader_key(tmp_path / "other.db") is None
+    beside.write_text("01" * 32)  # Made by an earlier SDK. It goes on opening.
+    assert default_wallet_reader_key(wallet) == beside
+    shared.write_text("02" * 32)
+    assert default_wallet_reader_key(wallet) == shared  # No wallet file yet.
+    with BuyerWallet(wallet, "0x" + "11" * 32, reader_private_key=b"\x01" * 32) as opened:
+        opened.register_channel(
+            chain_id=CHAIN, contract=CONTRACT, channel_id=CHANNEL, provider_url="https://a.example",
+            provider_addr="0x" + "aa" * 20, meter_addr="0x" + "bb" * 20, rates=(1, 1, 1, 1),
+            deposit=100_000, deadline=int(time.time()) + 7200,
+        )  # fmt: skip
+    assert default_wallet_reader_key(wallet) == beside  # The open deposit names it.
 
 
 # --- The open market on a local chain ------------------------------------------------------------

@@ -56,6 +56,7 @@ from timp.client import (
     TimpConfig,
     WORTH_RECLAIMING_MICRO_USDC,
     _load_or_create_reader_key,
+    default_wallet_reader_key,
     error_text,
     format_usdc,
     format_utc,
@@ -139,7 +140,7 @@ def _resolve_reader_key_config(
         return None, _normalize_bytes32(raw_env.strip(), "TIMP_READER_PRIVATE_KEY")
     if db_path == ":memory:":
         return None, None
-    return _DEFAULT_READER_KEY_PATH, None
+    return default_wallet_reader_key(db_path) or _DEFAULT_READER_KEY_PATH, None
 
 
 def _resolve_proxy_token(
@@ -366,6 +367,102 @@ _KNOWN_FIELDS = {
     "responses": _SHARED_FIELDS
     | {"input", "instructions", "max_output_tokens", "text", "previous_response_id", "background", "conversation"},
 }
+
+
+def _is_function_tool(tool: Any, *, flat: bool = False) -> bool:
+    """A function tool as Chat Completions writes it, or with `flat` also as the Responses API does."""
+    if not isinstance(tool, Mapping) or tool.get("type") != "function":
+        return False
+    function = tool.get("function", tool if flat else None)
+    return (
+        isinstance(function, Mapping)
+        and isinstance(function.get("name"), str)
+        and bool(function["name"])
+        and isinstance(function.get("parameters"), (Mapping, type(None)))
+    )
+
+
+def _is_temperature(value: Any) -> bool:
+    return value is None or (type(value) in (int, float) and 0 <= value <= 2)
+
+
+def _is_chat_text(content: Any) -> bool:
+    """What a provider accepts. It is checked here too, because a deposit comes before the provider is asked."""
+    return content is None or isinstance(content, str) or (
+        isinstance(content, list)
+        and all(
+            isinstance(p, dict) and set(p) == {"type", "text"} and p["type"] == "text" and isinstance(p["text"], str)
+            for p in content
+        )
+    )
+
+
+def _responses_text(content: Any) -> str:
+    """Join the text parts of a Responses API message. Anything else would be paid for and never read."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                kind = part.get("type", "text")
+                part = part.get("refusal" if kind == "refusal" else "text") if kind in _TEXT_PARTS else None
+            if not isinstance(part, str):
+                break
+            parts.append(part)
+        else:
+            return "\n".join(parts)
+    raise ValueError("`input`: only text content is supported")
+
+
+def _responses_messages(raw_input: Any) -> list[dict[str, Any]]:
+    """Convert Responses API `input` to chat messages. Raises ValueError for what would be left out."""
+    if isinstance(raw_input, str):
+        return [{"role": "user", "content": raw_input}]
+    if not isinstance(raw_input, list):
+        return []
+    messages: list[dict[str, Any]] = []
+    for item in raw_input:
+        if not isinstance(item, dict):
+            raise ValueError("`input`: every item must be an object")
+        itype = item.get("type")
+        if itype == "reasoning":  # The model's own earlier thoughts, which a client sends back.
+            continue
+        if itype == "function_call":
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": str(item.get("call_id") or item.get("id") or "call_0"),
+                    "type": "function",
+                    "function": {
+                        "name": str(item.get("name") or ""),
+                        "arguments": str(item.get("arguments") or "{}"),
+                    },
+                }],
+            })
+        elif itype == "function_call_output":
+            out = item.get("output")
+            if isinstance(out, list) and any(
+                isinstance(p, dict) and p.get("type") in ("input_image", "input_file", "input_audio") for p in out
+            ):
+                raise ValueError("`input`: only text content is supported")
+            messages.append({
+                "role": "tool",
+                "tool_call_id": str(item.get("call_id") or ""),
+                "content": out if isinstance(out, str) else json.dumps(out),
+            })
+        elif itype in (None, "message"):
+            role = str(item.get("role") or "user")
+            if role == "developer":
+                role = "system"
+            messages.append({"role": role, "content": _responses_text(item.get("content"))})
+        else:
+            raise ValueError(f"`input`: an item of type {str(itype)[:40]!r} is not supported")
+    return messages
+
+
+_TEXT_PARTS = ("input_text", "output_text", "text", "refusal")
 
 
 class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
@@ -658,6 +755,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             self._send_error_json(400, "missing or invalid 'messages'")
             return
+        if not all(_is_chat_text(m.get("content")) for m in messages):
+            self._send_error_json(400, "`messages`: only text content is supported", code="unsupported_content")
+            return
 
         stream = bool(body.get("stream", False))
         raw_max_tokens = body.get("max_completion_tokens")
@@ -667,12 +767,11 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "max_tokens / max_completion_tokens must be a positive integer")
             return
 
-        raw_temp = body.get("temperature", 0.0)
-        if raw_temp is None:
-            raw_temp = 0.0
-        if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
-            self._send_error_json(400, "temperature must be a number")
+        raw_temp = body.get("temperature")
+        if not _is_temperature(raw_temp):
+            self._send_error_json(400, "temperature must be a number from 0 to 2")
             return
+        raw_temp = raw_temp or 0.0
 
         raw_cache_salt = body.get("cache_salt")
         if raw_cache_salt is not None and not isinstance(raw_cache_salt, str):
@@ -681,9 +780,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         raw_tools = body.get("tools")
         if raw_tools is not None and (
-            not isinstance(raw_tools, list) or not all(isinstance(t, Mapping) for t in raw_tools)
+            not isinstance(raw_tools, list) or not all(_is_function_tool(t) for t in raw_tools)
         ):
-            self._send_error_json(400, "tools must be a list of tool objects")
+            self._send_error_json(400, "tools must be a list of function tools, each with a name")
             return
 
         raw_tool_choice = body.get("tool_choice")
@@ -828,85 +927,56 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         if model_id.startswith("timp/"):
             model_id = model_id[len("timp/"):]
 
-        messages: list[dict[str, Any]] = []
         instructions = body.get("instructions")
-        if isinstance(instructions, str) and instructions.strip():
-            messages.append({"role": "system", "content": instructions})
-
-        raw_input = body.get("input")
-        if isinstance(raw_input, str):
-            messages.append({"role": "user", "content": raw_input})
-        elif isinstance(raw_input, list):
-            for item in raw_input:
-                if not isinstance(item, dict):
-                    continue
-                itype = item.get("type")
-                if itype == "function_call":
-                    messages.append({
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [{
-                            "id": str(item.get("call_id") or item.get("id") or "call_0"),
-                            "type": "function",
-                            "function": {
-                                "name": str(item.get("name") or ""),
-                                "arguments": str(item.get("arguments") or "{}"),
-                            },
-                        }],
-                    })
-                elif itype == "function_call_output":
-                    out = item.get("output")
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": str(item.get("call_id") or ""),
-                        "content": out if isinstance(out, str) else json.dumps(out),
-                    })
-                else:
-                    role = str(item.get("role") or "user")
-                    if role == "developer":
-                        role = "system"
-                    content = item.get("content", "")
-                    if isinstance(content, list):
-                        parts = []
-                        for p in content:
-                            if isinstance(p, dict) and isinstance(p.get("text"), str):
-                                parts.append(p["text"])
-                            elif isinstance(p, str):
-                                parts.append(p)
-                        content = "\n".join(parts)
-                    messages.append({"role": role, "content": str(content)})
+        if not isinstance(instructions, (str, type(None))):
+            self._send_error_json(400, "instructions must be a string")
+            return
+        try:
+            messages = _responses_messages(body.get("input"))
+        except ValueError as exc:
+            self._send_error_json(400, str(exc), code="unsupported_content")
+            return
         if not messages:
             self._send_error_json(400, "missing or invalid 'input'")
             return
+        if instructions and instructions.strip():
+            messages.insert(0, {"role": "system", "content": instructions})
 
         stream = bool(body.get("stream", False))
-        raw_max = body.get("max_output_tokens") or body.get("max_tokens") or self.server.default_max_tokens
-        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= 0:
+        raw_max = body.get("max_output_tokens")
+        if raw_max is None:
+            raw_max = body.get("max_tokens")
+        if raw_max is None:
             raw_max = self.server.default_max_tokens
-        raw_temp = body.get("temperature", 0.0)
-        if raw_temp is None or isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
-            raw_temp = 0.0
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= 0:
+            self._send_error_json(400, "max_output_tokens must be a positive integer")
+            return
+        raw_temp = body.get("temperature")
+        if not _is_temperature(raw_temp):
+            self._send_error_json(400, "temperature must be a number from 0 to 2")
+            return
+        raw_temp = raw_temp or 0.0
 
         # Convert Responses API function tools into Chat Completions function tools
         chat_tools: list[dict[str, Any]] | None = None
-        if isinstance(body.get("tools"), list):
-            converted: list[dict[str, Any]] = []
-            for t in body["tools"]:
-                if not isinstance(t, dict) or t.get("type") != "function":
-                    continue
-                if isinstance(t.get("function"), dict):
-                    converted.append(t)
-                elif isinstance(t.get("name"), str):
-                    converted.append({
-                        "type": "function",
-                        "function": {
-                            "name": t["name"],
-                            "description": t.get("description", ""),
-                            "parameters": t.get("parameters", {"type": "object", "properties": {}}),
-                        },
-                    })
-            if converted:
-                chat_tools = converted
+        raw_tools = body.get("tools")
+        if raw_tools is not None:
+            if not isinstance(raw_tools, list) or not all(_is_function_tool(t, flat=True) for t in raw_tools):
+                self._send_error_json(400, "tools must be a list of function tools, each with a name")
+                return
+            chat_tools = [
+                t
+                if "function" in t
+                else {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                }
+                for t in raw_tools
+            ] or None
 
         # Without tools they mean nothing, and a provider refuses them.
         tool_choice = body.get("tool_choice") if chat_tools else None
@@ -1416,7 +1486,8 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
         f"across {len(st.active_channels)} active channel(s)"
     )
     if st.expired_micro_usdc:
-        print(f"Expired Deposits: {format_usdc(st.expired_micro_usdc)} can come back now. Run `timp reclaim`.")
+        bound = "up to " if st.expired_is_upper_bound else ""
+        print(f"Expired Deposits: {bound}{format_usdc(st.expired_micro_usdc)} can come back now. Run `timp reclaim`.")
     if st.credit_micro_usdc:
         print(f"Credit:           {format_usdc(st.credit_micro_usdc)} in the payment contract. Run `timp reclaim`.")
     _print_other_contracts(st.other_contracts)
@@ -1436,9 +1507,12 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
 
 def _print_other_contracts(found: Sequence[Mapping[str, Any]]) -> None:
     for item in found:
+        bound = "up to " if item.get("unused_is_upper_bound") else ""
+        credit = item["credit_micro_usdc"]
         print(
-            f"Other payment contract {item['contract_address']}: {format_usdc(item['unused_micro_usdc'])} in deposits "
-            f"not returned, {format_usdc(item['credit_micro_usdc'])} credit. Run `timp reclaim --all-contracts`."
+            f"Other payment contract {item['contract_address']}: {bound}{format_usdc(item['unused_micro_usdc'])} in "
+            f"deposits not returned, {'unknown' if credit is None else format_usdc(credit)} credit. "
+            "Run `timp reclaim --all-contracts`."
         )
 
 
@@ -1850,7 +1924,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print every job as CSV: time, cost, channel and whether it was settled on the chain.",
         description=(
             "Print every job of the wallet file as CSV. Amounts are in micro-USDC. The provider was paid the "
-            "charge of the jobs with settled = yes. Jobs with status expired were not paid."
+            "charge of the jobs with settled = yes. settled = unconfirmed means that the chain shows a payment "
+            "that can still change, or whose amount is not verified yet. Jobs with status expired were not paid."
         ),
     )
     _add_common_args(p_export, suppress_defaults=True)

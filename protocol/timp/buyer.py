@@ -1032,6 +1032,14 @@ def channel_is_configured(
     )
 
 
+def _settled_word(row: sqlite3.Row) -> str:
+    """`yes` only for a payment that can no longer change. `settled_final` is NULL in earlier wallet files."""
+    if row["status"] not in ("settled", "settled_pending_amount"):
+        return "no"
+    final = row["status"] == "settled" and row["amount_verified"] and row["settled_final"] != 0
+    return "yes" if final else "unconfirmed"
+
+
 class BuyerWallet:
     """Persistent buyer wallet managing channels, voucher reservations, and fast-path verification."""
 
@@ -3780,7 +3788,7 @@ class BuyerWallet:
                 int(row["ceiling"]),
                 "" if row["actual_charge"] is None else int(row["actual_charge"]),
                 row["status"],
-                "yes" if row["status"] in ("settled", "settled_pending_amount") else "no",
+                _settled_word(row),
                 row["idempotency_key"] or "",
             )
             for row in rows
@@ -4507,7 +4515,10 @@ class BuyerWallet:
                     f"rpc_chain_id_mismatch: expected {int(expected_chain_id)}, got {rpc_chain_id}"
                 )
         if confirmations is None:
-            anchor = w3.eth.get_block("finalized")
+            try:
+                anchor = w3.eth.get_block("finalized")
+            except Exception:  # The node has no `finalized` block. The same depth as in `_recheck_settled`.
+                anchor = w3.eth.get_block(max(0, int(w3.eth.block_number) - 100))
         else:
             if isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0:
                 raise ValueError("confirmations must be None or a non-negative integer")
@@ -4556,9 +4567,11 @@ class BuyerWallet:
                 if unpaid and valid_until <= expiry_ts:
                     pending_updates.append(("expired", ch_id, jb_id, None))
                 continue
-            is_paid = bool(
-                contract.functions.paidJob(ch_id, jb_id).call(block_identifier=anchor_num)
-            )
+            try:
+                is_paid = bool(contract.functions.paidJob(ch_id, jb_id).call(block_identifier=anchor_num))
+            except Exception as exc:  # Not known, so neither settled nor expired. The other jobs go on.
+                _LOG.warning("Could not check whether job 0x%s was paid (%s)", jb_id.hex(), type(exc).__name__)
+                continue
             if is_paid:
                 delivered_amount: int | None = None
                 if from_block is not None:

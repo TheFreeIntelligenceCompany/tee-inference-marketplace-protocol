@@ -520,7 +520,9 @@ You need a key with USDC and a little ETH, the two contract addresses, and a pol
 Unused deposits come back at most two hours after they were made. `timp reclaim` does it by hand. If the wallet file
 is lost, `timp reclaim --from-block N` finds the deposits of the key on the chain, and names those that have not
 expired. N is a block before the first deposit. After a move to new contracts, `timp reclaim --all-contracts` also takes
-money back from the old ones. `timp status` shows balances, and `timp export` prints every job as CSV.
+money back from the old ones. `timp status` shows balances, and `timp export` prints every job as CSV. In its
+`settled` column, `yes` is a payment that is final, with a verified amount; `unconfirmed` is a payment that is not final
+yet or whose amount is not verified yet, so run the export again later; `no` is a job without a payment.
 
 `timp chat` prints the cost of the answer to the error output, and says when it makes a deposit. If the reply is lost, it
 prints a command that fetches the same answer without a second payment. To be able to do that after closing the terminal
@@ -618,7 +620,8 @@ approved software is broken.
 
 It deploys `ProviderMarket`, `MarketChannel` and `SoftwareBlocklist` together and writes a new file in `deployments/`. The fees, their
 recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
-`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. On Base mainnet the fee recipient and
+`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. The share of answers that waits is
+read as the whole credit of this address in `MarketChannel`, so use an address that does nothing else. On Base mainnet the fee recipient and
 the owner of the blocklist must each be a Safe that already exists there, `EXPECTED_SAFE_OWNER` must be one owner of both,
 and the token must be Circle's native USDC. Write the address of the blocklist into the policy. If the script stops early, it
 records what is on the chain.

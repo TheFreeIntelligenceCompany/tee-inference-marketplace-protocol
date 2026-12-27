@@ -260,6 +260,9 @@ def test_break_even(document: dict[str, Any], visit: Callable[..., Page]) -> Non
 
     assert "53.6%" in busy("5.50", "2.00", "1500")
     assert "cannot pay" in busy("11", "2.00", "1500")
+    # Income 10.692 an hour; the fee on a bond of 25000 is 0.5208333 of it.
+    even = _typed({"bond": "25000", "server": "10.1711666667", "price": "2.00", "speed": "1500"})
+    assert "only just breaks even" in visit(document, script=even).texts["busy"]
     for wrong in (("0", "2", "1500"), ("5.50", "two", "1500"), ("5.50", "2", "0")):
         shown = busy(*wrong)
         assert "above zero" in shown and "NaN" not in shown and "%" not in shown

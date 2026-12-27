@@ -751,9 +751,11 @@ def test_export_lists_every_job_and_its_settlement(
         item.account.address, item.url, market.model,
     )  # fmt: skip
     assert int(first["charge"]) == paid.charge_micro_usdc <= int(first["ceiling"])
-    assert (first["status"], first["settled"]) == ("settled", "yes")
+    assert (first["status"], first["settled"]) == ("settled", "unconfirmed")
     assert first["idempotency_key"] == "'=HYPERLINK(\"x\")"
     assert (second["job"], second["status"], second["settled"]) == (unpaid.job_id_hex, "delivered", "no")
+    market.w3.provider.make_request("anvil_mine", ["0x80"])  # Deep enough to be final.
+    assert export()[0][0]["settled"] == "yes"
 
 
 @pytest.mark.parametrize("start", "=+-@")
@@ -909,6 +911,48 @@ def test_an_unsupported_setting_is_refused_before_payment(path: str, extra: dict
         status, _headers, answer = call(server, "POST", f"/v1/{path}", body)
     error = json.loads(answer)["error"]
     assert status == 400 and error["code"] == "unsupported_parameter" and f"`{named}`" in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("responses", {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "x"}]}]}),
+        ("responses", {"input": [{"type": "item_reference", "id": "msg_1"}]}),
+        ("responses", {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image"}]}]}),
+        ("responses", {"max_output_tokens": 0}),
+        ("responses", {"temperature": "hot"}),
+        ("responses", {"tools": [{"type": "function"}]}),
+        ("responses", {"tools": "f"}),
+        ("chat/completions", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]}),
+        ("chat/completions", {"tools": [{"type": "function", "function": {}}]}),
+        ("chat/completions", {"temperature": -1}),
+    ],
+)
+def test_what_would_be_left_out_or_refused_later_is_refused_before_payment(path: str, extra: dict[str, Any]) -> None:
+    body = {"model": "m", "messages": ASK, "input": "x"} | extra
+    with proxy_for(SimpleNamespace()) as server:  # Any call of the client would fail.
+        assert call(server, "POST", f"/v1/{path}", body)[0] == 400
+
+
+def test_the_items_that_agents_send_back_are_passed_on() -> None:
+    seen: list[Any] = []
+
+    def chat(**options: Any) -> Any:
+        seen.extend(options["messages"])
+        raise ValueError("enough")
+
+    items = [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "earlier", "annotations": []}]},
+        {"type": "reasoning", "summary": [], "content": None, "encrypted_content": "x"},
+        {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c", "output": "done"},
+    ]
+    with proxy_for(SimpleNamespace(chat=chat)) as server:
+        call(server, "POST", "/v1/responses", {"model": "m", "input": items, "instructions": "be short"})
+    assert [(m["role"], m["content"]) for m in seen] == [
+        ("system", "be short"), ("system", "rules"), ("assistant", "earlier"), ("assistant", None), ("tool", "done"),
+    ]  # fmt: skip
 
 
 def test_neutral_settings_and_tool_choice_are_passed_on() -> None:  # TEST-034, TEST-035
@@ -1135,6 +1179,18 @@ def fake_chain(paid: list[bool]) -> Any:
     w3 = SimpleNamespace(eth=eth)
     eth.contract = lambda **_: SimpleNamespace(w3=w3, functions=SimpleNamespace(paidJob=function))
     return w3
+
+
+def test_export_says_yes_only_for_a_final_payment_with_a_verified_amount(tmp_path: Path) -> None:
+    wallet = wallet_at(tmp_path / "w.db", 100)
+    job = spend(wallet, 100)
+    assert wallet.export_jobs()[0][11] == "no"
+    wallet.mark_settled_pending_amount(CHANNEL, job)
+    assert wallet.export_jobs()[0][11] == "unconfirmed"
+    wallet.mark_settled(CHANNEL, job, 40)
+    assert wallet.export_jobs()[0][11] == "unconfirmed"  # A reorganisation can still undo it.
+    wallet.reconcile_expired(fake_chain([True]), confirmations=1)
+    assert wallet.export_jobs()[0][11] == "yes"
 
 
 def test_a_payment_that_disappears_is_not_shown_as_settled(tmp_path: Path) -> None:  # TEST-066
