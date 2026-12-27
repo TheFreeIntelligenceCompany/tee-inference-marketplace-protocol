@@ -50,4 +50,5 @@ jobs:
         working-directory: protocol
         run: |
           pip install -e '.[dcap]' pytest-xdist
-          python -m pytest -q -n 4 tests
+          # A test that hangs shows where, instead of only running into the time limit.
+          python -m pytest -q -n 4 -o faulthandler_timeout=240 --durations=15 tests
