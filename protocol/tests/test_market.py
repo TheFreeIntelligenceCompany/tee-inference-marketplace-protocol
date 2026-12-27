@@ -1696,7 +1696,7 @@ def test_provider_is_paid_after_a_restart(
         hold = ("--min-batch-size", "8")
         assert settle(*hold)["deferred_count"] == 1
         assert item.cli(*drain) == 1
-        assert f"1 unsettled jobs worth {charge} micro-USDC" in (out := capsys.readouterr().out)
+        assert f"1 unsettled jobs worth {market_module._usdc(charge)}" in (out := capsys.readouterr().out)
         assert "Not safe to stop yet" in out
         assert settle(*hold)["settled_count"] == 1, "draining ends every hold"
         assert item.cli(*drain, "--wait") == 0
