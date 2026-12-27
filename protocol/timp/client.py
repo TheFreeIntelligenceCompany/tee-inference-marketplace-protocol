@@ -4095,20 +4095,27 @@ class TimpClient:
                 close(ch.channel_id, to_checksum_address(ch.contract))
         if from_block is not None:
             # The file can be wrong about a closed one, after a reorganization or a false answer of a node.
-            known = {ch.channel_id for ch in local if not ch.closed}
-            try:
-                logs = get_logs_chunked(
-                    self._contract.events.Funded,
-                    int(from_block),
-                    int(self._w3.eth.block_number),
-                    argument_filters={"buyer": self.buyer_address},
-                )
-            except Exception as exc:
-                errors.append(f"search for deposits from block {from_block}: {error_text(exc)}")
-                logs = []
-            for channel_id in (bytes(log["args"]["channel"]) for log in logs):
-                if channel_id not in known:
-                    close(channel_id)
+            known = {(to_checksum_address(ch.contract), ch.channel_id) for ch in local if not ch.closed}
+            for address in addresses:
+                try:
+                    contract = (
+                        self._contract
+                        if address == self.config.contract_address
+                        else self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
+                    )
+                    logs = get_logs_chunked(
+                        contract.events.Funded,
+                        int(from_block),
+                        int(self._w3.eth.block_number),
+                        argument_filters={"buyer": self.buyer_address},
+                    )
+                except Exception as exc:
+                    where = "" if address == self.config.contract_address else f" in {address}"
+                    errors.append(f"search for deposits from block {from_block}{where}: {error_text(exc)}")
+                    continue
+                for channel_id in (bytes(log["args"]["channel"]) for log in logs):
+                    if (address, channel_id) not in known:
+                        close(channel_id, address)
 
         for address in addresses:
             try:

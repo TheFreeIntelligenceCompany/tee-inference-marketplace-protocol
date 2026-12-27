@@ -176,6 +176,26 @@ def test_a_deposit_that_was_sent_to_an_earlier_contract_and_not_recorded_is_foun
         assert intent.status == "confirmed"
 
 
+def test_reclaim_from_a_block_searches_every_selected_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = stub_client([deposit_in(OTHER, deadline=int(time.time()) + 600)], [], mark_closed=lambda _id: None)
+    stub_chain(client, SimpleNamespace(credit=answer(0)))
+    client._settle_earlier_opens = lambda **_: None
+    contracts = {address: SimpleNamespace(
+        events=SimpleNamespace(Funded=address),
+        functions=SimpleNamespace(state=answer((None, None, 900, 0, True)), credit=answer(0)),
+    ) for address in (CONTRACT, OTHER)}  # fmt: skip
+    client._contract = contracts[CONTRACT]
+    client._w3.eth.contract = lambda address, **_: contracts[address]
+    searched: list[str] = []
+
+    def logs(event: str, *_args: Any, **_kwargs: Any) -> list[Any]:
+        searched.append(event)
+        return []
+
+    monkeypatch.setattr("timp.client.get_logs_chunked", logs)
+    assert client.reclaim(1, all_contracts=True).errors == [] and searched == [CONTRACT, OTHER]
+
+
 # --- The open market on a local chain ------------------------------------------------------------
 
 
