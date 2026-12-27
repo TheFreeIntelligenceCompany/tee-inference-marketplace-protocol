@@ -619,7 +619,8 @@ approved software is broken.
 
 It deploys `ProviderMarket`, `MarketChannel` and `SoftwareBlocklist` together and writes a new file in `deployments/`. The fees, their
 recipient and all other values must be given. They cannot be changed later. The recipient must be able to call
-`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. On Base mainnet the fee recipient and
+`withdraw` on `MarketChannel`, so it cannot be the deposit address of an exchange. The share of answers that waits is
+read as the whole credit of this address in `MarketChannel`, so use an address that does nothing else. On Base mainnet the fee recipient and
 the owner of the blocklist must each be a Safe that already exists there, `EXPECTED_SAFE_OWNER` must be one owner of both,
 and the token must be Circle's native USDC. Write the address of the blocklist into the policy. If the script stops early, it
 records what is on the chain.

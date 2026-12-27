@@ -45,7 +45,7 @@ All amounts are integer micro-USDC. All times are Unix seconds. Dates are UTC.
 | `models[]` | For active listings with a usable address: `model`, `providers` (distinct addresses), `min_rates` (lowest of each rate, possibly from different providers). |
 | `creator.listing_fees`, `answer_fees` | Totals. Listing fees include those for raising a bond. Answer fees are the `Fee` events; a payment contract without them gives 0. |
 | `creator.unswept` | Listing fees not yet sent to the recipient by `sweepFees`. |
-| `creator.unwithdrawn` | The creator's share of answers that is still in the payment contract, or `null` if it could not be read. |
+| `creator.unwithdrawn` | The creator's share of answers that is still in the payment contract, or `null` if it could not be read. It is the whole credit of the fee address, so use an address that does nothing else. |
 | `creator.daily[]` | `date`, `listing_fees`, `answer_fees`, `gross`, `jobs`, `unique_buyers`, `new_buyers` (first job ever), `active_providers` (with a job), `listings` (registered that day). Days with no activity are left out. |
 
 Jobs, charges and buyers cover every channel of the payment contract, including providers that are not
