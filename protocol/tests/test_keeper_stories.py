@@ -498,7 +498,7 @@ def test_changed_configuration_is_loaded_without_a_restart(alone: LocalMarket, t
     assert not keeper.settle_once().provider_errors and keeper.provider_urls == [first.url]
     pin, inflight = dict(keeper._origin_tls_pin_bytes), object()
     keeper._inflight_tx = inflight  # type: ignore[assignment]
-    for broken in ("{", "{}", _by_policy(alone, first, payee="0x1"), _by_policy(alone, first, market_policy="none.json")):
+    for broken in ("{", "[]", _by_policy(alone, first, payee="0x1"), _by_policy(alone, first, market_policy="none.json")):
         config.write_text(broken)
         assert not keeper.settle_once().provider_errors and keeper.provider_urls == [first.url]
     config.unlink()

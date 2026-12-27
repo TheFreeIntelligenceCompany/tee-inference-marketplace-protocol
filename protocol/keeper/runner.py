@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -52,23 +53,32 @@ from timp.keeper import (
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    return int(raw) if raw is not None and raw.strip() else default
+    value = _env_opt_int(name)
+    return default if value is None else value
 
 
 def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    return float(raw) if raw is not None and raw.strip() else default
+    value = _env_opt_float(name)
+    return default if value is None else value
 
 
 def _env_opt_float(name: str) -> float | None:
-    raw = os.environ.get(name)
-    return float(raw) if raw is not None and raw.strip() else None
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else None
+    except ValueError:
+        value = math.nan
+    if value is not None and not math.isfinite(value):
+        raise ValueError(f"{name} must be a number")
+    return value
 
 
 def _env_opt_int(name: str) -> int | None:
-    raw = os.environ.get(name)
-    return int(raw) if raw is not None and raw.strip() else None
+    raw = os.environ.get(name, "").strip()
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number") from None
 
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -110,6 +120,7 @@ class _KeeperTelemetry:
         self.total_charge_micro_usdc = 0
         self.total_deferred = 0
         self.total_skipped = 0
+        self.jobs_refused = 0
         self.last_skip_reason: str | None = None
         self.last_cycle_at: int | None = None
         self.last_error: str | None = None
@@ -128,6 +139,7 @@ class _KeeperTelemetry:
             self.keeper_eth_balance_wei = watch.balance_wei
             self.providers = watch.providers
             self.problems = list(watch.problems.values())
+            self.jobs_refused = watch.keeper.refused_total
 
     def record_cycle(self, report: Any, *, web3: Web3 | None = None) -> None:
         now = int(time.time())
@@ -156,6 +168,7 @@ class _KeeperTelemetry:
                 "tx_hash": str(tx_hash),
                 "timestamp": now,
                 "jobs_in_cycle": delivered,
+                "jobs": sum(1 for j in delivered_jobs if "0x" + bytes(j.tx_hash).hex() == tx_hash),
             }
             if web3 is not None:
                 try:
@@ -200,12 +213,9 @@ class _KeeperTelemetry:
         with self._lock:
             now = int(time.time())
             recent = list(self.recent_settlements)
-            gas_samples = [
-                r["gas_used"] / max(1, r.get("jobs_in_cycle", 1))
-                for r in recent
-                if isinstance(r.get("gas_used"), int)
-            ]
-            avg_gas_per_job = int(sum(gas_samples) / len(gas_samples)) if gas_samples else None
+            mined = [r for r in recent if isinstance(r.get("gas_used"), int)]
+            jobs = sum(r["jobs"] for r in mined)
+            avg_gas_per_job = sum(r["gas_used"] for r in mined) // jobs if jobs else None
             bal_wei = self.keeper_eth_balance_wei
             low_gas = bal_wei is not None and bal_wei < self.low_gas_threshold_wei
             return {
@@ -229,6 +239,7 @@ class _KeeperTelemetry:
                     "total_charge_micro_usdc": self.total_charge_micro_usdc,
                     "total_deferred": self.total_deferred,
                     "total_skipped": self.total_skipped,
+                    "jobs_refused": self.jobs_refused,
                     "last_skip_reason": self.last_skip_reason,
                     "avg_gas_per_job": avg_gas_per_job,
                     "last_cycle_at": self.last_cycle_at,
@@ -314,6 +325,8 @@ def main(argv: Sequence[str] = ()) -> int:
         code = _run(argv, opened)
     except _CannotStart as exc:
         problem = exc.args
+    except ValueError as exc:  # A setting that cannot work, such as a bad number.
+        code = _fatal(_redact_error(str(exc)))
     finally:
         for alerts in opened:
             if code:
@@ -357,6 +370,8 @@ def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
     state_dir = os.environ.get("TIMP_KEEPER_STATE_DIR", "/data/keeper")
     poll_interval_s = _env_float("TIMP_POLL_INTERVAL_SECONDS", 15.0)
     port = _env_int("PORT", 8080)
+    if not 0 <= port <= 65535:
+        return _fatal("PORT must be a number from 0 to 65535")
     expected_chain_id = _env_opt_int("TIMP_EXPECTED_CHAIN_ID") or _env_opt_int("TIMP_CHAIN_ID")
     allowed_provider = os.environ.get("TIMP_ALLOWED_PROVIDER_ADDRESS", "").strip() or None
     allowed_meter = os.environ.get("TIMP_ALLOWED_METER_ADDRESS", "").strip() or None
@@ -538,6 +553,7 @@ def _run(argv: Sequence[str], opened: list[Alerts]) -> int:
         max_gas_per_provider_per_day=_env_opt_int("TIMP_MAX_GAS_PER_PROVIDER_PER_DAY"),
         **fee_limits,
     )
+    keeper.set_providers(providers)  # With its limits.
 
     telemetry = _KeeperTelemetry(
         chain_id=chain_id,

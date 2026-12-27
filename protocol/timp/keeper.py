@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import argparse
+import csv
+from datetime import date, datetime, timezone
+from decimal import Decimal
+import difflib
 from dataclasses import dataclass, field, is_dataclass, replace
 from email.utils import parsedate_to_datetime
 import errno
@@ -118,6 +122,10 @@ DEFAULT_HOLD_SECONDS = 900.0
 DEFAULT_DEADLINE_URGENCY_SECONDS = 300.0
 DEFAULT_MIN_BATCH_VALUE_MICRO_USDC = 0
 DEFAULT_MAX_BATCH_BYTES = 110_000
+_ENTRY_KEYS = (
+    "outbox_token", "market_policy", "measurements", "payee", "tls_spki_sha256", "allowed_identities",
+    "min_job_micro_usdc", "max_gas_per_day",
+)  # fmt: skip
 DEFAULT_L1_CALLDATA_GAS_PER_BYTE = 16
 
 logger = logging.getLogger(__name__)
@@ -920,18 +928,44 @@ class _ChannelSnapshot:
     closed: bool
 
 
+def _public_url(url: str) -> str:
+    """The URL without user name, password, query and fragment."""
+    parts = urlsplit(url)
+    return parts._replace(netloc=parts.netloc.rpartition("@")[2], query="", fragment="").geturl()
+
+
+def _gas_shares(urls: Sequence[str | None], gas: int) -> dict[str, int]:
+    """Split the gas of one transaction between the providers of its jobs, rounding up."""
+    counts: dict[str, int] = {}
+    for url in urls:
+        key = _CycleGasBudget.provider_key(url)
+        counts[key] = counts.get(key, 0) + 1
+    return {key: (gas * count + len(urls) - 1) // len(urls) for key, count in counts.items()}
+
+
 class _DailyGas:
     """Gas used for each provider on the present UTC day, on disk so that a restart does not reset the limit."""
 
-    def __init__(self, limit: int, path: Path | None) -> None:
+    def __init__(self, limit: int | None, path: Path | None) -> None:
         self.limit, self.path = limit, path
+        self.limits: dict[str, int] = {}  # A provider's own limit replaces the global one.
         self.day, self.used = 0, {}
-        if path is not None and path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                self.day, self.used = int(data["day"]), {str(k): int(v) for k, v in data["used"].items()}
-            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-                logger.warning("Starting the daily gas count anew: %s", type(exc).__name__)
+        self.counted: list[str] = []  # Transactions that are in the count, so that none is counted twice.
+        self._unsaved = False
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.day, self.used = int(data["day"]), {str(k): int(v) for k, v in data["used"].items()}
+            self.counted = [str(h) for h in data.get("counted", [])]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            logger.warning("Starting the daily gas count anew: %s", type(exc).__name__)
+
+    def limit_for(self, key: str) -> int | None:
+        return self.limits.get(key, self.limit)
 
     def spent(self, key: str) -> int:
         today = int(time.time() // 86_400)
@@ -939,16 +973,29 @@ class _DailyGas:
             self.day, self.used = today, {}
         return self.used.get(key, 0)
 
-    def add(self, key: str, gas: int) -> None:
-        self.used[key] = self.spent(key) + gas
-        if self.path is None:
-            return
-        try:
-            temporary = self.path.with_name(self.path.name + ".new")
-            temporary.write_text(json.dumps({"day": self.day, "used": self.used}), encoding="utf-8")
-            temporary.replace(self.path)
-        except OSError as exc:  # The transaction is already mined, so go on.
-            logger.warning("Could not save the daily gas count: %s", type(exc).__name__)
+    def add(self, shares: Mapping[str, int], tx_hash: str | None = None) -> bool:
+        """Count one transaction. False if the count is not on disk yet."""
+        if not self._unsaved:
+            self._load()  # Another process with this state file may have counted it.
+        if tx_hash is None or tx_hash not in self.counted:
+            for key, gas in shares.items():
+                self.used[key] = self.spent(key) + gas
+            if tx_hash is not None:
+                self.counted = [*self.counted, tx_hash][-1024:]  # Far more than can be open at one time.
+            self._unsaved = True
+        if self.path is not None and self._unsaved:
+            try:
+                temporary = self.path.with_name(self.path.name + ".new")
+                with temporary.open("w", encoding="utf-8") as fh:
+                    json.dump({"day": self.day, "used": self.used, "counted": self.counted}, fh)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                temporary.replace(self.path)
+            except OSError as exc:  # The transaction is already mined, so go on.
+                logger.warning("Could not save the daily gas count: %s", type(exc).__name__)
+                return False
+        self._unsaved = False
+        return True
 
 
 class _CycleGasBudget:
@@ -977,7 +1024,8 @@ class _CycleGasBudget:
 
     def can_afford_provider(self, url: str | None, gas: int) -> bool:
         key = self.provider_key(url)
-        if self.daily is not None and self.daily.spent(key) + gas > self.daily.limit:
+        limit = None if self.daily is None else self.daily.limit_for(key)
+        if limit is not None and self.daily.spent(key) + gas > limit:
             return False
         if self.max_provider_gas is None:
             return True
@@ -1012,20 +1060,17 @@ class _CycleGasBudget:
                 kept.append(entry)
         return kept, deferred
 
-    def record(self, batch: Sequence[tuple[ClaimEnvelope, str | None]], gas_used: int) -> None:
+    def record(
+        self, batch: Sequence[tuple[ClaimEnvelope, str | None]], gas_used: int, tx_hash: bytes | None = None
+    ) -> None:
         self.cycle_gas_used += gas_used
         if not batch or gas_used <= 0:
             return
-        counts: dict[str, int] = {}
-        for _, url in batch:
-            k = self.provider_key(url)
-            counts[k] = counts.get(k, 0) + 1
-        total = len(batch)
-        for k, cnt in counts.items():
-            share = (gas_used * cnt + total - 1) // total
-            self.provider_gas_used[k] = self.provider_gas_used.get(k, 0) + share
-            if self.daily is not None:
-                self.daily.add(k, share)
+        shares = _gas_shares([url for _, url in batch], gas_used)
+        for key, share in shares.items():
+            self.provider_gas_used[key] = self.provider_gas_used.get(key, 0) + share
+        if self.daily is not None:
+            self.daily.add(shares, None if tx_hash is None else _tx_hash_to_hex(tx_hash))
 
 
 @dataclass
@@ -1182,6 +1227,8 @@ class ProvidersConfig:
     identities: Mapping[str, Iterable[tuple[str, str]]]
     # Policy file or measurements, the file's hash, and payee, instead of a pin and identities.
     market: Mapping[str, tuple[Path | dict[str, Any], str, str]]
+    # For each URL: the smallest charge that is settled, and the provider's own daily gas limit.
+    limits: Mapping[str, tuple[int, int | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -1225,6 +1272,7 @@ class SettlementReport:
     deadlines: dict[str, dict[tuple[bytes, bytes], int]] = field(default_factory=dict)
     chain_time: int | None = None
     polled: set[str] = field(default_factory=set)  # The URLs that answered.
+    refused: list[tuple[bytes, bytes]] = field(default_factory=list)  # Charges below the provider's minimum.
 
     @property
     def settled_count(self) -> int:
@@ -1298,6 +1346,7 @@ class KeeperService:
         l1_data_fee_per_byte_wei: int | None = None,
         market_origins: Mapping[str, tuple[Path | dict[str, Any], str, str]] | None = None,
         providers_config_path: str | Path | None = None,
+        ledger: bool = True,
     ) -> None:
         if not (1 <= max_batch <= MAX_ALLOWED_BATCH):
             raise ValueError(f"max_batch must be in [1, {MAX_ALLOWED_BATCH}]")
@@ -1454,12 +1503,20 @@ class KeeperService:
             )
         else:
             self._tx_state_path = None
-        self._daily_gas: _DailyGas | None = None
-        if max_gas_per_provider_per_day is not None:
-            state = self._tx_state_path
-            self._daily_gas = _DailyGas(
-                int(max_gas_per_provider_per_day), None if state is None else state.with_name(state.name + ".gas.json")
-            )
+        state = self._tx_state_path
+        # Gas is counted without a limit too: a provider can get its own limit while the keeper runs.
+        self._daily_gas = _DailyGas(
+            None if max_gas_per_provider_per_day is None else int(max_gas_per_provider_per_day),
+            None if state is None else state.with_name(state.name + ".gas.json"),
+        )
+        self._ledger_path = state.with_name(state.name + ".ledger.jsonl") if state is not None and ledger else None
+        self._books: dict[str, dict[str, Any]] = {}  # Sent transactions that are not fully written down yet.
+        self._next_jobs: list[dict[str, Any]] = []
+        self._cycle_channels: dict[bytes, _ChannelSnapshot] = {}
+        self._min_job: dict[str, int] = {}
+        self._refused: dict[tuple[bytes, bytes], str] = {}  # Job -> origin.
+        self.refused_total = 0
+        self._said_nobody = False
         self._quarantine: dict[str, Any] = {}
         self._memory_quarantine: dict[str, dict[str, float]] = {}
         self._transient_cooldown: dict[str, dict[str, float]] = {}
@@ -1587,6 +1644,9 @@ class KeeperService:
         self._origin_tls_pin_bytes = pins
         self.origin_tls_pins = {origin: pin.hex() for origin, pin in pins.items()}
         self._market_origins = market
+        limits = {_canonical_origin(url): value for url, value in config.limits.items()}
+        self._min_job = {origin: minimum for origin, (minimum, _day) in limits.items() if minimum}
+        self._daily_gas.limits = {origin: day for origin, (_minimum, day) in limits.items() if day is not None}
 
     def _forget_origin(self, origin: str) -> None:
         """Read the jobs of a provider from the start, and judge them anew."""
@@ -2083,14 +2143,159 @@ class KeeperService:
             logger.debug("Could not read the final payment state: %s", type(exc).__name__)
             return False
 
+    # ------------------------------------------------------------------
+    # Books: what a sent transaction still has to be written down
+    # ------------------------------------------------------------------
+    #
+    # The order of the writes to disk. A restart after any of them repeats only what is missing:
+    #   1. state file: the intent, and the book with its jobs and transaction hash. Before the send.
+    #   2. state file: the send is confirmed.
+    #   3. gas file: the gas, together with the transaction hash. As soon as there is a receipt.
+    #   4. ledger: one line for each job. When the block has the confirmation depth, before the acknowledgement.
+    #   5. state file: the book is removed. Only after 3 and 4.
+
+    def _receipt_of(self, tx_hash: str, known: Any) -> tuple[Any, bool]:
+        """The receipt, and whether the node said that there is none."""
+        raw = _tx_hash_to_bytes(tx_hash)
+        if known is not None and bytes(known["transactionHash"]) == raw:
+            return known, False
+        get_receipt = getattr(self.w3.eth, "get_transaction_receipt", None)
+        if get_receipt is None:
+            return None, False
+        try:
+            receipt = get_receipt(raw)
+        except TransactionNotFound:
+            return None, True
+        except Exception:
+            return None, False
+        return receipt, receipt is None
+
+    def _settle_books(self, known: Any = None) -> None:
+        """Resolve the saved transaction, count its gas and write its ledger lines. Sends nothing."""
+        with self._get_tx_lock():
+            self._load_tx_state()
+            intent, books = getattr(self, "_inflight_tx", None), dict(getattr(self, "_books", {}))
+            if not isinstance(intent, PendingTxIntent) and not books:
+                return
+            try:
+                anchor: int | None = int(self._anchor_block()["number"])
+            except Exception:
+                anchor = None
+            changed = False
+            if isinstance(intent, PendingTxIntent) and any(
+                self._receipt_of(tx, known)[0] is not None for tx in intent.tx_hashes
+            ):
+                intent, changed = None, True
+            for key, book in list(books.items()):
+                try:
+                    if self._close_book(book, anchor, known):
+                        del books[key]
+                        changed = True
+                except Exception as exc:  # Only the type: the text can hold the RPC URL.
+                    logger.warning("Could not write down a transaction: %s", type(exc).__name__)
+            if changed:
+                try:
+                    self._set_inflight_tx(intent, books=books)
+                except KeeperWalError as exc:  # The next cycle repeats it. Nothing is counted twice.
+                    logger.error("%s", exc)
+
+    def _close_book(self, book: Mapping[str, Any], anchor: int | None, known: Any) -> bool:
+        """Whether nothing is left to write down for this transaction."""
+        absent = True
+        for tx in reversed(book["tx_hashes"]):
+            receipt, none = self._receipt_of(tx, known)
+            if receipt is not None:
+                break
+            absent &= none
+        else:
+            # Never mined: final blocks used its number for another transaction.
+            if not absent or anchor is None or book["chain_id"] != self._get_chain_id():
+                return False
+            return int(self.w3.eth.get_transaction_count(book["sender"], anchor)) > book["nonce"]
+        urls = [job["url"] or None for job in book["jobs"]]
+        counted = self._daily_gas.add(_gas_shares(urls, int(receipt["gasUsed"])), tx)
+        if anchor is None or int(receipt["blockNumber"]) > anchor:
+            return False
+        return self._write_ledger(book, receipt, tx) and counted
+
+    def _write_ledger(self, book: Mapping[str, Any], receipt: Any, tx: str) -> bool:
+        """Append the lines of one transaction. Each job is in the ledger once."""
+        path = getattr(self, "_ledger_path", None)
+        if path is None:
+            return True
+        try:
+            jobs = {(job["channel"], job["job"]): job for job in book["jobs"]}
+            paid: list[tuple[Mapping[str, Any], int]] = []
+            if receipt["status"] == 1:
+                for log in self.contract.events.Delivered().process_receipt(receipt, errors=DISCARD):
+                    args = log["args"]
+                    key = ("0x" + bytes(args["channel"]).hex(), "0x" + bytes(args["job"]).hex())
+                    if key in jobs:
+                        paid.append((jobs[key], int(args["amount"])))
+            l1_fee = receipt.get("l1Fee") or 0
+            cost = int(receipt["gasUsed"]) * int(receipt.get("effectiveGasPrice") or 0)
+            cost += int(l1_fee, 16) if isinstance(l1_fee, str) else int(l1_fee)
+            if paid:
+                entries = [(job, job["job"], amount, 1) for job, amount in paid]
+            else:  # Reverted, or nothing delivered: the cost, for each provider.
+                by_url: dict[str, list[Any]] = {}
+                for job in book["jobs"]:
+                    by_url.setdefault(job["url"], [{**job, "channel": None}, None, 0, 0])[3] += 1
+                entries = [tuple(entry) for entry in by_url.values()]
+            total = sum(entry[3] for entry in entries)
+            shares = [cost * entry[3] // total for entry in entries]
+            shares[0] += cost - sum(shares)
+            stamp = int(self.w3.eth.get_block(receipt["blockNumber"])["timestamp"])
+            rows = [
+                {
+                    "time": stamp, "provider": job["url"], "payee": job["payee"], "channel": job["channel"],
+                    "job": job_id, "amount_micro_usdc": amount, "tx": tx, "gas_cost_wei": share,
+                }
+                for (job, job_id, amount, _count), share in zip(entries, shares)
+            ]  # fmt: skip
+            self._append_ledger(path, rows)
+        except Exception as exc:  # Settlement goes on, and the book stays for another try.
+            logger.error("Could not write the ledger: %s", type(exc).__name__)
+            return False
+        return True
+
+    @staticmethod
+    def _append_ledger(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+        def key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+            return (row["channel"], row["job"]) if row["job"] is not None else (row["tx"], row["provider"])
+
+        # ponytail: reads the whole file for each transaction; keep an index if ledgers get very large.
+        old = path.read_bytes() if path.exists() else b""
+        whole = old[: old.rfind(b"\n") + 1]  # A crash can leave half a line. It is written again below.
+        seen = set()
+        for line in whole.splitlines():
+            try:
+                seen.add(key(json.loads(line)))
+            except (ValueError, KeyError, TypeError):
+                pass
+        data = "".join(json.dumps(row) + "\n" for row in rows if key(row) not in seen).encode("utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            os.ftruncate(fd, len(whole))
+            os.lseek(fd, 0, os.SEEK_END)
+            while data:
+                data = data[os.write(fd, data) :]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_dir(path.parent)
+
     def reconcile_pending(self) -> list[tuple[bytes, bytes]]:
         """Finalize acks for confirmed settlements and drop reorged/orphaned ones, isolated per origin."""
-        if not self._pending_acks:
-            return []
-        try:
-            anchor = self._anchor_block()
-            anchor_num = int(anchor["number"])
-        except Exception:
+        anchor_num: int | None = None
+        if self._pending_acks:
+            try:
+                anchor_num = int(self._anchor_block()["number"])
+            except Exception:
+                pass
+        # After the anchor is read: a job is in the ledger before it is acknowledged.
+        self._settle_books()
+        if anchor_num is None:
             return []
         confirmed_acks: list[tuple[bytes, bytes]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
@@ -2877,7 +3082,10 @@ class KeeperService:
         malformed, or belongs to a different sender.
         """
         path = getattr(self, "_tx_state_path", None)
-        if path is None or not path.exists():
+        if path is None:
+            return
+        if not path.exists():
+            self._books = {}
             return
         try:
             raw = path.read_text(encoding="utf-8")
@@ -2887,11 +3095,13 @@ class KeeperService:
         if not isinstance(data, Mapping):
             raise RuntimeError(f"malformed tx state file {path}: expected JSON object")
         try:
-            intent = PendingTxIntent.from_dict(data)
+            books = dict(data.get("books") or {})
+            intent = PendingTxIntent.from_dict(data) if "nonce" in data or not books else None
         except Exception as exc:
             raise RuntimeError(f"malformed tx state file {path}: {exc}") from exc
+        self._books = books
         sender = getattr(self, "sender", None)
-        if sender and intent.sender.lower() != str(sender).lower():
+        if intent is not None and sender and intent.sender.lower() != str(sender).lower():
             raise RuntimeError(
                 f"persisted tx state sender mismatch in {path}: "
                 f"found {intent.sender}, expected {sender}"
@@ -2909,8 +3119,9 @@ class KeeperService:
         if path is None:
             return
         intent = getattr(self, "_inflight_tx", None)
+        books = getattr(self, "_books", {})
         try:
-            if intent is None:
+            if intent is None and not books:
                 removed = False
                 try:
                     path.unlink()
@@ -2922,7 +3133,10 @@ class KeeperService:
                 return
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-            payload = json.dumps(intent.to_dict(), sort_keys=True)
+            data = {} if intent is None else intent.to_dict()
+            if books:
+                data["books"] = books
+            payload = json.dumps(data, sort_keys=True)
             try:
                 with tmp.open("w", encoding="utf-8") as fh:
                     fh.write(payload)
@@ -2941,20 +3155,47 @@ class KeeperService:
         except OSError as exc:
             raise KeeperWalError(f"tx WAL persistence failed for {path}: {exc}") from exc
 
-    def _set_inflight_tx(self, intent: PendingTxIntent | None) -> None:
+    def _set_inflight_tx(
+        self,
+        intent: PendingTxIntent | None,
+        *,
+        books: dict[str, dict[str, Any]] | None = None,
+        jobs: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        """Save the intent and the books in one write. `jobs` are the jobs that the intent pays."""
         prev = getattr(self, "_inflight_tx", None)
-        self._inflight_tx = intent
+        prev_books = getattr(self, "_books", {})
+        books = dict(prev_books if books is None else books)
+        if jobs and intent is not None:
+            key = f"{intent.nonce}:{intent.calldata_hash}"
+            hashes = books.get(key, {}).get("tx_hashes", [])
+            books[key] = {
+                "chain_id": intent.chain_id, "sender": intent.sender, "nonce": intent.nonce, "jobs": list(jobs),
+                "tx_hashes": hashes + [h for h in intent.tx_hashes if h not in hashes],
+            }  # fmt: skip
+        self._inflight_tx, self._books = intent, books
         try:
             self._save_tx_state()
         except KeeperWalError:
-            self._inflight_tx = prev
+            self._inflight_tx, self._books = prev, prev_books
             raise
         except OSError as exc:
-            self._inflight_tx = prev
+            self._inflight_tx, self._books = prev, prev_books
             raise KeeperWalError(f"tx WAL persistence failed: {exc}") from exc
         except BaseException:
-            self._inflight_tx = prev
+            self._inflight_tx, self._books = prev, prev_books
             raise
+
+    def _books_without(self, nonce: int, calldata_hash: str, unsent: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """The books after it is certain that the transactions `unsent` never reached the node."""
+        books = dict(getattr(self, "_books", {}))
+        key = f"{nonce}:{calldata_hash}"
+        if key in books:
+            hashes = [h for h in books[key]["tx_hashes"] if h not in unsent]
+            books[key] = {**books[key], "tx_hashes": hashes}
+            if not hashes:
+                del books[key]
+        return books
 
     def _compute_calldata_hash(self, fn: Any) -> str:
         """Compute a deterministic SHA-256 hash of target contract + encoded calldata."""
@@ -3236,7 +3477,10 @@ class KeeperService:
                                 "(broadcast_confirmed=False, tx absent from mempool)",
                                 inflight.nonce,
                             )
-                            self._set_inflight_tx(None)
+                            self._set_inflight_tx(
+                                None,
+                                books=self._books_without(inflight.nonce, inflight.calldata_hash, inflight.tx_hashes),
+                            )
                             inflight = None
 
                 if inflight is not None:
@@ -3361,7 +3605,8 @@ class KeeperService:
                             max_priority_fee=cur_priority_fee,
                             bump_count=cur_bump_count,
                             broadcast_confirmed=prior_broadcast_confirmed,
-                        )
+                        ),
+                        jobs=getattr(self, "_next_jobs", ()),
                     )
 
                 try:
@@ -3388,7 +3633,9 @@ class KeeperService:
                                 last_accepted = replace(
                                     last_accepted, max_fee=cur_max_fee, max_priority_fee=cur_priority_fee
                                 )
-                            self._set_inflight_tx(last_accepted)
+                            rejected = [h for h in sent_hashes if h not in last_accepted.tx_hashes]
+                            books = self._books_without(nonce, calldata_hash, rejected)
+                            self._set_inflight_tx(last_accepted, books=books)
                         elif (
                             not prior_broadcast_confirmed
                             and len(sent_hashes) == 1
@@ -3415,7 +3662,9 @@ class KeeperService:
                                         all_absent = False
                                         break
                                 if all_absent:
-                                    self._set_inflight_tx(None)
+                                    self._set_inflight_tx(
+                                        None, books=self._books_without(nonce, calldata_hash, sent_hashes)
+                                    )
                     raise
 
                 tx_hash_hex = _tx_hash_to_hex(tx_hash)
@@ -3434,7 +3683,8 @@ class KeeperService:
                             max_priority_fee=cur_priority_fee,
                             bump_count=cur_bump_count,
                             broadcast_confirmed=True,
-                        )
+                        ),
+                        jobs=getattr(self, "_next_jobs", ()),
                     )
                 prior_broadcast_confirmed = True
                 last_accepted = getattr(self, "_inflight_tx", None)
@@ -3497,6 +3747,24 @@ class KeeperService:
                         max_fee_bumps,
                         fee_params,
                     )
+
+    def _broadcast_jobs(
+        self, batch: Sequence[tuple[ClaimEnvelope, str | None]], fn: Any, gas: int
+    ) -> Any:
+        """Broadcast a transaction that pays jobs, so that they are saved with it."""
+        jobs = []
+        for env, url in batch:
+            channel = self._get_channel_state(env.channel, self._cycle_channels)
+            jobs.append({
+                "channel": "0x" + env.channel.hex(), "job": "0x" + env.receipt.job.hex(),
+                "url": _public_url(url) if url else "", "payee": channel.provider,
+                "amount": compute_charge(env.receipt.counters, channel.rates),
+            })  # fmt: skip
+        self._next_jobs = jobs
+        try:
+            return self._broadcast_tx(fn, gas)
+        finally:
+            self._next_jobs = []
 
     def _send_tx(self, fn: Any, *, strict_gas_estimate: bool = True) -> Any:
         """Simulate via `eth_call` at exact broadcast gas limit and broadcast only on success."""
@@ -3824,7 +4092,11 @@ class KeeperService:
 
             urls = list(provider_urls) if provider_urls is not None else self.provider_urls
             if not urls:
+                if self.providers_config_path is not None and not self._said_nobody:
+                    self._said_nobody = True
+                    logger.info("The provider configuration is empty: the keeper serves nobody until one is added")
                 return report
+            self._said_nobody = False
             # Start with another provider each time, so that the first ones cannot always use up the gas of a cycle.
             first = self._cycles % len(urls)
             self._cycles += 1
@@ -4113,6 +4385,7 @@ class KeeperService:
             seen_paid_by_origin = set()
         if channel_lookups_by_origin is None:
             channel_lookups_by_origin = {}
+        self._cycle_channels = channel_cache
 
         anchor_num: int | None = None
         now: int | None = None
@@ -4321,6 +4594,24 @@ class KeeperService:
                     )
                 continue
 
+            # Never sent, however close its end is.
+            minimum = self._min_job.get(origin_k)
+            if not paid_latest and minimum and compute_charge(env.receipt.counters, ch_snap.rates) < minimum:
+                self._clear_claim_first_seen(key)
+                if key not in self._refused:
+                    self.refused_total += 1
+                    while len(self._refused) >= _MAX_FIRST_SEEN_CACHE:
+                        del self._refused[next(iter(self._refused))]
+                    self._refused[key] = origin_k
+                report.refused.append(key)
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel, job=env.receipt.job, reason="below_min_job", provider_url=url
+                    )
+                )
+                continue
+            self._refused.pop(key, None)
+
             # R5-L1: Inside deadline margin and not confirmed paid — do not broadcast.
             if expiring_soon:
                 self._clear_claim_first_seen(key)
@@ -4452,6 +4743,8 @@ class KeeperService:
                 for env, url in batch:
                     self._skip_unread(env, url, exc, report)
 
+        if to_ack:
+            self._settle_books()  # A job is in the ledger before it is acknowledged.
         for url, ack_items in to_ack.items():
             try:
                 acked = self.ack_outbox_items(url, ack_items)
@@ -4555,7 +4848,7 @@ class KeeperService:
             return False
 
         try:
-            receipt = self._broadcast_tx(fn, gas_to_use)
+            receipt = self._broadcast_jobs([(env, url)], fn, gas_to_use)
         except TimeExhausted:
             # P0 #5: Tx is still pending in the mempool and tracked in `self._inflight_tx`.
             self._mark_tx_halted(report, "tx_timeout_pending")
@@ -4623,12 +4916,7 @@ class KeeperService:
             )
             return False
         except (ContractLogicError, Web3Exception, ValueError, OSError) as exc:
-            wal_path = getattr(self, "_tx_state_path", None)
-            has_unconfirmed_intent = (
-                getattr(self, "_inflight_tx", None) is not None
-                or (wal_path is not None and wal_path.exists())
-            )
-            if has_unconfirmed_intent:
+            if getattr(self, "_inflight_tx", None) is not None:
                 report.errors.append(str(exc))
                 self._mark_tx_halted(report, "tx_broadcast_ambiguous")
                 report.skipped.append(
@@ -4657,7 +4945,8 @@ class KeeperService:
         gas_used = int(receipt["gasUsed"])
         report.tx_hashes.append(tx_hash)
         report.gas_used += gas_used
-        gas_budget.record([(env, url)], gas_used)
+        gas_budget.record([(env, url)], gas_used, tx_hash)
+        self._settle_books(receipt)
 
         if receipt["status"] != 1:
             # M-13: Do not permanently quarantine on unknown receipt reverts; next cycle will
@@ -4761,9 +5050,13 @@ class KeeperService:
                 return
 
             # Enforce per-provider and per-cycle gas budgets before broadcasting.
-            kept, deferred = gas_budget.filter_affordable_providers(batch, gas_to_use)
+            _kept, deferred = gas_budget.filter_affordable_providers(batch, gas_to_use)
             if deferred:
-                for idx, (env, url) in enumerate(deferred):
+                # Try again without the job of each such provider that ends last. `batch` is sorted by end.
+                trimmed = list(batch)
+                for key in {gas_budget.provider_key(url) for _env, url in deferred}:
+                    idx = max(i for i, (_env, url) in enumerate(trimmed) if gas_budget.provider_key(url) == key)
+                    env, url = trimmed.pop(idx)
                     report.skipped.append(
                         SkippedJob(
                             channel=env.channel,
@@ -4773,9 +5066,9 @@ class KeeperService:
                             provider_url=url,
                         )
                     )
-                if kept:
+                if trimmed:
                     self._submit_batch(
-                        kept,
+                        trimmed,
                         report,
                         to_ack,
                         use_single_claim=use_single_claim,
@@ -4820,7 +5113,7 @@ class KeeperService:
             env_by_key = {(env.channel, env.receipt.job): env for env, _ in batch}
 
             try:
-                receipt = self._broadcast_tx(fn, gas_to_use)
+                receipt = self._broadcast_jobs(batch, fn, gas_to_use)
             except TimeExhausted:
                 # P0 #5: NEVER bisect on TimeExhausted or broadcast new nonces N+1, N+2!
                 # The pending tx is tracked in `self._inflight_tx` and will be checked/replaced
@@ -4851,12 +5144,7 @@ class KeeperService:
                 self._skip_halted_batch(batch, report)
                 return
             except (ContractLogicError, Web3Exception, ValueError, OSError) as exc:
-                wal_path = getattr(self, "_tx_state_path", None)
-                has_unconfirmed_intent = (
-                    getattr(self, "_inflight_tx", None) is not None
-                    or (wal_path is not None and wal_path.exists())
-                )
-                if has_unconfirmed_intent:
+                if getattr(self, "_inflight_tx", None) is not None:
                     # New #2: Ambiguous broadcast error left an unconfirmed intent retained;
                     # do NOT split and recursively re-submit in the same cycle.
                     report.errors.append(str(exc))
@@ -4900,7 +5188,8 @@ class KeeperService:
             gas_used = int(receipt["gasUsed"])
             report.tx_hashes.append(tx_hash)
             report.gas_used += gas_used
-            gas_budget.record(batch, gas_used)
+            gas_budget.record(batch, gas_used, tx_hash)
+            self._settle_books(receipt)
 
             if receipt["status"] != 1:
                 if len(batch) > 1:
@@ -4992,8 +5281,7 @@ class KeeperService:
                 if is_confirmed:
                     to_ack.setdefault(url, []).append((ch, jb, tx_hash, block_number, block_hash))
                 else:
-                    # Record provisional settlement with actual receipt coordinates; send hint
-                    # and wait until confirmation anchor before finalizing ack.
+                    # The provider hears of it only at the confirmation depth.
                     self._pending_acks[(ch, jb)] = PendingSettlement(
                         channel=ch,
                         job=jb,
@@ -5002,10 +5290,6 @@ class KeeperService:
                         block_hash=block_hash,
                         provider_url=url,
                     )
-                    try:
-                        self.ack_outbox_items(url, [(ch, jb, tx_hash, block_number, block_hash)])
-                    except Exception:
-                        pass
 
         if hasattr(self.contract.events, "Skipped"):
             skipped_logs = self.contract.events.Skipped().process_receipt(receipt, errors=DISCARD)
@@ -5020,7 +5304,7 @@ class KeeperService:
                 env = env_by_key.get((ch, jb))
 
                 # M-13: Check canonical paidJob before quarantining any skipped row.
-                if self.contract.functions.paidJob(ch, jb).call(block_identifier=anchor_num):
+                if env is not None and self._paid_at_anchor(env, anchor_num):
                     report.already_paid.append((ch, jb))
                     report.skipped.append(
                         SkippedJob(
@@ -5178,7 +5462,7 @@ class KeeperService:
         fresh = 0
         for item in report.skipped:
             key = (item.channel, item.job, item.reason)
-            if item.reason in ("already_paid", "pending_finality", "quarantined") or key in self._reported_jobs:
+            if item.reason in ("already_paid", "pending_finality", "quarantined", "below_min_job") or key in self._reported_jobs:
                 continue
             if len(self._reported_jobs) >= _MAX_FIRST_SEEN_CACHE:
                 self._reported_jobs.clear()
@@ -5369,6 +5653,7 @@ class KeeperWatch:
                     "draining": origin in keeper._draining_origins,
                     "jobs_near_deadline": near.get(origin, 0),
                     "jobs_expired_unpaid": expired,
+                    "jobs_refused": list(keeper._refused.values()).count(origin),
                     "listing_id": listing[1] if listing else None,
                     "listing_paid_until": listing[2] if listing else None,
                 }
@@ -5387,6 +5672,7 @@ class KeeperWatch:
             for origin, jobs in report.deadlines.items():
                 if origin in self._jobs:
                     self._jobs[origin].update({key: end for key, end in jobs.items() if end > chain_now})
+        done |= self.keeper._refused.keys()  # The owner chose not to have them paid.
         near: dict[str, int] = {}
         stop_at, node = time.monotonic() + _MAX_PAID_CHECK_SEC, True
         # In random order, so that a provider with many bad jobs cannot always take the time of the others.
@@ -5531,14 +5817,15 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON in --providers-config {cfg_path}: {exc}") from exc
 
-    if not isinstance(parsed, Mapping) or not parsed:
-        raise ValueError("--providers-config must be a non-empty JSON object mapping URL -> config")
+    if not isinstance(parsed, Mapping):
+        raise ValueError("--providers-config must be a JSON object mapping URL -> config")
 
     provider_urls: list[str] = []
     origin_auth_headers: dict[str, dict[str, str]] = {}
     origin_tls_pins: dict[str, str] = {}
     allowed_identities_by_origin: dict[str, list[tuple[str, str]]] = {}
     market: dict[str, tuple[Path, str]] = {}
+    limits: dict[str, tuple[int, int | None]] = {}
 
     for url, entry in parsed.items():
         if not isinstance(url, str) or not url.strip():
@@ -5547,6 +5834,10 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
         _canonical_origin(clean_url)
         if not isinstance(entry, Mapping):
             raise ValueError(f"--providers-config entry for {clean_url!r} must be a JSON object")
+        for name in entry:
+            if name not in _ENTRY_KEYS:
+                closest = difflib.get_close_matches(str(name), _ENTRY_KEYS, n=1, cutoff=0.0)[0]
+                raise ValueError(f"{clean_url!r} has the unknown key {name!r}; the closest known key is {closest!r}")
 
         provider_urls.append(clean_url)
 
@@ -5590,7 +5881,23 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
                 pairs.append((to_checksum_address(pair[0]), to_checksum_address(pair[1])))
             allowed_identities_by_origin[clean_url] = pairs
 
-    return ProvidersConfig(provider_urls, origin_auth_headers, origin_tls_pins, allowed_identities_by_origin, market)
+        if clean_url not in origin_auth_headers:
+            raise ValueError(f"{clean_url!r} needs outbox_token: without it no job can be read")
+        if clean_url not in market and not allowed_identities_by_origin.get(clean_url):
+            raise ValueError(
+                f"{clean_url!r} needs payee with market_policy or measurements, or allowed_identities: "
+                "without them no job is settled"
+            )
+        minimum, per_day = entry.get("min_job_micro_usdc", 0), entry.get("max_gas_per_day")
+        if type(minimum) is not int or minimum < 0:
+            raise ValueError(f"min_job_micro_usdc for {clean_url!r} must be a whole number, 0 or more")
+        if "max_gas_per_day" in entry and (type(per_day) is not int or per_day <= 0):
+            raise ValueError(f"max_gas_per_day for {clean_url!r} must be a whole number above 0")
+        limits[clean_url] = (minimum, per_day)
+
+    return ProvidersConfig(
+        provider_urls, origin_auth_headers, origin_tls_pins, allowed_identities_by_origin, market, limits
+    )
 
 
 def _file_hash(path: Path) -> str:
@@ -5687,6 +5994,7 @@ def _settlement_report_to_dict(
         "already_paid": [
             {"channel": _hex(ch), "job": _hex(job)} for ch, job in report.already_paid
         ],
+        "refused": [{"channel": _hex(ch), "job": _hex(job)} for ch, job in report.refused],
         "expired_filtered": [
             {"channel": _hex(ch), "job": _hex(job)} for ch, job in report.expired_filtered
         ],
@@ -5709,6 +6017,42 @@ def _settlement_report_to_dict(
     if close_errors:
         summary["close_errors"] = dict(close_errors)
     return summary
+
+
+def _print_statement(path: Path, since: date | None, until: date | None) -> None:
+    """Sum the ledger for each provider and payee, as CSV. `since` and `until` are UTC days, both included."""
+    totals: dict[tuple[str, str], list[int]] = {}  # Jobs, micro-USDC, wei, first time, last time.
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for number, line in enumerate(fh, 1):
+            try:
+                row = json.loads(line)
+                key = str(row["provider"]), str(row["payee"])
+                stamp, jobs = int(row["time"]), int(row["job"] is not None)
+                amount, gas = int(row["amount_micro_usdc"]), int(row["gas_cost_wei"])
+                day = datetime.fromtimestamp(stamp, timezone.utc).date()
+            except (ValueError, KeyError, TypeError, OverflowError, OSError):
+                print(f"warning: line {number} of {path} is broken and was skipped", file=sys.stderr)
+                continue
+            if (since and day < since) or (until and day > until):
+                continue
+            total = totals.setdefault(key, [0, 0, 0, stamp, stamp])
+            total[:] = [total[0] + jobs, total[1] + amount, total[2] + gas, min(total[3], stamp), max(total[4], stamp)]
+
+    def cell(text: str) -> str:  # A spreadsheet must not run text of a provider as a formula.
+        return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+    def usdc(micro: int) -> str:
+        whole, fraction = f"{Decimal(micro).scaleb(-6):.6f}".split(".")
+        return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"
+
+    def when(stamp: int) -> str:
+        return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow(["provider", "payee", "jobs", "settled_usdc", "gas_eth", "first_time", "last_time"])
+    for (provider, payee), (jobs, amount, gas, first, last) in sorted(totals.items()):
+        gas_eth = f"{Decimal(gas).scaleb(-18):.6f}"
+        out.writerow([cell(provider), cell(payee), jobs, usdc(amount), gas_eth, when(first), when(last)])
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -5905,6 +6249,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated 32-byte hex channel IDs to close if expired.",
     )
+    parser.add_argument(
+        "--statement",
+        metavar="FILE",
+        help="Print CSV totals of a ledger (<tx-state-path>.ledger.jsonl) and exit. Needs no key or node.",
+    )
+    for name, help_text in (("--since", "First"), ("--until", "Last")):
+        parser.add_argument(
+            name,
+            type=date.fromisoformat,
+            metavar="YYYY-MM-DD",
+            help=f"{help_text} UTC day of --statement, included (default: no limit).",
+        )
     return parser
 
 
@@ -5932,6 +6288,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.statement:
+        try:
+            _print_statement(Path(args.statement), args.since, args.until)
+        except OSError as exc:
+            parser.error(f"cannot read --statement {args.statement}: {exc.strerror}")
+        return 0
+    if args.since or args.until:
+        parser.error("--since and --until need --statement")
 
     rpc_url = (args.rpc_url or os.environ.get("TIMP_RPC_URL") or "").strip()
     if not rpc_url:
@@ -5990,11 +6355,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         keeper_config = KeeperConfig(
-            min_batch_size=args.min_batch_size,
+            # A single run cannot wait for more jobs.
+            min_batch_size=1 if args.once else args.min_batch_size,
             max_batch_wait_seconds=args.max_batch_wait_seconds,
             deadline_urgency_seconds=args.deadline_urgency_seconds,
             max_gas_cost_wei=args.max_gas_cost_wei,
-            min_batch_value_micro_usdc=args.min_batch_value_micro_usdc,
+            min_batch_value_micro_usdc=0 if args.once else args.min_batch_value_micro_usdc,
             eth_usd_price=args.eth_usd_price,
             max_gas_to_value_ratio=args.max_gas_to_value_ratio,
             max_batch_bytes=args.max_batch_bytes,
@@ -6044,6 +6410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     origin_tls_pins: Mapping[str, str | bytes] | None = None
     allowed_identities_by_origin: Mapping[str, Iterable[tuple[str, str]]] | None = None
     market_origins: Mapping[str, tuple[Path | dict[str, Any], str, str]] | None = None
+    providers: ProvidersConfig | None = None
 
     if args.providers_config:
         try:
@@ -6087,15 +6454,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.error(f"invalid --tls-pin: {exc}")
             origin_tls_pins = {clean_url: pin_clean}
 
-        if bool(args.allowed_provider) != bool(args.allowed_meter):
-            parser.error("--allowed-provider and --allowed-meter must be specified together")
-        if args.allowed_provider and args.allowed_meter:
-            try:
-                allowed_prov = to_checksum_address(args.allowed_provider)
-                allowed_mtr = to_checksum_address(args.allowed_meter)
-            except Exception as exc:
-                parser.error(f"invalid --allowed-provider/--allowed-meter address: {exc}")
-            allowed_identities_by_origin = {clean_url: [(allowed_prov, allowed_mtr)]}
+        if not (args.allowed_provider and args.allowed_meter):
+            parser.error("--provider-url needs --allowed-provider and --allowed-meter: without them no job is settled")
+        try:
+            allowed_prov = to_checksum_address(args.allowed_provider)
+            allowed_mtr = to_checksum_address(args.allowed_meter)
+        except Exception as exc:
+            parser.error(f"invalid --allowed-provider/--allowed-meter address: {exc}")
+        allowed_identities_by_origin = {clean_url: [(allowed_prov, allowed_mtr)]}
     elif any(flag is not None for flag in single_provider_flags):
         parser.error("--provider-url is required when using single-provider flags")
     elif not close_channel_ids:
@@ -6129,29 +6495,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     contract = w3.eth.contract(address=contract_address, abi=DELIVERY_CHANNEL_ABI)
 
-    keeper = KeeperService(
-        w3,
-        contract,
-        private_key=private_key_bytes,
-        provider_urls=provider_urls,
-        max_batch=args.max_batch,
-        origin_auth_headers=origin_auth_headers,
-        allowed_identities_by_origin=allowed_identities_by_origin,
-        origin_tls_pins=origin_tls_pins,
-        market_origins=market_origins,
-        providers_config_path=args.providers_config,
-        confirmations=confirmations,
-        max_gas_per_provider_per_day=args.max_gas_per_provider_per_day,
-        quarantine_path=args.quarantine_path,
-        tx_state_path=args.tx_state_path,
-        max_fee_per_gas_wei=max_fee_wei,
-        max_priority_fee_per_gas_wei=max_priority_fee_wei,
-        expected_chain_id=expected_chain_id,
-        allow_insecure_http=args.allow_insecure_http,
-        config=keeper_config,
-    )
+    try:
+        keeper = KeeperService(
+            w3,
+            contract,
+            private_key=private_key_bytes,
+            provider_urls=provider_urls,
+            max_batch=args.max_batch,
+            origin_auth_headers=origin_auth_headers,
+            allowed_identities_by_origin=allowed_identities_by_origin,
+            origin_tls_pins=origin_tls_pins,
+            market_origins=market_origins,
+            providers_config_path=args.providers_config,
+            confirmations=confirmations,
+            max_gas_per_provider_per_day=args.max_gas_per_provider_per_day,
+            quarantine_path=args.quarantine_path,
+            tx_state_path=args.tx_state_path,
+            max_fee_per_gas_wei=max_fee_wei,
+            max_priority_fee_per_gas_wei=max_priority_fee_wei,
+            expected_chain_id=expected_chain_id,
+            allow_insecure_http=args.allow_insecure_http,
+            config=keeper_config,
+            ledger=not args.allow_ephemeral_tx_state,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if providers is not None:
+        keeper.set_providers(providers)  # With its limits.
     alerts: Alerts | None = None
-    if not args.once and provider_urls:
+    if not args.once and (provider_urls or args.providers_config):
         state = Path(args.tx_state_path or "keeper-tx.json")
         try:
             alerts = Alerts.from_env("TIMP keeper", state.with_name(state.name + ".alerts.json"))
@@ -6181,7 +6553,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         if args.once:
-            report = keeper.settle_once() if provider_urls else SettlementReport()
+            report = keeper.settle_once()  # Without providers it only resolves the saved transaction.
             closed: list[ClosedChannel] | None = None
             close_errors: dict[str, str] | None = None
             if close_channel_ids:
@@ -6204,7 +6576,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if not close_channel_ids:
             keeper.run_forever(poll_interval_sec=args.poll_interval)
-        elif not provider_urls:
+        elif not provider_urls and not args.providers_config:
             closed = keeper.close_expired_channels(close_channel_ids)
             close_errors = dict(keeper._last_close_errors)
             summary = _settlement_report_to_dict(

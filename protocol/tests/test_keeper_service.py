@@ -639,7 +639,8 @@ def test_keeper_that_cannot_start_says_so(
     hook: Webhook, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     config = tmp_path / "keeper.json"
-    config.write_text(json.dumps({"https://a.example": {"outbox_token": "TOKENSECRET"}}))
+    entry = {"outbox_token": "TOKENSECRET", "allowed_identities": [["0x" + "11" * 20, "0x" + "22" * 20]]}
+    config.write_text(json.dumps({"https://a.example": entry}))
     for name, value in {
         "TIMP_RPC_URL": "http://127.0.0.1:1/v2/SECRETKEY", "TIMP_CONTRACT_ADDRESS": "0x" + "11" * 20,
         "TIMP_EXPECTED_CHAIN_ID": "1", "TIMP_KEEPER_PRIVATE_KEY": "0x" + "11" * 32,
