@@ -87,6 +87,34 @@ def test_a_settled_amount_without_the_meter_signature_is_not_taken(
     assert (row.status, row.actual_charge, row.amount_verified) == ("settled_pending_amount", None, False)
 
 
+@pytest.mark.parametrize("confirmations", [0, None])
+def test_a_job_that_cannot_be_read_does_not_stop_the_others(tmp_path: Path, confirmations: int | None) -> None:
+    wallet, unread = wallet_with_voucher(tmp_path / "w.db")
+    other = wallet.authorize_job(CHANNEL, 66, int(time.time()) + 600)[0].job
+    wallet._db.execute("UPDATE vouchers SET valid_until = ?", (int(time.time()) - 1,))
+    node = lying_node(paid=False)
+
+    def paid(_channel: bytes, job: bytes) -> Any:
+        def call(**_: Any) -> bool:
+            if job == unread:
+                raise ValueError("missing trie node")
+            return False
+
+        return SimpleNamespace(call=call)
+
+    node.eth.contract().functions.paidJob = paid
+
+    def block(number: Any) -> Any:
+        if number == "finalized":
+            raise ValueError("unknown block")
+        return {"number": number, "hash": b"\x01" * 32, "timestamp": int(time.time())}
+
+    node.eth.get_block = block
+    assert wallet.reconcile_expired(node, confirmations=confirmations)["expired"] == 1
+    assert wallet.get_voucher(CHANNEL, unread).status == "pending"
+    assert wallet.get_voucher(CHANNEL, other).status == "expired"
+
+
 @pytest.mark.parametrize("amount", [0, 67])
 def test_mark_settled_stays_within_the_signed_ceiling(tmp_path: Path, amount: int) -> None:
     wallet, job = wallet_with_voucher(tmp_path / "w.db")
