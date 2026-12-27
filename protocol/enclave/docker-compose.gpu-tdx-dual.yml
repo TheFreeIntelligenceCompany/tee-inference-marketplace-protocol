@@ -78,11 +78,30 @@ services:
     volumes:
       - model_snapshot_deepseek:/model-snapshot
 
+  network:
+    # Owns the network namespace and the published ports, and only waits. A server that shares the
+    # namespace of the model server loses its network when the model server restarts, and then its
+    # unsettled jobs expire. Both join this one instead.
+    image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    entrypoint: ["python", "-c", "import signal; signal.pause()"]
+    ports:
+      - "${TIMP_BIND_PORT_QWEN:-8788}:8788"
+      - "${TIMP_BIND_PORT_DEEPSEEK:-8789}:8789"
+    healthcheck:
+      disable: true
+
   vllm-qwen:
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
     read_only: true
     depends_on:
+      network:
+        condition: service_started
       model-fetch-qwen:
         condition: service_completed_successfully
     cap_drop:
@@ -94,9 +113,7 @@ services:
       core:
         soft: 0
         hard: 0
-    ports:
-      - "${TIMP_BIND_PORT_QWEN:-8788}:8788"
-      - "${TIMP_BIND_PORT_DEEPSEEK:-8789}:8789"
+    network_mode: "service:network"
     environment:
       TIMP_MODEL_PROFILE: "qwen4-35b-a3b-fp8"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
@@ -130,8 +147,10 @@ services:
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
     read_only: true
-    network_mode: "service:vllm-qwen"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       model-fetch-deepseek:
         condition: service_completed_successfully
       vllm-qwen:
@@ -178,8 +197,10 @@ services:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
     user: "0:0"
     restart: unless-stopped
-    network_mode: "service:vllm-qwen"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       vllm-qwen:
         condition: service_healthy
     environment:
@@ -247,8 +268,10 @@ services:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
     user: "0:0"
     restart: unless-stopped
-    network_mode: "service:vllm-qwen"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       vllm-deepseek:
         condition: service_healthy
     environment:

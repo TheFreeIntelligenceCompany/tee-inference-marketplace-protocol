@@ -402,8 +402,9 @@ the keeper runs:
 
     timp market drain https://host:8788 --private-key-file key --wait
 
-If only the provider process crashes, the disk stays, and a keeper with `payee` in its entry still settles its jobs. The
-process then has new keys and takes work again, even if it was draining before.
+If only the provider or the model server crashes, it is started again in the same network, the disk stays, and a keeper
+with `payee` in its entry still settles the jobs. A provider that started again has new keys and takes work again, even
+if it was draining before.
 
 The command returns with code 0 when the last job is settled as deeply as the keeper wants, and with code 1 if a job was
 lost meanwhile. If nothing is settled for a minute, it asks whether a keeper is running. Without `--wait` it returns at once,

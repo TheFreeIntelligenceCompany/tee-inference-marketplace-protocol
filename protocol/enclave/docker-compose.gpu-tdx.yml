@@ -8,7 +8,8 @@
 #       * Stages verified bytes into a private `/dev/shm` tmpfs (closing TOCTOU).
 #       * Drops all privileges to uid/gid 10001:10001 (`NO_NEW_PRIVS`) before
 #         execing vLLM with `--no-enable-prefix-caching` and offline HF mode.
-#   - `timp-provider` shares `vllm`'s network namespace (`network_mode: "service:vllm"`),
+#   - `vllm` and `timp-provider` share the network namespace of `network`
+#     (`network_mode: "service:network"`), so either can restart alone. `timp-provider`
 #     talks to `vllm` over `http://127.0.0.1:8000`, terminates enclave TLS on
 #     port `8788`, makes a new secp256k1 meter/execution key and a new
 #     P-256 TLS key in memory at each start, collects raw
@@ -67,12 +68,31 @@ services:
     volumes:
       - model_snapshot:/model-snapshot
 
+  network:
+    # Owns the network namespace and the published ports, and only waits. A server that shares the
+    # namespace of the model server loses its network when the model server restarts, and then its
+    # unsettled jobs expire. Both join this one instead.
+    image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    entrypoint: ["python", "-c", "import signal; signal.pause()"]
+    ports:
+      # Only port 8788, served by `timp-provider`. Port 8000 stays on loopback.
+      - "${TIMP_BIND_PORT:-8788}:8788"
+    healthcheck:
+      disable: true
+
   vllm:
     # Pin by @sha256:... digest for production MRTD/RTMR3 reproducibility.
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
     read_only: true
     depends_on:
+      network:
+        condition: service_started
       model-fetch:
         condition: service_completed_successfully
     cap_drop:
@@ -84,10 +104,7 @@ services:
       core:
         soft: 0
         hard: 0
-    # Only port 8788 (served by `timp-provider` in this shared netns) is exposed.
-    # Port 8000 is bound strictly to 127.0.0.1 loopback and never published.
-    ports:
-      - "${TIMP_BIND_PORT:-8788}:8788"
+    network_mode: "service:network"
     environment:
       TIMP_MODEL_PROFILE: "${TIMP_MODEL_PROFILE:-qwen4-35b-a3b-fp8-uncensored}"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
@@ -119,8 +136,10 @@ services:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
     user: "0:0"
     restart: unless-stopped
-    network_mode: "service:vllm"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       vllm:
         condition: service_healthy
     environment:

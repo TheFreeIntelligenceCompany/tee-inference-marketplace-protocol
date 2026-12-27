@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 
 import pytest
@@ -117,3 +118,16 @@ def test_compose_sets_random_keys_for_every_provider(name: str) -> None:
     providers = text.count("TIMP_SIGNER_MODE:")
     assert providers and text.count('TIMP_EPHEMERAL_KEYS: "1"') == providers
     assert "TIMP_DSTACK_KEY_PATH" not in text
+
+
+@pytest.mark.parametrize("name", ["docker-compose.gpu-tdx.yml", "docker-compose.gpu-tdx-dual.yml"])
+def test_a_model_restart_leaves_every_server_its_network(name: str) -> None:
+    text = (ENCLAVE / name).read_text().split("\nservices:\n")[1].split("\nvolumes:\n")[0]
+    parts = re.split(r"^  ([\w-]+):\n", text, flags=re.MULTILINE)
+    services = dict(zip(parts[1::2], parts[2::2]))
+    servers = [s for s in services if s.startswith(("vllm", "timp-provider"))]
+    assert len(servers) >= 2
+    for service in servers:
+        assert '\n    network_mode: "service:network"\n' in "\n" + services[service], service
+    assert [s for s, body in services.items() if re.search(r"^    ports:", body, re.MULTILINE)] == ["network"]
+    assert "network_mode" not in services["network"] and "volumes:" not in services["network"]

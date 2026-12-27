@@ -75,7 +75,7 @@ To stay well under Phala Cloud's **200 KB** compose limit and let trustless buye
 Once the Phala Cloud workspace is upgraded to GPU CVM access, `protocol/enclave/docker-compose.gpu-tdx.yml` deploys a self-contained H100 Confidential Computing + Intel TDX CVM with **zero external inference API hop**:
 
 - **Loopback-only local `vllm`:** `vllm` binds strictly to `127.0.0.1:8000` (`--no-enable-prefix-caching` enabled by default for M-12 tenant isolation) with no published port 8000.
-- **Shared netns & enclave TLS:** `timp-provider` attaches via `network_mode: "service:vllm"`, sends prompts to `http://127.0.0.1:8000`, and exposes only port `8788` (`-8788s` L4 SNI TLS passthrough).
+- **Shared netns & enclave TLS:** `vllm` and `timp-provider` join the `network` service (`network_mode: "service:network"`), so either can restart alone. The provider sends prompts to `http://127.0.0.1:8000`, and `network` publishes only port `8788` (`-8788s` L4 SNI TLS passthrough).
 - **GPU attestation:** the GPU is checked at boot by the measured dstack image, which attests it before it releases keys and refuses a GPU without confidential mode (`gpu_policy.attest_gpu`, on by default; `scripts/dump_enclave_pins.py` refuses an app-compose that turns it off). The compose files set `TIMP_REQUIRE_GPU_ATTESTATION: "0"` and `TIMP_ENABLE_GPU_ATTESTATION: "1"`: the provider adds NVIDIA evidence to `/v1/attestation` when `nvattest` is available, and starts without it.
 
 ---
