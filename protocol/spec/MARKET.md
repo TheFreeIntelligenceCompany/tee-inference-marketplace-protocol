@@ -649,6 +649,9 @@ with an EIP-7702 delegation. Other contracts can only open a channel in the EIP-
   their own.
 - **The issuer of USDC.** It can pause the token or block the market contract. Bonds and fees then stay
   locked until it reverses that. A pause of more than 14 days can also cost a provider its listing.
+- **A stuck transaction of a buyer.** If gas becomes expensive before a buyer's transaction is mined, later
+  deposits and reclaims wait until it is mined, or until the owner replaces it from another wallet program with one that
+  has the same number. No money is lost.
 - **Very small jobs.** The payment contract cannot charge less than 1 micro-USDC. A very short answer from a
   very cheap provider is refused. The text of a live answer appears only once it costs that much.
 - **Unsettled earnings on a failed machine.** The disk is erased at every start, so a crash of the machine
