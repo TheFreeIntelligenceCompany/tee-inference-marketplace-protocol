@@ -5909,8 +5909,10 @@ def _parse_market_entry(url: str, entry: Mapping[str, Any], cfg_path: Path) -> t
     from .market import MarketPolicy, clean_url
 
     policy, measurements, payee = entry.get("market_policy"), entry.get("measurements"), entry.get("payee")
-    if ("market_policy" in entry) == ("measurements" in entry) or not isinstance(payee, str) or not Web3.is_address(payee):
+    if ("market_policy" in entry) == ("measurements" in entry) or payee is None:
         raise ValueError(f"{url!r} needs payee (an address) and one of market_policy (a file) or measurements")
+    if not isinstance(payee, str) or not Web3.is_address(payee):
+        raise ValueError(f"{url!r}: payee {str(payee)[:60]!r} is not an address")
     if "tls_spki_sha256" in entry or "allowed_identities" in entry:
         raise ValueError(
             f"{url!r}: market_policy and measurements replace tls_spki_sha256 and allowed_identities; remove them"
@@ -6290,6 +6292,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.statement:
+        if args.since and args.until and args.since > args.until:
+            parser.error("--since is after --until")
         try:
             _print_statement(Path(args.statement), args.since, args.until)
         except OSError as exc:
@@ -6297,6 +6301,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.since or args.until:
         parser.error("--since and --until need --statement")
+    missing = [
+        f"{flag} (or {name})"
+        for flag, given, name in (
+            ("--rpc-url", args.rpc_url, "TIMP_RPC_URL"),
+            ("--contract", args.contract, "TIMP_CONTRACT_ADDRESS"),
+        )
+        if not (given or os.environ.get(name) or "").strip()
+    ]
+    if len(missing) > 1:
+        parser.error(f"{' and '.join(missing)} are required")
 
     rpc_url = (args.rpc_url or os.environ.get("TIMP_RPC_URL") or "").strip()
     if not rpc_url:

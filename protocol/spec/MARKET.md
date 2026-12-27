@@ -192,6 +192,11 @@ and there is no dstack gateway, so the operator publishes port 8788 directly.
 
 ## Running a provider
 
+The provider image is set up for one NVIDIA H200 and the model `Jaython/Qwen4-35B-A3B-FP8-Uncensored`. No image and no
+policy are published yet. A release publishes four things together: the policy, the record of the contracts
+(`deployment.json`), the image digests, and the commit of this repository. Check out that commit before step 1, because
+the machine's configuration must match the policy to the letter.
+
 You need a released provider image that contains the market code. The digests in
 `enclave/base-mainnet.env` are older and do not. `timp key new FILE` makes a key and prints its address.
 
@@ -208,7 +213,16 @@ You need a released provider image that contains the market code. The digests in
 2. Start the machine with that file and with a dstack user config that holds
    `{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "...", "TIMP_MARKET_ADDRESS": "0x..."}`. The token is a secret that you
    make, for example with `openssl rand -hex 32`. Without the market address, only the payee's own key can drain the
-   machine.
+   machine. On your own dstack host (0.6.3 or later), with the name of its image and the slot of the GPU from `lsgpu`:
+
+       ./vmm-cli.py deploy --name timp-provider --image dstack-0.6.7 --compose app-compose.json \
+         --user-config user-config.json --vcpu 16 --memory 128G --disk 200G \
+         --gpu SLOT --port tcp:0.0.0.0:8788:8788
+
+   `./vmm-cli.py logs VM_ID -f` shows the start. The model is downloaded at every start. `stop VM_ID` and `start VM_ID`
+   restart the machine, and `update VM_ID --compose app-compose.json` gives it a new configuration while it is stopped.
+   Its address is `https://YOUR_HOST:8788`. The sizes are a starting point, not a measurement. Hosting that adds a gateway
+   or encrypted variables cannot run a market machine.
 3. Check, buy one answer, and only then list. A policy that names the market and the contract replaces two variables:
 
        export TIMP_RPC_URL=... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
@@ -244,7 +258,7 @@ Or an entry can hold fixed values from `timp market check`:
 
 Run the keeper all the time, with its own key that holds some ETH for gas:
 
-    export TIMP_KEEPER_PRIVATE_KEY=...
+    export TIMP_RPC_URL=... TIMP_CONTRACT_ADDRESS=0x... TIMP_KEEPER_PRIVATE_KEY=...
     python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json
 
 It follows changes of `keeper.json` and of the policy without a restart. While a file is invalid, it keeps the earlier settings.
@@ -329,15 +343,21 @@ Settling needs no permission, only a token of the machine. The payment always go
 so agree on your pay with each provider.
 
 1. The provider makes a token for you alone and adds it to its own in the user config, with a comma between them:
-   `"TIMP_OUTBOX_TOKEN": "own-token,your-token"`. There can be 16. A new token needs a restart of the machine.
-2. The provider gives you the machine's address, the token, its payee and its policy file. Send the token over a private
-   channel. Put them into an entry of `keeper.json`, with the limits that you agreed on.
+   `"TIMP_OUTBOX_TOKEN": "own-token,your-token"`. There can be 16. A new token needs a restart of the machine, so
+   the provider first runs `timp market drain ... --wait`: a restart erases jobs that are not settled.
+2. The provider gives you the machine's address, the token, its payee and its policy file, over a private channel. Put
+   them into an entry of `keeper.json`, with the limits that you agreed on. The policy file also names the payment
+   contract (`contract`) and the chain (`chain_id`). The blockchain node is your own choice.
 3. The keeper writes one line for each settled job to a ledger beside its state file. A bill for one month:
 
        python -m timp.keeper --statement keeper-tx.json.ledger.jsonl --since 2026-12-01 --until 2026-12-31
 
    It prints CSV: provider, payee, jobs, settled USDC, your gas in ETH, and the first and last time. The provider can
    compare each transaction with the chain.
+
+What to charge: your cost is the gas. On Base Sepolia, eight jobs settled together took 78,776 gas each, and a job that is
+settled alone takes more. Multiply by the gas price, or settle for a few days and divide `gas_eth` of the statement by
+`jobs`. A limit such as `min_job_micro_usdc` keeps out jobs that cost more than they bring.
 
 A token shows finished jobs, encrypted, and lets its owner report them as settled; the machine checks that on the chain.
 It cannot drain the machine or move money. To end one keeper's access without touching the others:
@@ -350,8 +370,8 @@ It works at once, until the machine's next start. Take the token out of the user
 
 The state file holds a transaction that may be on its way, and the ledger holds what was not reported yet. So:
 
-1. Start the new keeper first, on the new computer, with **its own key** and its own token. Two keepers with different
-   keys do not disturb each other.
+1. Start the new keeper first, on the new computer, with **its own key**, and a copy of `keeper.json` and the policy files.
+   It can use the same tokens. Two keepers with different keys do not disturb each other.
 2. When it settles jobs, remove the providers from the old one's `keeper.json`, or stop it.
 3. Run the old one a last time, so that it finishes its transaction and its ledger:
 
@@ -359,8 +379,8 @@ The state file holds a transaction that may be on its way, and the ledger holds 
 
 4. Keep the ledger for your books. Send the remaining ETH away only when the state file names no transaction.
 
-To move with the same key instead, stop the old keeper, copy the state file and everything whose name begins with it, and
-only then start the new one. A keeper that can be down for an hour loses nothing: buyers' programs leave that much time.
+To move with the same key instead, stop the old keeper, copy the key, `keeper.json`, the policy files, the state file and
+everything whose name begins with it, and only then start the new one. A keeper that can be down for an hour loses nothing: buyers' programs leave that much time.
 
 #### Collecting earnings
 
@@ -404,7 +424,7 @@ Between the restart and `update`, buyers refuse the machine because its price is
 A policy can approve two versions of a model at once, so there is time to move. `timp market check` says which one a
 machine runs, and warns when it is not the newest.
 
-1. Get the new policy file and the new release's digests. Keep the old policy file.
+1. Get the new policy file, the new release's digests, and check out its commit. Keep the old policy file.
 2. Drain with the policy that approves the software that runs **now**:
 
        timp market drain https://host:8788 --policy policy-old.json --private-key-file key --wait
@@ -472,6 +492,9 @@ was removed. Anybody can pay a renewal, not only the owner. The keeper can warn 
 
 ## Buying answers
 
+You can buy once a policy is published, or with a policy that you wrote yourself. A policy with GPUs, as on Base mainnet,
+also needs NVIDIA's `nvattest` program on your computer.
+
 You need a key with USDC and a little ETH, the two contract addresses, and a policy file:
 
     timp key new key
@@ -499,7 +522,8 @@ expired. N is a block before the first deposit. After a move to new contracts, `
 money back from the old ones. `timp status` shows balances, and `timp export` prints every job as CSV.
 
 `timp chat` prints the cost of the answer to the error output, and says when it makes a deposit. If the reply is lost, it
-prints a command that fetches the same answer without a second payment. A request field that would change the answer and
+prints a command that fetches the same answer without a second payment. To be able to do that after closing the terminal
+too, choose the name yourself with `--idempotency-key NAME`. With `timp up` and the SDK, a request field that would change the answer and
 is not supported, such as `stop` or `response_format`, is refused before anything is paid.
 
 The blockchain node is not trusted on its own. A voucher or a deposit attempt counts as expired only when the node's

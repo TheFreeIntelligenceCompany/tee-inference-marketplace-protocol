@@ -136,7 +136,9 @@ python3 enclave/render_compose.py --market --deployment deployment.json enclave/
   "outbox_token": "THE_TOKEN_OF_YOUR_MACHINE",
   "market_policy": "policy.json",
   "payee": "YOUR_ADDRESS"}}</code></pre>
-            <pre><code>export TIMP_KEEPER_PRIVATE_KEY=YOUR_KEEPER_KEY
+            <pre><code>export TIMP_RPC_URL=https://YOUR_NODE
+export TIMP_CONTRACT_ADDRESS=0x…
+export TIMP_KEEPER_PRIVATE_KEY=YOUR_KEEPER_KEY
 python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json</code></pre>
             <p class="quiet">For alerts, set these before you start it. Only the first is needed: it is the address that gets one POST for each problem. The others are the defaults: how long your machine may be unreachable, how close to its end an unpaid job may come, how many days before the listing fee runs out, and how little ETH the keeper may hold. <code>TIMP_MARKET_ADDRESS</code> is needed for the listing alert.</p>
             <pre><code>export TIMP_ALERT_WEBHOOK_URL=https://YOUR_WEBHOOK

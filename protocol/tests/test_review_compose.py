@@ -35,7 +35,7 @@ def _environment(monkeypatch: pytest.MonkeyPatch, *, filled: bool = True) -> Non
             name, value = line.split("=", 1)
             if filled:
                 value = value.replace("0" * 64, "ab" * 32)
-                value = PAYEE if name == "TIMP_PROVIDER_ADDRESS" else value
+                value = {"TIMP_PROVIDER_ADDRESS": PAYEE, "TIMP_RATES": "300000,60000,1200000,1200000"}.get(name, value)
             monkeypatch.setenv(name, value)
 
 
@@ -88,6 +88,13 @@ def test_record_that_disagrees_or_is_missing(  # TEST-001
     with pytest.raises(SystemExit, match=message):  # A message as the code means exit status 1.
         render_compose.main(["--market-policy", *deployment, TEMPLATE])
     assert capsys.readouterr().out == ""
+
+
+def test_a_machine_never_sells_at_a_price_that_nobody_chose(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _environment(monkeypatch)
+    monkeypatch.setenv("TIMP_RATES", "")  # What `TIMP_RATES=900000, 1,1,1` leaves in a shell.
+    with pytest.raises(SystemExit, match="TIMP_RATES is not set"):
+        render_compose.main(["--market", "--deployment", _record(tmp_path), TEMPLATE])
 
 
 def test_untouched_example_and_zero_digests_fail(  # TEST-002

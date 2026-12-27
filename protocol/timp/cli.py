@@ -1900,3 +1900,6 @@ __all__ = [
     "is_loopback_host",
     "main",
 ]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

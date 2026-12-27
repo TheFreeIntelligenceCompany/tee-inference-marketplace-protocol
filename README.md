@@ -1,6 +1,6 @@
 # TIMP — TEE Inference Marketplace Protocol
 
-> **Verifiable, private AI inference settled in USDC on Base — zero native token, zero protocol fee, zero blockchain latency on the inference hot path.**
+> **Verifiable, private AI inference settled in USDC on Base — zero native token, zero blockchain latency on the inference hot path.**
 
 TIMP is an open protocol for buying and selling confidential LLM inference directly between buyers (apps, developers, coding agents) and independent GPU TEE providers. Buyers verify hardware attestation (**Intel TDX** / **NVIDIA Confidential Computing**), pin TLS directly into the enclave, and stream OpenAI-compatible completions and coding `tool_calls` at normal HTTP speed using off-chain EIP-712 micro-vouchers. On-chain settlement on Base is atomic: `DeliveryChannel.sol` refuses to release USDC unless the provider's keeper posts the buyer-encrypted output on-chain (`RecoveryData`), guaranteeing that **if you paid, you can always decrypt your response**.
 
@@ -24,6 +24,10 @@ TIMP is an open protocol for buying and selling confidential LLM inference direc
 ## The open market
 
 Anybody can list a machine, and each buyer's own program checks its hardware and software before money or a prompt leaves:
+
+Providers pay a listing fee and a share of each answer, at most 5%. The market's contracts are not deployed yet, and no
+policy or provider image is published. The testnet evidence and quickstarts below belong to the earlier setup with fixed
+providers.
 
 - **Buy, sell or run a keeper:** [`protocol/spec/MARKET.md`](protocol/spec/MARKET.md)
 - **Launch a market:** [`protocol/spec/LAUNCH.md`](protocol/spec/LAUNCH.md)

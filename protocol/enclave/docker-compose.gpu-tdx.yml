@@ -1,10 +1,10 @@
-# TIMP v1 Turnkey H100 Confidential Computing + Intel TDX CVM (Phala dstack)
+# TIMP v1 Turnkey H200 Confidential Computing + Intel TDX CVM (Phala dstack)
 #
 # State-of-the-art verifiable confidential inference architecture:
 #   - `vllm` runs `enclave/Dockerfile.vllm-verified` (`verified_loader.py`) on
-#     loopback ONLY (`127.0.0.1:8000`) inside the same H100 TDX CVM:
+#     loopback ONLY (`127.0.0.1:8000`) inside the same H200 TDX CVM:
 #       * Mounts `/model-snapshot` read-only and verifies every byte against the
-#         baked-in Qwen2.5-7B-Instruct BF16 manifest (`sha256:4721e7...`).
+#         manifest of the model that is baked into the image.
 #       * Stages verified bytes into a private `/dev/shm` tmpfs (closing TOCTOU).
 #       * Drops all privileges to uid/gid 10001:10001 (`NO_NEW_PRIVS`) before
 #         execing vLLM with `--no-enable-prefix-caching` and offline HF mode.
@@ -12,7 +12,7 @@
 #     talks to `vllm` over `http://127.0.0.1:8000`, terminates enclave TLS on
 #     port `8788`, makes a new secp256k1 meter/execution key and a new
 #     P-256 TLS key in memory at each start, collects raw
-#     NVIDIA H100 CC evidence bound to the Intel TDX v4 `report_data` nonce via
+#     NVIDIA H200 CC evidence bound to the Intel TDX v4 `report_data` nonce via
 #     `nvattest`, and signs per-request `SignedExecutionStatement` receipts
 #     bound to the model manifest, runtime digest, and normalized settings.
 #   - Buyers and keepers MUST connect via Phala's L4 SNI TLS passthrough URL:

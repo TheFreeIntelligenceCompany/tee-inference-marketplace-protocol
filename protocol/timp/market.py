@@ -486,7 +486,11 @@ class MarketPolicy:
     @classmethod
     def load(cls, path: str | Path) -> MarketPolicy:
         try:
-            return cls(json.loads(Path(path).expanduser().read_text("utf-8")))
+            data = json.loads(Path(path).expanduser().read_text("utf-8"))
+            missing = [name for name in ("chain_id", "contract", "models", "platforms") if name not in data]
+            if missing:
+                raise ValueError(f"{path} is not a market policy: it lacks {', '.join(missing)}")
+            return cls(data)
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"market policy {path} is incomplete or malformed: {exc}") from exc
 
@@ -1538,10 +1542,10 @@ def _bond(raw: str) -> int:
     if not match or not 0 < units < 2**128:
         raise ValueError(f"--bond {raw[:50]} is not an amount; give USDC with at most 6 decimals, such as 100 or 100.50")
     if match[2] is None and units >= 1_000_000 * 1_000_000:
-        old = int(match[1])  # Older versions took micro-USDC.
+        micro = int(match[1])
         raise ValueError(
-            f"--bond {raw} is {_usdc(units)} now and was {_usdc(old)} in older versions; "
-            f"write {raw}.00 for the first or {_amount(old)} for the second"
+            f"--bond is in USDC, not micro-USDC, so {raw} is {_usdc(units)}; write {_amount(micro)} for {_usdc(micro)}, "
+            f"or {raw}.00 if you mean it"
         )
     return units
 

@@ -142,6 +142,8 @@ def main(argv: list[str] | None = None) -> None:
             sys.stdout.write(json.dumps({**policy, **fields}, indent=2))
         elif args.market:
             document = market_app_compose(text, env)
+            if not env.get("TIMP_RATES"):  # A typing error in the env file also ends here.
+                raise ValueError("TIMP_RATES is not set; write your four prices without spaces, as in 300000,60000,1200000,1200000")
             sys.stdout.write(json.dumps(document, indent=2))
             if prices := _prices(document["docker_compose_file"]):
                 print(prices, file=sys.stderr)

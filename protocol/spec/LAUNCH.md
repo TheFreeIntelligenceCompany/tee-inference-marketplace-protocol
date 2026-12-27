@@ -3,6 +3,9 @@
 From nothing to the first sale. Do all of it on Base Sepolia first, then again on Base mainnet. Run the commands
 from `protocol/`, on a computer with Foundry, Python 3.12 and this package (`pip install -e '.[dcap]'`).
 
+Name the files after the chain, as below: `market-84532.json` for Base Sepolia and `market-8453.json` for Base mainnet.
+In the same way keep a `market.env` and a policy file for each.
+
 No value of the contracts can be changed after step 3. A correction means a new deployment, so stop at the first
 check that fails.
 
@@ -30,7 +33,7 @@ the same address does not count.
     export TOKEN_ADDRESS=0x036CbD53842c5426634e7929541eC2318f3dCF7e
     export MIN_BOND_MICRO_USDC=... LISTING_FEE_BPS=... ANSWER_FEE_BPS=...
     export FEE_RECIPIENT=0x... BLOCKLIST_OWNER=0x... EXPECTED_SAFE_OWNER=0x...
-    export DEPLOYMENT_OUT=deployments/market.json
+    export DEPLOYMENT_OUT=deployments/market-84532.json
     read -rs PRIVATE_KEY && export PRIVATE_KEY
     scripts/deploy_market.sh --dry-run
     scripts/deploy_market.sh
@@ -47,8 +50,13 @@ the record are `true`. Commit the record. If the script stops early, read the re
 
 ## 4. Release the images
 
-Build the provider image and the model server image as [MAINNET_RELEASE.md](../enclave/MAINNET_RELEASE.md) says in its
-first section, from the commit that you deployed. Copy `enclave/market.env.example` to `enclave/market.env` and write
+Push the commit that you deployed to a branch, and let GitHub build both images from it:
+
+    gh workflow run enclave-image.yml --ref YOUR_BRANCH
+
+The run prints the digests. `timp-provider-gpu` is `TIMP_PROVIDER_IMAGE`; the Qwen4 build of `timp-vllm-verified` is
+`VLLM_VERIFIED_IMAGE`. The rest of [MAINNET_RELEASE.md](../enclave/MAINNET_RELEASE.md) is about a single machine outside
+the market. Copy `enclave/market.env.example` to `enclave/market.env` and write
 the digests and labels into it. `TIMP_PROVIDER_ADDRESS` can be any address here: the policy accepts every one.
 
 **Check:** the next step refuses digests that are still zero.
@@ -56,10 +64,13 @@ the digests and labels into it. `TIMP_PROVIDER_ADDRESS` can be any address here:
 ## 5. Write the policy
 
     (set -a; . enclave/market.env; python3 enclave/render_compose.py --market-policy \
-      --deployment deployments/market.json enclave/docker-compose.gpu-tdx.yml) > policy.json
+      --deployment deployments/market-84532.json enclave/docker-compose.gpu-tdx.yml) > policy.json
 
 The addresses come from the record. `platforms` and `gpus` are still empty, and no command accepts such a file. To learn
 the values:
+
+        "platforms": [{"mrtd": "...", "rtmr0": "...", "rtmr1": "...", "rtmr2": "..."}],
+        "gpus": [{"hwmodel": "...", "driver_version": "...", "vbios_version": "..."}]
 
 1. Write one platform with `mrtd`, `rtmr0`, `rtmr1` and `rtmr2` of 96 zeros each. For the GPU, write `hwmodel`,
    `driver_version` and `vbios_version` as NVIDIA's tools report them on the machine; `nvidia-smi -q` shows the last two.
@@ -79,7 +90,7 @@ the file that names it.
 
 Follow [Running a provider](MARKET.md#running-a-provider), with an address of your own as payee. Stop before `register`.
 
-    export TIMP_RPC_URL=$RPC_URL TIMP_MARKET_POLICY=policy.json
+    export TIMP_RPC_URL=$RPC_URL TIMP_CONTRACT_ADDRESS=0xCONTRACT TIMP_MARKET_POLICY=policy.json
     timp market check https://HOST:8788
     timp chat --provider https://HOST:8788 --unlisted --model MODEL --private-key-file buyer-key "hello"
 
@@ -109,7 +120,8 @@ of its file, and a new `timp chat` is answered.
     timp market register https://HOST:8788 --bond 100 --private-key-file key
     timp chat --model MODEL --private-key-file buyer-key "hello"
 
-**Check:** run the last command on another computer, with nothing but the package, the policy file and a key.
+**Check:** run the last command on another computer, with nothing but the package, the policy file, a key and
+`TIMP_RPC_URL`.
 
     timp market check --all MODEL
 
@@ -119,12 +131,13 @@ of its file, and a new `timp chat` is answered.
 
 1. Start the indexer, with an alert webhook, and host `website/` next to its file. See [INDEXER.md](INDEXER.md).
 
-       python -m timp.indexer --rpc-url $RPC_URL --deployment deployments/market.json \
+       python -m timp.indexer --rpc-url $RPC_URL --deployment deployments/market-84532.json \
          --db market.db --out website/market.json --model MODEL
 
 2. Merge the code to `master`, because the website links to it. Change the sentence on the page that says that no image
    and no policy are published.
-3. Publish `policy.json` and the record of the contracts at an address that only you can change.
+3. Publish the policy, the record of the contracts, the image digests and the commit together, at an address that only you
+   can change. Providers need all four.
 4. Practise [INCIDENT.md](INCIDENT.md) once on Base Sepolia, up to a blocked entry.
 
 **Check:** the page shows your listing, and the commands on it work for somebody who has not read this file.
