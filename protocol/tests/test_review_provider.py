@@ -592,3 +592,15 @@ def test_an_acknowledgement_costs_no_node_call_for_a_job_of_another_machine(fx):
         with pytest.raises(ProviderError) as refused:
             service.ack_outbox({"items": [item] * 101})
     assert refused.value.status == 400 and not node.called
+
+
+def test_a_loss_decided_while_the_state_is_read_is_counted(fx):
+    journal, losses = fx["service"].journal, [(0, 0)]
+
+    def decided_by_another_request(*_args):
+        losses[0] = (1, 500)
+        return []
+
+    with patch.object(journal, "undecided", decided_by_another_request):
+        with patch.object(journal, "losses", lambda: losses[0]):
+            assert fx["service"].drain_status()["lost_jobs"] == 1

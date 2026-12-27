@@ -3426,9 +3426,10 @@ class ProviderService:
         draining = self.draining  # Before counting: a job may still get in until it is set.
         now = self._refresh_settlement_state()
         running, jobs, amount = self.journal.unfinished(now)
-        lost, lost_amount = self.journal.losses()
         # A machine that is stopped before its ended jobs were looked at would not have told of a loss.
+        # Before the losses are counted: another request can decide a job between the two.
         undecided = bool(self.journal.undecided(self.clock() if now is None else now, 1))
+        lost, lost_amount = self.journal.losses()
         return {
             "draining": draining,
             "running_requests": running,
