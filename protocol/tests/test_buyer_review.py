@@ -95,6 +95,87 @@ def test_mark_settled_stays_within_the_signed_ceiling(tmp_path: Path, amount: in
     assert wallet.get_voucher(CHANNEL, job).status == "pending"
 
 
+# --- Deposits in other payment contracts ---------------------------------------------------------
+
+OTHER = "0x" + "43" * 20
+
+
+def stub_client(channels: list[Any], intents: list[Any], **wallet: Any) -> TimpClient:
+    """A client with only what status and reclaim read. `CONTRACT` is the configured payment contract."""
+    client = TimpClient.__new__(TimpClient)
+    client.config = SimpleNamespace(contract_address=CONTRACT, tx_timeout_sec=1)
+    client.chain_id = CHAIN
+    client._funding_lock = threading.Lock()
+    client._wallet = SimpleNamespace(
+        buyer_address="0x" + "cc" * 20,
+        list_channels=lambda **_: list(channels),
+        list_open_intents=lambda: list(intents),
+        channel_capacity=lambda _id: 700,
+        outstanding_ceiling=lambda _id: 0,
+        voucher_counts_by_status=dict,
+        has_unfinal_settlements=lambda _chain: False,
+        **wallet,
+    )
+    return client
+
+
+def stub_chain(client: TimpClient, functions: Any) -> None:
+    contract = SimpleNamespace(functions=functions, events=SimpleNamespace(Funded=None))
+    client._contract = contract
+    client._w3 = SimpleNamespace(
+        eth=SimpleNamespace(
+            get_balance=lambda _a: 0,
+            get_block=lambda _n: {"timestamp": int(time.time())},
+            block_number=10,
+            contract=lambda **_: contract,
+        )
+    )
+    client._get_usdc_balance = lambda: 0
+
+
+def answer(value: Any) -> Any:
+    def call(**_: Any) -> Any:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return lambda *_: SimpleNamespace(call=call)
+
+
+def deposit_in(contract: str, deadline: int = 0, channel_id: bytes = CHANNEL) -> Any:
+    return SimpleNamespace(
+        chain_id=CHAIN, contract=contract, channel_id=channel_id, closed=False,
+        deadline=deadline or int(time.time()) - 1, deposit=900,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("how", ["status", "reclaim"])
+def test_a_deposit_that_was_sent_to_an_earlier_contract_and_not_recorded_is_found(how: str) -> None:
+    intent = SimpleNamespace(
+        chain_id=CHAIN, contract=OTHER, status="open_sent", open_tx_hash="0x1", open_tx_hashes=("0x1",),
+        open_nonce=0, deposit=900,
+    )  # fmt: skip
+    channels: list[Any] = []
+
+    def resume(*_args: Any, **_kwargs: Any) -> None:
+        intent.status = "confirmed"
+        channels.append(deposit_in(OTHER))
+
+    client = stub_client(channels, [intent])
+    client._wallet.list_channels = lambda **_: list(channels)
+    client._wallet.resume_open_intents = resume
+    state = (None, None, 900, 0, False)
+    stub_chain(client, SimpleNamespace(state=answer(state), credit=answer(0)))
+    assert client._other_contracts() == [OTHER]  # Only the sent deposit names it.
+    if how == "status":
+        assert client.status().other_contracts[0]["unused_micro_usdc"] == 900
+    else:
+        client._wallet.mark_closed = lambda _id: None
+        stub_chain(client, SimpleNamespace(state=answer(state[:4] + (True,)), credit=answer(0)))
+        client.reclaim(all_contracts=True)
+        assert intent.status == "confirmed"
+
+
 # --- The open market on a local chain ------------------------------------------------------------
 
 

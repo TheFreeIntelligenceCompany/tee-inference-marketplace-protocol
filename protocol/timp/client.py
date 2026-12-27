@@ -1875,13 +1875,14 @@ class TimpClient:
                     f"above the allowed {limit}"
                 )
 
-    def _settle_earlier_opens(self) -> int | None:
+    def _settle_earlier_opens(self, *, all_contracts: bool = False) -> int | None:
         """Adopt already-broadcast opens and release expired unpaid vouchers before funding more.
 
         Raises if an earlier open may still be mined, because opening again would deposit twice.
+        With `all_contracts`, opens sent to other payment contracts of this chain are followed too.
         Returns the nonce a new open must start at to displace an unsent one, or None.
         """
-        if self._unfinished_opens():
+        if self._unfinished_opens(all_contracts=all_contracts):
             self._wallet.resume_open_intents(
                 self._w3,
                 expected_chain_id=self.chain_id,
@@ -1912,12 +1913,12 @@ class TimpClient:
             self._reconcile_failure = str(exc)
         return min((int(i.open_nonce) for i in unfinished), default=None)
 
-    def _unfinished_opens(self) -> list[Any]:
+    def _unfinished_opens(self, *, all_contracts: bool = False) -> list[Any]:
         return [
             intent
             for intent in self._wallet.list_open_intents()
             if intent.chain_id == self.chain_id
-            and to_checksum_address(intent.contract) == self.config.contract_address
+            and (all_contracts or to_checksum_address(intent.contract) == self.config.contract_address)
             and intent.status not in ("confirmed", "failed", "abandoned")
             and (intent.open_tx_hash or intent.open_tx_hashes)
         ]
@@ -3667,6 +3668,14 @@ class TimpClient:
 
     def status(self) -> BalanceStatus:
         """Return live ETH + USDC balances, active channels, remaining capacities, and voucher counts."""
+        # A deposit that was sent and never recorded, for any payment contract, is found here. Nothing is sent.
+        if self._unfinished_opens(all_contracts=True):
+            try:
+                self._wallet.resume_open_intents(
+                    self._w3, expected_chain_id=self.chain_id, tx_timeout=self.config.tx_timeout_sec, track_only=True
+                )
+            except Exception as exc:
+                _LOG.warning("Could not check earlier deposits: %s", error_text(exc))
         now = int(time.time())
         eth_balance_wei = int(self._w3.eth.get_balance(self.buyer_address))
         usdc_balance_micro = self._get_usdc_balance()
@@ -3727,11 +3736,13 @@ class TimpClient:
 
     def _other_contracts(self) -> list[str]:
         """Other payment contracts of this chain that the wallet file, and nothing else, names."""
+        # A sent deposit may be all that names a contract, if the program stopped before recording it.
+        sent = [i for i in self._wallet.list_open_intents() if i.open_tx_hash or i.open_tx_hashes]
         return sorted(
             {
-                to_checksum_address(ch.contract)
-                for ch in self._wallet.list_channels(active_only=False)
-                if ch.chain_id == self.chain_id
+                to_checksum_address(item.contract)
+                for item in [*self._wallet.list_channels(active_only=False), *sent]
+                if item.chain_id == self.chain_id
             }
             - {self.config.contract_address}
         )
@@ -4034,7 +4045,7 @@ class TimpClient:
 
         try:
             with self._funding_lock:
-                self._settle_earlier_opens()
+                self._settle_earlier_opens(all_contracts=all_contracts)
         except Exception as exc:
             # A deposit still in flight must not stop refunds from other channels.
             errors.append(f"earlier opens: {error_text(exc)}")
