@@ -129,7 +129,7 @@ function showCost() {
   $("bond").setAttribute("aria-invalid", String(Boolean(problem)));
   $("bond-hint").className = problem ? "bad" : "quiet";
   $("bond-hint").textContent = problem || `At least ${exactUsdc(BigInt(least))}.`;
-  fill("bond", problem ? "USDC" : exactUsdc(bond).replace(/,| USDC/g, ""));
+  fill("bond", problem ? "BOND_IN_USDC" : exactUsdc(bond).replace(/,| USDC/g, ""));
   if (problem) return $("cost").replaceChildren();
   const fee = feeFor(bond, BigInt(bps));
   facts($("cost"), [

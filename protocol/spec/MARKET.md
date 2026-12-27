@@ -211,7 +211,7 @@ You need a released provider image that contains the market code. The digests in
        export TIMP_RPC_URL=... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
        export TIMP_CONTRACT_ADDRESS=0x...
        timp market check https://host:8788
-       timp market register https://host:8788 --bond 100000000 --private-key-file key
+       timp market register https://host:8788 --bond 100 --private-key-file key
        timp chat --provider https://host:8788 --model MODEL --private-key-file buyer-key "hello"
 
 ### Getting paid
@@ -347,9 +347,9 @@ Between the restart and `update`, buyers refuse the machine because its price is
 
 ### Raising the bond
 
-    timp market raise ID --bond 250000000 --private-key-file key
+    timp market raise ID --bond 250 --private-key-file key
 
-`--bond` is the new total. The listing stays, and so does the date until which it is paid. You pay the difference and
+`--bond` is the new total in USDC. The listing stays, and so does the date until which it is paid. You pay the difference and
 a fee for it: the normal fee for the time that is paid ahead, and for 30 days at least. If less than 29 days are left,
 the command asks you to run `renew` first, because the raise then costs only what you use. `--pay-30-days` raises at
 once. If somebody renews your listing at the same moment, the fee would be higher, and the raise is refused. A bond
