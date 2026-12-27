@@ -524,3 +524,10 @@ def test_a_job_paid_again_in_another_transaction_replaces_its_line(tmp_path: Pat
     KeeperService._append_ledger(path, [{**rows[0], "tx": "0xb"}])
     assert [(x["job"], x["tx"]) for x in map(json.loads, path.read_text().splitlines())] == [("0x3", "0xa"), ("0x2", "0xb")]
     assert path.stat().st_mode & 0o777 == 0o600 and list(tmp_path.iterdir()) == [path]
+
+
+def test_without_a_final_block_no_payment_is_final(tmp_path: Path) -> None:
+    chain = _Chain()
+    keeper, job = chain.keeper(tmp_path), chain.make_envelope()
+    chain.contract.functions.paidJob = lambda *_: mock.Mock(call=lambda **_kw: True)
+    assert not keeper._paid_at_anchor(job, -1) and keeper._paid_at_anchor(job, 1)

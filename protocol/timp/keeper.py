@@ -2144,6 +2144,8 @@ class KeeperService:
         try:
             if anchor_num is None:
                 anchor_num = int(self._anchor_block()["number"])
+            if anchor_num < 0:  # No final block is known. web3 would read -1 as the latest one.
+                return False
             call = self.contract.functions.paidJob(env.channel, env.receipt.job)
             return bool(call.call(block_identifier=anchor_num))
         except Exception as exc:
