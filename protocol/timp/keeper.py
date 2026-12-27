@@ -4771,6 +4771,18 @@ class KeeperService:
                 )
                 continue
 
+            # Before batching, so that a provider without gas left for today costs no simulation.
+            if not gas_budget.can_afford_provider(url, 1):
+                report.skipped.append(
+                    SkippedJob(
+                        channel=env.channel,
+                        job=env.receipt.job,
+                        reason="provider_gas_budget_exceeded",
+                        provider_url=url,
+                    )
+                )
+                continue
+
             # M-17: Deduplicate `(channel, job)` ONLY after all validation checks pass.
             seen.add(key)
             idx_by_key[key] = idx

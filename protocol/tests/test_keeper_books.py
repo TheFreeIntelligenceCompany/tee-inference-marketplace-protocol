@@ -531,3 +531,13 @@ def test_without_a_final_block_no_payment_is_final(tmp_path: Path) -> None:
     keeper, job = chain.keeper(tmp_path), chain.make_envelope()
     chain.contract.functions.paidJob = lambda *_: mock.Mock(call=lambda **_kw: True)
     assert not keeper._paid_at_anchor(job, -1) and keeper._paid_at_anchor(job, 1)
+
+
+def test_a_provider_without_gas_for_today_costs_no_simulation(tmp_path: Path) -> None:
+    chain = _Chain()
+    keeper = chain.keeper(tmp_path)
+    keeper.set_providers(ProvidersConfig([A], {}, {}, {}, {}, {A: (0, 1)}))
+    keeper._daily_gas.add({keeper_module._CycleGasBudget.provider_key(A): 1})
+    with mock.patch.object(keeper, "_simulate_and_estimate") as simulate:
+        report = keeper.settle_envelopes([chain.make_envelope(), chain.make_envelope()], provider_url=A)
+    assert [s.reason for s in report.skipped] == ["provider_gas_budget_exceeded"] * 2 and not simulate.called
