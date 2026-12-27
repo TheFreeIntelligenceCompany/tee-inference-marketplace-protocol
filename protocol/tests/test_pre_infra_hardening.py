@@ -1046,7 +1046,7 @@ class PreInfraHardeningTests(unittest.TestCase):
                         "number": 100,
                         "hash": b"\x99" * 32,
                     },
-                    get_transaction_count=lambda addr, tag="pending": 7,
+                    get_transaction_count=lambda addr, tag="pending": 8 if tag == "pending" and sent_params else 7,
                     get_transaction_receipt=lambda h: None,
                     send_raw_transaction=_send_raw,
                     wait_for_transaction_receipt=mock.Mock(

@@ -350,6 +350,23 @@ def test_unchanged_stuck_batch_resumes_and_refused_replacement_keeps_the_old_tx(
     assert sent[-1]["nonce"] == 7 and sent[-1]["maxFeePerGas"] > old.max_fee
 
 
+def test_dropped_batch_is_sent_again_at_todays_fees_without_a_bump() -> None:
+    keeper, sent, TimeExhausted = _keeper(7)
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    # Sent at the fee cap; then the node dropped it and the base fee fell.
+    keeper.max_fee_per_gas_wei = sent[0]["maxFeePerGas"]
+    keeper.w3.eth.get_block = lambda _i: {
+        "baseFeePerGas": 100_000_000, "timestamp": int(time.time()), "number": 2, "hash": b"\x99" * 32
+    }
+    keeper._inflight_tx = dataclasses.replace(keeper._inflight_tx, created_at=time.time() - 301)
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    assert [tx["nonce"] for tx in sent] == [7, 7]
+    assert sent[1]["maxFeePerGas"] < sent[0]["maxFeePerGas"]
+    assert keeper._inflight_tx.bump_count == 0
+
+
 def test_entry_gas_matches_the_formula_checked_against_the_contract() -> None:
     # Same numbers as testKeeperBatchGasSettlesEveryRow in DeliveryChannel.t.sol; change both together.
     env = SimpleNamespace(encrypted=b"x" * 32_768, voucher_sig=b"v" * 65, witness_sig=b"w" * 65)

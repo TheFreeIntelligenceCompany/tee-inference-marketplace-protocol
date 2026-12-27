@@ -3523,16 +3523,21 @@ class KeeperService:
                             inflight.created_at > 0
                             and time.time() - inflight.created_at >= self.stuck_tx_replace_sec
                         )
-                        if inflight.bump_count >= max_fee_bumps and not stuck:
+                        # A transaction that the node accepted and then dropped has no fee floor. Send it
+                        # again at today's fees: a bump could pass the cap while the price has fallen.
+                        dropped = inflight.broadcast_confirmed and self._try_get_nonce("pending") == inflight.nonce
+                        if inflight.bump_count >= max_fee_bumps and not stuck and not dropped:
                             raise KeeperTxPausedError(
                                 f"nonce={inflight.nonce} reached lifetime max_fee_bumps "
                                 f"({inflight.bump_count}/{max_fee_bumps}); manual intervention required"
                             )
                         reuse_nonce = inflight.nonce
                         sent_hashes = list(inflight.tx_hashes)
-                        cur_bump_count = inflight.bump_count + 1
-                        min_max_fee = self._bump_fee(inflight.max_fee)
-                        min_priority_fee = self._bump_fee(inflight.max_priority_fee)
+                        cur_bump_count = inflight.bump_count
+                        if not dropped:
+                            cur_bump_count += 1
+                            min_max_fee = self._bump_fee(inflight.max_fee)
+                            min_priority_fee = self._bump_fee(inflight.max_priority_fee)
                         prior_broadcast_confirmed = bool(inflight.broadcast_confirmed)
                         last_accepted = inflight if prior_broadcast_confirmed else None
 
@@ -3631,7 +3636,9 @@ class KeeperService:
                             if "underpriced" in str(exc).lower():
                                 # The node wants a higher fee than we recorded; bump from this one next.
                                 last_accepted = replace(
-                                    last_accepted, max_fee=cur_max_fee, max_priority_fee=cur_priority_fee
+                                    last_accepted,
+                                    max_fee=max(cur_max_fee, last_accepted.max_fee),
+                                    max_priority_fee=max(cur_priority_fee, last_accepted.max_priority_fee),
                                 )
                             rejected = [h for h in sent_hashes if h not in last_accepted.tx_hashes]
                             books = self._books_without(nonce, calldata_hash, rejected)
