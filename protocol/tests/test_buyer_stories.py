@@ -852,6 +852,7 @@ def test_a_lost_reply_is_fetched_with_the_printed_key(
         real(body)
         raise OSError("the connection broke")
 
+    recover = TimpClient._poll_onchain_recovery
     monkeypatch.setattr(TimpClient, "_poll_onchain_recovery", lambda *_: None)
     monkeypatch.setattr(honest.service, "handle_infer", drop)
     assert timp(args) == 1
@@ -859,6 +860,7 @@ def test_a_lost_reply_is_fetched_with_the_printed_key(
     key = re.search(r"--idempotency-key (\S+) --max-tokens 16", err)[1]
     monkeypatch.setattr(honest.service, "handle_infer", real)
     market.settle(honest)  # The provider does not serve a job twice: the second run reads it from the chain.
+    monkeypatch.setattr(TimpClient, "_poll_onchain_recovery", recover)
     assert timp([*args, "--idempotency-key", key]) == 0
     out, err = capsys.readouterr()
     assert "Simulated reply" in out and "cost" not in out
