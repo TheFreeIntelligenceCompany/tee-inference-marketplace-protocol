@@ -89,6 +89,8 @@ KNOWN_COOLDOWN = 60.0
 MISMATCH_SECONDS = 600.0
 PAYEE_FAILURE_SECONDS = 86_400.0
 DRAIN_POLL_SECONDS = 3.0
+DRAIN_STALL_SECONDS = 60.0  # `drain --wait` then asks whether a keeper is running.
+LOSS_WARNING_SECONDS = 1_800  # `earnings` exits with 1 if a job ends within this.
 BLOCKLIST_SECONDS = 60.0
 BLOCKLIST_TIMEOUT = 5.0
 MAX_BLOCKLIST_AGE = 600.0  # While the blockchain node fails, an earlier answer is good for this long.
@@ -1237,26 +1239,44 @@ def _ask_machine(
         dial.close()
 
 
+def _owner_signature(key: str, text: str) -> str:
+    return Web3.to_hex(Account.sign_message(encode_defunct(text=text), key).signature)
+
+
 def _drain(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, wait: bool) -> int:
-    """Return 0 only when the machine can be stopped without losing a job."""
-    message = encode_defunct(text=f"TIMP drain {terms.meter}")
-    signature = Web3.to_hex(Account.sign_message(message, key).signature)
+    """Return 0 only when the machine can be stopped and no job was lost meanwhile."""
+    signature = _owner_signature(key, f"TIMP drain {terms.meter}")
     state = _ask_machine(policy, url, terms.tls_spki, "POST", "/v1/drain", body={"signature": signature})
-    failures, shown = 0, None
+    failures, shown, warned = 0, None, False
+    before = int(state.get("lost_jobs", 0)), int(state.get("lost_micro_usdc", 0))
+    lost, jobs, settled_at = before[0], int(state["unsettled_jobs"]), time.monotonic()
     while True:
+        # Fewer unsettled jobs, and not because they were lost, means that a keeper works.
+        left, now_lost = int(state["unsettled_jobs"]), int(state.get("lost_jobs", 0))
+        if jobs - left > now_lost - lost:
+            settled_at = time.monotonic()
+        jobs, lost = left, now_lost
         text = (
-            f"Draining: {state['running_requests']} running, {state['unsettled_jobs']} unsettled jobs worth "
-            f"{state['unsettled_micro_usdc']} micro-USDC."
+            f"Draining: {state['running_requests']} running, {left} unsettled jobs worth "
+            f"{_usdc(int(state['unsettled_micro_usdc']))}."
         )
         if state["safe_to_stop"] is True:
+            if lost > before[0]:
+                amount = _usdc(int(state["lost_micro_usdc"]) - before[1])
+                print(f"Lost jobs: {lost - before[0]} worth {amount}, ended before they were settled.")
             print("The machine takes no new work, and no job is left to settle. It is safe to stop it.")
-            return 0
+            return int(lost > before[0])
         if text != shown:
             print(text, flush=True)
             shown = text
         if not wait:
             print("Not safe to stop yet. Keep the keeper running, and use --wait.")
             return 1
+        if left and not warned and time.monotonic() - settled_at >= DRAIN_STALL_SECONDS:
+            first = state.get("first_deadline")
+            end = f" The first job is lost at {_day(int(first))}." if first else ""
+            print(f"No job was settled for {DRAIN_STALL_SECONDS:.0f} seconds. Is a keeper running?{end}", flush=True)
+            warned = True
         time.sleep(DRAIN_POLL_SECONDS)
         try:
             state = _ask_machine(policy, url, terms.tls_spki, "GET", "/v1/drain", auth=f"TIMP-Drain {signature}")
@@ -1267,6 +1287,43 @@ def _drain(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, wait:
             failures += 1
             if failures >= 10:
                 raise
+
+
+def _earnings(w3: Any, policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, channels: Any) -> int:
+    """Show what the machine and the payment contract hold for the payee. The machine keeps working."""
+    signature = _owner_signature(key, f"TIMP drain {terms.meter}")
+    state = _ask_machine(policy, url, terms.tls_spki, "GET", "/v1/drain", auth=f"TIMP-Drain {signature}")
+    credit = int(channels.functions.credit(terms.provider).call())
+    first = state.get("first_deadline")
+    print(f"Running requests: {int(state['running_requests'])}")
+    ends = f", the first ends at {_day(int(first))}" if first else ""
+    print(f"Unsettled jobs: {int(state['unsettled_jobs'])} worth {_usdc(int(state['unsettled_micro_usdc']))}{ends}")
+    if "lost_jobs" in state:
+        print(f"Lost jobs: {int(state['lost_jobs'])} worth {_usdc(int(state['lost_micro_usdc']))}")
+    else:
+        print("Lost jobs: not reported")
+    print(f"Uncollected in the payment contract: {_usdc(credit)}")
+    if first and int(first) - w3.eth.get_block("latest")["timestamp"] <= LOSS_WARNING_SECONDS:
+        print("A job is lost within 30 minutes unless a keeper settles it.")
+        return 1
+    return 0
+
+
+def _revoke_token(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, token_file: str) -> int:
+    from timp.buyer import _read_secret_file
+
+    token = _read_secret_file(str(Path(token_file).expanduser()), "token")
+    if "," in token:
+        raise ValueError("a token cannot contain a comma; put only the one token to revoke in the file")
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    signature = _owner_signature(key, f"TIMP revoke {terms.meter} {digest}")
+    body = {"token_sha256": digest, "signature": signature}
+    left = int(_ask_machine(policy, url, terms.tls_spki, "POST", "/v1/keeper-token/revoke", body=body)["tokens_left"])
+    print(f"Revoked. Tokens that still work: {left}")
+    if not left:
+        print("Warning: no keeper can collect from this machine now, and its unsettled jobs will be lost.")
+    print("Remove this token from TIMP_OUTBOX_TOKEN before the machine's next start, or it works again.")
+    return 0
 
 
 def _software(w3: Any, policies: Mapping[str, MarketPolicy], to_block: Sequence[str]) -> int:
@@ -1596,6 +1653,12 @@ def add_cli(subparsers: Any) -> None:
     p = action("drain", "Stop taking work, so that the machine can be restarted.", sends=True)
     p.add_argument("url")
     p.add_argument("--wait", action="store_true", help="Return only when all jobs are settled.")
+    p = action("earnings", "Show a machine's unsettled and lost jobs, and what you can collect.", sends=True)
+    p.add_argument("url")
+    p.add_argument("--contract", default=argparse.SUPPRESS, help="DeliveryChannel address, or TIMP_CONTRACT_ADDRESS.")
+    p = action("revoke-token", "End one keeper's access to a machine.", sends=True)
+    p.add_argument("url")
+    p.add_argument("--token-file", required=True, help="File with the token to revoke.")
     p = action("collect", "Move settled earnings to your wallet.", sends=True)
     p.add_argument("--contract", default=argparse.SUPPRESS, help="DeliveryChannel address, or TIMP_CONTRACT_ADDRESS.")
     p.add_argument("--to", help="Address that receives the earnings. Default: the address of the key.")
@@ -1630,9 +1693,10 @@ def run_cli(args: argparse.Namespace) -> int:
     args.rpc_url = setting("rpc_url", "TIMP_RPC_URL")
     if args.action != "software":
         args.market = setting("market", "TIMP_MARKET_ADDRESS", policy.market if policy else None)
-    if args.action in ("collect", "fees"):
+    if args.action in ("collect", "fees", "earnings"):
         args.contract = setting("contract", "TIMP_CONTRACT_ADDRESS", policy.contract if policy else None)
-    if policy is None and args.action in ("check", "software", "register", "update", "drain"):
+    machine_actions = ("drain", "earnings", "revoke-token")  # The owner looks after a running machine.
+    if policy is None and args.action in ("check", "software", "register", "update", *machine_actions):
         missing.append("--policy or TIMP_MARKET_POLICY is required")
     if missing:
         raise ValueError("; ".join(missing))
@@ -1698,13 +1762,18 @@ def run_cli(args: argparse.Namespace) -> int:
         return int(_runs_out([item], now, args.warn_days))
 
     terms: AttestedTerms | None = None
-    if args.action in ("check", "register", "update", "drain"):
+    if args.action in ("check", "register", "update", *machine_actions):
         assert policy is not None
-        terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
+        try:
+            terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
+        except ValueError as exc:
+            if args.action not in ("drain", "earnings") or "approved software" not in str(exc):
+                raise
+            raise ValueError(f"{exc}; keep the version that this machine runs in your policy file until it is drained") from exc
         print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {_prices(terms.rates)} USDC per million tokens")
         print(f"Software: approved version {terms.version} in the policy")
         # A machine with blocked software must still be drained and paid.
-        if policy.blocklist and args.action != "drain":
+        if policy.blocklist and args.action not in machine_actions:
             blocked = read_blocked(w3, policy.blocklist, sorted(terms.approvals))
             if blocked:
                 names = "; ".join(policy.approvals[i] for i in blocked)
@@ -1732,6 +1801,15 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.action == "drain":
         assert terms is not None and policy is not None
         return _drain(policy, args.url, terms, key, args.wait)
+    if args.action == "earnings":
+        assert terms is not None and policy is not None
+        channels = w3.eth.contract(address=_address(args.contract), abi=_FEE_ABI)
+        if not w3.eth.get_code(channels.address):
+            raise ValueError(f"there is no payment contract at {channels.address} on chain {chain}; check --contract")
+        return _earnings(w3, policy, args.url, terms, key, channels)
+    if args.action == "revoke-token":
+        assert terms is not None and policy is not None
+        return _revoke_token(policy, args.url, terms, key, args.token_file)
 
     if args.action == "daily-key":
         remove = args.key.lower() == "none"

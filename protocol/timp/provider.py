@@ -422,6 +422,10 @@ class AdmissionJournal:
         )
         self._ensure_channel_columns()
         self._ensure_claim_envelope_columns_and_repair_legacy()
+        self.db.execute("CREATE TABLE IF NOT EXISTS revoked_token (sha256 TEXT PRIMARY KEY)")
+        # Of a job whose time ended: NULL until the chain was asked, then 1 if nobody was paid for it, else 0.
+        if "lost" not in {row["name"] for row in self.db.execute("PRAGMA table_info(claim_envelopes)")}:
+            self.db.execute("ALTER TABLE claim_envelopes ADD COLUMN lost INTEGER")
 
     def _ensure_channel_columns(self) -> None:
         """Migrate existing SQLite databases to include H-1 anchor and generation columns."""
@@ -1374,6 +1378,49 @@ class AdmissionJournal:
             ).fetchall()
         return int(running), len(rows), sum(int(row["actual_charge"] or 0) for row in rows)
 
+    def first_deadline(self, now: int | None) -> int | None:
+        """When the first job that can still be settled ends."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT MIN(valid_until) AS t FROM claim_envelopes WHERE settled = 0 AND expired = 0 AND valid_until > ?",
+                (now or 0,),
+            ).fetchone()
+        return None if row["t"] is None else int(row["t"])
+
+    def undecided(self, now: int, limit: int = -1) -> list[tuple[bytes, bytes]]:
+        """Jobs that ended without a settlement that is known here, and that the chain was not asked about."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT channel, job FROM claim_envelopes WHERE settled = 0 AND lost IS NULL AND valid_until <= ? "
+                "ORDER BY valid_until LIMIT ?",
+                (now, limit),
+            ).fetchall()
+        return [(bytes(r["channel"]), bytes(r["job"])) for r in rows]
+
+    def decide_lost(self, decisions: Sequence[tuple[bytes, bytes, bool]]) -> None:
+        with self._lock:
+            self.db.executemany(
+                "UPDATE claim_envelopes SET lost = ? WHERE channel = ? AND job = ?",
+                [(int(lost), channel, job) for channel, job, lost in decisions],
+            )
+
+    def losses(self) -> tuple[int, int]:
+        """Number and value of the jobs that ended unpaid."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT j.actual_charge FROM claim_envelopes e JOIN jobs j ON j.channel = e.channel AND j.job = e.job "
+                "WHERE e.settled = 0 AND e.lost = 1"
+            ).fetchall()
+        return len(rows), sum(int(row["actual_charge"] or 0) for row in rows)
+
+    def revoke_token(self, sha256_hex: str) -> None:
+        with self._lock:
+            self.db.execute("INSERT OR IGNORE INTO revoked_token (sha256) VALUES (?)", (sha256_hex,))
+
+    def revoked_tokens(self) -> set[str]:
+        with self._lock:
+            return {row["sha256"] for row in self.db.execute("SELECT sha256 FROM revoked_token")}
+
     def channel_summary(self, channel: bytes) -> dict[str, Any] | None:
         """Return confirmed deposit, anchor coordinates, generation, and reservation totals."""
         with self._lock:
@@ -2151,6 +2198,15 @@ class ChannelVerifier(ABC):
                 )
         return int(st.spent)
 
+    def paid_jobs_at_anchor(
+        self,
+        jobs: Sequence[tuple[bytes, bytes]],
+        anchor_block_number: int,
+        anchor_block_hash: str | None,
+    ) -> list[bool]:
+        """Whether each `(channel, job)` was paid at the anchor block."""
+        return [self.verify_channel(channel, job).paid_job for channel, job in jobs]
+
     def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
         """Return True if `block_hash` is still canonical at `block_number`."""
         return True
@@ -2516,6 +2572,28 @@ class Web3ChannelVerifier(ChannelVerifier):
             )
         return int(spent)
 
+    def paid_jobs_at_anchor(
+        self,
+        jobs: Sequence[tuple[bytes, bytes]],
+        anchor_block_number: int,
+        anchor_block_hash: str | None,
+    ) -> list[bool]:
+        paid = [
+            bool(
+                self._rpc_call(
+                    lambda: self.contract.functions.paidJob(channel, job).call(block_identifier=anchor_block_number)
+                )
+            )
+            for channel, job in jobs
+        ]
+        found = self._rpc_call(lambda: self.w3.eth.get_block(anchor_block_number)).hash
+        if "0x" + bytes(found).hex() != anchor_block_hash:
+            self.invalidate_anchor_cache()
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE, "reorg_detected", "anchor block changed during confirmed read"
+            )
+        return paid
+
     def is_block_canonical(self, block_number: int, block_hash: bytes) -> bool:
         try:
             blk = self._rpc_call(lambda: self.w3.eth.get_block(int(block_number)))
@@ -2703,8 +2781,8 @@ class ProviderConfig:
     contract_address: str
     model_id: str
     rates: tuple[int, int, int, int]
-    min_margin_seconds: int = 90
-    outbox_bearer_token: str | None = None
+    min_margin_seconds: int = 300  # Time the keeper has to collect, after the longest answer.
+    outbox_bearer_token: str | None = None  # Up to 16 tokens with commas between them, one for each keeper.
     market_address: str | None = None  # Open market only: where the payee names its daily key.
     max_request_bytes: int = 1_048_576
     require_request_binding: bool = True
@@ -2735,6 +2813,8 @@ class ProviderConfig:
         object.__setattr__(self, "rates", rates_tuple)
         aliases = tuple(a.strip() for a in self.allowed_model_aliases if a and a.strip())
         object.__setattr__(self, "allowed_model_aliases", aliases)
+        if self.outbox_bearer_token and not 1 <= len(self.keeper_tokens) <= 16:
+            raise ValueError("TIMP_OUTBOX_TOKEN must hold 1 to 16 tokens with commas between them")
         if self.cache_salt_secret is not None and (
             not isinstance(self.cache_salt_secret, (bytes, bytearray)) or len(self.cache_salt_secret) < 16
         ):
@@ -2751,6 +2831,10 @@ class ProviderConfig:
             raise ValueError(
                 "TIMP v1 provider only supports AUTH_EOA_ONLY channels; allow_eip1271 cannot be enabled"
             )
+
+    @property
+    def keeper_tokens(self) -> tuple[str, ...]:
+        return tuple(t.strip() for t in (self.outbox_bearer_token or "").split(",") if t.strip())
 
 
 _MESSAGE_FIELDS = ("role", "content", "name", "tool_calls", "tool_call_id", "reasoning_content", "reasoning")
@@ -3226,6 +3310,16 @@ class ProviderService:
         try:
             getattr(self.current_request, "keep", lambda: None)()
             return self.verifier.verify_channel(channel, job)
+        except ProviderError as exc:
+            # `_require_funder` saw this channel at the newest block, so only its depth is missing. The buyer
+            # repeats this error; no further question to the node is needed to tell the two cases apart.
+            if exc.code == "channel_not_funded" and channel in self._buyers:
+                raise ProviderError(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "insufficient_confirmations",
+                    "the deposit does not have enough confirmations yet; repeat the request",
+                ) from None
+            raise
         finally:
             self._unpaid_slots.release()
 
@@ -3285,9 +3379,9 @@ class ProviderService:
         finally:
             self._unpaid_slots.release()
 
-    def check_owner(self, signature: Any) -> None:
-        """Require the signature of the payee or its daily key. The outbox token must not be able to stop the machine."""
-        text = f"TIMP drain {self.signer.address}"
+    def check_owner(self, signature: Any, text: str | None = None) -> None:
+        """Require the signature of the payee or its daily key. A keeper's token must not be able to stop the machine."""
+        text = text or f"TIMP drain {self.signer.address}"
         try:
             signer = Account.recover_message(encode_defunct(text=text), signature=signature)
         except Exception:
@@ -3307,15 +3401,33 @@ class ProviderService:
             self.draining = True
         return self.drain_status()
 
+    def revoke_keeper_token(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """End one keeper's token for as long as the journal exists."""
+        digest = _from_hex(payload.get("token_sha256"), expected_len=32, name="token_sha256")
+        self.check_owner(payload.get("signature"), f"TIMP revoke {self.signer.address} {digest.hex()}")
+        known = [hashlib.sha256(t.encode()).digest() for t in self.config.keeper_tokens]
+        if not any([hmac.compare_digest(digest, k) for k in known]):
+            raise ProviderError(HTTPStatus.NOT_FOUND, "unknown_token", "this machine has no token with this hash")
+        self.journal.revoke_token(digest.hex())
+        revoked = self.journal.revoked_tokens()
+        return {"tokens_left": sum(k.hex() not in revoked for k in known)}
+
     def drain_status(self) -> dict[str, Any]:
         draining = self.draining  # Before counting: a job may still get in until it is set.
-        running, jobs, amount = self.journal.unfinished(self._refresh_settlement_state())
+        now = self._refresh_settlement_state()
+        running, jobs, amount = self.journal.unfinished(now)
+        lost, lost_amount = self.journal.losses()
+        # A machine that is stopped before its ended jobs were looked at would not have told of a loss.
+        undecided = bool(self.journal.undecided(self.clock() if now is None else now, 1))
         return {
             "draining": draining,
             "running_requests": running,
             "unsettled_jobs": jobs,
             "unsettled_micro_usdc": amount,
-            "safe_to_stop": draining and not running and not jobs,
+            "safe_to_stop": draining and not running and not jobs and not undecided,
+            "lost_jobs": lost,
+            "lost_micro_usdc": lost_amount,
+            "first_deadline": self.journal.first_deadline(now),
         }
 
     def _parse_voucher(self, payload: Mapping[str, Any]) -> tuple[bytes, JobVoucher, bytes, bytes]:
@@ -5236,6 +5348,21 @@ class ProviderService:
             channels=list(verified_anchors.keys()),
         )
 
+    def _count_lost_jobs(self, anchor_ts: int, anchor_blk: int, anchor_hash: str | None) -> None:
+        """Ask the chain about a batch of jobs that ended. After its end nobody can be paid for a job any more.
+
+        While the chain cannot be read, a job stays undecided. It is asked about again later.
+        """
+        jobs = self.journal.undecided(anchor_ts, self.config.reconcile_batch_limit)
+        if not jobs:
+            return
+        try:
+            paid = self.verifier.paid_jobs_at_anchor(jobs, anchor_blk, anchor_hash)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("could not check ended jobs: %s", type(exc).__name__)
+            return
+        self.journal.decide_lost([(channel, job, not done) for (channel, job), done in zip(jobs, paid)])
+
     def _refresh_settlement_state(self) -> int | None:
         """Record confirmed settlements and expired jobs. Return the confirmed chain time, if known."""
         # Throttled, bounded provisional reconciliation decoupled from hot outbox reads.
@@ -5253,6 +5380,7 @@ class ProviderService:
         if confirmed_anchor is not None:
             anchor_ts, anchor_blk, anchor_hash = confirmed_anchor
             self._retire_expired_channels(anchor_ts, anchor_blk, anchor_hash)
+            self._count_lost_jobs(anchor_ts, anchor_blk, anchor_hash)
         return confirmed_ts
 
     def get_outbox(
@@ -6129,8 +6257,8 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def _require_outbox_auth(self) -> None:
-        expected = self.server.service.config.outbox_bearer_token
-        if not expected:
+        tokens = self.server.service.config.keeper_tokens
+        if not tokens:
             raise ProviderError(
                 HTTPStatus.UNAUTHORIZED,
                 "outbox_auth_not_configured",
@@ -6140,8 +6268,10 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         prefix = "Bearer "
         if not header.startswith(prefix):
             raise ProviderError(HTTPStatus.UNAUTHORIZED, "unauthorized", "missing bearer token")
-        provided = header[len(prefix) :]
-        if not hmac.compare_digest(provided, expected):
+        provided = header[len(prefix) :].encode()
+        # Every token is compared, so that the time taken does not tell which one is close.
+        known = any([hmac.compare_digest(provided, t.encode()) for t in tokens])
+        if not known or hashlib.sha256(provided).hexdigest() in self.server.service.journal.revoked_tokens():
             raise ProviderError(HTTPStatus.FORBIDDEN, "forbidden", "invalid bearer token")
         self.server.keep_connection(self.client_address)
 
@@ -6344,6 +6474,10 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             self._dispatch(lambda: self.server.service.drain(self._read_json()))
             return
 
+        if parsed.path == "/v1/keeper-token/revoke":
+            self._dispatch(lambda: self.server.service.revoke_keeper_token(self._read_json()))
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "message": f"unknown path {parsed.path}"})
 
 
@@ -6454,7 +6588,7 @@ def _build_service_from_env() -> ProviderService:
         ),
         model_id=model_id,
         rates=rates,
-        min_margin_seconds=int(os.environ.get("TIMP_MIN_MARGIN_SECONDS", "90")),
+        min_margin_seconds=int(os.environ.get("TIMP_MIN_MARGIN_SECONDS", "300")),
         outbox_bearer_token=outbox_token,
         market_address=os.environ.get("TIMP_MARKET_ADDRESS") or None,
         allowed_model_aliases=allowed_aliases,

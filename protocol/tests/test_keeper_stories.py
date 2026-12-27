@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import dataclasses
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -25,6 +26,7 @@ from web3 import Web3
 PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROTOCOL / "scripts"), str(PROTOCOL / "tests")]
 
+import market_simulator  # noqa: E402
 from market_simulator import OUTBOX_TOKEN, LocalMarket, Provider, local_market  # noqa: E402
 from test_keeper_economics import _EconomicsHarness  # noqa: E402
 from test_streaming_sse import _streaming_stack  # noqa: E402
@@ -147,6 +149,7 @@ def test_only_the_payee_can_drain(alone: LocalMarket) -> None:
     for auth in (f"Bearer {OUTBOX_TOKEN}", f"TIMP-Drain {_signature(item)}"):
         assert _ask(alone, item, "GET", "/v1/drain", auth=auth) == {
             "draining": False, "running_requests": 0, "unsettled_jobs": 0, "unsettled_micro_usdc": 0, "safe_to_stop": False,
+            "lost_jobs": 0, "lost_micro_usdc": 0, "first_deadline": None,
         }  # fmt: skip
     old = _signature(item)
     assert _ask(alone, item, "POST", "/v1/drain", body={"signature": old})["safe_to_stop"] is True
@@ -301,6 +304,231 @@ def test_restart_without_drain_loses_the_unsettled_job(alone: LocalMarket) -> No
     assert item.service.journal.get_outbox() == []
     assert alone.settle(item).settled_count == 0
     assert alone.channel.functions.credit(item.account.address).call() == 0
+
+
+# --- One token for each keeper, and lost jobs counted ----------------------------------------------
+
+
+def _expire(market: LocalMarket, item: Provider) -> None:
+    """Pass the end of every authorization that was signed so far."""
+    _advance(market, 8_000)
+    item.service.verifier.invalidate_anchor_cache()  # type: ignore[attr-defined]
+
+
+def _status(market: LocalMarket, item: Provider) -> dict[str, Any]:
+    return _ask(market, item, "GET", "/v1/drain", auth=f"TIMP-Drain {_signature(item)}")
+
+
+def test_earnings_shows_money_and_does_not_drain(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST-012."""
+    item, client = alone.provider(), alone.buyer()
+    assert item.register() == 0
+    charge = market_module._usdc(_chat(client, alone).charge_micro_usdc)
+    daily, daily_file = alone.wallet()
+    assert item.cli("daily-key", daily.address) == 0
+    command = ("earnings", item.url, "--policy", str(alone.policy_file))
+    capsys.readouterr()
+    assert item.cli(*command, key_file=daily_file) == 0
+    out = capsys.readouterr().out
+    assert f"Unsettled jobs: 1 worth {charge}" in out and "Lost jobs: 0 worth 0.00 USDC" in out
+    assert "Uncollected in the payment contract: 0.00 USDC" in out
+    assert _chat(client, alone).provider_url == item.url and not item.service.draining
+
+    assert alone.settle(item).settled_count == 2
+    assert item.cli(*command) == 0
+    out = capsys.readouterr().out
+    assert "Unsettled jobs: 0" in out and "Uncollected in the payment contract: 0.00 USDC" not in out
+
+    _chat(client, alone)
+    first = _status(alone, item)["first_deadline"]
+    _advance(alone, first - alone.w3.eth.get_block("latest")["timestamp"] - 1_700)
+    item.service.verifier.invalidate_anchor_cache()  # type: ignore[attr-defined]
+    assert item.cli(*command) == 1, "the job ends within 30 minutes"
+
+    real = item.service.drain_status
+    old = lambda: {k: v for k, v in real().items() if k not in ("lost_jobs", "lost_micro_usdc", "first_deadline")}  # noqa: E731
+    monkeypatch.setattr(item.service, "drain_status", old)
+    capsys.readouterr()
+    assert item.cli(*command) == 0
+    assert "Lost jobs: not reported" in capsys.readouterr().out
+
+
+def test_drain_wait_names_the_missing_keeper_and_the_loss(
+    alone: LocalMarket, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST-013."""
+    item = alone.provider()
+    assert item.register() == 0
+    charge = market_module._usdc(_chat(alone.buyer(), alone).charge_micro_usdc)
+    monkeypatch.setattr(market_module, "DRAIN_POLL_SECONDS", 0.1)
+    monkeypatch.setattr(market_module, "DRAIN_STALL_SECONDS", 0.0)
+    real, asked = market_module._ask_machine, []
+
+    def ask(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        asked.append(args[3])
+        if len(asked) == 4:
+            _expire(alone, item)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(market_module, "_ask_machine", ask)
+    command = ("drain", item.url, "--policy", str(alone.policy_file), "--wait")
+    capsys.readouterr()
+    assert item.cli(*command) == 1
+    out = capsys.readouterr().out
+    assert out.count("Is a keeper running? The first job is lost at ") == 1
+    assert f"Lost jobs: 1 worth {charge}" in out and "safe to stop" in out
+    assert item.cli(*command) == 0, "a loss from before does not count"
+    assert "Lost jobs" not in capsys.readouterr().out
+
+    changed = alone.provider(compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
+    for name in ("drain", "earnings"):
+        assert changed.cli(name, changed.url, "--policy", str(alone.policy_file)) == 1
+        assert "keep the version that this machine runs in your policy file" in capsys.readouterr().err
+
+
+def test_one_keeper_token_can_be_revoked(
+    alone: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST-040."""
+    monkeypatch.setattr(market_simulator, "OUTBOX_TOKEN", "token-a,token-b")
+    item = alone.provider()
+    assert item.register() == 0
+    _chat(alone.buyer(), alone)
+
+    def reads(token: str) -> None:
+        auth = f"Bearer {token}"
+        job = _ask(alone, item, "GET", "/v1/outbox", auth=auth)["items"][0]
+        body = {"channel": job["channel"], "job": job["job"]}
+        assert _ask(alone, item, "POST", "/v1/outbox/ack", body=body, auth=auth)["requested"] == 1
+
+    def refused(method: str, path: str, status: int, **options: Any) -> None:
+        with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+            _ask(alone, item, method, path, **options)
+
+    def revoke(token: str, meter: str | None = None, account: Any = None) -> dict[str, Any]:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        text = f"TIMP revoke {meter or item.service.signer.address} {digest}"
+        signature = Web3.to_hex(Account.sign_message(encode_defunct(text=text), (account or item.account).key).signature)
+        return {"token_sha256": digest, "signature": signature}
+
+    path = "/v1/keeper-token/revoke"
+    stranger = Account.create()
+    reads("token-a")
+    reads("token-b")
+    refused("POST", path, 403, body={**revoke("token-a"), "signature": None}, auth="Bearer token-b")
+    refused("POST", path, 403, body=revoke("token-a", meter=stranger.address))
+    refused("POST", path, 403, body=revoke("token-a", account=stranger))
+    refused("POST", path, 403, body={**revoke("token-a"), "signature": _signature(item)})
+    refused("POST", path, 404, body=revoke("token-c"))
+    reads("token-a")
+
+    token_file = tmp_path / "token"
+    token_file.write_text("token-a\n", "utf-8")
+    command = ("revoke-token", item.url, "--policy", str(alone.policy_file), "--token-file", str(token_file))
+    capsys.readouterr()
+    assert item.cli(*command) == 0
+    out = capsys.readouterr().out
+    assert "Tokens that still work: 1" in out and "before the machine's next start" in out
+    assert "Warning" not in out and "token-a" not in out
+
+    for restarted in (False, True):
+        if restarted:  # Only the process: the disk is the same.
+            item.stop()
+            item.start(keep_disk=True)
+        for method, where in (("GET", "/v1/outbox"), ("POST", "/v1/outbox/ack"), ("GET", "/v1/drain")):
+            refused(method, where, 403, auth="Bearer token-a")
+        reads("token-b")
+
+    token_file.write_text("token-b", "utf-8")
+    assert item.cli(*command) == 0
+    assert "Warning: no keeper can collect" in capsys.readouterr().out
+    refused("GET", "/v1/outbox", 403, auth="Bearer token-b")
+    token_file.write_text("token-a,token-b", "utf-8")
+    assert item.cli(*command) == 1
+    assert "cannot contain a comma" in capsys.readouterr().err
+
+
+def test_an_ended_job_is_counted_as_lost_unless_it_was_paid(alone: LocalMarket, monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEST-041."""
+    item, client = alone.provider(), alone.buyer()
+    assert item.register() == 0
+    _chat(client, alone)
+    with monkeypatch.context() as patch:  # The keeper pays, but the machine never hears of it.
+        patch.setattr(item.service, "ack_outbox", lambda _: {"acknowledged": 0, "results": []})
+        assert alone.settle(item).settled_count == 1
+    charge = _chat(client, alone).charge_micro_usdc
+    before = _status(alone, item)
+    assert (before["unsettled_jobs"], before["lost_jobs"], before["lost_micro_usdc"]) == (2, 0, 0)
+    assert before["first_deadline"] > alone.w3.eth.get_block("latest")["timestamp"]
+
+    _ask(alone, item, "POST", "/v1/drain", body={"signature": _signature(item)})
+    _expire(alone, item)
+    with monkeypatch.context() as patch:
+
+        def down(*_: Any) -> Any:
+            raise OSError("no node")
+
+        patch.setattr(item.service.verifier, "paid_jobs_at_anchor", down)
+        status = _status(alone, item)
+        assert (status["unsettled_jobs"], status["lost_jobs"], status["safe_to_stop"]) == (0, 0, False)
+    for _ in range(2):
+        status = _status(alone, item)
+        assert (status["lost_jobs"], status["lost_micro_usdc"], status["first_deadline"]) == (1, charge, None)
+        assert status["safe_to_stop"] is True
+        item.stop()
+        item.start(keep_disk=True)
+        item.service.draining = True
+
+
+# --- The shipped defaults fit together ------------------------------------------------------------
+
+
+def test_first_request_waits_for_the_machines_confirmation_depth(alone: LocalMarket) -> None:
+    """TEST-060."""
+    item = alone.provider()
+    assert item.register() == 0
+    alone.w3.provider.make_request("anvil_mine", ["0x20"])
+    item.service.verifier.confirmations = 15  # type: ignore[attr-defined]
+    client = alone.buyer()
+    object.__setattr__(client.config, "confirmations", 2)
+    signed: list[Any] = []
+    real = client.wallet.authorize_job
+
+    def authorize(*args: Any, **kwargs: Any) -> Any:
+        signed.append(1)
+        return real(*args, **kwargs)
+
+    with mock.patch.object(client.wallet, "authorize_job", authorize):
+        assert _chat(client, alone).provider_url == item.url
+    assert len(signed) == 1
+
+
+def test_client_never_sends_a_job_that_the_shipped_machine_refuses_for_time(alone: LocalMarket) -> None:
+    """TEST-073: the client's limit is 450 seconds, and this machine needs 300 and its model's 120."""
+    item, client = alone.provider(), alone.buyer()
+    assert item.register() == 0
+    assert item.service.config.min_margin_seconds == 300
+    channel = _chat(client, alone).channel_id_hex
+    object.__setattr__(client.config, "budget_micro_usdc", client._committed_budget() + 1)
+    deadline = alone.channel.functions.state(bytes.fromhex(channel[2:])).call()[0][3]
+    real, offset = time.time, [0.0]
+
+    def left(seconds: int) -> None:
+        offset[0] = deadline - seconds - real()
+        alone.w3.provider.make_request("evm_setNextBlockTimestamp", [deadline - seconds])
+        alone.w3.provider.make_request("evm_mine", [])
+        item.service.verifier.invalidate_anchor_cache()  # type: ignore[attr-defined]
+
+    with mock.patch.object(time, "time", lambda: real() + offset[0]):
+        left(475)
+        assert _chat(client, alone).channel_id_hex == channel
+        jobs = len(item.service.journal.get_outbox())
+        left(440)
+        with pytest.raises(Exception, match="budget"):
+            _chat(client, alone)
+        assert len(item.service.journal.get_outbox()) == jobs
 
 
 # --- The keeper follows its providers --------------------------------------------------------------

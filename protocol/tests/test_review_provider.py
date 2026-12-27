@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import json
+import re
 import secrets
 import sys
 import threading
@@ -22,7 +23,14 @@ from nacl.public import PrivateKey as X25519PrivateKey
 from timp.buyer import verify_dcap_tdx_attestation
 from timp.e2ee import E2EEStreamDecryptor, open_e2ee_payload, seal_e2ee_request
 from timp.enclave import LocalDevSigner
-from timp.provider import InferenceResult, OpenAICompatBackend, ProviderError, check_usage_reporting
+from timp.provider import (
+    AdmissionJournal,
+    InferenceResult,
+    OpenAICompatBackend,
+    ProviderConfig,
+    ProviderError,
+    check_usage_reporting,
+)
 from timp.wire import MeterCounts, canonical_request_job_id
 
 from test_audit_round5 import _build_fake_tdx_quote_v4
@@ -505,3 +513,72 @@ def test_gpu_check_at_boot_cannot_be_turned_off(monkeypatch):
     monkeypatch.setattr(dump, "measured_compose_hash", lambda *a: hashlib.sha256(document.encode()).hexdigest())
     with pytest.raises(SystemExit, match="GPU check"):
         dump.check_compose([], "00", document, "services: {}")
+
+
+# --- Deposit depth, shipped margin, older journals ---------------------------
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_deposit_that_is_only_shallow_is_a_repeatable_answer(fx, stream):
+    payload, _ = _build_aggregator_payload(fx, [{"role": "user", "content": "hi"}])
+    service = fx["service"]
+    verifier = service.verifier
+    buyer = verifier.verify_channel(bytes.fromhex(payload["channel"][2:]), b"\x00" * 32).buyer
+    calls = []
+
+    def not_deep_enough(channel, job):
+        calls.append("confirmed")
+        raise ProviderError(404, "channel_not_funded", "channel has no confirmed on-chain funding")
+
+    verifier.channel_buyer = lambda channel: calls.append("newest") or buyer
+    verifier.verify_channel = not_deep_enough
+    with pytest.raises(ProviderError) as refused:
+        service.handle_infer_stream(payload) if stream else service.handle_infer(payload)
+    assert (refused.value.status, refused.value.code) == (503, "insufficient_confirmations")
+    assert calls == ["newest", "confirmed"], "no extra question to the node"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_shipped_margin_leaves_the_keeper_300_seconds(fx, stream):
+    """TEST-073."""
+    service = fx["service"]
+    assert service.config.min_margin_seconds != ProviderConfig.min_margin_seconds  # The fixture sets its own.
+    service.config = dataclasses.replace(service.config, min_margin_seconds=ProviderConfig.min_margin_seconds)
+    service.backend.timeout = 120.0
+
+    def ask(left):
+        now = max(service.clock(), service.verifier.current_timestamp())
+        start, fx["now"][0] = fx["now"][0], now + left - 600  # The payload is signed for 600 seconds.
+        payload, _ = _build_aggregator_payload(fx, [{"role": "user", "content": "hi"}])
+        fx["now"][0] = start
+        return list(service.handle_infer_stream(payload)) if stream else service.handle_infer(payload)
+
+    with pytest.raises(ProviderError) as refused:
+        ask(415)
+    assert refused.value.code == "voucher_expired_or_short_window"
+    assert ask(425)
+
+
+def test_every_shipped_file_has_the_same_margin():
+    enclave = Path(__file__).resolve().parents[1] / "enclave"
+    found = []
+    for path in [*enclave.glob("Dockerfile*"), *enclave.glob("docker-compose*.yml")]:
+        found += re.findall(r'TIMP_MIN_MARGIN_SECONDS(?:=|: "\$\{TIMP_MIN_MARGIN_SECONDS:-)(\d+)', path.read_text("utf-8"))
+    assert found == ["300"] * 6 and ProviderConfig.min_margin_seconds == 300
+
+
+def test_a_journal_of_the_current_version_opens(tmp_path):
+    path = tmp_path / "provider.db"
+    with AdmissionJournal(path) as journal:
+        journal.db.execute("DROP TABLE revoked_token")
+        journal.db.execute("ALTER TABLE claim_envelopes DROP COLUMN lost")
+    with AdmissionJournal(path) as journal:
+        assert journal.losses() == (0, 0) and journal.revoked_tokens() == set()
+
+
+def test_a_machine_takes_at_most_16_tokens(fx):
+    config = fx["service"].config
+    assert dataclasses.replace(config, outbox_bearer_token=" a, b ,").keeper_tokens == ("a", "b")
+    for tokens in (",", ",".join("t" * n for n in range(1, 18))):
+        with pytest.raises(ValueError, match="1 to 16 tokens"):
+            dataclasses.replace(config, outbox_bearer_token=tokens)
