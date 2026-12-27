@@ -181,39 +181,7 @@ def main() -> int:
     if _update_file(root / "demo-faucet-vercel/api/relay.js", upd_relay, check=args.check, required=False):
         changed += 1
 
-    # 4. protocol/timp/sdk.py (including all five default measurements!)
-    def upd_sdk(s: str) -> str:
-        s = _sub_required(s, rf'(or\s+)"{ENCLAVE_ORIGIN_RE}"', rf'\g<1>"{enclave_url}"', label="sdk enclave_url")
-        s = _sub_required(
-            s,
-            r'(resolved_rpc = rpc_url or os\.environ\.get\("TIMP_RPC_URL", ""\)\.strip\(\) or )"[^"]+"',
-            rf'\g<1>"{rpc_url}"',
-            label="sdk rpc_url",
-        )
-        s = _sub_required(
-            s,
-            r'(resolved_contract = \([\s\S]{0,180}?or )"0x[0-9a-fA-F]{40}"',
-            rf'\g<1>"{contract}"',
-            label="sdk contract",
-        )
-        s = _sub_required(
-            s,
-            r'("mrtd":\s*\[\s*\n?\s*)"[0-9a-fA-F]+"',
-            rf'\g<1>"{mrtd}"',
-            label="sdk mrtd",
-        )
-        s = _sub_required(
-            s,
-            r'^( *)(?:"rtmr[0-2]":\s*\[\s*"[0-9a-fA-F]*"\s*\],\s*)*"rtmr3":\s*\[\s*"[0-9a-fA-F]*"\s*\]',
-            ",\n".join(f'\\g<1>"{r}": [\n\\g<1>    "{pins[r]}"\n\\g<1>]' for r in REGISTERS[1:]),
-            label="sdk rtmr0-3",
-        )
-        return s
-
-    if _update_file(root / "protocol/timp/sdk.py", upd_sdk, check=args.check):
-        changed += 1
-
-    # 5. demo/setup.sh and skills/timp/scripts/setup.sh (preserve closing `}`!)
+    # 4. demo/setup.sh and skills/timp/scripts/setup.sh (preserve closing `}`!)
     for rel in ("demo/setup.sh", "skills/timp/scripts/setup.sh"):
         def upd_setup(s: str) -> str:
             s = _sub_required(s, ENCLAVE_ORIGIN_RE, enclave_url, label=f"{rel} enclave_url")
@@ -240,7 +208,7 @@ def main() -> int:
         if not args.check:
             subprocess.run(["bash", "-n", str(target)], check=True)
 
-    # 6. demo/index.html (origin-only replacement + all "Verify it yourself" rows)
+    # 5. demo/index.html (origin-only replacement + all "Verify it yourself" rows)
     def upd_index(s: str) -> str:
         s = _sub_required(s, ENCLAVE_ORIGIN_RE, enclave_url, label="index enclave_url")
         # The whole list is written each time, so no old origin stays behind.
@@ -273,12 +241,22 @@ def main() -> int:
                 rf'\g<1>{pins[r]}\g<2>',
                 label=f"index spec {r}",
             )
+        # The Python example of the SDK.
+        s = _sub_required(s, r'(TIMP_RPC_URL", ")[^"]+(")', rf'\g<1>{rpc_url}\g<2>', label="index example rpc_url")
+        s = _sub_required(s, r'(TIMP_CONTRACT_ADDRESS", ")[^"]+(")', rf'\g<1>{contract}\g<2>', label="index example contract")
+        s = _sub_required(s, r'("mrtd":\[")[^"]+("\])', rf'\g<1>{mrtd}\g<2>', label="index example mrtd")
+        s = _sub_required(
+            s,
+            r'(?:"rtmr[0-2]":\["[^"]*"\],)*"rtmr3":\["[^"]*"\]',
+            ",".join(f'"{r}":["{pins[r]}"]' for r in REGISTERS[1:]),
+            label="index example rtmr0-3",
+        )
         return s
 
     if _update_file(root / "demo/index.html", upd_index, check=args.check):
         changed += 1
 
-    # 7. skills/timp/SKILL.md
+    # 6. skills/timp/SKILL.md
     def upd_skill(s: str) -> str:
         s = _sub_required(s, ENCLAVE_ORIGIN_RE, enclave_url, label="skill enclave_url")
         s = _sub_required(s, r'(\*\*Pinned Intel TDX MRTD:\*\*\s*`)[^`]+(`)', rf'\g<1>{mrtd}\g<2>', label="skill mrtd")
@@ -292,7 +270,7 @@ def main() -> int:
     if _update_file(root / "skills/timp/SKILL.md", upd_skill, check=args.check):
         changed += 1
 
-    # 8. free-pi CLI defaults (if --freepi-dir provided)
+    # 7. free-pi CLI defaults (if --freepi-dir provided)
     if args.freepi_dir:
         freepi_defaults = args.freepi_dir / "packages/cli/src/timp-mainnet-defaults.ts"
         def upd_freepi(s: str) -> str:

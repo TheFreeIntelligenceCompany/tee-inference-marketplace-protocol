@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -40,6 +41,7 @@ from web3 import Web3
 from web3.exceptions import TimeExhausted, Web3Exception
 
 from timp.buyer import (
+    DEFAULT_MAX_TOKENS,
     AttestationVerifier,
     BuyerWallet,
     ChannelFundingError,
@@ -84,7 +86,7 @@ from timp.execution_evidence import (
     verify_execution_statement,
 )
 from timp.gpu_verification import verify_gpu_evidence
-from timp.keeper import KeeperWalError, _ReentrantTxLock
+from timp.keeper import KeeperWalError, _NodeConnection, _ReentrantTxLock
 from timp.settings import STRICT_PROFILE_MAX_TOKENS, SettingsValidationError, normalize_settings
 from timp.recovery import (
     DEFAULT_LOG_CHUNK_SIZE,
@@ -116,7 +118,11 @@ _LOG = logging.getLogger(__name__)
 
 # A provider ends an answer at its own limit and signs it. Wait a little longer than that.
 _ANSWER_EXTRA_SEC = 30.0
-_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 240  # A provider asks for 210: the longest answer, then settlement.
+# A shipped provider asks for 420: 300 seconds for settlement, plus the model's 120 for the answer.
+_MIN_CHANNEL_DEADLINE_MARGIN_SEC = 450
+# In the open market a keeper may be down this long and must still settle in time.
+_KEEPER_OUTAGE_SEC = 3_600
+_KEEPER_POLL_SEC = 60
 _EXPIRING_SOON_SEC = 600
 # Below this, taking a deposit back costs about as much gas as it returns.
 WORTH_RECLAIMING_MICRO_USDC = 10_000
@@ -165,6 +171,57 @@ class ProviderInferenceError(TimpClientError):
 
 class ProviderBusyError(ProviderInferenceError):
     """The provider could not start the job in time. A retry with the same Idempotency-Key sends it again."""
+
+
+class ModelMismatchError(ValueError):
+    """A provider serves another model than the requested one. Nothing was paid or sent."""
+
+
+def format_usdc(micro: int) -> str:
+    """Write micro-USDC as people read it: `12.50 USDC`, with up to 6 decimals."""
+    whole, part = divmod(int(micro), 1_000_000)
+    return f"{whole}.{f'{part:06d}'.rstrip('0').ljust(2, '0')} USDC"
+
+
+def format_utc(timestamp: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(timestamp))
+
+
+# OpenAI request fields that would change the answer and that TIMP cannot honour, with the values that change nothing.
+_UNSUPPORTED_FIELDS: dict[str, tuple[Any, ...]] = {
+    "stop": ([],),
+    "n": (1,),
+    "top_p": (1,),
+    "response_format": ({"type": "text"},),
+    "seed": (),
+    "presence_penalty": (0,),
+    "frequency_penalty": (0,),
+    "logit_bias": ({},),
+    "logprobs": (False,),
+    "top_logprobs": (),
+    "modalities": (["text"],),
+    "functions": ([],),
+    "function_call": (),
+}
+_UNSUPPORTED_RESPONSES_FIELDS: dict[str, tuple[Any, ...]] = {
+    "previous_response_id": (),
+    "background": (False,),
+    "conversation": (),
+}
+
+
+def unsupported_field(options: Mapping[str, Any], *, responses: bool = False) -> str | None:
+    """Return the name of the first field that asks for something TIMP does not do, or None."""
+    fields = _UNSUPPORTED_FIELDS | (_UNSUPPORTED_RESPONSES_FIELDS if responses else {})
+    for name, neutral in fields.items():
+        value = options.get(name)
+        if value is None or value in neutral or (name == "seed" and not options.get("temperature")):
+            continue
+        return name
+    text = options.get("text")
+    if responses and isinstance(text, Mapping) and text.get("format") not in (None, {"type": "text"}):
+        return "text.format"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +273,8 @@ class TimpConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.rpc_url, str) or not self.rpc_url.strip():
             raise ValueError("rpc_url must be a non-empty string")
+        if self.market_policy is not None:
+            self._take_from_policy()
         object.__setattr__(self, "contract_address", to_checksum_address(self.contract_address))
 
         if isinstance(self.provider_urls, str):
@@ -327,7 +386,17 @@ class TimpConfig:
         object.__setattr__(self, "registry_signer", reg_signer)
 
         if (self.market_address is None) != (self.market_policy is None):
-            raise ValueError("market_address and market_policy must be set together")
+            raise ValueError(
+                "market_address and market_policy must be set together: give --market-policy (TIMP_MARKET_POLICY), "
+                "and --market (TIMP_MARKET_ADDRESS) if the policy does not name the market"
+            )
+        if self.market_address is not None:
+            needed = math.ceil(_KEEPER_OUTAGE_SEC + self.provider_timeout_sec + _KEEPER_POLL_SEC)
+            if self.channel_deadline_sec <= needed:
+                raise ValueError(
+                    f"channel_deadline_sec must be more than {needed} in the open market, so that a keeper "
+                    "can be down for an hour and still be paid"
+                )
         if self.market_address is not None and (
             urls
             or self.registry is not None
@@ -349,6 +418,26 @@ class TimpConfig:
                 raise ValueError("require_gpu_attestation requires a pinned registry signer")
             if self.attestation_verifier is None:
                 raise ValueError("require_gpu_attestation requires attestation_verifier")
+
+    def _take_from_policy(self) -> None:
+        from timp.market import MarketPolicy
+
+        policy = self.market_policy
+        if not isinstance(policy, MarketPolicy):
+            policy = MarketPolicy.load(policy)
+        object.__setattr__(self, "market_policy", policy)
+        for name, what, stated in (
+            ("contract_address", "payment contract", policy.contract),
+            ("market_address", "market", getattr(policy, "market", None)),
+            ("expected_chain_id", "chain", policy.chain_id),
+        ):
+            given = getattr(self, name)
+            if stated is None:
+                continue
+            if given is None or given == "":
+                object.__setattr__(self, name, stated)
+            elif str(given).lower() != str(stated).lower():
+                raise ValueError(f"the {what} {given} differs from the market policy's {stated}; remove one of them")
 
 
 @dataclass(frozen=True)
@@ -395,6 +484,9 @@ class BalanceStatus:
     total_remaining_micro_usdc: int
     expiring_soon_count: int
     pending_vouchers: int
+    expired_micro_usdc: int = 0  # In expired deposits of this payment contract. It can come back now.
+    credit_micro_usdc: int = 0  # In the payment contract, ready to withdraw.
+    other_contracts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -407,6 +499,8 @@ class ReclaimResult:
     errors: list[str]
     # Deposits found on the chain that cannot be taken back yet: channel, micro-USDC, and the time when they can.
     waiting: list[tuple[str, int, int]] = field(default_factory=list)
+    # Money in other payment contracts that this run did not touch.
+    other_contracts: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +601,7 @@ def _is_market_provider_fault(exc: BaseException) -> bool:
             InsufficientBalanceError,
             InsufficientChannelCapacityError,
             KeeperWalError,  # The lock file next to the wallet cannot be used.
+            ModelMismatchError,
         ),
     ):
         return False
@@ -692,7 +787,7 @@ class TimpClient:
     def __init__(self, config: TimpConfig, *, w3: Web3 | None = None) -> None:
         self.config = config
         self._w3: Web3 = (
-            w3 if w3 is not None else Web3(Web3.HTTPProvider(config.rpc_url))
+            w3 if w3 is not None else Web3(_NodeConnection(config.rpc_url))
         )
         self.chain_id: int = int(self._w3.eth.chain_id)
         if config.expected_chain_id is not None and self.chain_id != int(config.expected_chain_id):
@@ -705,13 +800,9 @@ class TimpClient:
             Path(config.db_path).expanduser().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         if config.market_address is not None:
-            from timp.market import MarketPolicy, MarketRegistry
+            from timp.market import MarketRegistry
 
             policy = config.market_policy
-            if not isinstance(policy, MarketPolicy):
-                policy = MarketPolicy.load(policy)
-            if policy.chain_id != self.chain_id or policy.contract != config.contract_address:
-                raise ValueError("the market policy is for a different chain or payment contract")
             if str(config.db_path) != ":memory:":
                 history = f"{Path(config.db_path).expanduser()}.market"
                 os.close(os.open(history, os.O_CREAT, 0o600))  # SQLite gives its side files the same mode.
@@ -778,6 +869,8 @@ class TimpClient:
         # Meters of providers that have a deposit and are not in provider_urls: url -> (read at, meter).
         self._deposit_meters: dict[str, tuple[float, str]] = {}
         self._left_behind: set[bytes] = set()  # Deposits whose provider showed another meter.
+        # Hears what a person should know while a request runs: ("price", text) and ("deposit", text).
+        self.on_notice: Callable[[str, str], None] = lambda _kind, _text: None
         self._quote_cache_at: float = 0.0
 
         self._open_locks_guard = threading.Lock()
@@ -1704,8 +1797,14 @@ class TimpClient:
         return int(token_contract.functions.balanceOf(self.buyer_address).call())
 
     def _reuse_margin_sec(self) -> int:
-        """Stop using a channel in the last half of its life, so that a keeper has time to settle each job."""
-        return max(_MIN_CHANNEL_DEADLINE_MARGIN_SEC, self.config.channel_deadline_sec // 2)
+        """Stop using a channel in the last half of its life, so that a keeper has time to settle each job.
+
+        In the open market there is also time for a keeper that is down for an hour.
+        """
+        margin = max(_MIN_CHANNEL_DEADLINE_MARGIN_SEC, self.config.channel_deadline_sec // 2)
+        if self.config.market_address is None:
+            return margin
+        return max(margin, math.ceil(_KEEPER_OUTAGE_SEC + self.config.provider_timeout_sec + _KEEPER_POLL_SEC))
 
     def _find_usable_channel(
         self,
@@ -1800,7 +1899,7 @@ class TimpClient:
                 f"(tx {pending[0].open_tx_hash}); retry once it is mined"
             )
         try:
-            if any(
+            if self._wallet.has_unfinal_settlements(self.chain_id) or any(
                 self._wallet.outstanding_ceiling(ch.channel_id)
                 for ch in self._wallet.list_channels(active_only=False)
                 if ch.chain_id == self.chain_id
@@ -1922,6 +2021,14 @@ class TimpClient:
                 _LOG.warning("Could not reconcile earlier jobs: %s", exc)
             self._wallet.check_daily_limit(self.chain_id, ceiling)
 
+    @staticmethod
+    def _require_model(model: str, offered: Sequence[str], provider_url: str) -> None:
+        if model not in offered:
+            served = "".join(c for c in ", ".join(offered) if c.isprintable())[:200]
+            raise ModelMismatchError(
+                f"{provider_url} serves model {served}, not {model}; ask for that model or another provider"
+            )
+
     def ensure_channel(
         self,
         model: str,
@@ -1965,6 +2072,7 @@ class TimpClient:
             self._require_gpu_candidate(entry, provider_url or (entry.url if entry else None), model)
 
         if entry is not None:
+            self._require_model(model, entry.models, entry.url)
             self._verify_entry_allowlist(entry)
 
         existing = self._find_usable_channel(model, min_capacity, provider_url=provider_url)
@@ -1983,11 +2091,13 @@ class TimpClient:
             quote = self._fetch_provider_quote(provider_url, entry=entry)
         else:
             quote = self._find_provider_quote(model)
+        self._require_model(model, [quote.model], quote.provider_url)
         open_lock = self._get_open_lock(model, quote.provider_url)
 
         if entry is None:
             entry = self._entry_for_url(quote.provider_url, model=model)
             if entry is not None:
+                self._require_model(model, entry.models, entry.url)
                 self._verify_entry_allowlist(entry)
         if entry is None and self._registry is not None and self._registry.open_market:
             raise ProviderNotFoundError(f"{quote.provider_url!r} has not been checked against its market listing")
@@ -2047,6 +2157,11 @@ class TimpClient:
             self._check_daily_limit(min_capacity)  # Others may have spent while this waited for the lock.
             self._refuse_blocked(quote.provider_url, quote.meter_address)
             deadline = int(time.time()) + self.config.channel_deadline_sec
+            self.on_notice(
+                "deposit",
+                f"depositing {format_usdc(deposit)}; what you do not use comes back with `timp reclaim` "
+                f"after {format_utc(deadline)}",
+            )
 
             ch_id = self._wallet.open_channel(
                 self._w3,
@@ -2322,6 +2437,7 @@ class TimpClient:
         model: str,
         *,
         provider_url: str | None = None,
+        unlisted: bool = False,
     ) -> list[tuple[str | None, ProviderEntry | None]]:
         if self._registry is not None and self._registry.open_market:
             self._registry.drop_blocked()
@@ -2329,8 +2445,18 @@ class TimpClient:
             cleaned = provider_url.strip().rstrip("/")
             if not cleaned:
                 raise ValueError("provider_url must be a non-empty string when provided")
+            if unlisted:
+                # The same checks as for a listed machine. The price is the one its measured configuration states.
+                entry = self._registry.check_url(model, cleaned, unlisted=True)
+                self.on_notice(
+                    "price",
+                    f"this unlisted machine asks up to {format_usdc(entry.price_per_1m_input_micro_usdc)} per million "
+                    f"input tokens and {format_usdc(entry.price_per_1m_output_micro_usdc)} per million output tokens",
+                )
+                return [(entry.url, entry)]
             entry = self._entry_for_url(cleaned, model=model)
-            if entry is None and self._registry is not None and self._registry.open_market:
+            open_market = self._registry is not None and self._registry.open_market
+            if open_market and (entry is None or model not in entry.models):
                 entry = self._registry.check_url(model, cleaned)
                 cleaned = entry.url
             return [(cleaned, entry)]
@@ -2465,7 +2591,7 @@ class TimpClient:
             )
 
         # 1. Check logical-request idempotency BEFORE any network call or new voucher.
-        existing = self._wallet.get_idempotency_record(idem_key)
+        existing = self._wallet.take_up_job(idem_key)
         if existing is not None:
             resumed_existing_voucher = True
             channel = self._wallet.get_channel(existing.channel_id)
@@ -2561,7 +2687,7 @@ class TimpClient:
                 )
 
             resolved_entry = self._snapshot_provider_entry(
-                self._entry_for_url(channel.provider_url, model=model, channel=channel)
+                self._entry_for_url(channel.provider_url, model=model, channel=channel) or cand_entry
                 if self._registry is not None
                 else cand_entry
             )
@@ -2920,7 +3046,7 @@ class TimpClient:
         model: str,
         messages: list[dict[str, Any]],
         *,
-        max_tokens: int = 256,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
         idempotency_key: str | None = None,
         cache_salt: str | None = None,
@@ -2928,6 +3054,7 @@ class TimpClient:
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
+        unlisted: bool = False,
     ) -> ChatResult:
         """Run a voucher-authorized, TEE-verified chat completion with transparent auto-recovery."""
         return _drain(
@@ -2942,8 +3069,13 @@ class TimpClient:
                 tools=tools,
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
+                unlisted=unlisted,
             )
         )
+
+    def _require_unlisted_settings(self, provider_url: str | None) -> None:
+        if not provider_url or not (self._registry is not None and self._registry.open_market):
+            raise ValueError("--unlisted needs --provider URL and a market policy (--market-policy)")
 
     def _answer(
         self,
@@ -2959,6 +3091,7 @@ class TimpClient:
         tool_choice: Any,
         parallel_tool_calls: bool | None,
         live: bool = False,
+        unlisted: bool = False,
     ) -> Generator[dict[str, Any], None, ChatResult]:
         """Find a provider and ask it. With `live`, yield the text as chunks while it is written."""
         if not isinstance(model, str) or not model.strip():
@@ -2986,6 +3119,8 @@ class TimpClient:
             raise ValueError("parallel_tool_calls must be a boolean")
         # Broken text (a lone surrogate) cannot be sealed. Refuse it before any money moves.
         json.dumps([messages, normalized_tools, tool_choice, cache_salt], ensure_ascii=False).encode("utf-8")
+        if unlisted:
+            self._require_unlisted_settings(provider_url)
 
         caller_idem = (
             idempotency_key.strip()
@@ -3022,7 +3157,7 @@ class TimpClient:
                 )
             ]
         else:
-            candidates = self._resolve_candidates(model, provider_url=provider_url)
+            candidates = self._resolve_candidates(model, provider_url=provider_url, unlisted=unlisted)
         rechecked = False
         crowded = 0
         restarted = 0
@@ -3081,6 +3216,8 @@ class TimpClient:
                 )
                 if resumed_existing_voucher and getattr(exc.__cause__, "code", None) == "duplicate_job":
                     provider_fault = False  # The first try still runs, or it failed and was counted then.
+                if unlisted:
+                    raise  # An unlisted machine is not remembered, neither as good nor as bad.
                 if (
                     voucher_persisted
                     and provider_fault
@@ -3115,7 +3252,7 @@ class TimpClient:
                         continue
                 raise
 
-            if cand_entry is not None and self._registry is not None:
+            if cand_entry is not None and self._registry is not None and not unlisted:
                 self._registry.mark_healthy(cand_entry.url)
             return result
 
@@ -3211,7 +3348,7 @@ class TimpClient:
         model: str,
         messages: list[dict[str, Any]],
         *,
-        max_tokens: int = 256,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
         idempotency_key: str | None = None,
         cache_salt: str | None = None,
@@ -3219,6 +3356,7 @@ class TimpClient:
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
         parallel_tool_calls: bool | None = None,
+        unlisted: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Stream a TEE-verified chat completion as OpenAI SSE chunk dicts with auto-funding & failover."""
         if not isinstance(model, str) or not model.strip():
@@ -3284,6 +3422,9 @@ class TimpClient:
             parallel_tool_calls=parallel_tool_calls,
         )
         open_market = self._registry is not None and self._registry.open_market
+        if unlisted:
+            self._require_unlisted_settings(provider_url)
+            request["unlisted"] = True
         # Whoever pays for a sealed request cannot compare its sealed pieces with the signed answer.
         sealed = is_e2ee_messages(messages)
         # The loop below does not commit to a provider's execution profile, so it serves only fixed URLs,
@@ -3530,7 +3671,11 @@ class TimpClient:
         eth_balance_wei = int(self._w3.eth.get_balance(self.buyer_address))
         usdc_balance_micro = self._get_usdc_balance()
 
-        channels = self._wallet.list_channels(active_only=True, now=now)
+        channels = [
+            ch
+            for ch in self._wallet.list_channels(active_only=True, now=now)
+            if ch.chain_id == self.chain_id and to_checksum_address(ch.contract) == self.config.contract_address
+        ]
         active_summaries: list[dict[str, Any]] = []
         total_remaining = 0
         expiring_soon = 0
@@ -3568,7 +3713,54 @@ class TimpClient:
             total_remaining_micro_usdc=total_remaining,
             expiring_soon_count=expiring_soon,
             pending_vouchers=pending_vouchers,
+            expired_micro_usdc=sum(
+                self._unused_on_chain(self._contract, ch)
+                for ch in self._wallet.list_channels(active_only=False)
+                if not ch.closed
+                and ch.deadline <= now
+                and ch.chain_id == self.chain_id
+                and to_checksum_address(ch.contract) == self.config.contract_address
+            ),
+            credit_micro_usdc=int(self._contract.functions.credit(self.buyer_address).call()),
+            other_contracts=self._money_in_other_contracts(),
         )
+
+    def _other_contracts(self) -> list[str]:
+        """Other payment contracts of this chain that the wallet file, and nothing else, names."""
+        return sorted(
+            {
+                to_checksum_address(ch.contract)
+                for ch in self._wallet.list_channels(active_only=False)
+                if ch.chain_id == self.chain_id
+            }
+            - {self.config.contract_address}
+        )
+
+    def _unused_on_chain(self, contract: Any, channel: ChannelRecord) -> int:
+        try:
+            return self._unused_deposit(contract.functions.state(channel.channel_id).call())
+        except Exception as exc:  # Not known to be returned.
+            _LOG.warning("Could not read channel 0x%s: %s", channel.channel_id.hex(), error_text(exc))
+            return self._most_unused(channel)
+
+    def _money_in_other_contracts(self) -> list[dict[str, Any]]:
+        found = []
+        channels = self._wallet.list_channels(active_only=False)
+        for address in self._other_contracts():
+            contract = self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
+            unused = sum(
+                self._unused_on_chain(contract, ch)
+                for ch in channels
+                if not ch.closed and ch.chain_id == self.chain_id and to_checksum_address(ch.contract) == address
+            )
+            try:
+                credit = int(contract.functions.credit(self.buyer_address).call())
+            except Exception as exc:
+                _LOG.warning("Could not read the credit in %s: %s", address, error_text(exc))
+                credit = 0
+            if unused or credit:
+                found.append({"contract_address": address, "unused_micro_usdc": unused, "credit_micro_usdc": credit})
+        return found
 
     def _channel_spend_breakdown(
         self,
@@ -3822,12 +4014,14 @@ class TimpClient:
         *,
         min_unused_micro_usdc: int = 0,
         min_withdraw_micro_usdc: int = 1,
+        all_contracts: bool = False,
     ) -> ReclaimResult:
         """Close expired channels on-chain and withdraw any accrued buyer credit.
 
         `from_block` also searches the chain from that block for deposits of this key that the wallet
         file does not know, for example after the file was lost. The two minimums leave amounts that
-        are not worth their gas.
+        are not worth their gas. `all_contracts` also takes money back from the other payment contracts
+        that the wallet file names; without it, the result only says what is there.
         """
         try:
             now = int(self._w3.eth.get_block("latest")["timestamp"])
@@ -3847,11 +4041,16 @@ class TimpClient:
 
         waiting: list[tuple[str, int, int]] = []
 
-        def close(channel_id: bytes) -> None:
+        def close(channel_id: bytes, address: str = self.config.contract_address) -> None:
+            contract = (
+                self._contract
+                if address == self.config.contract_address
+                else self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
+            )
             ch_hex = "0x" + channel_id.hex()
             try:
                 with self._funding_lock:  # One transaction at a time per wallet, across processes.
-                    state = self._contract.functions.state(channel_id).call()
+                    state = contract.functions.state(channel_id).call()
                     if state[4]:  # Anyone may close an expired channel.
                         self._wallet.mark_closed(channel_id)
                         return
@@ -3863,7 +4062,7 @@ class TimpClient:
                     self._refuse_if_transaction_pending()
                     self._wallet.close_channel(
                         self._w3,
-                        self.config.contract_address,
+                        address,
                         channel_id,
                         tx_timeout=self.config.tx_timeout_sec,
                         expected_chain_id=self.chain_id,
@@ -3872,16 +4071,17 @@ class TimpClient:
             except Exception as exc:
                 errors.append(f"close {ch_hex}: {error_text(exc)}")
 
+        addresses = [self.config.contract_address] + (self._other_contracts() if all_contracts else [])
         local = self._wallet.list_channels(active_only=False)
         for ch in local:
             if (
                 not ch.closed
                 and ch.deadline <= now
                 and ch.chain_id == self.chain_id
-                and to_checksum_address(ch.contract) == self.config.contract_address
+                and to_checksum_address(ch.contract) in addresses
                 and self._most_unused(ch) >= min_unused_micro_usdc
             ):
-                close(ch.channel_id)
+                close(ch.channel_id, to_checksum_address(ch.contract))
         if from_block is not None:
             # The file can be wrong about a closed one, after a reorganization or a false answer of a node.
             known = {ch.channel_id for ch in local if not ch.closed}
@@ -3899,19 +4099,35 @@ class TimpClient:
                 if channel_id not in known:
                     close(channel_id)
 
-        try:
-            with self._funding_lock:
-                credit = int(self._contract.functions.credit(self.buyer_address).call())
-                if credit >= max(1, min_withdraw_micro_usdc):
-                    self._refuse_if_transaction_pending()
-                    withdraw_tx_hash, withdrawn_micro_usdc = self._wallet.withdraw(
-                        self._w3,
-                        self.config.contract_address,
-                        tx_timeout=self.config.tx_timeout_sec,
-                        expected_chain_id=self.chain_id,
+        for address in addresses:
+            try:
+                with self._funding_lock:
+                    contract = (
+                        self._contract
+                        if address == self.config.contract_address
+                        else self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
                     )
-        except Exception as exc:
-            errors.append(f"withdraw: {error_text(exc)}")
+                    credit = int(contract.functions.credit(self.buyer_address).call())
+                    if credit >= max(1, min_withdraw_micro_usdc):
+                        self._refuse_if_transaction_pending()
+                        tx_hash, amount = self._wallet.withdraw(
+                            self._w3,
+                            address,
+                            tx_timeout=self.config.tx_timeout_sec,
+                            expected_chain_id=self.chain_id,
+                        )
+                        withdraw_tx_hash = withdraw_tx_hash or tx_hash
+                        withdrawn_micro_usdc += amount
+            except Exception as exc:
+                where = "" if address == self.config.contract_address else f" from {address}"
+                errors.append(f"withdraw{where}: {error_text(exc)}")
+
+        other_contracts: list[dict[str, Any]] = []
+        if not all_contracts:
+            try:
+                other_contracts = self._money_in_other_contracts()
+            except Exception as exc:
+                errors.append(f"other payment contracts: {error_text(exc)}")
 
         return ReclaimResult(
             closed_channels=closed_channels,
@@ -3919,6 +4135,7 @@ class TimpClient:
             withdraw_tx_hash=withdraw_tx_hash,
             errors=errors,
             waiting=waiting,
+            other_contracts=other_contracts,
         )
 
 
