@@ -486,7 +486,7 @@ class OpenAI:
                 )
                 if value is not None
             }
-            # Unlike `timp`, the reader key lies next to the wallet file unless one is named.
+            # The default wallet has the reader key of `timp`; another wallet file has it next to it.
             if reader_key_path is not None or not os.environ.get("TIMP_READER_PRIVATE_KEY", "").strip():
                 overrides["reader_key_path"] = reader_key_path
                 overrides["reader_private_key"] = None

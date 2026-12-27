@@ -28,7 +28,7 @@ from timp import buyer as buyer_module  # noqa: E402
 from timp.buyer import BuyerWallet, default_provider_infer_stream, make_dcap_tdx_attestation_verifier  # noqa: E402
 from timp import provider as provider_module  # noqa: E402
 from timp.cli import AutoPilotProxyServer, _cmd_status  # noqa: E402
-from timp.client import ProviderBusyError, TimpClient, TimpConfig  # noqa: E402
+from timp.client import ProviderBusyError, TimpClient, TimpConfig, default_wallet_reader_key  # noqa: E402
 from timp.registry import ProviderEntry, ProviderRegistry  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
@@ -249,6 +249,27 @@ def test_an_open_market_voucher_must_outlast_a_keeper_outage(monkeypatch: pytest
     TimpConfig(**settings)  # The default passes.
     with pytest.raises(ValueError, match="voucher_ttl_sec must be more than 3780"):
         TimpConfig(**settings, voucher_ttl_sec=3780)
+
+
+def test_the_default_wallet_has_one_reader_key_for_timp_and_the_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wallet = tmp_path / "wallet.db"
+    shared, beside = tmp_path / "reader.key", tmp_path / "wallet.reader.key"
+    monkeypatch.setattr("timp.client._DEFAULT_DB_PATH", wallet)
+    assert default_wallet_reader_key(wallet) == shared
+    assert default_wallet_reader_key(tmp_path / "other.db") is None
+    beside.write_text("01" * 32)  # Made by an earlier SDK. It goes on opening.
+    assert default_wallet_reader_key(wallet) == beside
+    shared.write_text("02" * 32)
+    assert default_wallet_reader_key(wallet) == shared  # No wallet file yet.
+    with BuyerWallet(wallet, "0x" + "11" * 32, reader_private_key=b"\x01" * 32) as opened:
+        opened.register_channel(
+            chain_id=CHAIN, contract=CONTRACT, channel_id=CHANNEL, provider_url="https://a.example",
+            provider_addr="0x" + "aa" * 20, meter_addr="0x" + "bb" * 20, rates=(1, 1, 1, 1),
+            deposit=100_000, deadline=int(time.time()) + 7200,
+        )  # fmt: skip
+    assert default_wallet_reader_key(wallet) == beside  # The open deposit names it.
 
 
 # --- The open market on a local chain ------------------------------------------------------------

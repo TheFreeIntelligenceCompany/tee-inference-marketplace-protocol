@@ -56,6 +56,7 @@ from timp.client import (
     TimpConfig,
     WORTH_RECLAIMING_MICRO_USDC,
     _load_or_create_reader_key,
+    default_wallet_reader_key,
     error_text,
     format_usdc,
     format_utc,
@@ -139,7 +140,7 @@ def _resolve_reader_key_config(
         return None, _normalize_bytes32(raw_env.strip(), "TIMP_READER_PRIVATE_KEY")
     if db_path == ":memory:":
         return None, None
-    return _DEFAULT_READER_KEY_PATH, None
+    return default_wallet_reader_key(db_path) or _DEFAULT_READER_KEY_PATH, None
 
 
 def _resolve_proxy_token(

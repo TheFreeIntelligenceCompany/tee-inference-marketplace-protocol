@@ -13,6 +13,7 @@ Single DRY orchestration layer over `BuyerWallet`, `RecoveryReader`, and `timp.w
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+import contextlib
 import copy
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -22,8 +23,8 @@ import logging
 import math
 import os
 import re
-import sqlite3
 import secrets
+import sqlite3
 import ssl
 import threading
 import time
@@ -682,6 +683,29 @@ def _load_or_create_reader_key(
         return _resolve_reader_private_key(str(resolved_path))
 
 
+def default_wallet_reader_key(db_path: str | Path) -> Path | None:
+    """The reader key file of the default wallet, the same one for `timp`, the SDK and the MCP server.
+
+    None for another wallet file, whose key lies next to it. Earlier SDK and MCP versions put the key
+    of the default wallet next to it too; that file is still used where it is the one that opens.
+    """
+    wallet = Path(db_path).expanduser()
+    if str(db_path) == ":memory:" or wallet.resolve() != _DEFAULT_DB_PATH.resolve():
+        return None
+    shared, beside = _DEFAULT_DB_PATH.with_name("reader.key"), _DEFAULT_DB_PATH.with_suffix(".reader.key")
+    if not beside.exists():
+        return shared
+    if not shared.exists():
+        return beside
+    try:  # Both exist: take the one that the open deposits name.
+        public = bytes(_resolve_reader_private_key(str(beside)).public_key)
+        with contextlib.closing(sqlite3.connect(f"{wallet.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            named = db.execute("SELECT 1 FROM channels WHERE closed = 0 AND reader_pk = ?", (public,)).fetchone()
+    except sqlite3.Error:
+        return shared
+    return beside if named else shared
+
+
 def _busy_error(voucher: JobVoucher, channel: ChannelRecord, exc: BaseException) -> ProviderBusyError:
     return ProviderBusyError(
         f"the provider is busy and has not started job 0x{voucher.job.hex()}: {exc}",
@@ -848,7 +872,7 @@ class TimpClient:
 
         reader_sk = _load_or_create_reader_key(
             db_arg,
-            config.reader_key_path,
+            config.reader_key_path or default_wallet_reader_key(db_arg),
             config.reader_private_key,
         )
 
