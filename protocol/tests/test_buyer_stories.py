@@ -751,9 +751,11 @@ def test_export_lists_every_job_and_its_settlement(
         item.account.address, item.url, market.model,
     )  # fmt: skip
     assert int(first["charge"]) == paid.charge_micro_usdc <= int(first["ceiling"])
-    assert (first["status"], first["settled"]) == ("settled", "yes")
+    assert (first["status"], first["settled"]) == ("settled", "unconfirmed")
     assert first["idempotency_key"] == "'=HYPERLINK(\"x\")"
     assert (second["job"], second["status"], second["settled"]) == (unpaid.job_id_hex, "delivered", "no")
+    market.w3.provider.make_request("anvil_mine", ["0x80"])  # Deep enough to be final.
+    assert export()[0][0]["settled"] == "yes"
 
 
 @pytest.mark.parametrize("start", "=+-@")
@@ -1133,6 +1135,18 @@ def fake_chain(paid: list[bool]) -> Any:
     w3 = SimpleNamespace(eth=eth)
     eth.contract = lambda **_: SimpleNamespace(w3=w3, functions=SimpleNamespace(paidJob=function))
     return w3
+
+
+def test_export_says_yes_only_for_a_final_payment_with_a_verified_amount(tmp_path: Path) -> None:
+    wallet = wallet_at(tmp_path / "w.db", 100)
+    job = spend(wallet, 100)
+    assert wallet.export_jobs()[0][11] == "no"
+    wallet.mark_settled_pending_amount(CHANNEL, job)
+    assert wallet.export_jobs()[0][11] == "unconfirmed"
+    wallet.mark_settled(CHANNEL, job, 40)
+    assert wallet.export_jobs()[0][11] == "unconfirmed"  # A reorganisation can still undo it.
+    wallet.reconcile_expired(fake_chain([True]), confirmations=1)
+    assert wallet.export_jobs()[0][11] == "yes"
 
 
 def test_a_payment_that_disappears_is_not_shown_as_settled(tmp_path: Path) -> None:  # TEST-066

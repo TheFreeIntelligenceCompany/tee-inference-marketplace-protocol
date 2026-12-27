@@ -1031,6 +1031,14 @@ def channel_is_configured(
     )
 
 
+def _settled_word(row: sqlite3.Row) -> str:
+    """`yes` only for a payment that can no longer change. `settled_final` is NULL in earlier wallet files."""
+    if row["status"] not in ("settled", "settled_pending_amount"):
+        return "no"
+    final = row["status"] == "settled" and row["amount_verified"] and row["settled_final"] != 0
+    return "yes" if final else "unconfirmed"
+
+
 class BuyerWallet:
     """Persistent buyer wallet managing channels, voucher reservations, and fast-path verification."""
 
@@ -3778,7 +3786,7 @@ class BuyerWallet:
                 int(row["ceiling"]),
                 "" if row["actual_charge"] is None else int(row["actual_charge"]),
                 row["status"],
-                "yes" if row["status"] in ("settled", "settled_pending_amount") else "no",
+                _settled_word(row),
                 row["idempotency_key"] or "",
             )
             for row in rows

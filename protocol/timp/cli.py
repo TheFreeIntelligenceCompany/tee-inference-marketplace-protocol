@@ -1850,7 +1850,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print every job as CSV: time, cost, channel and whether it was settled on the chain.",
         description=(
             "Print every job of the wallet file as CSV. Amounts are in micro-USDC. The provider was paid the "
-            "charge of the jobs with settled = yes. Jobs with status expired were not paid."
+            "charge of the jobs with settled = yes. settled = unconfirmed means that the chain shows a payment "
+            "that can still change, or whose amount is not verified yet. Jobs with status expired were not paid."
         ),
     )
     _add_common_args(p_export, suppress_defaults=True)
