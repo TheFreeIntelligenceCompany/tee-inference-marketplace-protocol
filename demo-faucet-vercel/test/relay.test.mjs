@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:https";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -54,4 +55,13 @@ test("refuses v1 envelopes, plain text and unknown paths without contacting the 
   assert.equal((await call("POST", "v1/infer", sealed(""))).status, 400);
   assert.equal((await call("GET", "v1/admin")).status, 404);
   assert.equal(seen.length, before);
+});
+
+test("waits longer than the page and the model, and ends before the function does", async (t) => {
+  const timeouts = t.mock.method(Socket.prototype, "setTimeout");
+  await call("GET", "healthz");
+  const wait = Math.max(...timeouts.mock.calls.map((c) => c.arguments[0]));
+  const limits = JSON.parse(readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
+  assert.ok(wait > 120_000, `the relay gives up after ${wait} ms`);
+  assert.ok(limits.functions["api/relay.js"].maxDuration * 1000 > wait);
 });

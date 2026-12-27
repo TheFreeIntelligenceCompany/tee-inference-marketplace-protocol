@@ -32,7 +32,9 @@ function decodeChunked(bodyBuf) {
   return Buffer.concat(parts);
 }
 
-function forwardTls({ method, pathWithQuery, bodyBuf, timeoutMs = 55_000 }) {
+// The page and the model server allow 120 s. The relay waits 150 s so that it does not give up first, and the
+// function lives 180 s (maxDuration in vercel.json) so that the relay can still send its own error.
+function forwardTls({ method, pathWithQuery, bodyBuf, timeoutMs = 150_000 }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (err, value) => {
