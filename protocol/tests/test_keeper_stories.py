@@ -448,7 +448,8 @@ def test_keeper_command_needs_no_hand_edited_keys(
     with pytest.raises(SystemExit):
         keeper_module.main(command)
     assert "remove them" in capsys.readouterr().err
-    by_hand, keeper = {item.url + "/": {"tls_spki_sha256": "11" * 32}}, _keeper(alone, config)
+    by_hand, keeper = {item.url + "/": {"outbox_token": OUTBOX_TOKEN, "tls_spki_sha256": "11" * 32,
+                                        "allowed_identities": [[item.account.address] * 2]}}, _keeper(alone, config)  # fmt: skip
     with pytest.raises(ValueError, match="listed twice"):
         keeper.set_providers(
             keeper_module._parse_providers_config(json.dumps({**by_hand, **json.loads(_by_policy(alone, item))}), config)

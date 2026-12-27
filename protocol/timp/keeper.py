@@ -3754,11 +3754,11 @@ class KeeperService:
         """Broadcast a transaction that pays jobs, so that they are saved with it."""
         jobs = []
         for env, url in batch:
-            channel = self._get_channel_state(env.channel, self._cycle_channels)
+            channel = self._cycle_channels.get(env.channel)  # read by the pass that chose the batch
             jobs.append({
                 "channel": "0x" + env.channel.hex(), "job": "0x" + env.receipt.job.hex(),
-                "url": _public_url(url) if url else "", "payee": channel.provider,
-                "amount": compute_charge(env.receipt.counters, channel.rates),
+                "url": _public_url(url) if url else "", "payee": channel.provider if channel else "",
+                "amount": compute_charge(env.receipt.counters, channel.rates) if channel else 0,
             })  # fmt: skip
         self._next_jobs = jobs
         try:

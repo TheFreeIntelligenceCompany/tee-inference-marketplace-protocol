@@ -596,6 +596,8 @@ def test_drain_command_waits_until_the_last_job_is_settled(
         time.sleep(4)
         assert not command.done()
         assert alone.settle(item).settled_count == 1
+        alone.w3.provider.make_request("evm_mine", [])
+        alone.settle(item)  # the payment now has its confirmation, so the machine is told
         assert command.result(30) == 0
     assert "safe to stop" in capsys.readouterr().out
 

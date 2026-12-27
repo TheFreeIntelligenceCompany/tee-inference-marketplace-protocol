@@ -1693,12 +1693,12 @@ def test_provider_is_paid_after_a_restart(
     for _ in range(2):
         charge = client.chat(market.model, ASK, max_tokens=16, provider_url=item.url).charge_micro_usdc
         charged += charge
-        hold = ("--min-batch-size", "8")
-        assert settle(*hold)["deferred_count"] == 1
         assert item.cli(*drain) == 1
         assert f"1 unsettled jobs worth {charge} micro-USDC" in (out := capsys.readouterr().out)
         assert "Not safe to stop yet" in out
-        assert settle(*hold)["settled_count"] == 1, "draining ends every hold"
+        assert settle("--min-batch-size", "8")["settled_count"] == 1, "--once holds nothing back"
+        market.w3.provider.make_request("evm_mine", [])
+        settle()  # the payment now has its confirmation, so this run tells the machine
         assert item.cli(*drain, "--wait") == 0
         assert "safe to stop" in capsys.readouterr().out
         item.stop()
