@@ -8,7 +8,8 @@ import hashlib
 from types import MappingProxyType
 from typing import Any
 
-from eth_utils import keccak, to_checksum_address
+from eth_utils import function_abi_to_4byte_selector, keccak, to_checksum_address
+from hexbytes import HexBytes
 from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
 from web3.contract import Contract
@@ -282,26 +283,29 @@ def _verify_channel_approval(
     return channel, job, historical_meter
 
 
-def _settlement_entry(
-    contract: Contract,
-    transaction: Any,
-    channel: bytes,
-    job: bytes,
-) -> tuple[int, int, bytes, bytes, FinalReceipt, bytes, bytes, bytes]:
-    try:
-        function, decoded = contract.decode_function_input(transaction["input"])
-    except Exception as exc:
-        raise ExecutionRecoveryError("unable to decode settlement transaction input") from exc
-    if function.fn_name == "claim":
-        entries = [decoded]
-    elif function.fn_name == "settleMany":
-        entries = _component(decoded, "entries", 0)
-        if not isinstance(entries, (list, tuple)):
-            raise ExecutionRecoveryError("settleMany input has invalid entries")
-    else:
-        raise ExecutionRecoveryError("delivery was not submitted by claim or settleMany")
+_Entry = tuple[int, int, bytes, bytes, FinalReceipt, bytes, bytes, bytes]
+# A forwarding contract can put anything into its input, so the search has a bound.
+_MAX_FORWARDED_CALLS = 64
 
-    matches: list[tuple[int, int, bytes, bytes, FinalReceipt, bytes, bytes, bytes]] = []
+
+def _call_entries(contract: Contract, data: bytes) -> Any:
+    """Return the entries of a `claim` or `settleMany` call, or None for any other input."""
+    try:
+        function, decoded = contract.decode_function_input(data)
+    except Exception:
+        return None
+    if function.fn_name == "claim":
+        return [decoded]
+    if function.fn_name != "settleMany":
+        return None
+    entries = _component(decoded, "entries", 0)
+    if not isinstance(entries, (list, tuple)):
+        raise ExecutionRecoveryError("settleMany input has invalid entries")
+    return entries
+
+
+def _matching_entries(entries: Any, channel: bytes, job: bytes) -> list[_Entry]:
+    matches: list[_Entry] = []
     for entry in entries:
         entry_channel = _bytes32(_component(entry, "channel", 0), "transaction channel")
         raw_receipt = _component(entry, "receipt", 4)
@@ -330,8 +334,42 @@ def _settlement_entry(
                 raise
             raise ExecutionRecoveryError("settlement transaction contains invalid claim data") from exc
         matches.append((ceiling, valid_until, voucher_signature, witness, receipt, encrypted, release, entry_channel))
+    return matches
 
-    if len(matches) != 1:
+
+def _forwarded_entries(contract: Contract, data: bytes, channel: bytes, job: bytes) -> list[_Entry]:
+    """Find the job in calls of this contract that another contract's call carries in its input."""
+    matches: list[_Entry] = []
+    attempts = 0
+    for item in contract.abi:
+        if item.get("type") != "function" or item.get("name") not in ("claim", "settleMany"):
+            continue
+        selector = function_abi_to_4byte_selector(item)
+        at = data.find(selector)
+        while at >= 0 and attempts < _MAX_FORWARDED_CALLS:
+            attempts += 1
+            try:
+                matches += _matching_entries(_call_entries(contract, data[at:]) or [], channel, job)
+            except ExecutionRecoveryError:
+                pass  # These four bytes did not start a call.
+            at = data.find(selector, at + 1)
+    return matches
+
+
+def _settlement_entry(
+    contract: Contract,
+    transaction: Any,
+    channel: bytes,
+    job: bytes,
+) -> _Entry:
+    data = bytes(HexBytes(transaction["input"]))
+    entries = _call_entries(contract, data)
+    matches = (
+        _forwarded_entries(contract, data, channel, job)
+        if entries is None
+        else _matching_entries(entries, channel, job)
+    )
+    if not matches or any(match != matches[0] for match in matches):
         raise ExecutionRecoveryError("settlement transaction has missing or ambiguous channel/job entries")
     return matches[0]
 
