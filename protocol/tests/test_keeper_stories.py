@@ -309,10 +309,17 @@ def test_restart_without_drain_loses_the_unsettled_job(alone: LocalMarket) -> No
 # --- One token for each keeper, and lost jobs counted ----------------------------------------------
 
 
+def _confirm(market: LocalMarket, item: Provider) -> None:
+    """Let the machine, which reads one block behind the head, see what the chain holds now."""
+    market.w3.provider.make_request("evm_mine", [])
+    item.service.verifier.invalidate_anchor_cache()  # type: ignore[attr-defined]
+    item.service._last_reconcile_mono = 0.0
+
+
 def _expire(market: LocalMarket, item: Provider) -> None:
     """Pass the end of every authorization that was signed so far."""
     _advance(market, 8_000)
-    item.service.verifier.invalidate_anchor_cache()  # type: ignore[attr-defined]
+    _confirm(market, item)
 
 
 def _status(market: LocalMarket, item: Provider) -> dict[str, Any]:
@@ -337,6 +344,7 @@ def test_earnings_shows_money_and_does_not_drain(
     assert _chat(client, alone).provider_url == item.url and not item.service.draining
 
     assert alone.settle(item).settled_count == 2
+    _confirm(alone, item)
     assert item.cli(*command) == 0
     out = capsys.readouterr().out
     assert "Unsettled jobs: 0" in out and "Uncollected in the payment contract: 0.00 USDC" not in out
