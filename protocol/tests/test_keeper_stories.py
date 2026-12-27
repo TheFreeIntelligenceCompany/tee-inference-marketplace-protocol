@@ -502,13 +502,13 @@ def test_first_request_waits_for_the_machines_confirmation_depth(alone: LocalMar
     client = alone.buyer()
     object.__setattr__(client.config, "confirmations", 2)
     signed: list[Any] = []
-    real = client.wallet.authorize_job
+    real = client.wallet.authorize_or_resume_job
 
     def authorize(*args: Any, **kwargs: Any) -> Any:
         signed.append(1)
         return real(*args, **kwargs)
 
-    with mock.patch.object(client.wallet, "authorize_job", authorize):
+    with mock.patch.object(client.wallet, "authorize_or_resume_job", authorize):
         assert _chat(client, alone).provider_url == item.url
     assert len(signed) == 1
 
@@ -684,8 +684,8 @@ def test_keeper_command_needs_no_hand_edited_keys(
     with pytest.raises(SystemExit):
         keeper_module.main(command)
     assert "remove them" in capsys.readouterr().err
-    by_hand, keeper = {item.url + "/": {"tls_spki_sha256": "11" * 32}}, _keeper(alone, config)
-    with pytest.raises(ValueError, match="listed twice"):
+    by_hand, keeper = {item.url + "/": {"outbox_token": OUTBOX_TOKEN, "tls_spki_sha256": "11" * 32}}, _keeper(alone, config)
+    with pytest.raises(ValueError, match="the same provider"):
         keeper.set_providers(
             keeper_module._parse_providers_config(json.dumps({**by_hand, **json.loads(_by_policy(alone, item))}), config)
         )

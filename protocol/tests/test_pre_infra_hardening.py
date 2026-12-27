@@ -358,6 +358,11 @@ class PreInfraHardeningTests(unittest.TestCase):
             address=CONTRACT_ADDR,
             functions=SimpleNamespace(
                 settleMany=_settle_many,
+                state=lambda channel: SimpleNamespace(
+                    call=lambda: (
+                        (KEEPER_ADDR, KEEPER_ADDR, b"\x01" * 32, 2**40, (1, 1, 1, 1)), KEEPER_ADDR, 10**9, 0, False
+                    )
+                ),
                 domainSeparator=lambda: SimpleNamespace(
                     call=lambda: domain_separator(CHAIN_ID, CONTRACT_ADDR)
                 ),
