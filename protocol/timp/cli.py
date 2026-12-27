@@ -1416,7 +1416,8 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
         f"across {len(st.active_channels)} active channel(s)"
     )
     if st.expired_micro_usdc:
-        print(f"Expired Deposits: {format_usdc(st.expired_micro_usdc)} can come back now. Run `timp reclaim`.")
+        bound = "up to " if st.expired_is_upper_bound else ""
+        print(f"Expired Deposits: {bound}{format_usdc(st.expired_micro_usdc)} can come back now. Run `timp reclaim`.")
     if st.credit_micro_usdc:
         print(f"Credit:           {format_usdc(st.credit_micro_usdc)} in the payment contract. Run `timp reclaim`.")
     _print_other_contracts(st.other_contracts)
@@ -1436,9 +1437,12 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
 
 def _print_other_contracts(found: Sequence[Mapping[str, Any]]) -> None:
     for item in found:
+        bound = "up to " if item.get("unused_is_upper_bound") else ""
+        credit = item["credit_micro_usdc"]
         print(
-            f"Other payment contract {item['contract_address']}: {format_usdc(item['unused_micro_usdc'])} in deposits "
-            f"not returned, {format_usdc(item['credit_micro_usdc'])} credit. Run `timp reclaim --all-contracts`."
+            f"Other payment contract {item['contract_address']}: {bound}{format_usdc(item['unused_micro_usdc'])} in "
+            f"deposits not returned, {'unknown' if credit is None else format_usdc(credit)} credit. "
+            "Run `timp reclaim --all-contracts`."
         )
 
 

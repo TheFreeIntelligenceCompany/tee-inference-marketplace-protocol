@@ -27,7 +27,7 @@ from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 from timp import buyer as buyer_module  # noqa: E402
 from timp.buyer import BuyerWallet, default_provider_infer_stream, make_dcap_tdx_attestation_verifier  # noqa: E402
 from timp import provider as provider_module  # noqa: E402
-from timp.cli import AutoPilotProxyServer  # noqa: E402
+from timp.cli import AutoPilotProxyServer, _cmd_status  # noqa: E402
 from timp.client import ProviderBusyError, TimpClient, TimpConfig  # noqa: E402
 from timp.registry import ProviderEntry, ProviderRegistry  # noqa: E402
 
@@ -136,7 +136,7 @@ def stub_client(channels: list[Any], intents: list[Any], **wallet: Any) -> TimpC
     client._funding_lock = threading.Lock()
     client._wallet = SimpleNamespace(
         buyer_address="0x" + "cc" * 20,
-        list_channels=lambda **_: list(channels),
+        list_channels=lambda active_only=True, **_: [] if active_only else list(channels),
         list_open_intents=lambda: list(intents),
         channel_capacity=lambda _id: 700,
         outstanding_ceiling=lambda _id: 0,
@@ -190,7 +190,6 @@ def test_a_deposit_that_was_sent_to_an_earlier_contract_and_not_recorded_is_foun
         channels.append(deposit_in(OTHER))
 
     client = stub_client(channels, [intent])
-    client._wallet.list_channels = lambda **_: list(channels)
     client._wallet.resume_open_intents = resume
     state = (None, None, 900, 0, False)
     stub_chain(client, SimpleNamespace(state=answer(state), credit=answer(0)))
@@ -222,6 +221,23 @@ def test_reclaim_from_a_block_searches_every_selected_contract(monkeypatch: pyte
 
     monkeypatch.setattr("timp.client.get_logs_chunked", logs)
     assert client.reclaim(1, all_contracts=True).errors == [] and searched == [CONTRACT, OTHER]
+
+
+def test_amounts_that_cannot_be_read_are_not_shown_as_exact(capsys: pytest.CaptureFixture[str]) -> None:
+    client = stub_client([deposit_in(CONTRACT), deposit_in(OTHER, channel_id=b"\x08" * 32)], [])
+    client._get_token_address = lambda: CONTRACT
+    dead = answer(ValueError("node is down"))
+    stub_chain(client, SimpleNamespace(state=dead, credit=answer(0)))
+    client._w3.eth.contract = lambda **_: SimpleNamespace(functions=SimpleNamespace(state=dead, credit=dead))
+    status = client.status()
+    assert status.expired_is_upper_bound
+    assert status.other_contracts == [
+        {"contract_address": OTHER, "unused_micro_usdc": 700, "credit_micro_usdc": None, "unused_is_upper_bound": True}
+    ]
+    client.status = lambda: status
+    assert _cmd_status(client, SimpleNamespace(json=False)) == 0
+    out = capsys.readouterr().out
+    assert "Expired Deposits: up to " in out and f"{OTHER}: up to " in out and "unknown credit" in out
 
 
 # --- The open market on a local chain ------------------------------------------------------------

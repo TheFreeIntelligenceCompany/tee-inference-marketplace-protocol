@@ -487,6 +487,8 @@ class BalanceStatus:
     expired_micro_usdc: int = 0  # In expired deposits of this payment contract. It can come back now.
     credit_micro_usdc: int = 0  # In the payment contract, ready to withdraw.
     other_contracts: list[dict[str, Any]] = field(default_factory=list)
+    # A deposit could not be read, so `expired_micro_usdc` is the most that can be there.
+    expired_is_upper_bound: bool = False
 
 
 @dataclass(frozen=True)
@@ -3712,6 +3714,14 @@ class TimpClient:
 
         voucher_counts = self._wallet.voucher_counts_by_status()
         pending_vouchers = voucher_counts.get("pending", 0)
+        expired = [
+            self._unused_on_chain(self._contract, ch)
+            for ch in self._wallet.list_channels(active_only=False)
+            if not ch.closed
+            and ch.deadline <= now
+            and ch.chain_id == self.chain_id
+            and to_checksum_address(ch.contract) == self.config.contract_address
+        ]
 
         return BalanceStatus(
             buyer_address=self.buyer_address,
@@ -3722,14 +3732,8 @@ class TimpClient:
             total_remaining_micro_usdc=total_remaining,
             expiring_soon_count=expiring_soon,
             pending_vouchers=pending_vouchers,
-            expired_micro_usdc=sum(
-                self._unused_on_chain(self._contract, ch)
-                for ch in self._wallet.list_channels(active_only=False)
-                if not ch.closed
-                and ch.deadline <= now
-                and ch.chain_id == self.chain_id
-                and to_checksum_address(ch.contract) == self.config.contract_address
-            ),
+            expired_micro_usdc=sum(amount for amount, _ in expired),
+            expired_is_upper_bound=not all(read for _, read in expired),
             credit_micro_usdc=int(self._contract.functions.credit(self.buyer_address).call()),
             other_contracts=self._money_in_other_contracts(),
         )
@@ -3747,30 +3751,35 @@ class TimpClient:
             - {self.config.contract_address}
         )
 
-    def _unused_on_chain(self, contract: Any, channel: ChannelRecord) -> int:
+    def _unused_on_chain(self, contract: Any, channel: ChannelRecord) -> tuple[int, bool]:
+        """Return what the deposit still holds, and whether the chain said so."""
         try:
-            return self._unused_deposit(contract.functions.state(channel.channel_id).call())
+            return self._unused_deposit(contract.functions.state(channel.channel_id).call()), True
         except Exception as exc:  # Not known to be returned.
             _LOG.warning("Could not read channel 0x%s: %s", channel.channel_id.hex(), error_text(exc))
-            return self._most_unused(channel)
+            return self._most_unused(channel), False
 
     def _money_in_other_contracts(self) -> list[dict[str, Any]]:
         found = []
         channels = self._wallet.list_channels(active_only=False)
         for address in self._other_contracts():
             contract = self._w3.eth.contract(address=address, abi=DELIVERY_CHANNEL_ABI)
-            unused = sum(
+            deposits = [
                 self._unused_on_chain(contract, ch)
                 for ch in channels
                 if not ch.closed and ch.chain_id == self.chain_id and to_checksum_address(ch.contract) == address
-            )
+            ]
+            unused = sum(amount for amount, _ in deposits)
             try:
                 credit = int(contract.functions.credit(self.buyer_address).call())
             except Exception as exc:
                 _LOG.warning("Could not read the credit in %s: %s", address, error_text(exc))
-                credit = 0
-            if unused or credit:
-                found.append({"contract_address": address, "unused_micro_usdc": unused, "credit_micro_usdc": credit})
+                credit = None  # Unknown, which is not the same as none.
+            if unused or credit != 0:
+                item = {"contract_address": address, "unused_micro_usdc": unused, "credit_micro_usdc": credit}
+                if not all(read for _, read in deposits):
+                    item["unused_is_upper_bound"] = True
+                found.append(item)
         return found
 
     def _channel_spend_breakdown(
