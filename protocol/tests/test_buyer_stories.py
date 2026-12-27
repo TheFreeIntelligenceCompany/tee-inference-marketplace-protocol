@@ -7,9 +7,12 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import csv
+from dataclasses import replace
 import http.client
 import json
+import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import sqlite3
@@ -27,10 +30,13 @@ sys.path.insert(0, str(PROTOCOL / "scripts"))
 
 from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 
-from timp import client as client_module  # noqa: E402
-from timp.buyer import BuyerWallet  # noqa: E402
-from timp.cli import AutoPilotProxyServer, _auto_reclaim, _plain_cell, main as timp  # noqa: E402
-from timp.client import DailyLimitError, InsufficientBudgetError  # noqa: E402
+from timp import client as client_module, devnet  # noqa: E402
+from timp.buyer import BuyerWallet, ProviderHTTPError, _resend_while_busy  # noqa: E402
+from timp.cli import AutoPilotProxyServer, _auto_reclaim, _plain_cell, build_parser, main as timp  # noqa: E402
+from timp.client import DailyLimitError, InsufficientBudgetError, TimpClient, TimpConfig, format_usdc  # noqa: E402
+from timp.market import MarketPolicy  # noqa: E402
+from timp.mcp_server import MCPServer  # noqa: E402
+from timp.sdk import OpenAI, _Completions  # noqa: E402
 
 TOKEN = "timp-local"
 PAGE = "https://chat.example"
@@ -753,3 +759,421 @@ def test_export_lists_every_job_and_its_settlement(
 @pytest.mark.parametrize("start", "=+-@")
 def test_exported_text_is_never_a_formula(start: str) -> None:
     assert _plain_cell(start + "1") == f"'{start}1" and _plain_cell(5) == 5 and _plain_cell("a=1") == "a=1"
+
+
+# --- Errors hide the node's address -------------------------------------------------------------
+
+DEAD = "http://127.0.0.1:1/v3/SECRET"
+
+
+def test_a_dead_node_is_reported_without_its_address(
+    market: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:  # TEST-017
+    key_file = tmp_path / "key"
+    key_file.write_text(KEY)
+    node = ["--rpc-url", DEAD]
+    settings = [*node, "--contract", ADDRESS, "--private-key-file", str(key_file), "--db", str(tmp_path / "w.db")]
+    for command in (["status", *settings], ["market", "list", "m", *node, "--market", ADDRESS]):
+        assert timp(command) == 1
+        captured = capsys.readouterr()
+        assert "SECRET" not in captured.out + captured.err and "node" in captured.err
+    client = market.buyer()
+    client._w3.provider.endpoint_uri = DEAD
+    for name in ("timp_status", "timp_reclaim"):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+        assert "SECRET" not in json.dumps(MCPServer(client).handle_message(request))
+    assert "SECRET" not in caplog.text
+
+
+# --- All money is shown and comes back ----------------------------------------------------------
+
+
+def on_another_contract(market: LocalMarket, client: Any) -> tuple[TimpClient, list[str]]:
+    """The same wallet, configured for a second payment contract. Returns it and its command-line arguments."""
+    other, _abi = devnet._deploy_contract(
+        market.w3, market.owner, "MarketChannel", market.usdc.address, 100, market.w3.eth.accounts[9]
+    )
+    config = TimpConfig(
+        rpc_url=market.rpc_url, contract_address=other.address, provider_urls=(), private_key=client.config.private_key,
+        db_path=client.config.db_path, reader_key_path=client.config.reader_key_path, confirmations=1,
+    )  # fmt: skip
+    args = arguments(market, client)
+    args[args.index("--contract") + 1] = other.address
+    return TimpClient(config), args[: args.index("--market")]
+
+
+def test_money_in_an_earlier_payment_contract_is_shown_and_reclaimed(
+    alone: tuple[LocalMarket, Provider], capsys: pytest.CaptureFixture[str]
+) -> None:  # TEST-030, TEST-031, TEST-067
+    market, item = alone
+    client = market.buyer()
+    start = usdc(market, client)
+    deposit(client, item, 50_000)
+    locked = start - usdc(market, client)
+    later, args = on_another_contract(market, client)
+    with later:
+        status = later.status()  # A live deposit elsewhere does not fill this wallet.
+        assert status.active_channels == [] and status.total_remaining_micro_usdc == 0
+        expire_deposits(market, client)
+        found = [{"contract_address": market.channel.address, "unused_micro_usdc": locked, "credit_micro_usdc": 0}]
+        assert later.status().other_contracts == found
+        assert timp(["status", *args]) == 0
+        out = capsys.readouterr().out
+        assert market.channel.address in out and format_usdc(locked) in out and "reclaim --all-contracts" in out
+        named = later.reclaim()
+        assert named.other_contracts == found and named.closed_channels == [] and usdc(market, client) < start
+        back = later.reclaim(all_contracts=True)
+        assert back.errors == [] and len(back.closed_channels) == 1 and usdc(market, client) == start
+        assert later.status().other_contracts == []
+
+
+def test_status_shows_expired_deposits(alone: tuple[LocalMarket, Provider]) -> None:  # TEST-030
+    market, item = alone
+    client = market.buyer()
+    deposit(client, item, 50_000)
+    held = client.status().active_channels[0]["deposit_micro_usdc"]
+    expire_deposits(market, client)
+    client.wallet._db.execute("UPDATE channels SET deadline = ?", (int(time.time()) - 1,))
+    status = client.status()
+    assert status.expired_micro_usdc == held and status.total_remaining_micro_usdc == 0
+
+
+# --- One answer, one payment --------------------------------------------------------------------
+
+
+def test_a_lost_reply_is_fetched_with_the_printed_key(
+    market: LocalMarket, honest: Provider, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:  # TEST-032, TEST-033
+    client = market.buyer()
+    args = ["chat", "hello", "--model", market.model, "--max-tokens", "16", *arguments(market, client)]
+    real = honest.service.handle_infer
+
+    def drop(body: Any) -> Any:
+        real(body)
+        raise OSError("the connection broke")
+
+    monkeypatch.setattr(TimpClient, "_poll_onchain_recovery", lambda *_: None)
+    monkeypatch.setattr(honest.service, "handle_infer", drop)
+    assert timp(args) == 1
+    err = capsys.readouterr().err
+    key = re.search(r"--idempotency-key (\S+) --max-tokens 16", err)[1]
+    monkeypatch.setattr(honest.service, "handle_infer", real)
+    market.settle(honest)  # The provider does not serve a job twice: the second run reads it from the chain.
+    assert timp([*args, "--idempotency-key", key]) == 0
+    out, err = capsys.readouterr()
+    assert "Simulated reply" in out and "cost" not in out
+    assert re.search(r"cost [\d.]+ USDC, job 0x[0-9a-f]{64}", err)
+    assert len(client.wallet.export_jobs()) == 1
+    assert timp([*args, "--idempotency-key", key, "--quiet"]) == 0
+    assert "cost" not in capsys.readouterr().err
+
+
+def test_nothing_authorized_gives_no_retry_hint(
+    market: LocalMarket, capsys: pytest.CaptureFixture[str]
+) -> None:  # TEST-032
+    client = market.buyer()
+    args = arguments(market, client)
+    assert timp(["chat", "hello", "--model", "no-such-model", *args]) == 1
+    assert "--idempotency-key" not in capsys.readouterr().err
+
+
+def test_a_cut_answer_is_announced_even_when_quiet(capsys: pytest.CaptureFixture[str]) -> None:  # TEST-033
+    result = SimpleNamespace(content="half", charge_micro_usdc=1_200, job_id_hex="0xab", finish_reason="length")
+    client = SimpleNamespace(chat=lambda **_: result)
+    args = build_parser().parse_args(["chat", "hi", "--model", "m", "--quiet"])
+    assert args._handler(client, args) == 0
+    out, err = capsys.readouterr()
+    assert out == "half\n" and "cost" not in err and "raise --max-tokens (at most 4,000 tokens)" in err
+
+
+# --- Unsupported settings and the default limit -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("path", "extra", "named"),
+    [
+        ("chat/completions", {"response_format": {"type": "json_object"}}, "response_format"),
+        ("chat/completions", {"stop": ["\n"]}, "stop"),
+        ("chat/completions", {"seed": 7, "temperature": 0.5}, "seed"),
+        ("responses", {"previous_response_id": "resp_1"}, "previous_response_id"),
+        ("responses", {"text": {"format": {"type": "json_schema"}}}, "text.format"),
+        ("responses", {"tools": [{"type": "web_search"}]}, "tools"),
+    ],
+)
+def test_an_unsupported_setting_is_refused_before_payment(path: str, extra: dict[str, Any], named: str) -> None:
+    client = SimpleNamespace()  # Any call of the client would fail.  TEST-034
+    body = {"model": "m", "messages": ASK, "input": "x"} | extra
+    with proxy_for(client) as server:
+        status, _headers, answer = call(server, "POST", f"/v1/{path}", body)
+    error = json.loads(answer)["error"]
+    assert status == 400 and error["code"] == "unsupported_parameter" and f"`{named}`" in error["message"]
+
+
+def test_neutral_settings_and_tool_choice_are_passed_on() -> None:  # TEST-034, TEST-035
+    seen: list[dict[str, Any]] = []
+
+    def chat(**options: Any) -> Any:
+        seen.append(options)
+        raise ValueError("enough")
+
+    neutral = {
+        "stop": None, "n": 1, "top_p": 1, "response_format": {"type": "text"}, "seed": 7, "presence_penalty": 0,
+        "logit_bias": {}, "logprobs": False, "modalities": ["text"], "user": "u", "reasoning_effort": "high",
+    }  # fmt: skip
+    tools = [{"type": "function", "name": "f"}]
+    with proxy_for(SimpleNamespace(chat=chat)) as server:
+        call(server, "POST", "/v1/chat/completions", {"model": "m", "messages": ASK} | neutral)
+        body = {"model": "m", "input": "x", "tools": tools, "tool_choice": {"type": "function", "name": "f"}}
+        call(server, "POST", "/v1/responses", body | {"parallel_tool_calls": False, "background": False})
+    assert [options["max_tokens"] for options in seen] == [1_024, 1_024]
+    assert seen[1]["tool_choice"] == {"type": "function", "function": {"name": "f"}}
+    assert seen[1]["parallel_tool_calls"] is False
+
+
+def test_the_default_limit_is_1024_in_the_cli_the_sdk_and_mcp() -> None:  # TEST-035
+    seen: list[int] = []
+
+    def chat(*_: Any, **options: Any) -> Any:
+        seen.append(options["max_tokens"])
+        raise ValueError("enough")
+
+    client = SimpleNamespace(chat=chat, config=SimpleNamespace(private_key=KEY))
+    args = build_parser().parse_args(["chat", "hi", "--model", "m"])
+    client.wallet = SimpleNamespace(get_idempotency_record=lambda _key: None)
+    with pytest.raises(ValueError):
+        args._handler(client, args)
+    with pytest.raises(ValueError):
+        _Completions(client).create("m", ASK)  # type: ignore[arg-type]
+    request = {"name": "timp_chat", "arguments": {"model": "m", "messages": ASK}}
+    MCPServer(client).handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": request})  # type: ignore[arg-type]
+    assert seen == [1_024, 1_024, 1_024]
+
+
+# --- The SDK and the settings -------------------------------------------------------------------
+
+
+def test_the_sdk_reads_the_variables_of_the_command_line(monkeypatch: pytest.MonkeyPatch) -> None:  # TEST-036
+    env = {
+        "TIMP_RPC_URL": "http://127.0.0.1:1", "TIMP_CONTRACT_ADDRESS": ADDRESS, "TIMP_PROVIDERS": "https://p.example",
+        "TIMP_BUYER_PRIVATE_KEY": KEY, "TIMP_BUDGET_USD": "2", "TIMP_DAILY_USD": "3",
+        "TIMP_MAX_PRICE_PER_1M_USD": "4", "TIMP_EXPECTED_CHAIN_ID": "31337",
+    }  # fmt: skip
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    seen: list[Any] = []
+    monkeypatch.setattr("timp.sdk.TimpClient", lambda config: seen.append(config) or SimpleNamespace())
+    OpenAI()
+    OpenAI(budget_usd=5.0)
+    limits = [(c.budget_micro_usdc, c.daily_micro_usdc, c.max_price_per_1m_micro_usdc, c.expected_chain_id) for c in seen]
+    assert limits == [(2_000_000, 3_000_000, 4_000_000, 31337), (5_000_000, 3_000_000, 4_000_000, 31337)]
+    assert not hasattr(OpenAI, "connect")
+
+
+def test_the_sdk_passes_tools_to_the_provider(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:  # TEST-036
+    client = market.buyer()
+    sent: list[Any] = []
+    real = honest.service.handle_infer
+    monkeypatch.setattr(honest.service, "handle_infer", lambda body: sent.append(body) or real(body))
+    sdk = OpenAI(client=client)
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+    with pytest.raises(ValueError, match="response_format"):
+        sdk.chat.completions.create(market.model, ASK, response_format={"type": "json_object"})
+    assert client.wallet.export_jobs() == []
+    sdk.chat.completions.create(
+        market.model, ASK, max_tokens=16, tools=tools, tool_choice="auto", provider=honest.url
+    )
+    assert sent[0]["tools"] == tools and sent[0]["tool_choice"] == "auto"
+
+
+def test_the_policy_gives_the_contract_and_the_market(
+    market: LocalMarket, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:  # TEST-037
+    for name in [n for n in os.environ if n.startswith("TIMP_")]:
+        monkeypatch.delenv(name)
+    assert timp(["status"]) == 1
+    err = capsys.readouterr().err
+    for name in ("--rpc-url", "TIMP_RPC_URL", "--private-key-file", "TIMP_BUYER_PRIVATE_KEY", "--contract",
+                 "TIMP_CONTRACT_ADDRESS", "--market-policy", "TIMP_MARKET_POLICY"):  # fmt: skip
+        assert name in err
+    load = MarketPolicy.load
+
+    def with_market(path: Any) -> MarketPolicy:
+        policy = load(path)
+        policy.market = market.contract.address
+        return policy
+
+    monkeypatch.setattr(MarketPolicy, "load", with_market)
+    key_file = tmp_path / "key"
+    key_file.write_text(market.wallet()[0].key.hex())
+    settings = ["--rpc-url", market.rpc_url, "--private-key-file", str(key_file), "--market-policy",
+                str(market.policy_file), "--db", str(tmp_path / "w.db")]  # fmt: skip
+    assert timp(["status", *settings]) == 0
+    assert timp(["status", *settings, "--contract", ADDRESS]) == 1
+    err = capsys.readouterr().err
+    assert ADDRESS.lower() in err.lower() and market.channel.address in err
+
+
+def test_a_new_key_file_is_never_overwritten_or_printed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:  # TEST-038
+    path = tmp_path / "keys" / "buyer.key"
+    assert timp(["key", "new", str(path)]) == 0
+    out, err = capsys.readouterr()
+    secret = path.read_text().strip()
+    assert secret[2:] not in out + err and path.stat().st_mode & 0o777 == 0o600
+    assert "USDC" in err and "ETH" in err and "lose the money" in err
+    assert timp(["key", "new", str(path)]) == 1 and path.read_text().strip() == secret
+    assert timp(["key", "address", str(path)]) == 0
+    printed = capsys.readouterr()
+    assert printed.out.strip() == out.strip() and secret[2:] not in printed.out + printed.err
+    path.write_text("not a key " + secret[2:])
+    assert timp(["key", "address", str(path)]) == 1
+    assert secret[2:] not in capsys.readouterr().err
+
+
+# --- Waiting, reuse and the model ---------------------------------------------------------------
+
+
+def test_a_new_deposit_is_waited_for_beyond_a_short_time_limit(caplog: pytest.LogCaptureFixture) -> None:
+    tries: list[int] = []
+
+    def send(*_: Any, timeout: float) -> str:
+        tries.append(1)
+        if len(tries) < 4:
+            raise ProviderHTTPError(503, '{"error": "insufficient_confirmations"}')
+        return "answer"
+
+    assert _resend_while_busy(send)(timeout=0.01) == "answer"  # REQ-060
+    assert caplog.text.count("Waiting for the deposit") == 1
+
+
+def test_a_channel_is_reused_only_with_time_for_a_keeper_outage(
+    market: LocalMarket, honest: Provider
+) -> None:  # TEST-061
+    client = market.buyer()
+    channel = deposit(client, honest, 50_000)
+    needed = 3_600 + int(client.config.provider_timeout_sec) + 60
+    for left, reused in ((needed + 10, True), (needed - 10, False)):
+        client.wallet._db.execute("UPDATE channels SET deadline = ?", (int(time.time()) + left,))
+        found = client._find_usable_channel(market.model, 1, provider_url=channel.provider_url)
+        assert (found is not None) is reused
+    with pytest.raises(ValueError, match="channel_deadline_sec"):
+        replace(client.config, registry=None, attestation_verifier=None, channel_deadline_sec=needed)
+
+
+def test_outside_the_market_a_channel_is_used_until_450_seconds_are_left() -> None:  # REQ-073
+    client = SimpleNamespace(config=SimpleNamespace(channel_deadline_sec=600, market_address=None))
+    assert TimpClient._reuse_margin_sec(client) == client_module._MIN_CHANNEL_DEADLINE_MARGIN_SEC == 450  # type: ignore[arg-type]
+
+
+def test_another_model_is_refused_before_any_money_moves(
+    market: LocalMarket, honest: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:  # TEST-071
+    client = market.buyer()
+    entry = client.registry.check_url(market.model, honest.url)
+    faults: list[Any] = []
+    monkeypatch.setattr(client.registry, "provider_failed", lambda *args: faults.append(args))
+    start = usdc(market, client)
+    with pytest.raises(client_module.ModelMismatchError, match=f"{market.model}, not other-model"):
+        client.ensure_channel("other-model", 1_000, provider_url=entry.url, entry=entry)
+    quote = client._fetch_provider_quote(honest.url)
+    monkeypatch.setattr(client, "_fetch_provider_quote", lambda *_, **__: replace(quote, model="other-model"))
+    with pytest.raises(client_module.ModelMismatchError, match=f"other-model, not {market.model}"):
+        client.ensure_channel(market.model, 1_000, provider_url=entry.url, entry=entry)
+    with pytest.raises(ValueError, match="other-model"):  # The listing check for that model.
+        client.chat("other-model", ASK, provider_url=honest.url)
+    assert usdc(market, client) == start and client.wallet.export_jobs() == [] and faults == []
+
+
+# --- The wallet file ----------------------------------------------------------------------------
+
+
+def test_an_authorization_that_another_request_took_up_is_kept(tmp_path: Path) -> None:  # TEST-072
+    first = wallet_at(tmp_path / "w.db", None)
+    second = wallet_at(tmp_path / "w.db", None)
+    job = spend(first, 100, "shared")
+    assert second.take_up_job("shared") is not None
+    first.release_unsent_job(job)
+    assert first.get_idempotency_record("shared") is not None
+    again = spend(first, 100, "twice")
+    assert spend(second, 100, "twice") == again  # The other way to take it up.
+    first.release_unsent_job(again)
+    assert first.get_idempotency_record("twice") is not None
+    alone_job = spend(first, 100, "alone")
+    first.release_unsent_job(alone_job)
+    assert first.get_idempotency_record("alone") is None
+
+
+def test_a_wallet_file_of_the_earlier_version_opens_and_its_settled_jobs_are_final(tmp_path: Path) -> None:
+    path = tmp_path / "w.db"
+    wallet = wallet_at(path, None)
+    job = spend(wallet, 100, "old")
+    wallet.mark_settled(CHANNEL, job, 40)
+    wallet.close()
+    with sqlite3.connect(path) as db:  # The earlier schema had neither column.
+        db.execute("ALTER TABLE vouchers DROP COLUMN settled_final")
+        db.execute("ALTER TABLE idempotency_records DROP COLUMN taken_up")
+    with wallet_at(path, None) as opened:
+        assert not opened.has_unfinal_settlements(31337)
+        assert opened.get_idempotency_record("old").job_id == job
+        assert [row[10] for row in opened.export_jobs()] == ["settled"]
+        spend(opened, 100, "new")
+
+
+def fake_chain(paid: list[bool]) -> Any:
+    """A node whose only answer about a job is `paid[0]`."""
+    function = lambda *_: SimpleNamespace(call=lambda **_kw: paid[0])  # noqa: E731
+    eth = SimpleNamespace(
+        chain_id=31337,
+        block_number=1_000,
+        get_block=lambda _n: {"number": 1_000, "hash": bytes(32), "timestamp": int(time.time())},
+    )
+    w3 = SimpleNamespace(eth=eth)
+    eth.contract = lambda **_: SimpleNamespace(w3=w3, functions=SimpleNamespace(paidJob=function))
+    return w3
+
+
+def test_a_payment_that_disappears_is_not_shown_as_settled(tmp_path: Path) -> None:  # TEST-066
+    wallet = wallet_at(tmp_path / "w.db", 100)
+    job = spend(wallet, 100)
+    wallet.mark_settled(CHANNEL, job, 40)
+    wallet.reconcile_expired(fake_chain([False]), confirmations=1)
+    assert wallet.export_jobs()[0][10] != "settled" and wallet.get_voucher(CHANNEL, job).status == "delivered"
+    with pytest.raises(DailyLimitError):  # Still counted while the authorization lasts.
+        wallet.check_daily_limit(31337, 61)
+    wallet._db.execute("UPDATE vouchers SET valid_until = ?", (int(time.time()) - 1,))
+    wallet.reconcile_expired(fake_chain([False]), confirmations=1)
+    assert wallet.get_voucher(CHANNEL, job).status == "expired"
+    wallet.check_daily_limit(31337, 100)
+
+
+def test_a_deep_payment_is_not_looked_at_again(tmp_path: Path) -> None:  # TEST-066
+    wallet = wallet_at(tmp_path / "w.db", None)
+    job = spend(wallet, 100)
+    wallet.mark_settled(CHANNEL, job, 40)
+    assert wallet.has_unfinal_settlements(31337)
+    wallet.reconcile_expired(fake_chain([True]), confirmations=1)
+    assert not wallet.has_unfinal_settlements(31337) and wallet.get_voucher(CHANNEL, job).status == "settled"
+
+
+def test_a_node_without_the_final_state_does_not_stop_the_other_jobs(tmp_path: Path) -> None:  # REQ-066
+    wallet = wallet_at(tmp_path / "w.db", None)
+    settled, lapsed = spend(wallet, 100), spend(wallet, 100)
+    wallet.mark_settled(CHANNEL, settled, 40)
+    wallet._db.execute("UPDATE vouchers SET valid_until = ? WHERE job_id = ?", (int(time.time()) - 1, lapsed))
+    w3 = fake_chain([False])
+
+    def paid_job(_channel: bytes, job: bytes) -> Any:
+        def call(**_kw: Any) -> bool:
+            if job == settled:  # Every older block of this node is gone.
+                raise ValueError("missing trie node")
+            return False
+
+        return SimpleNamespace(call=call)
+
+    w3.eth.contract = lambda **_: SimpleNamespace(w3=w3, functions=SimpleNamespace(paidJob=paid_job))
+    wallet.reconcile_expired(w3, confirmations=1)
+    assert wallet.get_voucher(CHANNEL, settled).status == "settled" and wallet.has_unfinal_settlements(31337)
+    assert wallet.get_voucher(CHANNEL, lapsed).status == "expired"

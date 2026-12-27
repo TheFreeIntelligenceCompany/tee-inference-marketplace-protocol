@@ -563,6 +563,11 @@ class ProviderHTTPError(RuntimeError):
         self.code = code if isinstance(code, str) else None
 
 
+DEFAULT_MAX_TOKENS = 1_024  # For a request that names no limit.
+# A provider waits for 15 blocks of a new deposit. Repeat at least this long, whatever the answer's time limit.
+_DEPOSIT_WAIT_SEC = 60.0
+
+
 # The provider refused before it started the work, for a reason that passes. Sending the same voucher
 # and job again is safe, and it is the only way to finish the job without paying for a second one.
 _NOT_STARTED_CODES = frozenset(
@@ -591,7 +596,8 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(send)
     def resend(*args: Any, timeout: float = 120.0, **kwargs: Any) -> Any:
-        give_up = time.monotonic() + timeout
+        start = time.monotonic()
+        waits_for_deposit = False
         pause = 0.25
         busy: ProviderHTTPError | None = None
         while True:
@@ -604,8 +610,14 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
                     raise busy from None
                 raise
             except ProviderHTTPError as exc:
-                if not is_busy(exc) or time.monotonic() + pause >= give_up:
+                limit = timeout
+                if exc.code == "insufficient_confirmations":
+                    limit = max(timeout, _DEPOSIT_WAIT_SEC)
+                if not is_busy(exc) or time.monotonic() + pause >= start + limit:
                     raise
+                if exc.code == "insufficient_confirmations" and not waits_for_deposit:
+                    waits_for_deposit = True
+                    _LOG.warning("Waiting for the deposit to be confirmed on the blockchain.")
                 busy = exc
             time.sleep(pause)
             pause = min(pause * 2, 5.0)
@@ -1502,6 +1514,12 @@ class BuyerWallet:
         for column in ("policy_hash TEXT", "verified_at INTEGER"):
             if column.split()[0] not in pin_cols:
                 self._db.execute(f"ALTER TABLE provider_tls_pins ADD COLUMN {column}")
+
+        # `taken_up`: a second request has this authorization. `settled_final` 0: the payment can still be undone.
+        # NULL in both for older rows, whose settled jobs count as final.
+        for table, column in (("idempotency_records", "taken_up"), ("vouchers", "settled_final")):
+            if column not in {str(r["name"]) for r in self._db.execute(f"PRAGMA table_info({table})")}:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
 
         # Warm in-memory pin cache from persisted provider_tls_pins table.
         pin_rows = self._db.execute(
@@ -3671,6 +3689,21 @@ class BuyerWallet:
             ).fetchone()
         return self._row_to_idempotency(row) if row is not None else None
 
+    def take_up_job(self, idempotency_key: str) -> IdempotencyRecord | None:
+        """Read the record to send it again. From now on `release_unsent_job` keeps it."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "UPDATE idempotency_records SET taken_up = 1 WHERE idempotency_key = ?", (idempotency_key,)
+                )
+                record = self.get_idempotency_record(idempotency_key)
+                self._db.execute("COMMIT")
+                return record
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
     def _check_daily_unlocked(self, chain_id: int, ceiling: int, now: int) -> None:
         """Raise if `ceiling` more would exceed the daily limit. Call inside the voucher transaction."""
         limit = self.daily_micro_usdc
@@ -3804,6 +3837,9 @@ class BuyerWallet:
                     (idempotency_key,),
                 ).fetchone()
                 if existing is not None:
+                    self._db.execute(
+                        "UPDATE idempotency_records SET taken_up = 1 WHERE idempotency_key = ?", (idempotency_key,)
+                    )
                     self._db.execute("COMMIT")
                     rec = self._row_to_idempotency(existing)
                     if rec.request_fingerprint != request_fingerprint:
@@ -3894,10 +3930,18 @@ class BuyerWallet:
                 raise
 
     def release_unsent_job(self, job_id: bytes) -> None:
-        """Forget a voucher that never left this machine. Nobody else has its signature."""
+        """Forget a voucher that never left this machine. Nobody else has its signature.
+
+        Another request, also of another process, may have taken it up and sent it. Then it stays.
+        """
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                if self._db.execute(
+                    "SELECT 1 FROM idempotency_records WHERE job_id = ? AND taken_up IS NOT NULL", (job_id,)
+                ).fetchone():
+                    self._db.execute("COMMIT")
+                    return
                 self._db.execute("DELETE FROM idempotency_records WHERE job_id = ? AND status = 'pending'", (job_id,))
                 self._db.execute("UPDATE vouchers SET status = 'expired' WHERE job_id = ? AND status = 'pending'", (job_id,))
                 self._db.execute("COMMIT")
@@ -4346,7 +4390,7 @@ class BuyerWallet:
                 self._db.execute(
                     """
                     UPDATE vouchers
-                    SET status = 'settled', actual_charge = ?, amount_verified = 1
+                    SET status = 'settled', actual_charge = ?, amount_verified = 1, settled_final = 0
                     WHERE channel_id = ? AND job_id = ?
                       AND (
                           status IN ('pending', 'delivered', 'settled_pending_amount', 'expired')
@@ -4388,6 +4432,41 @@ class BuyerWallet:
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
+
+    def has_unfinal_settlements(self, chain_id: int) -> bool:
+        """Return whether a payment may still be undone by a reorganisation."""
+        with self._lock:
+            return self._db.execute(
+                """
+                SELECT 1 FROM vouchers v JOIN channels c ON c.channel_id = v.channel_id
+                WHERE c.chain_id = ? AND v.status = 'settled' AND v.settled_final = 0 LIMIT 1
+                """,
+                (chain_id,),
+            ).fetchone() is not None
+
+    def _recheck_settled(self, w3: Any, contract: Any, channel_id: bytes, job_id: bytes) -> None:
+        """Mark a payment final once it is deep enough, or the job delivered again if the payment is gone."""
+        try:
+            paid = contract.functions.paidJob(channel_id, job_id)
+            try:
+                final = bool(paid.call(block_identifier=int(w3.eth.get_block("finalized")["number"])))
+            except Exception:  # The node has no `finalized` block, or not its state any more.
+                final = bool(paid.call(block_identifier=max(0, int(w3.eth.block_number) - 100)))
+            if final:
+                change = "settled_final = NULL"
+            elif not paid.call(block_identifier="latest"):
+                change = "status = 'delivered', settled_final = NULL, amount_verified = 1"
+            else:
+                return
+        except Exception as exc:  # This job waits for a later run; the others are not held up.
+            _LOG.warning("Could not check again whether job 0x%s was paid (%s)", job_id.hex(), type(exc).__name__)
+            return
+        with self._lock:
+            self._db.execute(
+                f"UPDATE vouchers SET {change} WHERE channel_id = ? AND job_id = ? "
+                "AND status IN ('settled', 'settled_pending_amount')",
+                (channel_id, job_id),
+            )
 
     def reconcile_expired(
         self,
@@ -4443,13 +4522,13 @@ class BuyerWallet:
             rows = self._db.execute(
                 """
                 SELECT v.channel_id, v.job_id, v.ceiling, v.valid_until, v.status,
-                       v.actual_charge, v.amount_verified, c.contract, c.opened_block
+                       v.actual_charge, v.amount_verified, v.settled_final, c.contract, c.opened_block
                 FROM vouchers v
                 JOIN channels c ON c.channel_id = v.channel_id
                 WHERE c.chain_id = ?
                   AND (
                       v.status IN ('pending', 'delivered', 'settled_pending_amount')
-                      OR (v.status = 'settled' AND v.amount_verified = 0)
+                      OR (v.status = 'settled' AND (v.amount_verified = 0 OR v.settled_final = 0))
                   )
                 """,
                 (rpc_chain_id,),
@@ -4468,6 +4547,13 @@ class BuyerWallet:
                 contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
                 contracts[contract_addr] = contract
 
+            status = str(row["status"])
+            if status == "settled" and row["amount_verified"]:
+                self._recheck_settled(w3, contract, ch_id, jb_id)
+                unpaid = self.get_voucher(ch_id, jb_id).status == "delivered"
+                if unpaid and valid_until <= expiry_ts:
+                    pending_updates.append(("expired", ch_id, jb_id, None))
+                continue
             is_paid = bool(
                 contract.functions.paidJob(ch_id, jb_id).call(block_identifier=anchor_num)
             )
@@ -4514,6 +4600,8 @@ class BuyerWallet:
                     pending_updates.append(("settled_pending_amount", ch_id, jb_id, None))
             elif valid_until <= expiry_ts:
                 pending_updates.append(("expired", ch_id, jb_id, None))
+            elif status == "settled_pending_amount":
+                self._recheck_settled(w3, contract, ch_id, jb_id)
 
         if not pending_updates:
             return {"settled": 0, "settled_pending_amount": 0, "expired": 0}
@@ -4613,7 +4701,7 @@ class BuyerWallet:
         model: str,
         messages: Sequence[Mapping[str, Any]],
         *,
-        max_tokens: int = 256,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float | None = None,
         cache_salt: str | None = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
@@ -4693,7 +4781,7 @@ class BuyerWallet:
         pinned_spki: bytes | None = None
 
         if idem_key is not None:
-            existing = self.get_idempotency_record(idem_key)
+            existing = self.take_up_job(idem_key)
             if existing is not None:
                 if existing.request_fingerprint != request_fingerprint:
                     raise IdempotencyConflictError(
@@ -6119,7 +6207,7 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
 
         # 0. Check logical-request idempotency BEFORE issuing any new payable voucher.
         if idempotency_key is not None:
-            existing = self.server.wallet.get_idempotency_record(idempotency_key)
+            existing = self.server.wallet.take_up_job(idempotency_key)
             if existing is not None:
                 if existing.request_fingerprint != request_fingerprint:
                     self._send_error_json(
@@ -6553,7 +6641,7 @@ class BuyerProxyServer(ThreadingHTTPServer):
         wallet: BuyerWallet,
         api_key: str,
         *,
-        default_max_tokens: int = 256,
+        default_max_tokens: int = DEFAULT_MAX_TOKENS,
         voucher_ttl: int = 7200,
         provider_timeout: float = 120.0,
         provider_caller: Callable[..., dict[str, Any]] = default_provider_infer,

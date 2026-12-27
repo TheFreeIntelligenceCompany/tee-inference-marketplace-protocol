@@ -968,14 +968,17 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                 v_exp_8453, _ = w.authorize_job(ch_b, ceiling=100, valid_until=now + 50)
 
                 class _FakePaidFn:
+                    def __init__(self, paid: bool) -> None:
+                        self.paid = paid
+
                     def call(self, block_identifier: Any = None) -> bool:
-                        return False
+                        return self.paid
 
                 class _FakeContract:
                     class functions:
                         @staticmethod
                         def paidJob(ch: bytes, jb: bytes) -> _FakePaidFn:
-                            return _FakePaidFn()
+                            return _FakePaidFn(jb == voucher_a.job)  # A settled job stays paid.
 
                 class _FakeEth:
                     chain_id = 31337

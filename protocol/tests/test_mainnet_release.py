@@ -26,7 +26,6 @@ TARGETS = (
     "skills/timp/SKILL.md",
     "macos/Sources/TIMPPrivateChat/Config.swift",
     "demo-faucet-vercel/api/relay.js",
-    "protocol/timp/sdk.py",
 )
 
 
@@ -76,6 +75,8 @@ def test_apply_writes_all_five_registers_to_every_client(tmp_path: Path) -> None
             if rel.endswith("setup.sh"):  # Typo's own default model is another one.
                 assert f'MODEL="${{TIMP_MODEL:-Maker/Model-{offset}}}"' in text
                 assert '--provider timp --model "$MODEL"' in text
+        page = (tmp_path / "demo/index.html").read_text("utf-8")  # The SDK example has its own copy.
+        assert all(f'"{name[7:]}":["{value}"]' in page for name, value in pins.items())
         assert _apply(tmp_path, config, "--check").returncode == 0
 
 
@@ -116,7 +117,6 @@ def _client_pins() -> dict[str, dict[str, str]]:
     patterns = {
         "demo/timp-web3-chat.js": lambda r: rf'pinned{r.capitalize()}:\s*"([^"]*)"',
         "macos/Sources/TIMPPrivateChat/Config.swift": lambda r: rf'static let pinned{r.upper()} = "([^"]*)"',
-        "protocol/timp/sdk.py": lambda r: rf'"{r}": \[\s*"([^"]*)"',
         "demo/setup.sh": lambda r: rf'"{r}":\["([^"]*)"\]',
         "skills/timp/scripts/setup.sh": lambda r: rf'"{r}":\["([^"]*)"\]',
         "skills/timp/SKILL.md": lambda r: rf"Pinned Intel TDX {r.upper()}:\*\* `([^`]*)`",
