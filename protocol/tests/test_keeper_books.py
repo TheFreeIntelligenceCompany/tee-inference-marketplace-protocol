@@ -421,7 +421,7 @@ def test_the_last_provider_can_be_removed_and_added_again(tmp_path: Path, caplog
 def test_statement_for_a_period(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     def line(day: int, job: str | None, amount: int = 1_500_000, provider: str = "=cmd") -> str:
         row = {"time": day * 86_400 + 60, "provider": provider, "payee": "0xP", "channel": "0x1", "job": job,
-               "amount_micro_usdc": amount, "tx": "0x2", "gas_cost_wei": 10**15}  # fmt: skip
+               "amount_micro_usdc": amount, "tx": "0x2", "gas_cost_wei": 10**15 + (job == "b")}  # fmt: skip
         return json.dumps(row)
 
     ledger = tmp_path / "ledger.jsonl"  # Days 20000 to 20002 are 2024-10-04 to 2024-10-06.
@@ -431,7 +431,7 @@ def test_statement_for_a_period(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert keeper_module.main(command) == 0
     shown = capsys.readouterr()
     assert list(csv.reader(io.StringIO(shown.out)))[1:] == [
-        ["'=cmd", "0xP", "1", "1.50", "0.002000", "2024-10-05 00:01 UTC", "2024-10-05 00:01 UTC"]
+        ["'=cmd", "0xP", "1", "1.50", "0.002000000000000001", "2024-10-05 00:01 UTC", "2024-10-05 00:01 UTC"]
     ]
     assert "line 5" in shown.err
 

@@ -6190,7 +6190,8 @@ def _print_statement(path: Path, since: date | None, until: date | None) -> None
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["provider", "payee", "jobs", "settled_usdc", "gas_eth", "first_time", "last_time"])
     for (provider, payee), (jobs, amount, gas, first, last) in sorted(totals.items()):
-        gas_eth = f"{Decimal(gas).scaleb(-18):.6f}"
+        whole, wei = divmod(gas, 10**18)  # Exact: one job costs less than 0.000001 ETH.
+        gas_eth = f"{whole}.{wei:018d}".rstrip("0").rstrip(".")
         out.writerow([cell(provider), cell(payee), jobs, usdc(amount), gas_eth, when(first), when(last)])
 
 
