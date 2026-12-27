@@ -214,7 +214,9 @@ async function openPage({ intel = false, context } = {}) {
     else json = await enclave.infer(route.request().postDataJSON());
     await route.fulfill({ json, headers: cors });
   });
+  const signed = [];
   await page.exposeFunction("walletRequest", async ({ method, params }) => {
+    if (method === "eth_signTypedData_v4") signed.push(params[1]);
     if (method === "eth_requestAccounts" || method === "eth_accounts") return [buyer.address];
     if (method === "eth_chainId") return "0x2105";
     if (method === "eth_signTypedData_v4") {
@@ -229,7 +231,7 @@ async function openPage({ intel = false, context } = {}) {
   });
   await page.goto(origin);
   await page.waitForFunction(() => !document.querySelector("#w3-attest-client-pk").textContent.includes("Generating"));
-  return { page, ctx, enclave, net, problems, external };
+  return { page, ctx, enclave, net, problems, external, signed };
 }
 
 const text = (page, sel) => page.locator(sel).innerText();
@@ -245,11 +247,14 @@ const verify = async (page) => {
 const storageKey = `timp_web_channels_v1_${buyer.address.toLowerCase()}`;
 const stored = (page) => page.evaluate((k) => JSON.parse(localStorage.getItem(k) || "[]"), storageKey);
 
-async function connected(options) {
+/** `quote` changes the enclave's quote; `fund` changes the chain before the wallet connects. */
+async function connected({ quote, fund, ...options } = {}) {
   const env = await openPage(options);
+  if (quote) env.enclave.tamper = { quote };
   assert.match(await verify(env.page), /^Verified/i);
   const reader = await env.page.evaluate(() => JSON.parse(localStorage.getItem("timp_web_x25519_keypair_v1")).pk);
   env.net.add(hex32("c1"), env.enclave.meter.address, reader);
+  fund?.(env.net.channels, env.net.add, env.enclave.meter.address, reader);
   await env.page.click("#w3-connect-btn");
   await until(env.page, "#w3-bal-chan-meta", /^of /);
   return env;
@@ -348,6 +353,35 @@ test("channels are merged across tabs and rebuilt from Funded events", async () 
   assert.deepEqual((await stored(a.page)).map((c) => c.id).sort(), [hex32("c1"), hex32("c2")]);
   await context.close();
 });
+
+test("a nearly empty first channel is passed over for one that can pay", async () => {
+  const { page, ctx } = await connected({
+    fund: (channels, add, meter, reader) => {
+      channels.get(hex32("c1")).deposited = 10n;
+      add(hex32("c2"), meter, reader, 73_023_901);
+    },
+  });
+  await page.waitForFunction(([k]) => JSON.parse(localStorage.getItem(k) || "[]").length === 2, [storageKey]);
+  assert.match(await send(page), /Decrypted locally/);
+  assert.equal((await stored(page)).find((c) => c.id === hex32("c2")).localSpentMicro, 150);
+  await ctx.close();
+});
+
+// The shipped enclave keeps 300 seconds for the keeper, and the model may work for 120.
+for (const [left, expected, signatures] of [
+  [415, /about to expire/, 0],
+  [500, /Decrypted locally/, 1],
+]) {
+  test(`a channel that ends in ${left} seconds ${signatures ? "is used" : "is refused before the wallet is asked"}`, async () => {
+    const env = await connected({ quote: { min_margin_seconds: 300 } });
+    env.net.channels.get(hex32("c1")).deadline = Math.floor(Date.now() / 1000) + left;
+    await env.page.click("#w3-connect-btn"); // reads the channel again
+    await env.page.waitForFunction(() => !/1h|59m/.test(document.querySelector("#w3-bal-chan-meta").innerText));
+    assert.match(await send(env.page), expected);
+    assert.equal(env.signed.length, signatures);
+    await env.ctx.close();
+  });
+}
 
 // The same digest is asserted in the Python tests, so both sides hash the same bytes.
 test("report_data matches the shared timp.attest.v2 test vector", async () => {

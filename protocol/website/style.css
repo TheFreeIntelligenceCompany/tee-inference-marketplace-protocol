@@ -73,7 +73,11 @@ input[aria-invalid="true"] { border-color: var(--err-ink); }
 .card > label { display: block; margin-bottom: 6px; }
 .card > p:last-child { margin: 16px 0 0; }
 #bond-hint { margin: 6px 0 14px; }
-#bond-hint.bad { color: var(--err-ink); }
+#bond-hint.bad, #busy.bad { color: var(--err-ink); }
+.calc label, .calc select, .calc input { display: block; }
+.calc label { margin-bottom: 6px; }
+.calc select, .calc input { margin-bottom: 14px; }
+#price-hint { margin: -8px 0 14px; }
 .facts { display: grid; grid-template-columns: minmax(150px, 260px) minmax(0, 1fr); margin: 0; border-bottom: 1px solid var(--line); max-width: 720px; }
 .facts:empty { border: 0; }
 .facts dt, .facts dd { margin: 0; padding: 10px 12px 10px 0; border-top: 1px solid var(--line); font-size: 14px; }
