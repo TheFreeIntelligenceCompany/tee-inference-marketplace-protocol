@@ -35,6 +35,7 @@ from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 from web3.exceptions import Web3Exception
+from web3.logs import DISCARD
 
 from timp.buyer import (
     BlockedSoftwareError,
@@ -92,6 +93,7 @@ BLOCKLIST_SECONDS = 60.0
 BLOCKLIST_TIMEOUT = 5.0
 MAX_BLOCKLIST_AGE = 600.0  # While the blockchain node fails, an earlier answer is good for this long.
 DEFAULT_MAX_PRICE = 100_000_000  # Also the default in `TimpConfig`.
+CHECK_ALL_SECONDS = 170.0  # `check --all` ends within 3 minutes, reading and printing included.
 
 _LISTING = {
     "name": "listing",
@@ -130,6 +132,10 @@ MARKET_ABI: list[dict[str, Any]] = [
     _fn("prune", [("id", "uint256")]),
     _fn("withdraw", [("id", "uint256"), ("to", "address")]),
     _fn("get", [("id", "uint256")], [_LISTING], view=True),
+    _fn("nextId", [], ["uint256"], view=True),
+    _fn("accruedFees", [], ["uint256"], view=True),
+    _fn("feeRecipient", [], ["address"], view=True),
+    _fn("sweepFees", []),
     _fn("count", [("model", "bytes32")], ["uint256"], view=True),
     _fn("feeFor", [("bond", "uint128")], ["uint256"], view=True),
     _fn("minBond", [], ["uint128"], view=True),
@@ -159,6 +165,11 @@ _CONTRACT_ERRORS = {
     "BondLocked": "the bond is locked until 7 days after the listing leaves the market",
     "TransferFailed": "the token transfer failed; check the USDC balance and the receiving address",
 }
+_FEE_ABI = [  # The creator's side of the payment contract.
+    _fn("feeRecipient", [], ["address"], view=True),
+    _fn("credit", [("owner", "address")], ["uint256"], view=True),
+    _fn("withdraw", []),
+]
 _TOKEN_ABI = [
     _fn("approve", [("spender", "address"), ("amount", "uint256")], ["bool"]),
     _fn("allowance", [("owner", "address"), ("spender", "address")], ["uint256"], view=True),
@@ -406,6 +417,7 @@ class MarketPolicy:
 
     JSON fields:
       chain_id, contract   the payment contract the approved software must use
+      market               optional ProviderMarket contract, for commands that are not given one
       models               {name: {"compose": text with @PROVIDER@ and @RATES@, "app_compose": {...}}},
                            or a list of such versions for a name, the newest first
       platforms            [{"mrtd", "rtmr0", "rtmr1", "rtmr2"}], each approved as a set
@@ -417,11 +429,12 @@ class MarketPolicy:
     """
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        known = {"chain_id", "contract", "models", "platforms", "gpus", "ppids", "min_bond", "blocklist", "allow_private_hosts"}
+        known = {"chain_id", "contract", "models", "platforms", "gpus", "ppids", "min_bond", "blocklist", "allow_private_hosts", "market"}
         if set(data) - known:
             raise ValueError(f"unknown market policy fields: {sorted(set(data) - known)}")
         self.chain_id = int(data["chain_id"])
         self.contract = to_checksum_address(data["contract"])
+        self.market = to_checksum_address(data["market"]) if "market" in data else None
         self.min_bond = int(data.get("min_bond", 0))
         self.blocklist = to_checksum_address(data["blocklist"]) if "blocklist" in data else None
         self.allow_private_hosts = data.get("allow_private_hosts", False) is True
@@ -800,6 +813,7 @@ class MarketRegistry(ProviderRegistry):
         self._blocklist_read = self._blocklist_next = -math.inf
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
         self._named: set[str] = set()  # Checked only because a request named them. Others do not use them.
+        self._unlisted: set[str] = set()  # Tried before listing. Nothing about them is recorded.
         self.last_search: dict[str, str] = {}  # What the last search for a model found, in words.
         self._faults = 0  # Since the last answer.
         self._proven_first = False
@@ -938,9 +952,23 @@ class MarketRegistry(ProviderRegistry):
                 self._background[model] = threading.Thread(target=refresh, daemon=True, name="timp-market-refresh")
                 self._background[model].start()
 
-    def check_url(self, model: str, url: str) -> ProviderEntry:
+    def check_url(self, model: str, url: str, unlisted: bool = False) -> ProviderEntry:
+        """Check a named machine. `unlisted` accepts one without a listing, so that it can be tried first."""
         url = clean_url(url)
         self.read_blocklist()
+        if unlisted:
+            terms = self.policy.check_machine(url, epoch_nonces(self.w3)[0])
+            self._refuse_blocked(terms.approvals & self._blocked)
+            if terms.model != model:
+                raise ValueError(f"{url} serves {terms.model!r}, not {model!r}; ask it for its own model")
+            if max(terms.rates) > self.max_price:
+                raise ValueError(
+                    f"{url} asks {_usdc(max(terms.rates))} per million tokens, above your limit of "
+                    f"{_usdc(self.max_price)}; raise the limit to use it"
+                )
+            self._unlisted.add(url)
+            return self._entry(url, "unlisted", model, terms, priority=0)
+        self._unlisted.discard(url)
         listings = []
         for listing in read_listings(self.w3, self.market, model):
             if listing.bond < self.policy.min_bond:
@@ -1104,8 +1132,14 @@ class MarketRegistry(ProviderRegistry):
         self._approvals[terms.meter] = terms.approvals
         _, payee_failures, retry_at = self.history.get(f"payee:{terms.provider}")
         spoiled_until = retry_at + PAYEE_FAILURE_SECONDS
+        # The payee is measured, so neither a new name nor a restart gives a clean record. It is forgotten
+        # after a day, because a thief with the payee's daily key can spoil it with a machine of its own.
+        priority = max(self.history.get(url)[1], payee_failures if spoiled_until > time.time() else 0)
+        return self._entry(url, f"market:{listing.id}", model, terms, priority)
+
+    def _entry(self, url: str, provider_id: str, model: str, terms: AttestedTerms, priority: int) -> ProviderEntry:
         return ProviderEntry(
-            provider_id=f"market:{listing.id}",
+            provider_id=provider_id,
             url=url,
             models=[model],
             chain_id=self.policy.chain_id,
@@ -1114,9 +1148,7 @@ class MarketRegistry(ProviderRegistry):
             expected_meter_address=terms.meter,
             price_per_1m_input_micro_usdc=max(terms.rates[:2]),
             price_per_1m_output_micro_usdc=max(terms.rates[2:]),
-            # The payee is measured, so neither a new name nor a restart gives a clean record. It is forgotten
-            # after a day, because a thief with the payee's daily key can spoil it with a machine of its own.
-            priority=max(self.history.get(url)[1], payee_failures if spoiled_until > time.time() else 0),
+            priority=priority,
             **{f"expected_{r}": v for r, v in terms.registers.items()},
         )
 
@@ -1133,6 +1165,8 @@ class MarketRegistry(ProviderRegistry):
         self._failed(entry.url, current, new_keys)
 
     def _failed(self, url: str, entries: Sequence[ProviderEntry], new_keys: bool = False) -> None:
+        if clean_url(url) in self._unlisted:
+            return
         self._faults += 1
         cooldown = self.history.failed(clean_url(url), restarted=new_keys)
         for entry in entries:
@@ -1145,6 +1179,8 @@ class MarketRegistry(ProviderRegistry):
         self._failed(url, [e for e in self.entries if e.url == url])
 
     def mark_healthy(self, url: str) -> None:
+        if clean_url(url) in self._unlisted:
+            return
         self._faults = 0
         self.history.succeeded(clean_url(url))
         for entry in self.entries:
@@ -1233,23 +1269,161 @@ def _drain(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, wait:
                 raise
 
 
-def _software(w3: Any, policy: MarketPolicy, to_block: Sequence[str]) -> int:
-    if policy.blocklist is None:
+def _software(w3: Any, policies: Mapping[str, MarketPolicy], to_block: Sequence[str]) -> int:
+    first = next(iter(policies.values()))
+    if first.blocklist is None:
         raise ValueError("this policy names no blocklist")
-    names = {Web3.to_hex(i): name for i, name in policy.approvals.items()}
+    if any((p.chain_id, p.blocklist) != (first.chain_id, first.blocklist) for p in policies.values()):
+        raise ValueError("these policy files name different chains or blocklists; give files of one market")
+    approvals: dict[bytes, str] = {}
+    for path, policy in policies.items():
+        for item_id, name in policy.approvals.items():
+            # Two files both have a "version 1", so say which one is meant.
+            approvals.setdefault(item_id, f"{name} ({Path(path).name})" if len(policies) > 1 else name)
+    names = {Web3.to_hex(i): name for i, name in approvals.items()}
     if unknown := [i for i in to_block if i not in names]:
-        raise ValueError(f"the policy approves nothing with the ID {unknown[0]}")
+        raise ValueError(
+            f"the policy approves nothing with the ID {unknown[0]}; add the older policy file that contains it "
+            "with another --policy"
+        )
     if to_block:
-        contract = w3.eth.contract(address=policy.blocklist, abi=BLOCKLIST_ABI)
+        contract = w3.eth.contract(address=first.blocklist, abi=BLOCKLIST_ABI)
         print("This cannot be undone. Every buyer whose policy approves these will stop using them:")
         for item in to_block:
             print(f"  {names[item]}")
-        print(f"Send from the owner of the blocklist:\nTo: {policy.blocklist}\nValue: 0")
+        print(f"Send from the owner of the blocklist:\nTo: {first.blocklist}\nValue: 0")
         print(f"Data: {contract.encode_abi('blockSoftware', [[Web3.to_bytes(hexstr=i) for i in to_block]])}")
         return 0
-    blocked = {Web3.to_hex(i) for i in read_blocked(w3, policy.blocklist, list(policy.approvals))}
+    blocked = {Web3.to_hex(i) for i in read_blocked(w3, first.blocklist, list(approvals))}
     for item, name in names.items():
         print(f"{item}\t{'BLOCKED' if item in blocked else 'approved'}\t{name}")
+    return 0
+
+
+def _printable(text: str) -> str:
+    """A stranger chooses some of the text of an error."""
+    return "".join(c for c in text if c.isprintable())[:200]
+
+
+def _check_listed(w3: Any, market: str, policy: MarketPolicy, model: str) -> int:
+    """Run a buyer's checks on every current listing of `model`. Return 0 if at least one passes."""
+    deadline = time.monotonic() + CHECK_ALL_SECONDS
+    if model not in policy.models:
+        raise ValueError(f"the policy approves no software for {model!r}; use a model that it names")
+    policy.require_tools()
+    listings = sorted(read_listings(w3, market, model, sample=False), key=lambda item: item.id)
+    blocked = read_blocked(w3, policy.blocklist, list(policy.approvals)) if policy.blocklist else frozenset()
+    nonce = epoch_nonces(w3)[0]
+    cap = os.environ.get("TIMP_MAX_PRICE_PER_1M_USD", "").strip()
+    max_price = round(float(cap) * 1_000_000) if cap else DEFAULT_MAX_PRICE
+
+    addresses: dict[int, str] = {}
+    for item in listings:
+        try:
+            addresses[item.id] = clean_url(item.url)
+        except ValueError:
+            continue
+    todo: queue.Queue[str] = queue.Queue()
+    done: queue.Queue[tuple[str, AttestedTerms | Exception]] = queue.Queue()
+    urls = dict.fromkeys(addresses.values())
+    for url in urls:
+        todo.put(url)
+
+    def work() -> None:
+        while time.monotonic() < deadline:
+            try:
+                url = todo.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                done.put((url, policy.check_machine(url, nonce)))
+            except Exception as exc:
+                done.put((url, exc))
+
+    print(f"Checking {len(urls)} addresses.", file=sys.stderr)
+    for _ in range(min(WAVE, len(urls))):
+        # Daemon threads, so that a stuck check cannot keep the command from ending.
+        threading.Thread(target=work, daemon=True, name="timp-check-all").start()
+    results: dict[str, AttestedTerms | Exception] = {}
+    while len(results) < len(urls):
+        try:
+            url, result = done.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        results[url] = result
+
+    def verdict(item: Listing) -> str:
+        if item.id not in addresses:
+            return "failed: provider URL must be plain https://host[:port]"
+        terms = results.get(addresses[item.id])
+        if terms is None:
+            return "failed: not checked in time"
+        if isinstance(terms, Exception):
+            return f"failed: {_printable(str(terms) or type(terms).__name__)}"
+        if found := terms.approvals & blocked:
+            return f"blocked: {_printable('; '.join(policy.approvals[i] for i in found))}"
+        if (item.provider, item.rates, model) != (terms.provider, terms.rates, terms.model):
+            return "failed: the listing does not match the machine's own payee, price and model"
+        if item.bond < policy.min_bond:
+            return "failed: the bond is below what the policy asks for"
+        if max(item.rates) > max_price:
+            return "failed: the price is above the buyer's limit"
+        return "ok"
+
+    counts = {"ok": 0, "failed": 0, "blocked": 0}
+    for item in listings:
+        text = verdict(item)
+        counts[text.split(":")[0]] += 1
+        print(f"{item.id}\t{_printable(addresses.get(item.id, '(unsafe address)'))}\t{item.provider}\t{text}")
+    print(f"{len(listings)} listings: {counts['ok']} ok, {counts['failed']} failed, {counts['blocked']} blocked.")
+    return 0 if counts["ok"] else 1
+
+
+def _mine(w3: Any, contract: Any, owner: str) -> int:
+    """Show every listing of `owner` that still holds a bond. Listings that left are in no page."""
+    block = w3.eth.get_block("latest")
+    at, now = {"block_identifier": block["number"]}, block["timestamp"]
+    ids = range(1, int(contract.functions.nextId().call(**at)))
+    with ThreadPoolExecutor(8) as pool:
+        every = pool.map(lambda i: Listing.from_chain(i, contract.functions.get(i).call(**at)), ids)
+        found = [item for item in every if item.provider == owner and item.bond]
+    for item in found:
+        action = "renew"
+        if item.unlock_at:
+            action = "withdraw"
+            state = f"left the market, bond {'locked until' if item.unlock_at > now else 'free since'} {_day(item.unlock_at)}"
+        elif item.paid_until < now:
+            state = f"EXPIRED {_day(item.paid_until)}"
+        else:
+            state = f"listed, paid until {_day(item.paid_until)}"
+        command = f"timp market {action} {item.id} --private-key-file KEY"
+        if not item.unlock_at and item.paid_until > now + 30 * 86_400:
+            command = f"from {_day(item.paid_until - 30 * 86_400)}: {command}"
+        print(f"{item.id}\t{_safe_url(item)}\t{state}\tbond {_usdc(item.bond)}\tnext: {command}")
+    if not found:
+        print(f"{owner} has no listing that still holds a bond.")
+    return 0
+
+
+def _fees(w3: Any, market: Any, channels: Any) -> int:
+    """Show both kinds of fee of the creator, and the transactions that move them."""
+    at = {"block_identifier": w3.eth.block_number}
+    recipient = market.functions.feeRecipient().call(**at)
+    other = channels.functions.feeRecipient().call(**at)
+    if recipient != other:
+        raise ValueError(
+            f"the market pays its fees to {recipient}, but the payment contract to {other}; "
+            "check --market and --contract"
+        )
+    for title, contract, function, amount, sender in (
+        ("Listing fees that wait in the market", market, "sweepFees",
+         market.functions.accruedFees().call(**at), "Anybody can send it."),
+        ("Share of answers that waits in the payment contract", channels, "withdraw",
+         channels.functions.credit(recipient).call(**at), f"Only {recipient} can send it."),
+    ):  # fmt: skip
+        print(f"{title}, for {recipient}: {_usdc(amount)}")
+        if amount:
+            print(f"To: {contract.address}\nValue: 0\nData: {contract.encode_abi(function, [])}\n{sender}")
     return 0
 
 
@@ -1260,8 +1434,10 @@ def daily_key(w3: Any, market: str, owner: str) -> str:
 
 
 def explain_error(exc: BaseException) -> str:
-    """Turn a contract error code into a sentence."""
-    text = str(exc)
+    """Turn a contract error code into a sentence, and keep the node's address out of it."""
+    from timp.client import error_text  # The client imports this module.
+
+    text = error_text(exc)
     for name, meaning in _CONTRACT_ERRORS.items():
         if Web3.to_hex(keccak(text=f"{name}()")[:4]) in text:
             return meaning
@@ -1283,12 +1459,45 @@ def _runs_out(items: Sequence[Listing], now: int, days: int | None) -> bool:
     )
 
 
-def _describe(item: Listing) -> str:
+def _amount(micro: int) -> str:
+    """USDC with at least 2 and at most 6 decimals."""
+    whole, part = divmod(micro, 1_000_000)
+    return f"{whole}.{f'{part:06d}'.rstrip('0').ljust(2, '0')}"
+
+
+def _usdc(micro: int) -> str:
+    return f"{_amount(micro)} USDC"
+
+
+def _prices(rates: Sequence[int]) -> str:
+    """Input, cached input, output, reasoning."""
+    return ",".join(map(_amount, rates))
+
+
+def _bond(raw: str) -> int:
+    """Read `--bond` in USDC and return micro-USDC."""
+    match = re.fullmatch(r"([0-9]{1,33})(?:\.([0-9]{1,6}))?", raw)
+    units = int(match[1]) * 1_000_000 + int((match[2] or "").ljust(6, "0")) if match else 0
+    if not match or not 0 < units < 2**128:
+        raise ValueError(f"--bond {raw[:50]} is not an amount; give USDC with at most 6 decimals, such as 100 or 100.50")
+    if match[2] is None and units >= 1_000_000 * 1_000_000:
+        old = int(match[1])  # Older versions took micro-USDC.
+        raise ValueError(
+            f"--bond {raw} is {_usdc(units)} now and was {_usdc(old)} in older versions; "
+            f"write {raw}.00 for the first or {_amount(old)} for the second"
+        )
+    return units
+
+
+def _safe_url(item: Listing) -> str:
     try:
-        url = clean_url(item.url)
+        return clean_url(item.url)
     except ValueError:
-        url = "(unsafe address)"
-    return f"{item.id}\t{url}\t{','.join(map(str, item.rates))}\tbond {item.bond}\t{item.provider}"
+        return "(unsafe address)"
+
+
+def _describe(item: Listing) -> str:
+    return f"{item.id}\t{_safe_url(item)}\t{_prices(item.rates)}\tbond {_usdc(item.bond)}\t{item.provider}"
 
 
 def _payout_address(raw: str) -> str:
@@ -1312,18 +1521,25 @@ def add_cli(subparsers: Any) -> None:
     parser = subparsers.add_parser("market", help="List, check and manage open-market providers.")
     actions = parser.add_subparsers(dest="action", required=True)
 
-    def action(name: str, text: str, *, sends: bool = False, policy: bool = False) -> argparse.ArgumentParser:
+    def action(name: str, text: str, *, sends: bool = False) -> argparse.ArgumentParser:
         p = actions.add_parser(name, help=text)
         # SUPPRESS keeps a value that was given before the word `market`.
         p.add_argument("--rpc-url", default=argparse.SUPPRESS, help="Or TIMP_RPC_URL.")
         p.add_argument("--market", default=argparse.SUPPRESS, help="ProviderMarket address, or TIMP_MARKET_ADDRESS.")
-        if policy:
-            p.add_argument("--policy", default=argparse.SUPPRESS, help="Market policy file, or TIMP_MARKET_POLICY.")
+        p.add_argument(
+            "--policy", default=argparse.SUPPRESS, action="append" if name == "software" else "store",
+            help="Market policy file, or TIMP_MARKET_POLICY. It supplies the market and payment contract it names."
+            + (" Repeat it to include earlier policies." if name == "software" else ""),
+        )  # fmt: skip
         if sends:
             p.add_argument("--private-key-file", required=True, help="File with the private key that signs.")
         return p
 
-    p = action("list", "Show listings for a model. Listings are not checked.")
+    p = action(
+        "list",
+        "Show listings for a model, prices in USDC per million tokens (input, cached input, output, reasoning). "
+        "Listings are not checked.",
+    )
     p.add_argument("model")
     p.add_argument("--owner", help="Only this provider's listings, expired ones included.")
     shown = action("show", "Show one listing: its state, expiry date and bond.")
@@ -1334,14 +1550,20 @@ def add_cli(subparsers: Any) -> None:
             help="Exit with code 1 if the fee ends within N days, or if there is no such listing any more. "
             "With several listings of one model, use `show ID` for each: `list` cannot miss a removed one.",
         )  # fmt: skip
-    p = action("check", "Run every buyer check against a machine.", policy=True)
-    p.add_argument("url")
-    p = action("software", "Show what the policy approves, and what has been blocked since.", policy=True)
+    p = action("check", "Run every buyer check against a machine, or with --all against every listing of a model.")
+    p.add_argument("url", nargs="?")
+    p.add_argument("--all", dest="all_model", metavar="MODEL", help="Check all current listings of this model.")
+    p = action("mine", "Show every listing of an owner that still holds a bond, and what to do next. Needs no key.")
+    p.add_argument("--owner", required=True, help="Address that owns the listings.")
+    p = action("fees", "Show the creator's fees that wait, and the transactions that move them. Needs no key.")
+    p.add_argument("--contract", default=argparse.SUPPRESS, help="DeliveryChannel address, or TIMP_CONTRACT_ADDRESS.")
+    p = action("software", "Show what the policy approves, and what has been blocked since.")
     p.add_argument("--block", nargs="+", metavar="ID", default=[], help="Print the transaction that blocks these.")
-    p = action("register", "Check a machine, then list it.", sends=True, policy=True)
+    p = action("register", "Check a machine, then list it.", sends=True)
     p.add_argument("url")
-    p.add_argument("--bond", type=int, required=True, help="Bond in micro-USDC, returned after you leave.")
-    p = action("update", "Check a machine, then change a listing to match it.", sends=True, policy=True)
+    p.add_argument("--bond", required=True, help="Bond in USDC, such as 100 or 100.50. Returned after you leave.")
+    p.add_argument("--dry-run", action="store_true", help="Make every check and show the cost. Send nothing.")
+    p = action("update", "Check a machine, then change a listing to match it.", sends=True)
     p.add_argument("id", type=int)
     p.add_argument("url")
     for name, text in (
@@ -1349,7 +1571,10 @@ def add_cli(subparsers: Any) -> None:
         ("exit", "Leave the market now. Needs the owner's key."),
         ("prune", "Remove a listing that expired more than 14 days ago."),
     ):
-        action(name, text, sends=True).add_argument("id", type=int)
+        p = action(name, text, sends=True)
+        p.add_argument("id", type=int)
+        if name == "renew":
+            p.add_argument("--dry-run", action="store_true", help="Make every check and show the cost. Send nothing.")
     p = action(
         "raise",
         "Raise the bond of a current listing. The fee covers the added part for the time that is paid already, and "
@@ -1357,7 +1582,8 @@ def add_cli(subparsers: Any) -> None:
         sends=True,
     )
     p.add_argument("id", type=int)
-    p.add_argument("--bond", type=int, required=True, help="The new total bond in micro-USDC.")
+    p.add_argument("--bond", required=True, help="The new total bond in USDC, such as 250 or 250.50.")
+    p.add_argument("--dry-run", action="store_true", help="Make every check and show the cost. Send nothing.")
     p.add_argument("--owner", help="Owner of the listing. Required with a daily key, because the bond will be the owner's.")
     p.add_argument("--pay-30-days", action="store_true", help="Raise now, although less than 29 days are left.")
     p = action(
@@ -1367,7 +1593,7 @@ def add_cli(subparsers: Any) -> None:
         sends=True,
     )
     p.add_argument("key", metavar="ADDRESS", help="Address of the daily key, or `none` to remove it.")
-    p = action("drain", "Stop taking work, so that the machine can be restarted.", sends=True, policy=True)
+    p = action("drain", "Stop taking work, so that the machine can be restarted.", sends=True)
     p.add_argument("url")
     p.add_argument("--wait", action="store_true", help="Return only when all jobs are settled.")
     p = action("collect", "Move settled earnings to your wallet.", sends=True)
@@ -1381,18 +1607,45 @@ def add_cli(subparsers: Any) -> None:
 def run_cli(args: argparse.Namespace) -> int:
     from timp.buyer import _read_secret_file
 
-    needs = {"rpc_url": "TIMP_RPC_URL", "market": "TIMP_MARKET_ADDRESS"}
-    if args.action in ("check", "software", "register", "update", "drain"):
-        needs["policy"] = "TIMP_MARKET_POLICY"
-    if args.action == "collect":
-        needs["contract"] = "TIMP_CONTRACT_ADDRESS"
-    for name, variable in needs.items():
-        value = getattr(args, name, None) or os.environ.get(variable)
-        if not value:
-            raise ValueError(f"--{name.replace('_', '-')} or {variable} is required")
-        setattr(args, name, value)
+    if args.action == "check" and bool(args.url) == bool(args.all_model):
+        raise ValueError("give either a URL or --all MODEL")
+    if getattr(args, "bond", None) is not None:
+        args.bond = _bond(args.bond)
+    paths = getattr(args, "policy", None) or getattr(args, "market_policy", None) or os.environ.get("TIMP_MARKET_POLICY")
+    paths = [paths] if isinstance(paths, str) else paths or []
+    policies = {path: MarketPolicy.load(path) for path in paths}
+    policy = next(iter(policies.values()), None)
+    missing: list[str] = []
+
+    def setting(name: str, variable: str, named: str | None = None) -> str:
+        """The value of a flag or variable, or else what the policy names. They must agree."""
+        flag = name.replace("_", "-")
+        given = getattr(args, name, None) or os.environ.get(variable)
+        if given and named and _address(given) != named:
+            raise ValueError(f"--{flag} or {variable} is {given}, but the policy names {named}; correct one of them")
+        if not (given or named):
+            missing.append(f"--{flag} or {variable} is required")
+        return str(given or named or "")
+
+    args.rpc_url = setting("rpc_url", "TIMP_RPC_URL")
+    if args.action != "software":
+        args.market = setting("market", "TIMP_MARKET_ADDRESS", policy.market if policy else None)
+    if args.action in ("collect", "fees"):
+        args.contract = setting("contract", "TIMP_CONTRACT_ADDRESS", policy.contract if policy else None)
+    if policy is None and args.action in ("check", "software", "register", "update", "drain"):
+        missing.append("--policy or TIMP_MARKET_POLICY is required")
+    if missing:
+        raise ValueError("; ".join(missing))
+    expected = getattr(args, "expected_chain_id", None) or os.environ.get("TIMP_EXPECTED_CHAIN_ID")
+    if policy and expected and int(expected) != policy.chain_id:
+        raise ValueError(f"the expected chain is {expected}, but the policy names {policy.chain_id}; correct one of them")
     w3 = Web3(Web3.HTTPProvider(args.rpc_url))
     chain = int(w3.eth.chain_id)
+    want = policy.chain_id if policy else int(expected or chain)
+    if chain != want:
+        raise ValueError(f"expected a different chain: {want}, but the node is on chain {chain}; check --rpc-url")
+    if args.action == "software":
+        return _software(w3, policies, args.block)
     market = _address(args.market)
     if not w3.eth.get_code(market):
         # A transaction to an empty address succeeds and does nothing.
@@ -1400,6 +1653,16 @@ def run_cli(args: argparse.Namespace) -> int:
     contract = w3.eth.contract(address=market, abi=MARKET_ABI)
     fns = contract.functions
 
+    if args.action == "mine":
+        return _mine(w3, contract, _address(args.owner))
+    if args.action == "fees":
+        channels = w3.eth.contract(address=_address(args.contract), abi=_FEE_ABI)
+        if not w3.eth.get_code(channels.address):
+            raise ValueError(f"there is no payment contract at {channels.address} on chain {chain}; check --contract")
+        return _fees(w3, contract, channels)
+    if args.action == "check" and args.all_model:
+        assert policy is not None
+        return _check_listed(w3, market, policy, args.all_model)
     if args.action == "list":
         if args.warn_days is not None and not args.owner:
             raise ValueError("--warn-days needs --owner")
@@ -1410,6 +1673,8 @@ def run_cli(args: argparse.Namespace) -> int:
             listings = [item for item in every if item.provider == owner]
         else:
             listings = read_listings(w3, market, args.model)
+        if listings:
+            print("ID\tURL\tUSDC per million tokens: input,cached,output,reasoning\tBond\tPayee\tState")
         for item in sorted(listings, key=lambda i: max(i.rates)):
             paid = f"paid until {_day(item.paid_until)}, {_days_left(item, now)}"
             print(f"{_describe(item)}\t{paid if item.paid_until >= now else f'EXPIRED {_day(item.paid_until)}'}")
@@ -1428,19 +1693,15 @@ def run_cli(args: argparse.Namespace) -> int:
         else:
             state = f"listed, paid until {_day(item.paid_until)}, {_days_left(item, now)}"
         daily = daily_key(w3, market, item.provider)
-        print(f"{_describe(item)}\t{state}" + ("" if int(daily, 16) == 0 else f"\tdaily key {daily}"))
+        cost = "" if item.unlock_at else f"\tthe next 30 days cost {_usdc(fns.feeFor(item.bond).call())}"
+        print(f"{_describe(item)}\t{state}{cost}" + ("" if int(daily, 16) == 0 else f"\tdaily key {daily}"))
         return int(_runs_out([item], now, args.warn_days))
 
     terms: AttestedTerms | None = None
-    policy: MarketPolicy | None = None
-    if "policy" in needs:
-        policy = MarketPolicy.load(args.policy)
-        if chain != policy.chain_id:
-            raise ValueError("the policy is for a different chain")
-        if args.action == "software":
-            return _software(w3, policy, args.block)
+    if args.action in ("check", "register", "update", "drain"):
+        assert policy is not None
         terms = policy.check_machine(args.url, epoch_nonces(w3)[0])
-        print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {','.join(map(str, terms.rates))}")
+        print(f"Passed every identity check: {terms.model}, payee {terms.provider}, prices {_prices(terms.rates)} USDC per million tokens")
         print(f"Software: approved version {terms.version} in the policy")
         # A machine with blocked software must still be drained and paid.
         if policy.blocklist and args.action != "drain":
@@ -1454,7 +1715,8 @@ def run_cli(args: argparse.Namespace) -> int:
             "`timp market drain`."
         )
         if max(terms.rates) > DEFAULT_MAX_PRICE:
-            print(f"Warning: buyers refuse prices above {DEFAULT_MAX_PRICE} unless they raise their limit.")
+            limit = f"{_usdc(DEFAULT_MAX_PRICE)} per million tokens"
+            print(f"Warning: buyers refuse prices above {limit} unless they raise their limit.")
         if args.action == "check":
             print("After you list it, buy one answer: this check does not test its blockchain node or its model.")
             return 0
@@ -1503,15 +1765,18 @@ def run_cli(args: argparse.Namespace) -> int:
                 "Only the key of the payee can collect."
             )
             return 0
-        _send(w3, key, channels.functions.withdrawTo(to))
-        print(f"Done on chain {chain}: moved {earned} micro-USDC to {to}")
+        receipt = _send(w3, key, channels.functions.withdrawTo(to))
+        # More may have been settled since `earned` was read.
+        events = channels.events.Withdrawn().process_receipt(receipt, errors=DISCARD)
+        moved = sum(e["args"]["amount"] for e in events if e["address"] == channels.address)
+        print(f"Done on chain {chain}: moved {_usdc(moved)} to {to}")
         return 0
 
     if args.action == "register":
         assert terms is not None and policy is not None
         least = max(int(fns.minBond().call()), policy.min_bond)
         if args.bond < least:
-            raise ValueError(f"the bond must be at least {least} micro-USDC, or buyers will not see the listing")
+            raise ValueError(f"the bond must be at least {_usdc(least)}, or buyers will not see the listing")
         for item in read_listings(w3, market, terms.model, expired=True):
             if item.provider == me and item.url == clean_url(args.url):
                 raise ValueError(f"this machine is already listing {item.id}; use `update`, `renew` or `raise`")
@@ -1531,7 +1796,14 @@ def run_cli(args: argparse.Namespace) -> int:
         if me != item.provider and (not args.owner or _address(args.owner) != item.provider):
             raise ValueError(f"listing {args.id} and its bond belong to {item.provider}; if that is right, add --owner {item.provider}")
         if args.bond <= item.bond:
-            raise ValueError(f"the bond is {item.bond} micro-USDC already; --bond is the new total and must be higher")
+            raise ValueError(f"the bond is {_usdc(item.bond)} already; --bond is the new total and must be higher")
+    elif args.action == "renew":
+        # The contract refuses these too, but only after an approval has been sent.
+        item = Listing.from_chain(args.id, fns.get(args.id).call())
+        if not item.bond or item.unlock_at:
+            raise ValueError(_CONTRACT_ERRORS["NotActive"])
+        if item.paid_until > w3.eth.get_block("latest")["timestamp"] + 30 * 86_400:
+            raise ValueError(_CONTRACT_ERRORS["TooEarly"])
     if args.action in ("register", "renew", "raise"):
         if args.action == "raise":
             fee = int(fns.raiseFee(args.id, args.bond).call())
@@ -1539,17 +1811,29 @@ def run_cli(args: argparse.Namespace) -> int:
             left = item.paid_until - w3.eth.get_block("latest")["timestamp"]
             if left < 29 * 86_400 and not args.pay_30_days:
                 raise ValueError(
-                    f"the fee of {fee} micro-USDC covers 30 days, but only {left // 86_400} full days are left; run `renew` "
+                    f"the fee of {_usdc(fee)} covers 30 days, but only {left // 86_400} full days are left; run `renew` "
                     "first to pay only for what you use, or add --pay-30-days"
                 )
-            print(f"This costs {cost} micro-USDC: {args.bond - item.bond} for the bond and at most {fee} for the fee.")
+            print(
+                f"To pay now: {_usdc(args.bond - item.bond)} added bond and at most {_usdc(fee)} fee, "
+                f"{_usdc(cost)} in total."
+            )
+            bond = args.bond
+        elif args.action == "register":
+            bond, fee = args.bond, int(fns.feeFor(args.bond).call())
+            cost = bond + fee
+            print(f"To pay now: {_usdc(bond)} bond and {_usdc(fee)} fee for 30 days, {_usdc(cost)} in total.")
         else:
-            bond = args.bond if args.action == "register" else int(fns.get(args.id).call()[3])
-            cost = int(fns.feeFor(bond).call()) + (bond if args.action == "register" else 0)
+            bond, cost = item.bond, int(fns.feeFor(item.bond).call())
+            print(f"To pay now: {_usdc(cost)} fee for 30 more days.")
+        print(f"The bond of {_usdc(bond)} comes back: `exit`, then `withdraw` 7 days later. The fee does not come back.")
         token = w3.eth.contract(address=fns.token().call(), abi=_TOKEN_ABI)
         balance = int(token.functions.balanceOf(me).call())
         if balance < cost:
-            raise ValueError(f"this costs {cost} micro-USDC, but {me} has {balance}")
+            raise ValueError(f"this costs {_usdc(cost)}, but {me} has {_usdc(balance)}; add USDC to it")
+        if args.dry_run:
+            print("Dry run: nothing was sent.")
+            return 0
         if int(token.functions.allowance(me, contract.address).call()) < cost:
             _send(w3, key, token.functions.approve(contract.address, cost))
     if args.action == "register":
@@ -1576,8 +1860,8 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.action in ("register", "renew"):
         print(f"Paid until {_day(item.paid_until)}. Renew before then.")
     elif args.action == "raise":
-        print(f"The bond of {item.provider} is now {item.bond} micro-USDC.")
-        print(f"Still paid until {_day(item.paid_until)}. From then on, 30 days cost {fns.feeFor(item.bond).call()} micro-USDC.")
+        print(f"The bond of {item.provider} is now {_usdc(item.bond)}.")
+        print(f"Still paid until {_day(item.paid_until)}. From then on, 30 days cost {_usdc(fns.feeFor(item.bond).call())}.")
     elif args.action in ("exit", "prune"):
         print(f"The bond can be withdrawn from {_day(item.unlock_at)}.")
     return 0

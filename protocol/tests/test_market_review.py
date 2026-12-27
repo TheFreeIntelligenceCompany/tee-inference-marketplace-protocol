@@ -153,7 +153,7 @@ def test_commands_show_the_true_state_of_a_listing(market: LocalMarket, capsys: 
     assert f"Paid until {day(state().paid_until)}" in capsys.readouterr().out
     assert market.cli("show", str(listing)) == 0
     shown = capsys.readouterr().out.strip().split("\t")
-    assert shown[:5] == [str(listing), item.url, "91000,11000,391000,392000", "bond 30000000", item.account.address]
+    assert shown[:5] == [str(listing), item.url, "0.091,0.011,0.391,0.392", "bond 30.00 USDC", item.account.address]
     assert shown[5].startswith(f"listed, paid until {day(state().paid_until)}, ")
     assert market.cli("list", market.model) == 0
     assert f"paid until {day(state().paid_until)}" in capsys.readouterr().out

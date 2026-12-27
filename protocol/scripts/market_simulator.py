@@ -68,6 +68,11 @@ class SimulatedIntel(ModuleType):
         return SimpleNamespace(status="UpToDate", ppid=b"\x01" * 16)
 
 
+def usdc(micro: int) -> str:
+    """Micro-USDC as `--bond` takes it."""
+    return f"{micro // 1_000_000}.{micro % 1_000_000:06d}"
+
+
 class Provider:
     """One operator: a wallet, a simulated machine and the real provider server."""
 
@@ -129,7 +134,7 @@ class Provider:
         return self.market.cli(*args, "--private-key-file", str(key_file or self.key_file))
 
     def register(self, bond: int = BOND) -> int:
-        return self.cli("register", self.url, "--bond", str(bond), "--policy", str(self.market.policy_file))
+        return self.cli("register", self.url, "--bond", usdc(bond), "--policy", str(self.market.policy_file))
 
     def list_directly(self, url: str | bytes, rates: tuple[int, int, int, int] = RATES, bond: int = BOND) -> int:
         """List without the command-line checks, as an attacker would."""
@@ -297,7 +302,7 @@ def main(out: str | None = None) -> int:
         daily, daily_file = market.wallet()
         assert normal.cli("daily-key", daily.address) == 0
         listing = str(market.contract.functions.nextId().call() - 2)
-        assert normal.cli("raise", listing, "--bond", str(2 * BOND), "--owner", normal.account.address, key_file=daily_file) == 0
+        assert normal.cli("raise", listing, "--bond", usdc(2 * BOND), "--owner", normal.account.address, key_file=daily_file) == 0
         assert normal.cli("exit", listing, key_file=daily_file) == 1
 
         print("\n== Hostile providers list themselves too")

@@ -186,7 +186,7 @@ def test_numbers_and_commands(document: dict[str, Any], visit: Callable[..., Pag
     assert f"{MODEL}|2|0.20|0.06|0.80|0.90|" in models  # The lowest of each price.
     # ceil(25,000,001 * 150 / 10,000) = 375,001, as `feeFor` in the contract.
     assert "0.375001 USDC" in page.texts["cost"] and "25.375002 USDC" in page.texts["cost"]
-    assert "--bond |25000001| --private-key-file" in page.texts["sell"]
+    assert "--bond |25.000001| --private-key-file" in page.texts["sell"]
     assert f"TIMP_MARKET_ADDRESS=|0x{'11' * 20}|" in page.texts["buy"]
     assert f"TIMP_CONTRACT_ADDRESS=|0x{'22' * 20}|" in page.texts["buy"]
     assert f"--model |{MODEL}|" in page.texts["buy"]
