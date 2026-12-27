@@ -126,7 +126,7 @@ python3 enclave/render_compose.py --market --deployment deployment.json enclave/
             <p class="quiet">Set the same four variables as a buyer first.</p>
             <pre><code>timp market check https://YOUR_HOST:8788</code></pre></li>
           <li><h4>Buy a test answer before you list</h4>
-            <p class="quiet">The buyer key needs USDC and a little ETH. This pays for one answer and nothing else.</p>
+            <p class="quiet">The buyer key needs USDC and a little ETH. It locks a small deposit for up to two hours. What the answer does not use comes back with <code>timp reclaim</code>.</p>
             <pre><code>timp chat --provider https://YOUR_HOST:8788 --unlisted --model <span data-fill="model">MODEL</span> --private-key-file buyer-key "hello"</code></pre></li>
           <li><h4>Post the bond and list</h4>
             <pre><code>timp market register https://YOUR_HOST:8788 --bond <span data-fill="bond">BOND_IN_USDC</span> --private-key-file key</code></pre></li>
