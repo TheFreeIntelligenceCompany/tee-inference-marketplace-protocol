@@ -469,3 +469,18 @@ def test_a_ledger_that_cannot_be_written_stops_the_pass_and_alerts(tmp_path: Pat
     assert len(keeper.reconcile_pending()) == 2 and len(_lines(tmp_path)) == 2
     watch.after_cycle(SettlementReport())
     assert "ledger" not in watch.problems
+
+
+def test_an_unreadable_state_holds_the_acknowledgements_and_alerts(tmp_path: Path) -> None:
+    chain = _Chain()
+    keeper = chain.keeper(tmp_path, confirmations=30)
+    keeper.settle_envelopes([chain.make_envelope()], provider_url=A)
+    chain.block_num += 31
+    saved = (tmp_path / "tx.json").read_text()
+    (tmp_path / "tx.json").write_text("{")
+    watch = KeeperWatch(keeper)
+    assert keeper.reconcile_pending() == [] and _lines(tmp_path) == []
+    watch.after_cycle(SettlementReport())
+    assert "ledger" in watch.problems
+    (tmp_path / "tx.json").write_text(saved)  # The next cycle repairs it.
+    assert len(keeper.reconcile_pending()) == 1 and len(_lines(tmp_path)) == 1

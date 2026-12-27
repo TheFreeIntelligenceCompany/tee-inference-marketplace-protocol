@@ -2181,6 +2181,14 @@ class KeeperService:
         one of them; otherwise for all, once in a cycle. False if a line could not be written: then no
         acknowledgement may go out, and the next cycle tries again.
         """
+        try:
+            return self._write_books(known, jobs)
+        except Exception as exc:  # The lock or the state file. Only the type: the text can hold the RPC URL.
+            logger.error("Could not write down the transactions: %s", type(exc).__name__)
+            self.books_problem = True
+            return False
+
+    def _write_books(self, known: Any, jobs: Sequence[Sequence[Any]] | None) -> bool:
         if known is None and jobs is None:
             self.books_problem = False
         with self._get_tx_lock():
