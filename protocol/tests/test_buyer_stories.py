@@ -872,6 +872,20 @@ def test_a_lost_reply_is_fetched_with_the_printed_key(
     assert "cost" not in capsys.readouterr().err
 
 
+def test_a_machine_can_be_tried_before_it_is_listed(
+    market: LocalMarket, honest: Provider, capsys: pytest.CaptureFixture[str]
+) -> None:  # TEST-018, as spec/LAUNCH.md and spec/MARKET.md tell a provider to do.
+    item = market.provider()
+    args = ["chat", "hello", "--model", market.model, "--max-tokens", "16", "--provider", item.url]
+    args += arguments(market, market.buyer())
+    assert timp(args) == 1
+    capsys.readouterr()
+    assert timp([*args, "--unlisted"]) == 0
+    out, err = capsys.readouterr()
+    assert "Simulated reply" in out and "this unlisted machine asks up to" in err
+    assert market.settle(item).settled_count == 1
+
+
 def test_nothing_authorized_gives_no_retry_hint(
     market: LocalMarket, capsys: pytest.CaptureFixture[str]
 ) -> None:  # TEST-032
