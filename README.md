@@ -21,6 +21,15 @@ TIMP is an open protocol for buying and selling confidential LLM inference direc
 
 ---
 
+## The open market
+
+Anybody can list a machine, and each buyer's own program checks its hardware and software before money or a prompt leaves:
+
+- **Buy, sell or run a keeper:** [`protocol/spec/MARKET.md`](protocol/spec/MARKET.md)
+- **Launch a market:** [`protocol/spec/LAUNCH.md`](protocol/spec/LAUNCH.md)
+- **Stop broken software:** [`protocol/spec/INCIDENT.md`](protocol/spec/INCIDENT.md)
+- **What each participant can do today:** [`protocol/spec/STORIES.md`](protocol/spec/STORIES.md)
+
 ## How It Works
 
 ```mermaid

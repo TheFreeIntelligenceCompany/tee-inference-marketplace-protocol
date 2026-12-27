@@ -193,26 +193,32 @@ and there is no dstack gateway, so the operator publishes port 8788 directly.
 ## Running a provider
 
 You need a released provider image that contains the market code. The digests in
-`enclave/base-mainnet.env` are older and do not.
+`enclave/base-mainnet.env` are older and do not. `timp key new FILE` makes a key and prints its address.
 
-1. Copy the env file of the release that the policy approves. It has the layout of `enclave/base-mainnet.env`.
-   Set only your payee (`TIMP_PROVIDER_ADDRESS`, with `0x`) and your prices (`TIMP_RATES`, four numbers without
-   spaces). Buyers accept no other change: the image digests, for example, appear in several of its values. Then
-   write the machine's configuration:
+1. Copy `enclave/market.env.example` to `my-provider.env`. Write the digests and labels of the release that the policy
+   approves, your payee (`TIMP_PROVIDER_ADDRESS`, with `0x`) and your prices (`TIMP_RATES`, four numbers without
+   spaces, in micro-USDC for a million tokens). Buyers accept no other change. `deployment.json` is the record of the
+   market's contracts. Then write the machine's configuration:
 
        set -a; . ./my-provider.env; set +a
-       python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml > app-compose.json
+       python3 enclave/render_compose.py --market --deployment deployment.json \
+         enclave/docker-compose.gpu-tdx.yml > app-compose.json
 
+   It also prints your prices in USDC. Read them before you go on.
 2. Start the machine with that file and with a dstack user config that holds
-   `{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "...", "TIMP_MARKET_ADDRESS": "0x..."}`. Without the last one, only the
-   payee's own key can drain the machine.
-3. Check, list, and buy one answer:
+   `{"TIMP_RPC_URL": "...", "TIMP_OUTBOX_TOKEN": "...", "TIMP_MARKET_ADDRESS": "0x..."}`. The token is a secret that you
+   make, for example with `openssl rand -hex 32`. Without the market address, only the payee's own key can drain the
+   machine.
+3. Check, buy one answer, and only then list. A policy that names the market and the contract replaces two variables:
 
        export TIMP_RPC_URL=... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
        export TIMP_CONTRACT_ADDRESS=0x...
        timp market check https://host:8788
+       timp chat --provider https://host:8788 --unlisted --model MODEL --private-key-file buyer-key "hello"
+       timp market register https://host:8788 --bond 100 --private-key-file key --dry-run
        timp market register https://host:8788 --bond 100 --private-key-file key
-       timp chat --provider https://host:8788 --model MODEL --private-key-file buyer-key "hello"
+
+`timp market mine --owner 0xYourPayee` later shows all your listings and what to do next for each.
 
 ### Getting paid
 
@@ -226,7 +232,7 @@ two hours). Write `keeper.json`:
 
 The keeper then checks the machine itself, at its own start and when the machine shows another TLS key, at most
 once a minute. It sends the token only to a machine that passed the policy and names this payee. The path of the
-policy is relative to `keeper.json`. The keeper needs the extra `dcap`, and `nvattest` if the policy has GPUs.
+policy is relative to `keeper.json`. A key that the keeper does not know is an error, which names the closest known key. The keeper needs the extra `dcap`, and `nvattest` if the policy has GPUs.
 
 A machine that no market policy can approve, for example one with a key service or encrypted variables, is followed by
 its own measurements. Give `measurements` (`mrtd`, `rtmr0`, `rtmr1`, `rtmr2`, `rtmr3`, each one value or a list) in
@@ -250,7 +256,8 @@ either, for 30 minutes, at most once in 6 hours.
 
 A provider decides how many jobs it shows and how small they are. `--max-gas-per-provider-per-day` limits the gas that
 the jobs of one provider may use in a UTC day, whatever their deadlines. There is no limit without it. The count is
-kept beside the transaction state file.
+kept beside the transaction state file. An entry of `keeper.json` can set its own limits: `max_gas_per_day` replaces that
+number for this provider, and jobs below `min_job_micro_usdc` are left alone.
 
 The keeper settles only channels whose buyer is an ordinary account, the only kind that providers admit. A job whose
 transaction reverts is tried again after a minute, then after 5 and 25 minutes, then hourly, until its time ends.
@@ -316,7 +323,53 @@ An alert names wallets, providers and models. It never contains a key, a token, 
 prompt, an answer or the text of an error. A program that is not running sends no alert, so let something else watch
 that it runs.
 
+#### Keeping for others
+
+Settling needs no permission, only a token of the machine. The payment always goes to the payee, never to the keeper,
+so agree on your pay with each provider.
+
+1. The provider makes a token for you alone and adds it to its own in the user config, with a comma between them:
+   `"TIMP_OUTBOX_TOKEN": "own-token,your-token"`. There can be 16. A new token needs a restart of the machine.
+2. The provider gives you the machine's address, the token, its payee and its policy file. Send the token over a private
+   channel. Put them into an entry of `keeper.json`, with the limits that you agreed on.
+3. The keeper writes one line for each settled job to a ledger beside its state file. A bill for one month:
+
+       python -m timp.keeper --statement keeper-tx.json.ledger.jsonl --since 2026-12-01 --until 2026-12-31
+
+   It prints CSV: provider, payee, jobs, settled USDC, your gas in ETH, and the first and last time. The provider can
+   compare each transaction with the chain.
+
+A token shows finished jobs, encrypted, and lets its owner report them as settled; the machine checks that on the chain.
+It cannot drain the machine or move money. To end one keeper's access without touching the others:
+
+    timp market revoke-token https://host:8788 --token-file old-token --private-key-file key
+
+It works at once, until the machine's next start. Take the token out of the user config too.
+
+#### Moving or stopping a keeper
+
+The state file holds a transaction that may be on its way, and the ledger holds what was not reported yet. So:
+
+1. Start the new keeper first, on the new computer, with **its own key** and its own token. Two keepers with different
+   keys do not disturb each other.
+2. When it settles jobs, remove the providers from the old one's `keeper.json`, or stop it.
+3. Run the old one a last time, so that it finishes its transaction and its ledger:
+
+       python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json --once
+
+4. Keep the ledger for your books. Send the remaining ETH away only when the state file names no transaction.
+
+To move with the same key instead, stop the old keeper, copy the state file and everything whose name begins with it, and
+only then start the new one. A keeper that can be down for an hour loses nothing: buyers' programs leave that much time.
+
 #### Collecting earnings
+
+What a machine has earned, and what waits:
+
+    timp market earnings https://host:8788 --private-key-file key
+
+It shows running requests, unsettled jobs with the time when the first one ends, lost jobs, and what you can collect. It
+exits with code 1 if a job ends within 30 minutes. Lost jobs are counted since the machine's last start.
 
 Move settled earnings to your wallet, or to a checksummed address with `--to`:
 
@@ -332,7 +385,8 @@ the keeper runs:
 If only the provider process crashes, the disk stays, and a keeper with `payee` in its entry still settles its jobs. The
 process then has new keys and takes work again, even if it was draining before.
 
-The command returns with code 0 when the last job is settled or can no longer be paid. Without `--wait` it returns at once,
+The command returns with code 0 when the last job is settled as deeply as the keeper wants, and with code 1 if a job was
+lost meanwhile. If nothing is settled for a minute, it asks whether a keeper is running. Without `--wait` it returns at once,
 with code 1 if jobs are left. Drain cannot be undone, except by a restart. Afterwards run `timp market check`. The
 listing stays as it is.
 
@@ -344,6 +398,24 @@ The price is part of the measured configuration, so a new one needs a restart: d
     timp market update ID https://host:8788 --private-key-file key
 
 Between the restart and `update`, buyers refuse the machine because its price is not the listed one.
+
+### Moving to a new software version
+
+A policy can approve two versions of a model at once, so there is time to move. `timp market check` says which one a
+machine runs, and warns when it is not the newest.
+
+1. Get the new policy file and the new release's digests. Keep the old policy file.
+2. Drain with the policy that approves the software that runs **now**:
+
+       timp market drain https://host:8788 --policy policy-old.json --private-key-file key --wait
+
+3. Write `app-compose.json` with the new digests and labels, and start the machine with it.
+4. Give the keeper the new policy file, and check with it. The keeper reads it without a restart:
+
+       timp market check https://host:8788 --policy policy.json
+
+The listing stays, as long as model, address and prices are the same. If the old version was blocked, do the same: `drain`,
+`earnings` and the keeper still work with the old policy file.
 
 ### Raising the bond
 
@@ -365,7 +437,7 @@ can name a second key for daily work:
 | | Owner's key (the payee) | Daily key | Anybody |
 | --- | --- | --- | --- |
 | `register`, `exit`, `withdraw`, `collect`, `daily-key` | yes | no | no |
-| `update`, `raise`, `drain` | yes | yes | no |
+| `update`, `raise`, `drain`, `earnings`, `revoke-token` | yes | yes | no |
 | `renew`, `prune`, run a keeper | yes | yes | yes |
 
 There is one daily key for all listings of an owner. Anybody can name any address as a daily key, so `raise` with a
@@ -402,6 +474,7 @@ was removed. Anybody can pay a renewal, not only the owner. The keeper can warn 
 
 You need a key with USDC and a little ETH, the two contract addresses, and a policy file:
 
+    timp key new key
     export TIMP_RPC_URL=... TIMP_CONTRACT_ADDRESS=0x... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
     timp chat --model MODEL --private-key-file key "hello"
     TIMP_PROXY_TOKEN=... timp up --private-key-file key
@@ -422,7 +495,12 @@ You need a key with USDC and a little ETH, the two contract addresses, and a pol
 
 Unused deposits come back at most two hours after they were made. `timp reclaim` does it by hand. If the wallet file
 is lost, `timp reclaim --from-block N` finds the deposits of the key on the chain, and names those that have not
-expired. N is a block before the first deposit. `timp status` shows balances, and `timp export` prints every job as CSV.
+expired. N is a block before the first deposit. After a move to new contracts, `timp reclaim --all-contracts` also takes
+money back from the old ones. `timp status` shows balances, and `timp export` prints every job as CSV.
+
+`timp chat` prints the cost of the answer to the error output, and says when it makes a deposit. If the reply is lost, it
+prints a command that fetches the same answer without a second payment. A request field that would change the answer and
+is not supported, such as `stop` or `response_format`, is refused before anything is paid.
 
 The blockchain node is not trusted on its own. A voucher or a deposit attempt counts as expired only when the node's
 clock and your own clock both say so, and a job counts as cheaper than its authorized amount only with the meter's
@@ -468,9 +546,10 @@ sealed, because the payer cannot compare their sealed pieces with the signed ans
 
 ## Publishing a policy
 
-    python3 enclave/render_compose.py --market-policy enclave/docker-compose.gpu-tdx.yml > policy.json
+    python3 enclave/render_compose.py --market-policy --deployment deployment.json \
+      enclave/docker-compose.gpu-tdx.yml > policy.json
 
-This fills in the software. Add the `platforms` and `gpus` that you trust. The client refuses a policy without
+This fills in the software and the addresses of the contracts. Add the `platforms` and `gpus` that you trust. The client refuses a policy without
 platforms, and on Base mainnet one without GPUs. When a machine's platform is refused, `timp market check` prints
 the four values that it reports. Compare them with values from a machine that you trust before you approve them. `MarketPolicy` in `timp/market.py` describes every field.
 
@@ -507,6 +586,9 @@ To run the whole market on one computer, with hostile providers: `python scripts
 
 ## Deploying the contracts
 
+[LAUNCH.md](LAUNCH.md) has the whole way from a Safe to the first sale, and [INCIDENT.md](INCIDENT.md) what to do when
+approved software is broken.
+
     scripts/deploy_market.sh --help
 
 It deploys `ProviderMarket`, `MarketChannel` and `SoftwareBlocklist` together and writes a new file in `deployments/`. The fees, their
@@ -516,13 +598,9 @@ the owner of the blocklist must each be a Safe that already exists there, `EXPEC
 and the token must be Circle's native USDC. Write the address of the blocklist into the policy. If the script stops early, it
 records what is on the chain.
 
-Anybody can send the collected listing fees to the recipient:
-
-    cast send MARKET_ADDRESS "sweepFees()" --rpc-url URL --private-key KEY
-
-The recipient collects its share of the answers by sending `withdraw()` or `withdrawTo(address)` to `MarketChannel`
-from its own address. A Safe does this with one of its own transactions; `timp market collect` needs a private key file
-and is for providers.
+`timp market fees` shows both kinds of fee that wait, and the transactions that move them. Anybody can send the listing
+fees to the recipient. Only the recipient can collect its share of the answers. A Safe does this with one of its own
+transactions; `timp market collect` needs a private key file and is for providers.
 
 A deposit's deadline can be at most 30 days ahead; `open` refuses a later one. A buyer is an ordinary key, also one
 with an EIP-7702 delegation. Other contracts can only open a channel in the EIP-1271 mode, which providers refuse.
@@ -550,8 +628,8 @@ with an EIP-7702 delegation. Other contracts can only open a channel in the EIP-
   very cheap provider is refused. The text of a live answer appears only once it costs that much.
 - **Unsettled earnings on a failed machine.** The disk is erased at every start, so a crash of the machine
   loses the jobs that no keeper has settled. `timp market drain` helps only before a planned stop.
-- **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires only 210
-  seconds. The keeper must then be quick.
+- **Short authorizations.** A buyer with other software can sign one that ends soon. The provider requires 420
+  seconds: 300 for the keeper, and the longest answer. The keeper must then be quick.
 - **Refusals after the authorization.** A provider that fails then can still settle later, so the client counts the
   full amount as spent for up to two hours. A few failures can use up a small budget for that time.
 - **Secrecy for ever.** Each settled answer is on the chain for ever, encrypted for the buyer's reader key. Whoever

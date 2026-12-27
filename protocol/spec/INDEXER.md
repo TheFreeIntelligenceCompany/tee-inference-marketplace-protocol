@@ -6,18 +6,22 @@ one JSON file for a website and for the creator's analytics. Anyone can run it. 
 ## Run
 
 ```sh
-python -m timp.indexer --rpc-url URL --market 0x.. --contract 0x.. \
-  --db market.db --out market.json --start-block N --model MODEL_NAME
+python -m timp.indexer --rpc-url URL --deployment deployments/market.json \
+  --db market.db --out market.json --model MODEL_NAME
 ```
 
 | Option | Meaning |
 | --- | --- |
+| `--deployment FILE` | The record of `deploy_market.sh`. It gives market, contract and start block. A different value beside it is refused. |
 | `--rpc-url`, `--market`, `--contract` | Or `TIMP_RPC_URL`, `TIMP_MARKET_ADDRESS`, `TIMP_CONTRACT_ADDRESS`. |
 | `--start-block N` | Block of the earlier of the two deployments. Used only for a new database. The default, 0, is slow on a public chain. |
 | `--model NAME` | Show this name instead of the model's hash. Repeatable. |
 | `--once` | One round, then exit. Exit code 1 if it failed. |
 | `--interval 60` | Seconds between rounds. |
 | `--confirmations N` | Read up to head minus N. Default: the block tagged `finalized`. The hash of the last indexed block is stored; if the chain no longer has it, the indexer stops and needs a new `--db`. |
+
+With `TIMP_ALERT_WEBHOOK_URL`, three failed rounds in a row and a stop of the indexer are reported, see
+[Alerts](MARKET.md#alerts).
 
 A database belongs to one chain, market and payment contract; another one is refused. Each step of
 2,000 blocks is saved together with its position, so a failed round keeps earlier progress and the
@@ -30,6 +34,7 @@ All amounts are integer micro-USDC. All times are Unix seconds. Dates are UTC.
 | Field | Meaning |
 | --- | --- |
 | `schema`, `chain_id`, `block`, `block_time` | Format version 1, and the last block read. |
+| `updated_at` | When the indexer last finished a round. An old value means that it does not run. |
 | `market`, `contract` | Addresses of `ProviderMarket` and the payment contract. |
 | `terms` | `min_bond`, `listing_fee_bps` (of the bond, for 30 days) and `answer_fee_bps` (of each answer; 0 for a payment contract without a fee), read from the contracts. |
 | `listings[]` | `id`, `provider`, `model`, `url`, `rates` (uncached, cached, visible, reasoning, per million tokens), `bond`, `listed_at`, `paid_until`. |
@@ -40,6 +45,7 @@ All amounts are integer micro-USDC. All times are Unix seconds. Dates are UTC.
 | `models[]` | For active listings with a usable address: `model`, `providers` (distinct addresses), `min_rates` (lowest of each rate, possibly from different providers). |
 | `creator.listing_fees`, `answer_fees` | Totals. Listing fees include those for raising a bond. Answer fees are the `Fee` events; a payment contract without them gives 0. |
 | `creator.unswept` | Listing fees not yet sent to the recipient by `sweepFees`. |
+| `creator.unwithdrawn` | The creator's share of answers that is still in the payment contract, or `null` if it could not be read. |
 | `creator.daily[]` | `date`, `listing_fees`, `answer_fees`, `gross`, `jobs`, `unique_buyers`, `new_buyers` (first job ever), `active_providers` (with a job), `listings` (registered that day). Days with no activity are left out. |
 
 Jobs, charges and buyers cover every channel of the payment contract, including providers that are not

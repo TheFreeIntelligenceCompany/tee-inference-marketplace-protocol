@@ -90,6 +90,7 @@ cd protocol/contracts && FOUNDRY_PROFILE=fuzz forge test
 ---
 
 ## Additional Guides
+- [`spec/MARKET.md`](spec/MARKET.md) — The open market: buying, selling, keepers. Also [`spec/LAUNCH.md`](spec/LAUNCH.md) and [`spec/INCIDENT.md`](spec/INCIDENT.md)
 - [`BASE_SEPOLIA.md`](BASE_SEPOLIA.md) — Base Sepolia deployment & smoke testing
 - [`enclave/DSTACK_SPIKE.md`](enclave/DSTACK_SPIKE.md) — Live Phala `dstack-0.6.7` TDX & reproducible image guide
 - [`FRONTEND_SPEC.md`](FRONTEND_SPEC.md) — Web dashboard & playground specification
