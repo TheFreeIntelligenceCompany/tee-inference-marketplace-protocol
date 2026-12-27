@@ -973,6 +973,11 @@ class _DailyGas:
     def limit_for(self, key: str) -> int | None:
         return self.limits.get(key, self.limit)
 
+    def reload(self) -> None:
+        """Take in what another process with this state file has counted."""
+        if not self._unsaved:
+            self._load()
+
     def spent(self, key: str) -> int:
         today = int(time.time() // 86_400)
         if self.day != today:
@@ -981,8 +986,7 @@ class _DailyGas:
 
     def add(self, shares: Mapping[str, int], tx_hash: str | None = None) -> bool:
         """Count one transaction. False if the count is not on disk yet."""
-        if not self._unsaved:
-            self._load()  # Another process with this state file may have counted it.
+        self.reload()
         if tx_hash is None or tx_hash not in self.counted:
             for key, gas in shares.items():
                 self.used[key] = self.spent(key) + gas
@@ -5106,6 +5110,7 @@ class KeeperService:
 
             if gas_budget is None:
                 gas_budget = self._new_gas_budget()
+            self._daily_gas.reload()  # Under the lock: a second keeper can have sent since this one looked.
 
             if len(batch) == 1 and use_single_claim:
                 env, url = batch[0]
