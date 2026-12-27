@@ -1514,6 +1514,7 @@ class KeeperService:
         )
         self._ledger_path = state.with_name(state.name + ".ledger.jsonl") if state is not None and ledger else None
         self._books: dict[str, dict[str, Any]] = {}  # Sent transactions that are not fully written down yet.
+        self.books_problem = False  # The last try to write them down failed.
         self._next_jobs: list[dict[str, Any]] = []
         self._cycle_channels: dict[bytes, _ChannelSnapshot] = {}
         self._min_job: dict[str, int] = {}
@@ -2173,13 +2174,27 @@ class KeeperService:
             return None, False
         return receipt, receipt is None
 
-    def _settle_books(self, known: Any = None) -> None:
-        """Resolve the saved transaction, count its gas and write its ledger lines. Sends nothing."""
+    def _settle_books(self, known: Any = None, *, jobs: Sequence[Sequence[Any]] | None = None) -> bool:
+        """Resolve the saved transaction, count its gas and write its ledger lines. Sends nothing.
+
+        With `known`, only for the transaction of this receipt; with `jobs`, only for the transactions that pay
+        one of them; otherwise for all, once in a cycle. False if a line could not be written: then no
+        acknowledgement may go out, and the next cycle tries again.
+        """
+        if known is None and jobs is None:
+            self.books_problem = False
         with self._get_tx_lock():
             self._load_tx_state()
             intent, books = getattr(self, "_inflight_tx", None), dict(getattr(self, "_books", {}))
             if not isinstance(intent, PendingTxIntent) and not books:
-                return
+                return True
+            selected = list(books)
+            if known is not None:
+                sent = _tx_hash_to_hex(bytes(known["transactionHash"]))
+                selected = [key for key in selected if sent in books[key]["tx_hashes"]]
+            elif jobs is not None:
+                wanted = {("0x" + item[0].hex(), "0x" + item[1].hex()) for item in jobs}
+                selected = [k for k in selected if any((j["channel"], j["job"]) in wanted for j in books[k]["jobs"])]
             try:
                 anchor: int | None = int(self._anchor_block()["number"])
             except Exception:
@@ -2189,18 +2204,27 @@ class KeeperService:
                 self._receipt_of(tx, known)[0] is not None for tx in intent.tx_hashes
             ):
                 intent, changed = None, True
-            for key, book in list(books.items()):
+            written = True
+            for key in selected:
+                book = dict(books[key])
+                self._ledger_failed = False
                 try:
                     if self._close_book(book, anchor, known):
                         del books[key]
                         changed = True
+                    elif book != books[key]:  # The mark that its gas is counted.
+                        books[key], changed = book, True
                 except Exception as exc:  # Only the type: the text can hold the RPC URL.
                     logger.warning("Could not write down a transaction: %s", type(exc).__name__)
+                if self._ledger_failed:  # The others would fail in the same way.
+                    self.books_problem, written = True, False
+                    break
             if changed:
                 try:
                     self._set_inflight_tx(intent, books=books)
                 except KeeperWalError as exc:  # The next cycle repeats it. Nothing is counted twice.
                     logger.error("%s", exc)
+            return written
 
     def _close_book(self, book: Mapping[str, Any], anchor: int | None, known: Any) -> bool:
         """Whether nothing is left to write down for this transaction."""
@@ -2215,8 +2239,13 @@ class KeeperService:
             if not absent or anchor is None or book["chain_id"] != self._get_chain_id():
                 return False
             return int(self.w3.eth.get_transaction_count(book["sender"], anchor)) > book["nonce"]
-        urls = [job["url"] or None for job in book["jobs"]]
-        counted = self._daily_gas.add(_gas_shares(urls, int(receipt["gasUsed"])), tx)
+        # The gas file remembers only the latest transactions, so the book itself says that it is in the count.
+        counted = book.get("gas_counted") == tx
+        if not counted:
+            urls = [job["url"] or None for job in book["jobs"]]
+            counted = self._daily_gas.add(_gas_shares(urls, int(receipt["gasUsed"])), tx)
+            if counted:
+                book["gas_counted"] = tx
         if anchor is None or int(receipt["blockNumber"]) > anchor:
             return False
         return self._write_ledger(book, receipt, tx) and counted
@@ -2259,6 +2288,7 @@ class KeeperService:
             self._append_ledger(path, rows)
         except Exception as exc:  # Settlement goes on, and the book stays for another try.
             logger.error("Could not write the ledger: %s", type(exc).__name__)
+            self._ledger_failed = True
             return False
         return True
 
@@ -2298,8 +2328,7 @@ class KeeperService:
             except Exception:
                 pass
         # After the anchor is read: a job is in the ledger before it is acknowledged.
-        self._settle_books()
-        if anchor_num is None:
+        if not self._settle_books() or anchor_num is None:
             return []
         confirmed_acks: list[tuple[bytes, bytes]] = []
         to_ack: dict[str, list[tuple[bytes, bytes, bytes | None, int | None, bytes | None]]] = {}
@@ -4772,8 +4801,9 @@ class KeeperService:
                 for env, url in batch:
                     self._skip_unread(env, url, exc, report)
 
-        if to_ack:
-            self._settle_books()  # A job is in the ledger before it is acknowledged.
+        # A job is in the ledger before it is acknowledged.
+        if to_ack and not self._settle_books(jobs=[item for items in to_ack.values() for item in items]):
+            to_ack.clear()
         for url, ack_items in to_ack.items():
             try:
                 acked = self.ack_outbox_items(url, ack_items)
@@ -5642,6 +5672,11 @@ class KeeperWatch:
             problems["low_eth"] = (
                 f"The keeper wallet {keeper.sender} holds only {self.balance_wei / 1e18:.6f} ETH for gas. "
                 "Without gas no job is settled."
+            )
+        if keeper.books_problem:
+            problems["ledger"] = (
+                "The keeper cannot write down its payments, so it does not tell the providers about them. "
+                "Its log says why. Check the disk and the state folder."
             )
         if self._fee_limit:
             problems["fee_limit"] = (

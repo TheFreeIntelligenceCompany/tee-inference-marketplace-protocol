@@ -445,3 +445,27 @@ def test_gas_per_job_with_one_job_in_each_transaction() -> None:
     web3.eth.get_transaction_receipt.return_value = {"blockNumber": 1, "gasUsed": 100_000}
     telemetry.record_cycle(report, web3=web3)
     assert telemetry.snapshot()["metrics"]["avg_gas_per_job"] == 100_000
+
+
+def test_a_ledger_that_cannot_be_written_stops_the_pass_and_alerts(tmp_path: Path) -> None:
+    chain = _Chain()
+    keeper = chain.keeper(tmp_path, confirmations=30)
+    keeper.settle_envelopes([chain.make_envelope()], provider_url=A)
+    with mock.patch.object(keeper, "_close_book", wraps=keeper._close_book) as calls:
+        keeper.settle_envelopes([chain.make_envelope()], provider_url=A)
+    assert calls.call_count == 2  # The full pass once, then only the book of the new transaction.
+
+    # The gas file forgets old transactions; the book remembers that it is counted.
+    gas_file = tmp_path / "tx.json.gas.json"
+    gas_file.write_text(json.dumps({**json.loads(gas_file.read_text()), "counted": []}))
+    chain.block_num += 31
+    watch = KeeperWatch(keeper)
+    with mock.patch.object(KeeperService, "_append_ledger", side_effect=OSError("disk full")) as append:
+        assert keeper.reconcile_pending() == []
+    assert append.call_count == 1 and _gas(tmp_path) == 2 * chain.gas
+    watch.after_cycle(SettlementReport())
+    assert "ledger" in watch.problems and len(keeper._pending_acks) == 2
+
+    assert len(keeper.reconcile_pending()) == 2 and len(_lines(tmp_path)) == 2
+    watch.after_cycle(SettlementReport())
+    assert "ledger" not in watch.problems
