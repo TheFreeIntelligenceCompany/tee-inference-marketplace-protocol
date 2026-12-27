@@ -22,7 +22,8 @@ import re
 import sys
 from typing import Any, TextIO
 
-from timp.client import TimpClient, TimpConfig
+from timp.buyer import DEFAULT_MAX_TOKENS
+from timp.client import TimpClient, TimpConfig, error_text
 
 _LOG = logging.getLogger(__name__)
 
@@ -76,8 +77,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "max_tokens": {
                     "type": "integer",
                     "minimum": 1,
-                    "default": 256,
-                    "description": "Maximum completion tokens to generate (default: 256).",
+                    "default": DEFAULT_MAX_TOKENS,
+                    "description": f"Maximum completion tokens to generate (default: {DEFAULT_MAX_TOKENS}).",
                 },
                 "temperature": {
                     "type": "number",
@@ -214,7 +215,7 @@ class MCPServer:
         return self._client
 
     def _safe_error_text(self, exc: BaseException) -> str:
-        raw = str(exc).strip() or type(exc).__name__
+        raw = error_text(exc).strip() or type(exc).__name__
         return _sanitize_text(raw, self._secrets)
 
     def _tool_result(self, payload: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -246,7 +247,7 @@ class MCPServer:
         ):
             raise ValueError("argument 'messages' must be a non-empty list of {role, content} objects")
 
-        max_tokens = arguments.get("max_tokens", 256)
+        max_tokens = arguments.get("max_tokens", DEFAULT_MAX_TOKENS)
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
             raise ValueError("argument 'max_tokens' must be a positive integer")
 
@@ -486,23 +487,24 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         source.get("TIMP_BUYER_PRIVATE_KEY") or source.get("TIMP_PRIVATE_KEY") or ""
     ).strip()
 
-    missing: list[str] = []
-    if not rpc_url:
-        missing.append("TIMP_RPC_URL")
-    if not contract_address:
-        missing.append("TIMP_CONTRACT_ADDRESS")
     market_address = source.get("TIMP_MARKET_ADDRESS", "").strip() or None
-    if not providers_raw and not registry_path and not registry_url and not market_address:
-        missing.append("TIMP_PROVIDERS")
+    market_policy = source.get("TIMP_MARKET_POLICY", "").strip() or None
+    missing: list[str] = []  # Each with the flag of `timp mcp` that does the same.
+    if not rpc_url:
+        missing.append("TIMP_RPC_URL (--rpc-url)")
+    if not contract_address and not market_policy:
+        missing.append("TIMP_CONTRACT_ADDRESS (--contract) or TIMP_MARKET_POLICY (--market-policy)")
+    if not providers_raw and not registry_path and not registry_url and not market_address and not market_policy:
+        missing.append("TIMP_PROVIDERS (--providers) or TIMP_MARKET_POLICY (--market-policy)")
     if not private_key:
-        missing.append("TIMP_BUYER_PRIVATE_KEY")
+        missing.append("TIMP_BUYER_PRIVATE_KEY (--private-key-file)")
     if missing:
         raise ValueError(f"Missing required environment variable(s): {', '.join(missing)}")
 
     provider_urls = tuple(
         u.strip().rstrip("/") for u in providers_raw.split(",") if u.strip()
     )
-    if not provider_urls and not registry_path and not registry_url and not market_address:
+    if not provider_urls and not registry_path and not registry_url and not market_address and not market_policy:
         raise ValueError("TIMP_PROVIDERS must contain at least one provider URL")
 
     kwargs: dict[str, Any] = {
@@ -528,7 +530,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> TimpConfig:
         "registry_url": registry_url,
         "registry_signer": registry_signer,
         "market_address": market_address,
-        "market_policy": source.get("TIMP_MARKET_POLICY", "").strip() or None,
+        "market_policy": market_policy,
     }
 
     max_price = source.get("TIMP_MAX_PRICE_PER_1M_USD", "").strip()
@@ -584,7 +586,7 @@ def main() -> int:
             secrets_list.append(pk)
             if pk.lower().startswith("0x"):
                 secrets_list.append(pk[2:])
-        safe_msg = _sanitize_text(str(exc).strip() or type(exc).__name__, secrets_list)
+        safe_msg = _sanitize_text(error_text(exc).strip() or type(exc).__name__, secrets_list)
         print(f"timp-mcp fatal error ({type(exc).__name__}): {safe_msg}", file=sys.stderr)
         return 1
 

@@ -9,16 +9,19 @@ Provides a zero-duplication, drop-in OpenAI-shaped interface over `timp.client.T
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-import json
+import logging
 import math
 import os
 from pathlib import Path
 import time
 from typing import Any, Literal, overload
 
+from timp.cli import build_config_from_args
 from timp.client import (
+    DEFAULT_MAX_TOKENS,
     AttestationVerifier,
     BalanceStatus,
     ChatResult,
@@ -26,7 +29,11 @@ from timp.client import (
     ReclaimResult,
     TimpClient,
     TimpConfig,
+    unsupported_field,
 )
+
+_LOG = logging.getLogger(__name__)
+_IGNORED_ARGUMENTS: set[str] = set()  # Already named in the log.
 
 
 # ---------------------------------------------------------------------------
@@ -54,12 +61,48 @@ class Usage(_DictSerializable):
 
 
 @dataclass(frozen=True)
+class Function(_DictSerializable):
+    """Name and arguments of a tool call."""
+
+    name: str = ""
+    arguments: str = ""
+
+
+@dataclass(frozen=True)
+class ToolCall(_DictSerializable):
+    """A tool that the model asks the program to run. In a stream it comes in pieces, with `index`."""
+
+    id: str | None = None
+    type: str = "function"
+    function: Function = field(default_factory=Function)
+    index: int = 0
+
+
+def _tool_calls(raw: Any) -> list[ToolCall] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    calls = []
+    for position, item in enumerate(c for c in raw if isinstance(c, Mapping)):
+        function = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+        calls.append(
+            ToolCall(
+                id=item.get("id"),
+                type=str(item.get("type") or "function"),
+                function=Function(str(function.get("name") or ""), str(function.get("arguments") or "")),
+                index=int(item.get("index", position)),
+            )
+        )
+    return calls
+
+
+@dataclass(frozen=True)
 class ChatMessage(_DictSerializable):
     """Assistant message returned in a chat completion choice."""
 
     role: str = "assistant"
     content: str = ""
     reasoning_content: str | None = None
+    tool_calls: list[ToolCall] | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +153,7 @@ class ChatCompletion(_DictSerializable):
                         role="assistant",
                         content=result.content,
                         reasoning_content=result.reasoning_content,
+                        tool_calls=_tool_calls(result.tool_calls),
                     ),
                     finish_reason=result.finish_reason,
                 )
@@ -136,6 +180,7 @@ class ChoiceDelta(_DictSerializable):
     role: str | None = None
     content: str | None = None
     reasoning_content: str | None = None
+    tool_calls: list[ToolCall] | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +231,7 @@ class ChatCompletionChunk(_DictSerializable):
                         if isinstance(delta_raw.get("reasoning_content"), str)
                         else None
                     ),
+                    tool_calls=_tool_calls(delta_raw.get("tool_calls")),
                 )
                 finish_raw = item.get("finish_reason")
                 finish_reason = str(finish_raw) if finish_raw is not None else None
@@ -258,24 +304,8 @@ class _Completions:
     def __init__(self, client: TimpClient) -> None:
         self._client = client
 
-    def _stream_chunks(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        max_tokens: int,
-        temperature: float,
-        idempotency_key: str | None,
-        cache_salt: str | None,
-    ) -> Iterator[ChatCompletionChunk]:
-        stream_iter = self._client.chat_stream(
-            model=model,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            idempotency_key=idempotency_key,
-            cache_salt=cache_salt,
-        )
+    def _stream_chunks(self, request: dict[str, Any]) -> Iterator[ChatCompletionChunk]:
+        stream_iter = self._client.chat_stream(**request)
         try:
             for raw_chunk in stream_iter:
                 yield ChatCompletionChunk.from_chunk_dict(raw_chunk)
@@ -286,28 +316,12 @@ class _Completions:
 
     @overload
     def create(
-        self,
-        model: str,
-        messages: list[dict[str, Any]],
-        *,
-        max_tokens: int = 256,
-        temperature: float = 0.0,
-        idempotency_key: str | None = None,
-        cache_salt: str | None = None,
-        stream: Literal[False] = False,
+        self, model: str, messages: list[dict[str, Any]], *, stream: Literal[False] = False, **options: Any
     ) -> ChatCompletion: ...
 
     @overload
     def create(
-        self,
-        model: str,
-        messages: list[dict[str, Any]],
-        *,
-        max_tokens: int = 256,
-        temperature: float = 0.0,
-        idempotency_key: str | None = None,
-        cache_salt: str | None = None,
-        stream: Literal[True],
+        self, model: str, messages: list[dict[str, Any]], *, stream: Literal[True], **options: Any
     ) -> Iterator[ChatCompletionChunk]: ...
 
     def create(
@@ -315,31 +329,48 @@ class _Completions:
         model: str,
         messages: list[dict[str, Any]],
         *,
-        max_tokens: int = 256,
-        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        max_completion_tokens: int | None = None,
+        temperature: float | None = None,
         idempotency_key: str | None = None,
         cache_salt: str | None = None,
         stream: bool = False,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+        provider: str | None = None,
+        **others: Any,
     ) -> ChatCompletion | Iterator[ChatCompletionChunk]:
-        """Create a TEE-verified, voucher-authorized chat completion (or stream of chunks)."""
-        if stream:
-            return self._stream_chunks(
-                model=model,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                idempotency_key=idempotency_key,
-                cache_salt=cache_salt,
-            )
-        result = self._client.chat(
+        """Create a TEE-verified, voucher-authorized chat completion (or stream of chunks).
+
+        `provider` is the URL of the one provider to ask. An argument that would change the answer and
+        that TIMP cannot honour raises `ValueError`, before any payment.
+        """
+        name = unsupported_field(others | {"temperature": temperature})
+        if name is not None:
+            raise ValueError(f"`{name}` is not supported; leave it out")
+        for ignored in sorted(set(others) - _IGNORED_ARGUMENTS):
+            _IGNORED_ARGUMENTS.add(ignored)
+            _LOG.warning("chat.completions.create: argument %r has no effect", ignored)
+        limit = max_completion_tokens if max_completion_tokens is not None else max_tokens
+        request: dict[str, Any] = dict(
             model=model,
             messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
+            max_tokens=DEFAULT_MAX_TOKENS if limit is None else limit,
+            temperature=0.0 if temperature is None else temperature,
             idempotency_key=idempotency_key,
             cache_salt=cache_salt,
         )
-        return ChatCompletion.from_chat_result(result)
+        given = {
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "parallel_tool_calls": parallel_tool_calls,
+            "provider_url": provider,
+        }
+        request.update((key, value) for key, value in given.items() if value is not None)
+        if stream:
+            return self._stream_chunks(request)
+        return ChatCompletion.from_chat_result(self._client.chat(**request))
 
 
 class _Chat:
@@ -380,9 +411,9 @@ class _Models:
 class OpenAI:
     """Drop-in OpenAI-compatible SDK backed by `TimpClient`.
 
-    Pass an existing `TimpClient` via `client=...`, or pass connection/wallet
-    keyword arguments (`rpc_url`, `contract`, `providers`, etc.) to construct
-    and manage one automatically.
+    Pass an existing `TimpClient` via `client=...`, or connection and wallet keyword
+    arguments. What is not passed comes from the same `TIMP_*` variables as for `timp`,
+    so `OpenAI()` works where `timp chat` does.
     """
 
     def __init__(
@@ -392,7 +423,7 @@ class OpenAI:
         rpc_url: str | None = None,
         contract: str | None = None,
         providers: Sequence[str] | str | None = None,
-        budget_usd: float = 1.0,
+        budget_usd: float | None = None,
         private_key: str | None = None,
         db_path: str | Path | None = None,
         reader_key_path: str | Path | None = None,
@@ -400,7 +431,7 @@ class OpenAI:
         attestation_verifier: AttestationVerifier | None = None,
         allow_unverified_dev_attestation: bool = False,
         allow_insecure_http: bool = False,
-        confirmations: int = 2,
+        confirmations: int | None = None,
         registry: ProviderRegistry | None = None,
         registry_path: str | Path | None = None,
         registry_url: str | None = None,
@@ -421,164 +452,49 @@ class OpenAI:
             self._client = client
             self._owns_client = False
         else:
-            if not rpc_url:
-                raise ValueError("rpc_url is required when client is not provided")
-            if not contract:
-                raise ValueError("contract is required when client is not provided")
-            market_address = market_address or os.environ.get("TIMP_MARKET_ADDRESS", "").strip() or None
-            market_policy = market_policy or os.environ.get("TIMP_MARKET_POLICY", "").strip() or None
-            has_registry = (
-                registry is not None
-                or market_address is not None
-                or registry_path is not None
-                or registry_url is not None
-                or bool(os.environ.get("TIMP_REGISTRY_PATH", "").strip())
-                or bool(os.environ.get("TIMP_REGISTRY_URL", "").strip())
-            )
-            if not providers and not has_registry:
-                raise ValueError(
-                    "providers or a provider registry is required when client is not provided"
-                )
-
-            resolved_key = (
-                private_key
-                if private_key is not None
-                else os.environ.get("TIMP_BUYER_PRIVATE_KEY")
-            )
-            if not resolved_key or not resolved_key.strip():
-                raise ValueError(
-                    "private_key is required (pass private_key=... or set TIMP_BUYER_PRIVATE_KEY)"
-                )
-
-            if (
+            if budget_usd is not None and (
                 isinstance(budget_usd, bool)
                 or not isinstance(budget_usd, (int, float))
                 or not math.isfinite(budget_usd)
                 or budget_usd <= 0
             ):
                 raise ValueError("budget_usd must be a positive finite number")
-            budget_micro_usdc = int(round(budget_usd * 1_000_000))
-            if budget_micro_usdc <= 0:
-                raise ValueError("budget_usd must be at least 1e-6 USD (1 micro-USDC)")
-
-            if providers is None:
-                provider_urls: tuple[str, ...] = ()
-            elif isinstance(providers, str):
-                provider_urls = (providers,)
-            else:
-                provider_urls = tuple(providers)
-
-            config_kwargs: dict[str, Any] = {
-                "rpc_url": rpc_url,
-                "contract_address": contract,
-                "provider_urls": provider_urls,
-                "private_key": resolved_key,
-                "budget_micro_usdc": budget_micro_usdc,
-                "reader_key_path": reader_key_path,
-                "expected_chain_id": expected_chain_id,
-                "attestation_verifier": attestation_verifier,
-                "require_gpu_attestation": require_gpu_attestation,
-                "allow_unverified_dev_attestation": allow_unverified_dev_attestation,
-                "allow_insecure_http": allow_insecure_http,
-                "confirmations": confirmations,
-                "registry": registry,
-                "registry_path": str(registry_path) if registry_path is not None else None,
-                "registry_url": registry_url,
-                "registry_signer": registry_signer,
-                "market_address": market_address,
-                "market_policy": market_policy,
+            if isinstance(providers, str):
+                providers = [providers]
+            args = argparse.Namespace(
+                rpc_url=rpc_url,
+                contract=contract,
+                providers=",".join(providers) if providers else None,
+                registry=str(registry_path) if registry_path is not None else registry_url,
+                registry_signer=registry_signer,
+                db=str(db_path) if db_path is not None else None,
+                budget_usd=budget_usd,
+                expected_chain_id=expected_chain_id,
+                confirmations=confirmations,
+                allow_unverified_dev_attestation=allow_unverified_dev_attestation,
+                allow_insecure_http=allow_insecure_http,
+                market=market_address,
+                market_policy=market_policy,
+            )
+            overrides: dict[str, Any] = {
+                key: value
+                for key, value in (
+                    ("private_key", private_key),
+                    ("attestation_verifier", attestation_verifier),
+                    ("registry", registry),
+                    ("require_gpu_attestation", require_gpu_attestation or None),
+                )
+                if value is not None
             }
-            if db_path is not None:
-                config_kwargs["db_path"] = db_path
-
-            self._client = TimpClient(TimpConfig(**config_kwargs))
+            # Unlike `timp`, the reader key lies next to the wallet file unless one is named.
+            if reader_key_path is not None or not os.environ.get("TIMP_READER_PRIVATE_KEY", "").strip():
+                overrides["reader_key_path"] = reader_key_path
+                overrides["reader_private_key"] = None
+            self._client = TimpClient(build_config_from_args(args, require_provider=True, **overrides))
             self._owns_client = True
 
         self.chat = _Chat(self._client)
         self.models = _Models(self._client)
-
-    @classmethod
-    def connect(
-        cls,
-        *,
-        provider_url: str | None = None,
-        private_key: str | None = None,
-        private_key_file: str | Path | None = None,
-        rpc_url: str | None = None,
-        contract: str | None = None,
-        budget_usd: float = 0.25,
-        expected_chain_id: int | None = 8453,
-        confirmations: int = 16,
-        db_path: str | Path | None = None,
-        attestation_verifier: AttestationVerifier | None = None,
-    ) -> OpenAI:
-        """One-line frictionless constructor targeting the live verified TIMP H200 endpoint.
-
-        Defaults to Base Mainnet (chain ID 8453) and the
-        live Phala TDX + NVIDIA H200 CVM, loading the buyer key from `private_key`,
-        `private_key_file`, `TIMP_BUYER_PRIVATE_KEY`, or `~/.typo/timp/wallet.key`.
-        """
-        resolved_key = private_key or os.environ.get("TIMP_BUYER_PRIVATE_KEY", "").strip()
-        if not resolved_key:
-            key_path = Path(private_key_file).expanduser() if private_key_file else (Path.home() / ".typo" / "timp" / "wallet.key")
-            if key_path.is_file():
-                resolved_key = key_path.read_text(encoding="utf-8").strip()
-        if not resolved_key:
-            raise ValueError(
-                "No buyer key found (pass private_key=..., set TIMP_BUYER_PRIVATE_KEY, or run `typo timp setup`)"
-            )
-        resolved_provider = (
-            provider_url
-            or os.environ.get("TIMP_PROVIDERS", "").split(",")[0].strip()
-            or "https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network"
-        )
-        resolved_rpc = rpc_url or os.environ.get("TIMP_RPC_URL", "").strip() or "https://mainnet.base.org"
-        resolved_contract = (
-            contract
-            or os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
-            or "0x6da15Ff27118f7504641DaB20c2100C32E529963"
-        )
-        resolved_verifier = attestation_verifier
-        if resolved_verifier is None:
-            from timp.buyer import make_dcap_tdx_attestation_verifier
-
-            raw_m = os.environ.get("TIMP_EXPECTED_MEASUREMENTS", "").strip()
-            measurements = (
-                json.loads(raw_m)
-                if raw_m
-                else {
-                    "mrtd": [
-                        "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"
-                    ],
-                    "rtmr0": [
-                        ""
-                    ],
-                    "rtmr1": [
-                        ""
-                    ],
-                    "rtmr2": [
-                        ""
-                    ],
-                    "rtmr3": [
-                        ""
-                    ],
-                }
-            )
-            resolved_verifier = make_dcap_tdx_attestation_verifier(
-                expected_measurements=measurements
-            )
-        return cls(
-            rpc_url=resolved_rpc,
-            contract=resolved_contract,
-            providers=resolved_provider,
-            private_key=resolved_key,
-            budget_usd=budget_usd,
-            reader_key_path=(Path.home() / ".timp" / "reader.key") if db_path is None else None,
-            expected_chain_id=expected_chain_id,
-            confirmations=confirmations,
-            db_path=db_path,
-            attestation_verifier=resolved_verifier,
-        )
 
     @property
     def client(self) -> TimpClient:
@@ -613,9 +529,11 @@ __all__ = [
     "Choice",
     "ChoiceDelta",
     "ChunkChoice",
+    "Function",
     "ModelInfo",
     "ModelList",
     "OpenAI",
     "ReclaimResult",
+    "ToolCall",
     "Usage",
 ]
