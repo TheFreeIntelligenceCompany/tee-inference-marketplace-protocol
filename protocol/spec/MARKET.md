@@ -48,7 +48,7 @@ published yet, because the market software has no released image. A provider tha
 
 A payment authorization lasts two hours, and never longer than its channel. A channel lives for two hours, and
 the client opens a new one after half of that, so the keeper has at least one hour for every normal job. Only a
-buyer whose budget or balance is too small for a new channel goes on with the old one, until 4 minutes before
+buyer whose budget or balance is too small for a new channel goes on with the old one, until 7.5 minutes before
 its end.
 
 ## What a flood costs and does
