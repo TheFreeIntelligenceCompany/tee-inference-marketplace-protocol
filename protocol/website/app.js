@@ -111,6 +111,9 @@ function showModels() {
   $("pick-wrap").hidden = !names.length;
   $("pick").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   fill("model", names[0] || "MODEL");
+  $("calc-pick").hidden = !names.length;
+  $("calc-model").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
+  lowestPrice();
 }
 
 function fill(name, text) {
@@ -134,6 +137,41 @@ function showCost() {
     ["To pay when you list: bond and first fee", exactUsdc(bond + fee)],
     ["Creator's share of each answer", `${percent(share)} of the price, taken from your part`],
   ]);
+}
+
+/* Does it pay? */
+function lowestPrice() {
+  const model = data.models.find((x) => x.model === $("calc-model").value);
+  $("price").value = model ? exactUsdc(BigInt(model.min_rates[2])).replace(/,| USDC/g, "") : "";
+  showBusy();
+}
+
+/** The share of the time that the machine must answer to pay for itself. */
+function showBusy() {
+  const { listing_fee_bps: bps, answer_fee_bps: share } = data.terms;
+  let bad = false;
+  const [server, price, speed] = ["server", "price", "speed"].map((id) => {
+    const text = $(id).value.trim();
+    const n = /^(\d+(\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN;
+    const wrong = Boolean(text) && !(n > 0 && n < 1e12);
+    $(id).setAttribute("aria-invalid", String(wrong));
+    bad ||= wrong;
+    return text && !wrong ? n : null;
+  });
+  const bond = parseUsdc($("bond").value);
+  let result;
+  if (bad) result = "Write each number above zero, without commas, such as 1500 or 5.50.";
+  else if (server === null || price === null || speed === null) result = "Fill in all three numbers.";
+  else if (bond === null || bond < BigInt(data.terms.min_bond)) result = "Correct the bond above.";
+  else {
+    const cost = server + Number(feeFor(bond, BigInt(bps))) / 1e6 / (30 * 24); // An hour.
+    const income = (speed * 3600 / 1e6) * price * (1 - share / 10000); // An hour of answering.
+    result = cost <= income
+      ? `It pays if the machine is busy more than ${((100 * cost) / income).toFixed(1)}% of the time. That covers the server, the listing fee and the creator's share.`
+      : "It cannot pay at these numbers: even busy all the time, it does not cover the server, the listing fee and the creator's share.";
+  }
+  $("busy").className = bad ? "bad" : "";
+  $("busy").textContent = result;
 }
 
 function facts(target, rows) {
@@ -358,6 +396,7 @@ function show() {
   showModels();
   $("bond").value = exactUsdc(BigInt(data.terms.min_bond)).replace(/,|\.00 USDC| USDC/g, "");
   showCost();
+  showBusy();
   showOffers();
   showNumbers();
   showAge();
@@ -389,6 +428,8 @@ for (const block of document.querySelectorAll("pre")) {
 }
 $("bond").addEventListener("input", showCost);
 $("pick").addEventListener("change", () => fill("model", $("pick").value));
+$("calc-model").addEventListener("change", lowestPrice);
+for (const id of ["bond", "server", "price", "speed"]) $(id).addEventListener("input", showBusy);
 $("range").addEventListener("change", showCharts);
 $("lookup").addEventListener("submit", (event) => {
   event.preventDefault();

@@ -93,19 +93,43 @@ export TIMP_MARKET_POLICY=policy.json</code></pre></li>
         <p class="nodata quiet"></p>
         <div class="data"><div id="offers"></div></div>
 
+        <h3 id="pay-h">Does it pay?</h3>
+        <p class="nodata quiet"></p>
+        <div class="data card calc" role="group" aria-labelledby="pay-h">
+          <div id="calc-pick"><label for="calc-model">Model</label><select id="calc-model"></select></div>
+          <label for="server">Server cost in USDC an hour</label>
+          <input id="server" type="text" inputmode="decimal" autocomplete="off">
+          <label for="price">Your answer price in USDC for a million tokens</label>
+          <input id="price" type="text" inputmode="decimal" autocomplete="off" aria-describedby="price-hint">
+          <p id="price-hint" class="quiet">Starts at the lowest price listed now for the model.</p>
+          <label for="speed">Answer tokens a second, with all requests together</label>
+          <input id="speed" type="text" inputmode="decimal" autocomplete="off">
+          <p id="busy" aria-live="polite"></p>
+          <p class="quiet">The listing fee is for the bond above. Income from input tokens and the cost of gas are left out.</p>
+        </div>
+
         <h3>List your machine</h3>
         <ol class="steps">
+          <li><h4>Make a token</h4>
+            <p class="quiet">Your machine and your keeper share it. Keep it secret.</p>
+            <pre><code>openssl rand -hex 32</code></pre></li>
           <li><h4>Write the configuration</h4>
-            <p class="quiet">Copy the env file of the release that the policy accepts. Set only your address and your prices.</p>
+            <p class="quiet">Copy <code>enclave/market.env.example</code> to <code>my-provider.env</code>. Fill in the image digests of the release that the policy accepts, your address and your prices. <code>deployment.json</code> is the record of the market's contracts.</p>
             <pre><code>set -a; . ./my-provider.env; set +a
-python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml &gt; app-compose.json</code></pre></li>
-          <li><h4>Start the machine with it, then check it</h4>
+python3 enclave/render_compose.py --market --deployment deployment.json enclave/docker-compose.gpu-tdx.yml &gt; app-compose.json</code></pre></li>
+          <li><h4>Start the machine</h4>
+            <p class="quiet">Use <code>app-compose.json</code>, and give these settings as the dstack user config. With the market address, your daily key can drain the machine and see its earnings too.</p>
+            <pre><code>{"TIMP_RPC_URL": "https://YOUR_NODE",
+ "TIMP_OUTBOX_TOKEN": "THE_TOKEN_OF_YOUR_MACHINE",
+ "TIMP_MARKET_ADDRESS": "<span data-fill="market">0x…</span>"}</code></pre></li>
+          <li><h4>Check it</h4>
             <p class="quiet">Set the same four variables as a buyer first.</p>
             <pre><code>timp market check https://YOUR_HOST:8788</code></pre></li>
+          <li><h4>Buy a test answer before you list</h4>
+            <p class="quiet">The buyer key needs USDC and a little ETH. This pays for one answer and nothing else.</p>
+            <pre><code>timp chat --provider https://YOUR_HOST:8788 --unlisted --model <span data-fill="model">MODEL</span> --private-key-file buyer-key "hello"</code></pre></li>
           <li><h4>Post the bond and list</h4>
-            <pre><code>timp market register https://YOUR_HOST:8788 --bond <span data-fill="bond">MICRO_USDC</span> --private-key-file key</code></pre></li>
-          <li><h4>Buy one answer from yourself</h4>
-            <pre><code>timp chat --provider https://YOUR_HOST:8788 --model <span data-fill="model">MODEL</span> --private-key-file buyer-key "hello"</code></pre></li>
+            <pre><code>timp market register https://YOUR_HOST:8788 --bond <span data-fill="bond">BOND_IN_USDC</span> --private-key-file key</code></pre></li>
           <li><h4>Run a keeper all the time</h4>
             <p class="quiet">It turns finished jobs into money. A job that is not settled within two hours is lost. <code>keeper.json</code> names your machine:</p>
             <pre><code>{"https://YOUR_HOST:8788": {
@@ -113,7 +137,16 @@ python3 enclave/render_compose.py --market enclave/docker-compose.gpu-tdx.yml &g
   "market_policy": "policy.json",
   "payee": "YOUR_ADDRESS"}}</code></pre>
             <pre><code>export TIMP_KEEPER_PRIVATE_KEY=YOUR_KEEPER_KEY
-python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json</code></pre></li>
+python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json</code></pre>
+            <p class="quiet">For alerts, set these before you start it. Only the first is needed: it is the address that gets one POST for each problem. The others are the defaults: how long your machine may be unreachable, how close to its end an unpaid job may come, how many days before the listing fee runs out, and how little ETH the keeper may hold. <code>TIMP_MARKET_ADDRESS</code> is needed for the listing alert.</p>
+            <pre><code>export TIMP_ALERT_WEBHOOK_URL=https://YOUR_WEBHOOK
+export TIMP_ALERT_PROVIDER_DOWN_SECONDS=300
+export TIMP_ALERT_DEADLINE_SECONDS=900
+export TIMP_ALERT_LISTING_DAYS=5
+export TIMP_LOW_GAS_THRESHOLD_WEI=1000000000000000</code></pre></li>
+          <li><h4>See what you earned</h4>
+            <p class="quiet">Unpaid and lost jobs of the machine, and what you can collect. The machine keeps working.</p>
+            <pre><code>timp market earnings https://YOUR_HOST:8788 --private-key-file key</code></pre></li>
           <li><h4>Collect, and stay listed</h4>
             <pre><code>timp market collect --private-key-file key
 timp market renew LISTING_ID --private-key-file key</code></pre></li>

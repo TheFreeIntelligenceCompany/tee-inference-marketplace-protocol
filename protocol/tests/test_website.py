@@ -9,9 +9,11 @@ from collections.abc import Callable, Iterator
 from functools import partial
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from timp import indexer
+from timp import indexer, provider
 from timp.market import model_key
 
 WEBSITE = Path(__file__).resolve().parents[1] / "website"
@@ -124,7 +126,13 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(site)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    def open_page(content: Any, fragment: str = "") -> Page:
+    index = (site / "index.html").read_text("utf-8")
+
+    def open_page(content: Any, fragment: str = "", script: str = "") -> Page:
+        # What a person types: a script of the site, so that the page's policy lets it run.
+        (site / "test-input.js").write_text(script, "utf-8")
+        added = '<script src="test-input.js" defer></script></head>' if script else "</head>"
+        (site / "index.html").write_text(index.replace("</head>", added), "utf-8")
         target = site / "market.json"
         target.unlink(missing_ok=True)
         if content is not None:
@@ -223,3 +231,43 @@ def test_states(document: dict[str, Any], visit: Callable[..., Page]) -> None:
     page = visit(empty)
     assert page.state() == "ready" and "Nobody has listed a machine yet" in page.texts["status"]
     assert "No provider is listed" in page.texts["models"] and "Nothing in this period" in page.texts["charts"]
+
+
+def test_the_selling_steps_name_every_setting_of_the_machine() -> None:
+    read = set(re.findall(r'"(TIMP_[A-Z_]+)"', inspect.getsource(provider._load_operator_settings)))
+    assert {"TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "TIMP_MARKET_ADDRESS"} <= read
+    selling = Page((WEBSITE / "index.html").read_text("utf-8")).texts["sell"]
+    assert not {name for name in read if name not in selling}
+
+
+def _typed(values: dict[str, str]) -> str:
+    return f"""const timer = setInterval(() => {{
+      if (document.body.dataset.state !== "ready") return;
+      clearInterval(timer);
+      for (const [id, value] of Object.entries({json.dumps(values)})) {{
+        const node = document.getElementById(id);
+        node.value = value;
+        node.dispatchEvent(new Event("input"));
+      }}
+    }}, 10);"""
+
+
+def test_break_even(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    document["terms"] = {**document["terms"], "listing_fee_bps": 0, "answer_fee_bps": 500}
+
+    def busy(server: str, price: str, speed: str) -> str:
+        return visit(document, script=_typed({"server": server, "price": price, "speed": speed})).texts["busy"]
+
+    assert "53.6%" in busy("5.50", "2.00", "1500")
+    assert "cannot pay" in busy("11", "2.00", "1500")
+    for wrong in (("0", "2", "1500"), ("5.50", "two", "1500"), ("5.50", "2", "0")):
+        shown = busy(*wrong)
+        assert "above zero" in shown and "NaN" not in shown and "%" not in shown
+
+    # Only the price is filled in: the lowest answer price of the model in the data.
+    start = visit(document, script="""const timer = setInterval(() => {
+      if (document.body.dataset.state !== "ready") return;
+      clearInterval(timer);
+      for (const id of ["server", "price", "speed"]) document.getElementById("busy").append(`[${document.getElementById(id).value}]`);
+    }, 10);""")
+    assert "[][0.80][]" in start.texts["busy"].replace("|", "")

@@ -54,6 +54,7 @@ const CONFIG = {
     "",
   deployBlock: 73023835, // Funded events are searched from here.
   rateDenominator: 1_000_000,
+  modelTimeLimitSec: 120, // The longest that the model server works on one request.
   e2eePrefix: "TIMP-E2EE-v2:",
   deliveryFrame: "InferenceDeliveryV1/",
   jobCommitmentDomain: "TIMP/JobCommitment/v1\x00",
@@ -775,17 +776,27 @@ function usableWithEnclave(c) {
   return !state.verified || String(c.meter).toLowerCase() === state.verified.meter.toLowerCase();
 }
 
-function getActiveChannel() {
-  const now = Math.floor(Date.now() / 1000);
-  const valid = state.channels.find(
+/** A voucher must be valid for longer than this: the enclave needs its margin and the time of the model. */
+function neededSeconds() {
+  return Number(state.quote?.min_margin_seconds || 300) + CONFIG.modelTimeLimitSec + 10;
+}
+
+function openChannels() {
+  return state.channels.filter(
     (c) =>
       !c.closed &&
-      c.deadline > now + 90 &&
       c.deposited > c.spent &&
       usableWithEnclave(c) &&
       (!state.keypair || c.reader.toLowerCase() === state.keypair.pubHex.toLowerCase())
   );
-  return valid || null;
+}
+
+/** The channel with the most left: if any channel can pay for the next request, this one can. */
+function getActiveChannel() {
+  const end = Math.floor(Date.now() / 1000) + neededSeconds();
+  const left = (c) => Number(c.deposited) - committedMicro(c);
+  const usable = openChannels().filter((c) => c.deadline > end);
+  return usable.sort((a, b) => left(b) - left(a))[0] || null;
 }
 
 function getExpiredOpenChannels() {
@@ -1440,11 +1451,13 @@ async function sendChatMessage(promptText) {
     }
     const activeChannel = getActiveChannel();
     if (!activeChannel) {
+      if (openChannels().some((c) => c.deadline > Math.floor(Date.now() / 1000))) {
+        throw new Error("Active channel is about to expire. Open a fresh channel.");
+      }
       throw new Error("Open a Base Mainnet USDC channel first (Deposit & Open Channel).");
     }
     const model = CONFIG.defaultModel;
     const rates = CONFIG.defaultRates.map(Number);
-    const minMargin = Number(state.quote?.min_margin_seconds || 90);
 
     setTxStatus("1/3 Encrypting prompt with TIMP-E2EE-v2 (NaCl Box X25519)…", "info");
     const { rid, wireMessages } = sealE2EERequest({
@@ -1475,7 +1488,7 @@ async function sendChatMessage(promptText) {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const validUntil = Math.min(activeChannel.deadline, nowSec + 600);
-    if (validUntil <= nowSec + minMargin + 10) {
+    if (validUntil <= nowSec + neededSeconds()) {
       throw new Error("Active channel is about to expire. Open a fresh channel.");
     }
 
