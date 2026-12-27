@@ -31,6 +31,7 @@ from market_simulator import OUTBOX_TOKEN, LocalMarket, Provider, local_market  
 from test_keeper_economics import _EconomicsHarness  # noqa: E402
 from test_streaming_sse import _streaming_stack  # noqa: E402
 
+from timp import buyer as buyer_module  # noqa: E402
 from timp import client as client_module  # noqa: E402
 from timp import keeper as keeper_module  # noqa: E402
 from timp import market as market_module  # noqa: E402
@@ -501,16 +502,9 @@ def test_first_request_waits_for_the_machines_confirmation_depth(alone: LocalMar
     item.service.verifier.confirmations = 15  # type: ignore[attr-defined]
     client = alone.buyer()
     object.__setattr__(client.config, "confirmations", 2)
-    signed: list[Any] = []
-    real = client.wallet.authorize_job
-
-    def authorize(*args: Any, **kwargs: Any) -> Any:
-        signed.append(1)
-        return real(*args, **kwargs)
-
-    with mock.patch.object(client.wallet, "authorize_job", authorize):
+    with mock.patch.object(buyer_module, "sign_voucher", wraps=buyer_module.sign_voucher) as sign:
         assert _chat(client, alone).provider_url == item.url
-    assert len(signed) == 1
+    assert sign.call_count == 1
 
 
 def test_client_never_sends_a_job_that_the_shipped_machine_refuses_for_time(alone: LocalMarket) -> None:
