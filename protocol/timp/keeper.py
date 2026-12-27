@@ -2271,9 +2271,12 @@ class KeeperService:
                 book["gas_counted"] = tx
         if anchor is None or int(receipt["blockNumber"]) > anchor:
             return False
-        return self._write_ledger(book, receipt, tx) and counted
+        block = self.w3.eth.get_block(receipt["blockNumber"])
+        if bytes(block["hash"]) != bytes(receipt["blockHash"]):
+            return False  # A receipt from a block that the chain replaced. The next cycle reads it again.
+        return self._write_ledger(book, receipt, tx, int(block["timestamp"])) and counted
 
-    def _write_ledger(self, book: Mapping[str, Any], receipt: Any, tx: str) -> bool:
+    def _write_ledger(self, book: Mapping[str, Any], receipt: Any, tx: str, stamp: int) -> bool:
         """Append the lines of one transaction. Each job is in the ledger once."""
         path = getattr(self, "_ledger_path", None)
         if path is None:
@@ -2300,7 +2303,6 @@ class KeeperService:
             total = sum(entry[3] for entry in entries)
             shares = [cost * entry[3] // total for entry in entries]
             shares[0] += cost - sum(shares)
-            stamp = int(self.w3.eth.get_block(receipt["blockNumber"])["timestamp"])
             rows = [
                 {
                     "time": stamp, "provider": job["url"], "payee": job["payee"], "channel": job["channel"],

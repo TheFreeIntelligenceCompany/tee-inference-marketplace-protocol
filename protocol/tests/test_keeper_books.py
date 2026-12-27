@@ -501,3 +501,17 @@ def test_a_paid_job_keeps_the_record_of_a_transaction_without_a_receipt_for_a_wh
         patch.setattr(keeper_module.time, "time", lambda: later)
         keeper.reconcile_pending()
     assert not keeper._books  # Another keeper paid it, for all that this one can see.
+
+
+def test_no_ledger_line_from_a_receipt_of_a_replaced_block(tmp_path: Path) -> None:
+    chain = _Chain()
+    keeper = chain.keeper(tmp_path, confirmations=30)
+    keeper.settle_envelopes([chain.make_envelope()], provider_url=A)
+    receipt = next(iter(chain.receipts.values()))
+    chain.block_num += 31
+    canonical, receipt["blockHash"] = receipt["blockHash"], b"\x07" * 32
+    keeper.reconcile_pending()
+    assert keeper._books and _lines(tmp_path) == []
+    receipt["blockHash"] = canonical
+    keeper.reconcile_pending()
+    assert not keeper._books and len(_lines(tmp_path)) == 1
