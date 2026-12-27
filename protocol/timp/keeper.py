@@ -5937,8 +5937,16 @@ def _clean_token(token: str, name: str) -> str:
 
 def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
     """Validate `--providers-config` JSON, which maps each provider URL to its settings."""
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        entry: dict[str, Any] = {}
+        for name, value in pairs:
+            if name in entry:  # JSON would silently keep the last one, with its limits.
+                raise ValueError(f"--providers-config {cfg_path} has the key {name!r} twice; remove one")
+            entry[name] = value
+        return entry
+
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, object_pairs_hook=unique_keys)
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON in --providers-config {cfg_path}: {exc}") from exc
 
@@ -5952,11 +5960,15 @@ def _parse_providers_config(text: str, cfg_path: Path) -> ProvidersConfig:
     market: dict[str, tuple[Path, str]] = {}
     limits: dict[str, tuple[int, int | None]] = {}
 
+    origins: dict[str, str] = {}
     for url, entry in parsed.items():
         if not isinstance(url, str) or not url.strip():
             raise ValueError("--providers-config keys must be non-empty provider URLs")
         clean_url = url.strip()
-        _canonical_origin(clean_url)
+        origin = _canonical_origin(clean_url)
+        if origin in origins:
+            raise ValueError(f"{origins[origin]!r} and {clean_url!r} are the same provider; keep one entry")
+        origins[origin] = clean_url
         if not isinstance(entry, Mapping):
             raise ValueError(f"--providers-config entry for {clean_url!r} must be a JSON object")
         for name in entry:

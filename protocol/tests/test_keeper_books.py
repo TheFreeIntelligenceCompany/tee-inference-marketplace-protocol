@@ -549,3 +549,14 @@ def test_two_keepers_on_one_state_share_the_daily_limit(tmp_path: Path) -> None:
     assert second.settle_envelopes([chain.make_envelope()], provider_url=A).settled_count == 1
     report = first.settle_envelopes([chain.make_envelope()], provider_url=A)
     assert [s.reason for s in report.skipped] == ["provider_gas_budget_exceeded"] and chain.sends == 1
+
+
+def test_one_provider_cannot_have_two_entries(tmp_path: Path) -> None:
+    entry = json.dumps({"outbox_token": "t" * 32, "allowed_identities": [["0x" + "11" * 20, "0x" + "22" * 20]]})
+    for urls, message in (
+        (("https://host.example", "https://host.example:443"), "same provider"),
+        (("https://host.example", "https://host.example"), "twice"),
+    ):
+        text = "{" + ",".join(f"{json.dumps(url)}: {entry}" for url in urls) + "}"
+        with pytest.raises(ValueError, match=message):
+            keeper_module._parse_providers_config(text, tmp_path / "providers.json")
