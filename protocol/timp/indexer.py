@@ -157,11 +157,14 @@ def index_once(
     confirmations: int | None = None,
     start_block: int = 0,
     step: int = STEP,
+    chain_id: int | None = None,
 ) -> None:
     """Read new blocks up to the finalized one. Each step of blocks is saved with its cursor, or not at all."""
     market, contract = to_checksum_address(market), to_checksum_address(contract)
     meta = dict(db.execute("SELECT k, v FROM meta").fetchall())
     identity = {"chain_id": int(w3.eth.chain_id), "market": market, "contract": contract}
+    if chain_id is not None and identity["chain_id"] != chain_id:
+        raise SystemExit(f"the node has chain {identity['chain_id']}, but the record is for chain {chain_id}")
     if any(k in meta and meta[k] != v for k, v in identity.items()):
         # Not an `Exception`, so that the loop stops instead of retrying.
         raise SystemExit("this database belongs to another chain, market or contract; use another --db")
@@ -379,8 +382,12 @@ def _apply_deployment(parser: argparse.ArgumentParser, args: argparse.Namespace)
         record = json.loads(Path(args.deployment).read_text("utf-8"))
         addresses = {"market": str(record["provider_market"]), "contract": str(record["market_channel"])}
         blocks = [int(value) for key, value in record.items() if key.endswith("_block")]
+        args.chain_id = int(record["chain_id"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         parser.error(f"cannot read {args.deployment}; give the record that deploy_market.sh wrote")
+    for key in ("provider_market", "market_channel"):
+        if record.get(f"{key}_confirmed") is not True:
+            parser.error(f"the record has no confirmed {key}; check the deployment before you use its record")
     for name, variable in (("market", "TIMP_MARKET_ADDRESS"), ("contract", "TIMP_CONTRACT_ADDRESS")):
         value = addresses[name]
         for label, given in ((variable, os.environ.get(variable)), (f"--{name}", getattr(args, name))):
@@ -406,6 +413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", action="append", default=[], help="Model name to show instead of its hash.")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=60)
+    parser.set_defaults(chain_id=None)  # Only a deployment record says it.
     args = parser.parse_args(argv)
     if args.deployment:
         _apply_deployment(parser, args)
@@ -432,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 index_once(
                     w3, db, args.market, args.contract,
-                    confirmations=args.confirmations, start_block=args.start_block or 0,
+                    confirmations=args.confirmations, start_block=args.start_block or 0, chain_id=args.chain_id,
                 )  # fmt: skip
                 document = snapshot(db, args.model) | {"updated_at": int(time.time())}
                 write_json(args.out, document)

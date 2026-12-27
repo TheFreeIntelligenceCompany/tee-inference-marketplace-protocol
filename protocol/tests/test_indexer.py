@@ -262,7 +262,9 @@ NODE = "http://127.0.0.1:1/v2/secret-key"  # Nothing listens there.
 def _record(directory: Path, **change: Any) -> str:
     path = directory / "record.json"
     blocks = {"provider_market_block": 7, "market_channel_block": 5, "software_blocklist_block": 9}
-    path.write_text(json.dumps({"provider_market": MARKET, "market_channel": CONTRACT, **blocks, **change}))
+    checked = {"chain_id": 31337, "provider_market_confirmed": True, "market_channel_confirmed": True}
+    record = {"provider_market": MARKET, "market_channel": CONTRACT, **blocks, **checked, **change}
+    path.write_text(json.dumps(record))
     return str(path)
 
 
@@ -377,3 +379,15 @@ def test_the_chain_changes_between_two_reads(  # TEST-065
     assert db.execute("SELECT COUNT(*) FROM meta WHERE k = 'block'").fetchone()[0] == 0
     db.close()
     assert len(posts) == 1 and "the indexer stopped" in posts[0] and "secret-key" not in posts[0]
+
+
+def test_a_record_of_another_chain_or_unconfirmed_contracts_is_refused(
+    clean: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unconfirmed = _record(tmp_path, market_channel_confirmed=False)
+    with pytest.raises(SystemExit):
+        indexer.main(_settings(tmp_path, "--once", "--deployment", unconfirmed))
+    assert "no confirmed market_channel" in capsys.readouterr().err
+    node = SimpleNamespace(eth=SimpleNamespace(chain_id=1))
+    with pytest.raises(SystemExit, match="the record is for chain 31337"):
+        indexer.index_once(node, indexer.open_db(str(tmp_path / "m.db")), MARKET, CONTRACT, chain_id=31337)
