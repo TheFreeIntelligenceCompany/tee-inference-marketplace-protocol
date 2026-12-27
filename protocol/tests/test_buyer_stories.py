@@ -773,7 +773,7 @@ def test_a_dead_node_is_reported_without_its_address(
     key_file.write_text(KEY)
     node = ["--rpc-url", DEAD]
     settings = [*node, "--contract", ADDRESS, "--private-key-file", str(key_file), "--db", str(tmp_path / "w.db")]
-    for command in (["status", *settings], ["market", "list", *node, "--market", ADDRESS]):
+    for command in (["status", *settings], ["market", "list", "m", *node, "--market", ADDRESS]):
         assert timp(command) == 1
         captured = capsys.readouterr()
         assert "SECRET" not in captured.out + captured.err and "node" in captured.err
@@ -858,6 +858,7 @@ def test_a_lost_reply_is_fetched_with_the_printed_key(
     err = capsys.readouterr().err
     key = re.search(r"--idempotency-key (\S+) --max-tokens 16", err)[1]
     monkeypatch.setattr(honest.service, "handle_infer", real)
+    market.settle(honest)  # The provider does not serve a job twice: the second run reads it from the chain.
     assert timp([*args, "--idempotency-key", key]) == 0
     out, err = capsys.readouterr()
     assert "Simulated reply" in out and "cost" not in out
@@ -1155,3 +1156,24 @@ def test_a_deep_payment_is_not_looked_at_again(tmp_path: Path) -> None:  # TEST-
     assert wallet.has_unfinal_settlements(31337)
     wallet.reconcile_expired(fake_chain([True]), confirmations=1)
     assert not wallet.has_unfinal_settlements(31337) and wallet.get_voucher(CHANNEL, job).status == "settled"
+
+
+def test_a_node_without_the_final_state_does_not_stop_the_other_jobs(tmp_path: Path) -> None:  # REQ-066
+    wallet = wallet_at(tmp_path / "w.db", None)
+    settled, lapsed = spend(wallet, 100), spend(wallet, 100)
+    wallet.mark_settled(CHANNEL, settled, 40)
+    wallet._db.execute("UPDATE vouchers SET valid_until = ? WHERE job_id = ?", (int(time.time()) - 1, lapsed))
+    w3 = fake_chain([False])
+
+    def paid_job(_channel: bytes, job: bytes) -> Any:
+        def call(**_kw: Any) -> bool:
+            if job == settled:  # Every older block of this node is gone.
+                raise ValueError("missing trie node")
+            return False
+
+        return SimpleNamespace(call=call)
+
+    w3.eth.contract = lambda **_: SimpleNamespace(w3=w3, functions=SimpleNamespace(paidJob=paid_job))
+    wallet.reconcile_expired(w3, confirmations=1)
+    assert wallet.get_voucher(CHANNEL, settled).status == "settled" and wallet.has_unfinal_settlements(31337)
+    assert wallet.get_voucher(CHANNEL, lapsed).status == "expired"

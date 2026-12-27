@@ -47,7 +47,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
 from web3 import Web3
-from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound, Web3Exception
+from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound
 
 from timp.e2ee import is_e2ee_messages
 from timp.enclave import REPORT_DATA_SCHEME, compute_report_data
@@ -4444,19 +4444,22 @@ class BuyerWallet:
                 (chain_id,),
             ).fetchone() is not None
 
-    def _recheck_settled(self, contract: Any, channel_id: bytes, job_id: bytes) -> None:
+    def _recheck_settled(self, w3: Any, contract: Any, channel_id: bytes, job_id: bytes) -> None:
         """Mark a payment final once it is deep enough, or the job delivered again if the payment is gone."""
-        paid = contract.functions.paidJob(channel_id, job_id)
-        w3 = contract.w3
         try:
-            deep = int(w3.eth.get_block("finalized")["number"])
-        except (Web3Exception, ValueError):  # The node has no `finalized` block.
-            deep = max(0, int(w3.eth.block_number) - 100)
-        if paid.call(block_identifier=deep):
-            change = "settled_final = NULL"
-        elif not paid.call(block_identifier="latest"):
-            change = "status = 'delivered', settled_final = NULL, amount_verified = 1"
-        else:
+            paid = contract.functions.paidJob(channel_id, job_id)
+            try:
+                final = bool(paid.call(block_identifier=int(w3.eth.get_block("finalized")["number"])))
+            except Exception:  # The node has no `finalized` block, or not its state any more.
+                final = bool(paid.call(block_identifier=max(0, int(w3.eth.block_number) - 100)))
+            if final:
+                change = "settled_final = NULL"
+            elif not paid.call(block_identifier="latest"):
+                change = "status = 'delivered', settled_final = NULL, amount_verified = 1"
+            else:
+                return
+        except Exception as exc:  # This job waits for a later run; the others are not held up.
+            _LOG.warning("Could not check again whether job 0x%s was paid (%s)", job_id.hex(), type(exc).__name__)
             return
         with self._lock:
             self._db.execute(
@@ -4546,7 +4549,7 @@ class BuyerWallet:
 
             status = str(row["status"])
             if status == "settled" and row["amount_verified"]:
-                self._recheck_settled(contract, ch_id, jb_id)
+                self._recheck_settled(w3, contract, ch_id, jb_id)
                 unpaid = self.get_voucher(ch_id, jb_id).status == "delivered"
                 if unpaid and valid_until <= expiry_ts:
                     pending_updates.append(("expired", ch_id, jb_id, None))
@@ -4598,7 +4601,7 @@ class BuyerWallet:
             elif valid_until <= expiry_ts:
                 pending_updates.append(("expired", ch_id, jb_id, None))
             elif status == "settled_pending_amount":
-                self._recheck_settled(contract, ch_id, jb_id)
+                self._recheck_settled(w3, contract, ch_id, jb_id)
 
         if not pending_updates:
             return {"settled": 0, "settled_pending_amount": 0, "expired": 0}
