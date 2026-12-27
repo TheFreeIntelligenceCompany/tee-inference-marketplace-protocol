@@ -20,10 +20,12 @@ from typing import Any
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
+from timp.alerts import Alerts
 from timp.market import clean_url, model_key
 from timp.recovery import get_logs_chunked
 
 STEP = 2_000  # Blocks saved in one transaction.
+FAILED_ROUNDS = 3  # This many failures in a row are worth an alert.
 
 
 def _event(name: str, fields: str) -> dict[str, Any]:
@@ -57,8 +59,12 @@ CHANNEL_EVENTS = [
 
 _GETTERS = [
     {"type": "function", "name": name, "inputs": [], "outputs": [{"type": kind, "name": ""}], "stateMutability": "view"}
-    for name, kind in (("minBond", "uint256"), ("feeBps", "uint256"), ("token", "address"))
+    for name, kind in (("minBond", "uint256"), ("feeBps", "uint256"), ("token", "address"), ("feeRecipient", "address"))
 ]
+_GETTERS.append(
+    {"type": "function", "name": "credit", "inputs": [{"type": "address", "name": ""}],
+     "outputs": [{"type": "uint256", "name": ""}], "stateMutability": "view"}
+)  # fmt: skip
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v);
@@ -196,11 +202,17 @@ def index_once(
     def block_time(number: int) -> int:
         return int(get_block(number)["timestamp"])
 
+    def hash_now(number: int) -> str:
+        return Web3.to_hex(w3.eth.get_block(number)["hash"])
+
     first = meta["block"] + 1 if "block" in meta else start_block
+    before_hash = meta.get("block_hash")  # Of the block before the next range.
     for start in range(first, head + 1, step):
         end = min(start + step - 1, head)
         # Read before the logs: a reorganisation in between then shows at the next run.
         end_hash = Web3.to_hex(get_block(end)["hash"])
+        if before_hash is None and start:
+            before_hash = hash_now(start - 1)
         rows = []
         for log in get_logs_chunked(source, start, end, chunk_size=step):
             event = decoders.get((to_checksum_address(log["address"]), bytes(log["topics"][0])))
@@ -209,11 +221,30 @@ def index_once(
                 decoded = event.process_log(log)
                 tx = Web3.to_hex(log["transactionHash"])
                 rows.append((decoded["event"], decoded["args"], tx, int(log["logIndex"]), number, block_time(number)))
+        # The logs can be of blocks that the chain has dropped since. Then nothing of this range is saved.
+        if hash_now(end) != end_hash or (start and hash_now(start - 1) != before_hash):
+            raise SystemExit("the chain was reorganised while it was read; index into a new --db")
+        before_hash = end_hash
         saved = {**identity, "block": end, "block_time": block_time(end), "block_hash": end_hash}
         with db:
             for row in rows:
                 apply(db, *row)
             db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", saved.items())
+
+    block = db.execute("SELECT v FROM meta WHERE k = 'block'").fetchone()
+    if block is not None:
+        with db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('unwithdrawn', ?)", (_unwithdrawn(w3, contract, block[0]),))
+
+
+def _unwithdrawn(w3: Any, contract: str, block: int) -> int | None:
+    """The answer fees that the creator has not withdrawn yet, or None if they cannot be read."""
+    try:
+        payment = w3.eth.contract(address=contract, abi=_GETTERS).functions
+        recipient = payment.feeRecipient().call(block_identifier=block)
+        return int(payment.credit(recipient).call(block_identifier=block))
+    except Exception:
+        return None
 
 
 def _public_url(raw: bytes) -> str | None:
@@ -323,6 +354,7 @@ def snapshot(db: sqlite3.Connection, models: Sequence[str] = ()) -> dict[str, An
             "listing_fees": listing_fees,
             "answer_fees": sum(r["answer_fees"] for r in daily),
             "unswept": listing_fees - swept,
+            "unwithdrawn": meta.get("unwithdrawn"),
             "daily": daily,
         },
     }
@@ -341,6 +373,26 @@ def write_json(path: str | Path, document: Mapping[str, Any]) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _apply_deployment(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Take the addresses and the first block from a record of deploy_market.sh, and refuse another setting."""
+    try:
+        record = json.loads(Path(args.deployment).read_text("utf-8"))
+        addresses = {"market": str(record["provider_market"]), "contract": str(record["market_channel"])}
+        blocks = [int(value) for key, value in record.items() if key.endswith("_block")]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        parser.error(f"cannot read {args.deployment}; give the record that deploy_market.sh wrote")
+    for name, variable in (("market", "TIMP_MARKET_ADDRESS"), ("contract", "TIMP_CONTRACT_ADDRESS")):
+        value = addresses[name]
+        for label, given in ((variable, os.environ.get(variable)), (f"--{name}", getattr(args, name))):
+            if given and given.lower() != value.lower():
+                parser.error(f"{label} is {given}, but the record has {value}; remove one of them")
+        setattr(args, name, value)
+    if blocks:
+        if args.start_block not in (None, min(blocks)):
+            parser.error(f"--start-block is {args.start_block}, but the record has {min(blocks)}; remove --start-block")
+        args.start_block = min(blocks)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m timp.indexer", description="Index the open provider market.")
     parser.add_argument("--rpc-url", default=os.environ.get("TIMP_RPC_URL"))
@@ -348,36 +400,66 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--contract", default=os.environ.get("TIMP_CONTRACT_ADDRESS"), help="Payment contract.")
     parser.add_argument("--db", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--start-block", type=int, default=0, help="Block of the first deployment. Used once.")
+    parser.add_argument("--deployment", metavar="FILE", help="Record of deploy_market.sh: market, contract, first block.")
+    parser.add_argument("--start-block", type=int, help="Block of the first deployment. Used once.")
     parser.add_argument("--confirmations", type=int, help="Read up to head minus N instead of the finalized block.")
     parser.add_argument("--model", action="append", default=[], help="Model name to show instead of its hash.")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=60)
     args = parser.parse_args(argv)
+    if args.deployment:
+        _apply_deployment(parser, args)
     if not (args.rpc_url and args.market and args.contract):
         parser.error("--rpc-url, --market and --contract (or their TIMP_ variables) are required")
+    for name in ("market", "contract"):
+        value = getattr(args, name)
+        # `is_address` takes capitals that do not match the checksum, which is how a typing error looks.
+        mixed = value[2:] not in (value[2:].lower(), value[2:].upper())
+        if not Web3.is_address(value) or (mixed and not Web3.is_checksum_address(value)):
+            parser.error(f"--{name} is not an address; check it for a typing error")
     if args.confirmations is not None and args.confirmations < 0:
         parser.error("--confirmations cannot be negative")
 
+    try:
+        alerts = Alerts.from_env("TIMP indexer", Path(args.db + ".alerts.json"))
+    except ValueError as exc:
+        parser.error(str(exc))
     w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": 30}))
     db = open_db(args.db)
+    failures, shown = 0, None
     try:
         while True:
             try:
                 index_once(
                     w3, db, args.market, args.contract,
-                    confirmations=args.confirmations, start_block=args.start_block,
+                    confirmations=args.confirmations, start_block=args.start_block or 0,
                 )  # fmt: skip
-                write_json(args.out, snapshot(db, args.model))
-                failed = False
+                document = snapshot(db, args.model) | {"updated_at": int(time.time())}
+                write_json(args.out, document)
+                failures = 0
+                if document["block"] != shown:
+                    shown = document["block"]
+                    print(f"indexed to block {shown}, {len(document['listings'])} listings", file=sys.stderr)
+                if alerts:
+                    alerts.update({})
+            except SystemExit as exc:
+                if alerts:  # The text is one of this file's own, without any address of the node.
+                    alerts.update({"stopped": f"the indexer stopped: {exc}"}, unknown={"indexing"})
+                raise
             except Exception as exc:
                 # Only the type: the message of an RPC error can contain the URL and its API key.
                 print(f"indexing failed: {type(exc).__name__}", file=sys.stderr)
-                failed = True
+                failures += 1
+                if alerts and failures >= FAILED_ROUNDS:
+                    alerts.update({"indexing": f"indexing keeps failing ({type(exc).__name__}); the file is not updated"})
+                elif alerts:
+                    alerts.update({}, unknown={"indexing", "stopped"})
             if args.once:
-                return int(failed)
+                return int(failures > 0)
             time.sleep(args.interval)
     finally:
+        if alerts:
+            alerts.close()
         db.close()
 
 

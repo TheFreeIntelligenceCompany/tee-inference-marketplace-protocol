@@ -10,14 +10,17 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from eth_abi import encode
+from eth_utils import keccak
 import pytest
+from web3 import Web3
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROTOCOL / "scripts"))
 
 from market_simulator import BOND, RATES, local_market  # noqa: E402
 
-from timp import devnet, indexer  # noqa: E402
+from timp import alerts, devnet, indexer  # noqa: E402
 
 FEE = BOND // 100  # One 30-day listing fee.
 CHEAPER = (200_000, 40_000, 800_000, 800_000)
@@ -65,8 +68,11 @@ def args_for(story: SimpleNamespace, directory: Path, name: str = "market") -> l
 
 
 def run(story: SimpleNamespace, directory: Path, name: str = "market") -> dict[str, Any]:
+    started = int(time.time())
     assert indexer.main(args_for(story, directory, name)) == 0
-    return json.loads((directory / f"{name}.json").read_text("utf-8"))
+    out = json.loads((directory / f"{name}.json").read_text("utf-8"))
+    assert started <= out.pop("updated_at") <= time.time()
+    return out
 
 
 def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) -> None:
@@ -115,9 +121,8 @@ def test_the_document_has_exact_numbers(story: SimpleNamespace, tmp_path: Path) 
     ]
     assert sum(d["listings"] for d in creator["daily"]) == 3
     assert sum(d["listing_fees"] for d in creator["daily"]) == 4 * FEE
-    again = (tmp_path / "market.json").read_bytes()
-    run(story, tmp_path)
-    assert (tmp_path / "market.json").read_bytes() == again
+    assert creator["unwithdrawn"] == story.market.channel.functions.credit(story.market.channel.functions.feeRecipient().call()).call()
+    assert run(story, tmp_path) == out
 
 
 def test_continuing_equals_indexing_from_scratch(story: SimpleNamespace, tmp_path: Path) -> None:
@@ -216,6 +221,7 @@ def test_terms_of_a_payment_contract_without_a_fee(story: SimpleNamespace, tmp_p
     assert indexer.main(args) == 0
     out = json.loads((tmp_path / "market.json").read_text("utf-8"))
     assert out["terms"] == {"min_bond": 25_000_000, "listing_fee_bps": 100, "answer_fee_bps": 0}
+    assert out["creator"]["unwithdrawn"] is None  # It has no fee recipient to ask about.
     args = args_for(story, tmp_path, "empty")
     args[args.index("--contract") + 1] = "0x" + "11" * 20
     assert indexer.main(args) == 1
@@ -245,3 +251,129 @@ def test_a_database_from_before_the_terms_gets_them(story: SimpleNamespace, tmp_
         db.execute("DELETE FROM meta WHERE k IN ('min_bond', 'listing_fee_bps', 'answer_fee_bps')")
     db.close()
     assert run(story, tmp_path) == before
+
+
+# --- Settings, alerts and reorganisations, with a node that is made up ----------------------------
+
+MARKET, CONTRACT = Web3.to_checksum_address("0x" + "11" * 20), Web3.to_checksum_address("0x" + "22" * 20)
+NODE = "http://127.0.0.1:1/v2/secret-key"  # Nothing listens there.
+
+
+def _record(directory: Path, **change: Any) -> str:
+    path = directory / "record.json"
+    blocks = {"provider_market_block": 7, "market_channel_block": 5, "software_blocklist_block": 9}
+    path.write_text(json.dumps({"provider_market": MARKET, "market_channel": CONTRACT, **blocks, **change}))
+    return str(path)
+
+
+def _settings(directory: Path, *more: str) -> list[str]:
+    return ["--rpc-url", NODE, "--db", str(directory / "m.db"), "--out", str(directory / "m.json"), *more]
+
+
+@pytest.fixture
+def clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("TIMP_MARKET_ADDRESS", "TIMP_CONTRACT_ADDRESS", "TIMP_ALERT_WEBHOOK_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_bad_settings_are_refused_before_the_loop(  # TEST-004
+    clean: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record = ["--deployment", _record(tmp_path)]
+    for more, message in (
+        (["--market", "0x12", "--contract", CONTRACT], "--market is not an address"),
+        (["--market", MARKET, "--contract", "0x" + "Ab" * 20], "--contract is not an address"),
+        ([*record, "--market", CONTRACT], "but the record has"),
+        ([*record, "--start-block", "6"], "but the record has 5"),
+        (["--deployment", str(tmp_path / "none.json")], "cannot read"),
+    ):
+        with pytest.raises(SystemExit) as stopped:
+            indexer.main(_settings(tmp_path, "--once", *more))
+        assert stopped.value.code == 2 and message in capsys.readouterr().err
+    monkeypatch.setenv("TIMP_CONTRACT_ADDRESS", MARKET)
+    with pytest.raises(SystemExit):
+        indexer.main(_settings(tmp_path, "--once", *record))
+    assert "TIMP_CONTRACT_ADDRESS is" in capsys.readouterr().err
+
+
+def test_the_record_sets_the_first_block(clean: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # TEST-004
+    seen: list[Any] = []
+    monkeypatch.setattr(indexer, "index_once", lambda w3, db, *both, **kw: seen.append((*both, kw["start_block"])))
+    assert indexer.main(_settings(tmp_path, "--once", "--deployment", _record(tmp_path))) == 0
+    assert seen == [(MARKET, CONTRACT, 5)]
+
+
+def test_long_failures_alert_once_and_so_does_recovery(  # TEST-004
+    clean: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posts: list[str] = []
+    monkeypatch.setenv("TIMP_ALERT_WEBHOOK_URL", "http://127.0.0.1:1/hook")
+    monkeypatch.setattr(alerts, "CLEAR_SECONDS", 0.0)
+    monkeypatch.setattr(alerts.Alerts, "_post", lambda self, text: posts.append(text) is None)
+    monkeypatch.setattr(alerts.Alerts, "_run", lambda self: None)
+    update = alerts.Alerts.update
+
+    def update_and_send(self: Any, *args: Any, **kwargs: Any) -> None:
+        update(self, *args, **kwargs)
+        self._deliver()  # At once, so that the test does not depend on the thread.
+
+    monkeypatch.setattr(alerts.Alerts, "update", update_and_send)
+    rounds = [True, True, True, True, False, False]  # Whether each round fails.
+    counts: list[int] = []
+
+    def index_once(*_args: Any, **_kwargs: Any) -> None:
+        if rounds[len(counts)]:
+            raise ConnectionError(f"cannot reach {NODE}")
+
+    def sleep(_seconds: float) -> None:
+        counts.append(len(posts))
+        if len(counts) == len(rounds):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(indexer, "index_once", index_once)
+    monkeypatch.setattr(indexer.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        indexer.main(_settings(tmp_path, "--market", MARKET, "--contract", CONTRACT))
+    assert counts == [0, 0, 1, 1, 2, 2]
+    assert "keeps failing (ConnectionError)" in posts[0] and posts[1].startswith("TIMP indexer: Over: ")
+    assert not any("secret-key" in text for text in posts)
+
+
+def test_the_chain_changes_between_two_reads(  # TEST-065
+    clean: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posts: list[str] = []
+    monkeypatch.setenv("TIMP_ALERT_WEBHOOK_URL", "http://127.0.0.1:1/hook")
+    monkeypatch.setattr(alerts.Alerts, "_post", lambda self, text: posts.append(text) is None)
+    fork = ["first"]
+    channel, job = b"\x01" * 32, b"\x02" * 32
+    payment = {
+        "address": CONTRACT,
+        "topics": [keccak(text="Delivered(bytes32,bytes32,bytes32,uint128)"), channel, job],
+        "data": encode(["bytes32", "uint128"], [job, 500]),
+        "blockNumber": 2, "logIndex": 0, "transactionIndex": 0,
+        "transactionHash": job, "blockHash": channel,
+    }  # fmt: skip
+
+    def get_logs(_query: Any) -> list[dict[str, Any]]:
+        fork[0] = "second"  # The payment is on the first chain only, which the node drops now.
+        return [payment]
+
+    w3 = Web3(Web3.HTTPProvider(NODE))
+    monkeypatch.setattr(type(w3.eth), "chain_id", property(lambda _eth: 1))
+    monkeypatch.setattr(type(w3.eth), "block_number", property(lambda _eth: 3))
+    monkeypatch.setattr(w3.eth, "get_block", lambda n: {"hash": keccak(text=f"{fork[0]} {n}"), "timestamp": 86_400})
+    monkeypatch.setattr(w3.eth, "get_logs", get_logs)
+    monkeypatch.setattr(indexer, "Web3", type("Node", (), {
+        "HTTPProvider": lambda *_a, **_k: None, "__new__": lambda _cls, _p: w3,
+        "to_hex": staticmethod(Web3.to_hex), "is_address": staticmethod(Web3.is_address), "is_checksum_address": staticmethod(Web3.is_checksum_address),
+    }))  # fmt: skip
+    db = indexer.open_db(tmp_path / "m.db")
+    with db:  # The terms are known already, so that no contract has to answer.
+        db.execute("INSERT INTO meta VALUES('answer_fee_bps', 0)")
+    with pytest.raises(SystemExit, match="reorganised while it was read"):
+        indexer.main(_settings(tmp_path, "--market", MARKET, "--contract", CONTRACT, "--confirmations", "0", "--once"))
+    assert db.execute("SELECT COUNT(*) FROM job").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM meta WHERE k = 'block'").fetchone()[0] == 0
+    db.close()
+    assert len(posts) == 1 and "the indexer stopped" in posts[0] and "secret-key" not in posts[0]
