@@ -21,6 +21,7 @@ import functools
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import logging
 import os
@@ -5914,7 +5915,28 @@ def _completion_to_sse_chunks(completion: Mapping[str, Any]) -> list[bytes]:
 # ---------------------------------------------------------------------------
 
 
-class _BuyerProxyHandler(BaseHTTPRequestHandler):
+class LocalHTTPHandler(BaseHTTPRequestHandler):
+    def _send_json(
+        self,
+        status: int,
+        payload: Mapping[str, Any],
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Send the answer in one piece: macOS can lose a second one if part of the request was not read."""
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        out, self.wfile = self.wfile, io.BytesIO()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        out.write(self.wfile.getvalue() + raw)
+        self.wfile = out
+
+
+class _BuyerProxyHandler(LocalHTTPHandler):
     server: BuyerProxyServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -5925,22 +5947,6 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         expected = f"Bearer {self.server.api_key}"
         provided = self.headers.get("Authorization", "")
         return secrets.compare_digest(provided, expected)
-
-    def _send_json(
-        self,
-        status: int,
-        payload: Mapping[str, Any],
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(raw)
 
     def _send_error_json(
         self,
@@ -6640,7 +6646,27 @@ class _BuyerProxyHandler(BaseHTTPRequestHandler):
         )
 
 
-class BuyerProxyServer(ThreadingHTTPServer):
+class LocalHTTPServer(ThreadingHTTPServer):
+    """An HTTP server for programs on this computer, whose refusals always arrive."""
+
+    def shutdown_request(self, request: Any) -> None:
+        """Read what a refused request still sends, for a second at most.
+
+        To close with unread data resets the connection. macOS can then lose the answer, and the caller waits.
+        """
+        deadline = time.monotonic() + 1.0
+        try:
+            request.shutdown(socket.SHUT_WR)
+            while (left := deadline - time.monotonic()) > 0:
+                request.settimeout(left)
+                if not request.recv(65_536):
+                    break
+        except OSError:
+            pass
+        self.close_request(request)
+
+
+class BuyerProxyServer(LocalHTTPServer):
     """Standalone OpenAI-compatible HTTP proxy backed by `BuyerWallet`."""
 
     allow_reuse_address = True

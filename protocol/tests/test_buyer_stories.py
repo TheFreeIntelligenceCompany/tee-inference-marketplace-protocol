@@ -16,6 +16,7 @@ import re
 import secrets
 import signal
 import sqlite3
+import socket
 import subprocess
 import sys
 import threading
@@ -111,6 +112,18 @@ def test_foreign_web_pages_are_refused_on_every_route(headers: dict[str, str]) -
             if headers.get("Origin") != PAGE:
                 assert not any(name.startswith("access-control") for name in answer)
     assert calls == []
+
+
+def test_a_refusal_arrives_even_if_the_request_was_not_read() -> None:
+    """Closing with unread data resets the connection, and the caller never sees the answer."""
+    with proxy_for(SimpleNamespace()) as server, socket.create_connection(server.server_address[:2], 10) as sock:
+        sock.sendall(b"POST /v1/responses HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 200000\r\n\r\n" + b"x" * 100_000)
+        time.sleep(0.3)
+        sock.sendall(b"x" * 100_000)
+        time.sleep(0.3)
+        answer = http.client.HTTPResponse(sock)
+        answer.begin()
+        assert answer.status == 403 and b"loopback Host" in answer.read()
 
 
 def test_programs_and_allowed_pages_can_use_the_proxy() -> None:

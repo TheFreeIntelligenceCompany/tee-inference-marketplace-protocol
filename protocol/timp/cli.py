@@ -12,7 +12,6 @@ from collections.abc import Mapping, Sequence
 import csv
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import math
@@ -37,6 +36,8 @@ from timp.buyer import (
     DEFAULT_MAX_TOKENS,
     BuyerWallet,
     CollateralError,
+    LocalHTTPHandler,
+    LocalHTTPServer,
     _completion_to_sse_chunks,
     _normalize_bytes32,
     _read_secret_file,
@@ -465,7 +466,7 @@ def _responses_messages(raw_input: Any) -> list[dict[str, Any]]:
 _TEXT_PARTS = ("input_text", "output_text", "text", "refusal")
 
 
-class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
+class _AutoPilotProxyHandler(LocalHTTPHandler):
     server: AutoPilotProxyServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -516,22 +517,6 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.end_headers()
-
-    def _send_json(
-        self,
-        status: int,
-        payload: Mapping[str, Any],
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(raw)
 
     def _send_error_json(
         self,
@@ -1120,7 +1105,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-class AutoPilotProxyServer(ThreadingHTTPServer):
+class AutoPilotProxyServer(LocalHTTPServer):
     """Lightweight OpenAI-compatible HTTP proxy backed by `TimpClient`."""
 
     allow_reuse_address = True

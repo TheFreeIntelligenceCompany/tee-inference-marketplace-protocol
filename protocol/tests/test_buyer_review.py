@@ -743,7 +743,7 @@ def test_the_older_proxy_answers_429_while_the_channel_is_busy(
     client = fixed(market, item)
     client.chat(market.model, ASK, max_tokens=16)  # Funds the channel and pins the provider.
     server = buyer_module.BuyerProxyServer(
-        ("127.0.0.1", 0), client.wallet, "token", provider_timeout=1.0, allow_insecure_http=True,
+        ("127.0.0.1", 0), client.wallet, "token", provider_timeout=8.0, allow_insecure_http=True,
         attestation_verifier=client.config.attestation_verifier,
     )  # fmt: skip
     server.chain_id, server.contract = client.chain_id, client.config.contract_address
