@@ -260,7 +260,11 @@ class LocalMarket:
             confirmations=1,
             quarantine_path=self.dir / "keeper-quarantine.json",
         )
-        return keeper.settle_once()
+        report = keeper.settle_once()
+        # The keeper tells a machine of a payment once it is confirmed, and Anvil mines no block by itself.
+        self.w3.provider.make_request("evm_mine", [])
+        keeper.settle_once()
+        return report
 
     def close(self) -> None:
         for client in self.clients:

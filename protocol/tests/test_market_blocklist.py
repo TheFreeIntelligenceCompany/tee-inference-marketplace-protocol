@@ -241,6 +241,8 @@ def test_provider_with_blocked_software_is_told_and_still_paid(
         if settled:
             break
     assert settled == charge
+    alone.w3.provider.make_request("evm_mine", [])  # The payment is confirmed, and the next cycle tells the machine.
+    keeper.settle_once()
     assert item.cli("drain", item.url, "--wait", *policy) == 0
 
 

@@ -1699,6 +1699,8 @@ def test_provider_is_paid_after_a_restart(
         assert f"1 unsettled jobs worth {market_module._usdc(charge)}" in (out := capsys.readouterr().out)
         assert "Not safe to stop yet" in out
         assert settle(*hold)["settled_count"] == 1, "draining ends every hold"
+        market.w3.provider.make_request("evm_mine", [])  # Now the payment is confirmed,
+        settle(*hold)  # and the next run tells the machine.
         assert item.cli(*drain, "--wait") == 0
         assert "safe to stop" in capsys.readouterr().out
         item.stop()
