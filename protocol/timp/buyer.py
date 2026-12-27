@@ -34,6 +34,7 @@ import sqlite3
 import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -1099,7 +1100,8 @@ class BuyerWallet:
             if bytes(row["reader_pk"]) != self.reader_public_key:
                 ch_hex = bytes(row["channel_id"]).hex()
                 raise ValueError(
-                    f"loaded reader_private_key does not match persisted reader_pk for channel 0x{ch_hex}"
+                    f"loaded reader_private_key does not match persisted reader_pk for channel 0x{ch_hex}. "
+                    f"{_READER_KEY_ADVICE}"
                 )
 
     def _init_schema(self) -> None:
@@ -6908,29 +6910,64 @@ def _resolve_bearer_token(token_file: str | None) -> str:
     return raw.strip()
 
 
+_READER_KEY_ADVICE = (
+    "Restore the reader key file of this wallet file. If it is lost, use a new wallet file and get your deposits back "
+    "with `timp reclaim --from-block N`, where N is a block before your first deposit."
+)
+
+
+def _has_open_channel(db_path: str | Path) -> bool:
+    if str(db_path) == ":memory:" or not Path(db_path).exists():
+        return False
+    db = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        return db.execute("SELECT 1 FROM channels WHERE closed = 0 LIMIT 1").fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return False
+        raise
+    finally:
+        db.close()
+
+
+def _write_new_key_file(path: Path, content: str) -> None:
+    """Write a secret file that is complete and on disk when its name appears. Never replaces a file."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")  # Mode 0600.
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, path)  # Raises FileExistsError if another process was first.
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        os.unlink(temporary)
+
+
 def _resolve_reader_private_key(
     key_file: str | None,
     *,
     allow_none: bool = False,
+    db_path: str | Path | None = None,
 ) -> X25519PrivateKey | None:
     if key_file:
         path = Path(key_file)
         if path.exists():
-            content = path.read_text(encoding="utf-8").strip()
-            return X25519PrivateKey(_normalize_bytes32(content, "reader_key_file"))
+            try:
+                content = path.read_text(encoding="utf-8").strip()
+                return X25519PrivateKey(_normalize_bytes32(content, "reader_key_file"))
+            except ValueError:  # `from None`: the cause can quote the content.
+                raise ValueError(f"the reader key file {path} is empty or broken. {_READER_KEY_ADVICE}") from None
+        # A new key cannot open the answers of channels that were funded with another one.
+        if db_path is not None and _has_open_channel(db_path):
+            raise ValueError(f"the reader key file {path} is missing. {_READER_KEY_ADVICE}")
         path.parent.mkdir(parents=True, exist_ok=True)
         sk = X25519PrivateKey.generate()
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(bytes(sk).hex() + "\n")
-        except BaseException:
-            try:
-                os.unlink(str(path))
-            except OSError:
-                pass
-            raise
+        _write_new_key_file(path, bytes(sk).hex() + "\n")
         return sk
     raw = os.environ.get("TIMP_READER_PRIVATE_KEY")
     if raw and raw.strip():
@@ -7169,6 +7206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reader_sk = _resolve_reader_private_key(
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
+                db_path=args.db,
             )
             rates = _parse_rates_arg(args.rates)
             deadline = int(time.time()) + int(args.deadline_seconds)
@@ -7213,6 +7251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reader_sk = _resolve_reader_private_key(
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
+                db_path=args.db,
             )
             with BuyerWallet(args.db, privkey, reader_sk) as wallet:
                 summary = wallet.resume_open_intents(
@@ -7259,6 +7298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reader_sk = _resolve_reader_private_key(
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
+                db_path=args.db,
             )
 
             with BuyerWallet(
@@ -7310,6 +7350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reader_sk = _resolve_reader_private_key(
                 args.reader_key_file,
                 allow_none=(args.db == ":memory:"),
+                db_path=args.db,
             )
             with BuyerWallet(args.db, privkey, reader_sk) as wallet:
                 channels = wallet.list_channels(active_only=True)
@@ -7347,6 +7388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reader_sk = _resolve_reader_private_key(
                 args.reader_key_file,
                 allow_none=True,
+                db_path=args.db,
             )
             use_db = args.db if (args.db and (args.db == ":memory:" or reader_sk is not None)) else ":memory:"
             with BuyerWallet(use_db, privkey, reader_sk) as wallet:

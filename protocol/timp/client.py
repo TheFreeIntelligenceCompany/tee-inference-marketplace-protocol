@@ -672,10 +672,10 @@ def _load_or_create_reader_key(
         return None
 
     try:
-        return _resolve_reader_private_key(str(resolved_path))
+        return _resolve_reader_private_key(str(resolved_path), db_path=db_path)
     except FileExistsError:
         # Another process created the key concurrently; read the existing file.
-        return _resolve_reader_private_key(str(resolved_path))
+        return _resolve_reader_private_key(str(resolved_path), db_path=db_path)
 
 
 def _busy_error(voucher: JobVoucher, channel: ChannelRecord, exc: BaseException) -> ProviderBusyError:
