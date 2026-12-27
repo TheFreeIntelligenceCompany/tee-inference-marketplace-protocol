@@ -911,6 +911,48 @@ def test_an_unsupported_setting_is_refused_before_payment(path: str, extra: dict
     assert status == 400 and error["code"] == "unsupported_parameter" and f"`{named}`" in error["message"]
 
 
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("responses", {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "x"}]}]}),
+        ("responses", {"input": [{"type": "item_reference", "id": "msg_1"}]}),
+        ("responses", {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image"}]}]}),
+        ("responses", {"max_output_tokens": 0}),
+        ("responses", {"temperature": "hot"}),
+        ("responses", {"tools": [{"type": "function"}]}),
+        ("responses", {"tools": "f"}),
+        ("chat/completions", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]}),
+        ("chat/completions", {"tools": [{"type": "function", "function": {}}]}),
+        ("chat/completions", {"temperature": -1}),
+    ],
+)
+def test_what_would_be_left_out_or_refused_later_is_refused_before_payment(path: str, extra: dict[str, Any]) -> None:
+    body = {"model": "m", "messages": ASK, "input": "x"} | extra
+    with proxy_for(SimpleNamespace()) as server:  # Any call of the client would fail.
+        assert call(server, "POST", f"/v1/{path}", body)[0] == 400
+
+
+def test_the_items_that_agents_send_back_are_passed_on() -> None:
+    seen: list[Any] = []
+
+    def chat(**options: Any) -> Any:
+        seen.extend(options["messages"])
+        raise ValueError("enough")
+
+    items = [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "earlier", "annotations": []}]},
+        {"type": "reasoning", "summary": [], "content": None, "encrypted_content": "x"},
+        {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c", "output": "done"},
+    ]
+    with proxy_for(SimpleNamespace(chat=chat)) as server:
+        call(server, "POST", "/v1/responses", {"model": "m", "input": items, "instructions": "be short"})
+    assert [(m["role"], m["content"]) for m in seen] == [
+        ("system", "be short"), ("system", "rules"), ("assistant", "earlier"), ("assistant", None), ("tool", "done"),
+    ]  # fmt: skip
+
+
 def test_neutral_settings_and_tool_choice_are_passed_on() -> None:  # TEST-034, TEST-035
     seen: list[dict[str, Any]] = []
 
