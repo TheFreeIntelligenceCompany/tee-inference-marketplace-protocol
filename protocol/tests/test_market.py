@@ -882,7 +882,7 @@ def test_provider_life_cycle(market: LocalMarket, capsys: pytest.CaptureFixture[
     assert "buy one answer" in capsys.readouterr().out
 
     assert item.register(24_999_999) == 1
-    assert "at least 25000000" in capsys.readouterr().err
+    assert "at least 25.00 USDC" in capsys.readouterr().err
     assert item.register() == 0
     listing = _id_of(market, item.url)
     assert f"register listing {listing}" in (out := capsys.readouterr().out) and "Paid until" in out
@@ -944,10 +944,10 @@ def test_bond_is_raised_without_leaving(alone: LocalMarket, capsys: pytest.Captu
     before = balance()
     capsys.readouterr()
 
-    assert item.cli("raise", listing, "--bond", "250000000") == 0
+    assert item.cli("raise", listing, "--bond", "250") == 0
     out = capsys.readouterr().out
-    assert f"raise listing {listing}" in out and f"{item.account.address} is now 250000000" in out and "at most 1500000 " in out
-    assert "30 days cost 2500000 " in out
+    assert f"raise listing {listing}" in out and f"{item.account.address} is now 250.00 USDC" in out and "at most 1.50 USDC" in out
+    assert "30 days cost 2.50 USDC" in out
     assert _state(alone, int(listing))[3] == 250_000_000 and _state(alone, int(listing))[1] == paid_until
     assert before - balance() == 151_500_000
 
@@ -955,32 +955,32 @@ def test_bond_is_raised_without_leaving(alone: LocalMarket, capsys: pytest.Captu
     assert item.cli("renew", listing) == 0
     _later(alone, 15)
     before = balance()
-    assert item.cli("raise", listing, "--bond", "350000000") == 0
+    assert item.cli("raise", listing, "--bond", "350") == 0
     assert 101_499_000 < before - balance() <= 101_500_000
     capsys.readouterr()
 
     stranger, stranger_file = alone.wallet()
     for args, options, text in (
-        (("raise", listing, "--bond", "350000000"), {}, "350000000 micro-USDC already"),
+        (("raise", listing, "--bond", "350"), {}, "350.00 USDC already"),
         (("raise", listing, "--bond", "1"), {}, "must be higher"),
         (("raise", "999", "--bond", "1"), {}, "does not exist"),
-        (("raise", listing, "--bond", "99000000000"), {}, "this costs"),
-        (("raise", listing, "--bond", "360000000"), {"key_file": stranger_file}, f"{stranger.address} is not its daily key"),
+        (("raise", listing, "--bond", "99000"), {}, "this costs"),
+        (("raise", listing, "--bond", "360"), {"key_file": stranger_file}, f"{stranger.address} is not its daily key"),
     ):
         assert item.cli(*args, **options) == 1, args
         assert text in capsys.readouterr().err, args
     _later(alone, 20)
-    assert item.cli("raise", listing, "--bond", "360000000") == 1
-    assert "fee of 100000 micro-USDC covers 30 days, but only 24 full days" in capsys.readouterr().err
+    assert item.cli("raise", listing, "--bond", "360") == 1
+    assert "fee of 0.10 USDC covers 30 days, but only 24 full days" in capsys.readouterr().err
     before = balance()
-    assert item.cli("raise", listing, "--bond", "360000000", "--pay-30-days") == 0
+    assert item.cli("raise", listing, "--bond", "360", "--pay-30-days") == 0
     assert before - balance() == 10_100_000
     _later(alone, 26)
-    assert item.cli("raise", listing, "--bond", "370000000") == 1
+    assert item.cli("raise", listing, "--bond", "370") == 1
     assert "`renew` it first" in capsys.readouterr().err
     assert item.cli("exit", listing) == 0
     capsys.readouterr()
-    assert item.cli("raise", listing, "--bond", "370000000") == 1
+    assert item.cli("raise", listing, "--bond", "370") == 1
     assert "left the market" in capsys.readouterr().err
     assert _state(alone, int(listing))[3] == 360_000_000
 
@@ -1001,7 +1001,7 @@ def test_renewal_by_a_stranger_during_a_raise_costs_nothing(
         return real(*args)
 
     monkeypatch.setattr(market_module, "_send", renew_first)
-    assert item.cli("raise", listing, "--bond", "5000000000") == 1
+    assert item.cli("raise", listing, "--bond", "5000") == 1
     assert "somebody has just renewed" in capsys.readouterr().err
     assert alone.usdc.functions.balanceOf(item.account.address).call() == before
 
@@ -1056,10 +1056,10 @@ def test_daily_key_works_but_cannot_take_money(alone: LocalMarket, capsys: pytes
     assert alone.cli("show", listing) == 0 and f"daily key {daily.address}" in capsys.readouterr().out
 
     assert by_daily("update", listing, moved, *policy) == 0
-    assert by_daily("raise", listing, "--bond", "200000000") == 1
+    assert by_daily("raise", listing, "--bond", "200") == 1
     assert f"belong to {owner}; if that is right, add --owner {owner}" in capsys.readouterr().err
-    assert by_daily("raise", listing, "--bond", "200000000", "--owner", daily.address) == 1
-    assert by_daily("raise", listing, "--bond", "200000000", "--owner", owner) == 0
+    assert by_daily("raise", listing, "--bond", "200", "--owner", daily.address) == 1
+    assert by_daily("raise", listing, "--bond", "200", "--owner", owner) == 0
     assert by_daily("renew", listing) == 0
     state = Listing.from_chain(int(listing), _state(alone, int(listing)))
     assert (state.provider, state.bond, state.url) == (owner, 200_000_000, moved)
@@ -1072,7 +1072,7 @@ def test_daily_key_works_but_cannot_take_money(alone: LocalMarket, capsys: pytes
     thief = alone.wallet()[0]
     capsys.readouterr()
     assert by_daily("exit", listing) == 1 and "does not own that listing" in capsys.readouterr().err
-    assert by_daily("register", item.url, "--bond", "100000000", *policy) == 1
+    assert by_daily("register", item.url, "--bond", "100", *policy) == 1
     assert "a daily key cannot" in capsys.readouterr().err
     assert by_daily("collect", "--contract", alone.channel.address, "--to", thief.address) == 0
     assert "Only the key of the payee can collect" in capsys.readouterr().out
@@ -1082,7 +1082,7 @@ def test_daily_key_works_but_cannot_take_money(alone: LocalMarket, capsys: pytes
 
     # The owner replaces it, leaves, and gets everything.
     assert item.cli("daily-key", "none") == 0 and "no daily key any more" in capsys.readouterr().out
-    assert by_daily("raise", listing, "--bond", "300000000") == 1
+    assert by_daily("raise", listing, "--bond", "300") == 1
     assert "is not its daily key" in capsys.readouterr().err
     assert item.cli("exit", listing) == 0
     _later(alone, 7)
@@ -1164,7 +1164,7 @@ def test_common_mistakes_get_a_sentence(
     poor = market.provider()
     market.send(poor.account, market.usdc.functions.transfer(market.owner, 10_000_000_000))
     assert poor.register() == 1
-    assert "this costs 101000000" in capsys.readouterr().err
+    assert "this costs 101.00 USDC" in capsys.readouterr().err
     before = ["--rpc-url", market.rpc_url, "--market", market.contract.address]
     assert _cli([*before, "market", "list", market.model]) == 0 and honest.url in capsys.readouterr().out
     assert _cli(["market", "check", honest.url]) == 1 and "TIMP_RPC_URL is required" in capsys.readouterr().err
@@ -1707,7 +1707,7 @@ def test_provider_is_paid_after_a_restart(
         client.registry._entries.clear()
     before = market.usdc.functions.balanceOf(item.account.address).call()
     assert item.cli("collect", "--contract", market.channel.address) == 0
-    assert f"moved {charged} micro-USDC" in capsys.readouterr().out
+    assert f"moved {market_module._usdc(charged)}" in capsys.readouterr().out
     assert market.usdc.functions.balanceOf(item.account.address).call() == before + charged
     assert item.cli("collect", "--contract", market.channel.address) == 0
     assert "no settled earnings" in capsys.readouterr().out
