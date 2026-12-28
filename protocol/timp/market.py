@@ -91,7 +91,7 @@ MISMATCH_SECONDS = 600.0
 PAYEE_FAILURE_SECONDS = 86_400.0
 DRAIN_POLL_SECONDS = 3.0
 DRAIN_STALL_SECONDS = 60.0  # `drain --wait` then asks whether a keeper is running.
-LOSS_WARNING_SECONDS = 1_800  # `earnings` exits with 1 if a job ends within this.
+LOSS_WARNING_SECONDS = 1_800  # `earnings` exits with 1 if a job ends within this, or one was lost.
 BLOCKLIST_SECONDS = 60.0
 BLOCKLIST_TIMEOUT = 5.0
 MAX_BLOCKLIST_AGE = 600.0  # While the blockchain node fails, an earlier answer is good for this long.
@@ -410,9 +410,9 @@ def approval_id(item: Mapping[str, Any]) -> bytes:
     return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).digest()
 
 
-def read_blocked(w3: Any, blocklist: str, ids: Sequence[bytes]) -> frozenset[bytes]:
+def read_blocked(w3: Any, blocklist: str, ids: Sequence[bytes], block: Any = "latest") -> frozenset[bytes]:
     contract = w3.eth.contract(address=blocklist, abi=BLOCKLIST_ABI)
-    return frozenset(i for i, blocked in zip(ids, contract.functions.areBlocked(ids).call(), strict=True) if blocked)
+    return frozenset(i for i, blocked in zip(ids, contract.functions.areBlocked(ids).call(block_identifier=block), strict=True) if blocked)
 
 
 class MarketPolicy:
@@ -838,11 +838,14 @@ class MarketRegistry(ProviderRegistry):
             if too_old or now >= self._blocklist_next:
                 try:
                     # Nothing is ever unblocked, so a node that is behind cannot take a name back.
-                    self._blocked |= read_blocked(self._impatient, self.policy.blocklist, list(self.policy.approvals))
-                    # A stopped node answers as if all were well, and cannot show a block that is newer.
-                    behind = self.policy.chain_id in PUBLIC_CHAIN_IDS and (
-                        now - self._impatient.eth.get_block("latest")["timestamp"] > MAX_BLOCK_AGE
+                    # The list is read at the very block whose age is checked: behind a load balancer, two
+                    # questions can reach two nodes. A node that does not know the block fails the read.
+                    block = self._impatient.eth.get_block("latest")
+                    self._blocked |= read_blocked(
+                        self._impatient, self.policy.blocklist, list(self.policy.approvals), block["number"]
                     )
+                    # A stopped node answers as if all were well, and cannot show a block that is newer.
+                    behind = self.policy.chain_id in PUBLIC_CHAIN_IDS and now - block["timestamp"] > MAX_BLOCK_AGE
                 except Exception as exc:
                     if too_old:
                         # This type says that no provider is at fault. The cause can hold the node's API key.
@@ -1324,10 +1327,13 @@ def _earnings(w3: Any, policy: MarketPolicy, url: str, terms: AttestedTerms, key
     else:
         print("Lost jobs: not reported")
     print(f"Uncollected in the payment contract: {_usdc(credit)}")
+    lost = int(state.get("lost_jobs", 0))
+    if lost:
+        print("A job was lost since the machine started: it ended unpaid, and nobody can be paid for it now.")
     if first and int(first) - w3.eth.get_block("latest")["timestamp"] <= LOSS_WARNING_SECONDS:
         print("A job is lost within 30 minutes unless a keeper settles it.")
         return 1
-    return 0
+    return int(lost > 0)
 
 
 def _revoke_token(policy: MarketPolicy, url: str, terms: AttestedTerms, key: str, token_file: str) -> int:

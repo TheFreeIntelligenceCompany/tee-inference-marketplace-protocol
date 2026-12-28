@@ -268,7 +268,7 @@ def test_a_stopped_chain_does_not_look_healthy(chain_id: int, stops: bool, monke
     newest = [time.time()]
     registry = object.__new__(MarketRegistry)
     registry.policy = SimpleNamespace(chain_id=chain_id, blocklist="0x" + "11" * 20, approvals={b"a": "model, version 1"})
-    registry._impatient = SimpleNamespace(eth=SimpleNamespace(get_block=lambda _: {"timestamp": newest[0]}))
+    registry._impatient = SimpleNamespace(eth=SimpleNamespace(get_block=lambda _: {"number": 1, "timestamp": newest[0]}))
     registry._blocklist_lock = threading.Lock()
     registry._blocklist_read = registry._blocklist_next = -math.inf
     registry._blocked = frozenset()
@@ -282,7 +282,46 @@ def test_a_stopped_chain_does_not_look_healthy(chain_id: int, stops: bool, monke
             registry.read_blocklist()
         assert registry._blocked == {b"a"}, "what was seen as blocked still counts"
         # Within some minutes of the last good read, the old answer still serves.
-        registry._blocklist_read = time.time()
+        registry._blocklist_read = before = time.time() - 120
         assert registry.read_blocklist() == {b"a"}
+        assert registry._blocklist_read == before, "a stale read does not renew the time of the last good one"
     else:
         assert registry.read_blocklist() == {b"a"}
+
+
+def test_blocklist_is_read_at_the_block_whose_age_is_checked() -> None:
+    """Behind a load balancer, the list can come from a stopped node and the time from a healthy one."""
+
+    def are_blocked(_ids: list[bytes]) -> SimpleNamespace:
+        def call(block_identifier: object = None) -> list[bool]:
+            if block_identifier is None:
+                return [False]  # The stopped node answers for its own newest block.
+            raise ValueError("header not found")  # It does not know the block of the healthy one.
+
+        return SimpleNamespace(call=call)
+
+    contract = SimpleNamespace(functions=SimpleNamespace(areBlocked=are_blocked))
+    registry = object.__new__(MarketRegistry)
+    registry.policy = SimpleNamespace(chain_id=8453, blocklist="0x" + "11" * 20, approvals={b"a": "model, version 1"})
+    registry._impatient = SimpleNamespace(
+        eth=SimpleNamespace(get_block=lambda _: {"number": 100, "timestamp": time.time()}, contract=lambda **_: contract)
+    )
+    registry._blocklist_lock = threading.Lock()
+    registry._blocklist_read = registry._blocklist_next = -math.inf
+    registry._blocked = frozenset()
+    with pytest.raises(Web3Exception, match="nothing was sent"):
+        registry.read_blocklist()
+
+
+@pytest.mark.parametrize("lost, code", [(0, 0), (2, 1)])
+def test_earnings_exits_with_1_after_a_loss(
+    lost: int, code: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = {"running_requests": 0, "unsettled_jobs": 0, "unsettled_micro_usdc": 0, "lost_jobs": lost,
+             "lost_micro_usdc": lost}  # fmt: skip
+    monkeypatch.setattr(market_module, "_ask_machine", lambda *_a, **_k: state)
+    monkeypatch.setattr(market_module, "_owner_signature", lambda *_: "0x")
+    terms = SimpleNamespace(meter="m", tls_spki="s", provider="p")
+    channels = SimpleNamespace(functions=SimpleNamespace(credit=lambda _: SimpleNamespace(call=lambda: 0)))
+    assert market_module._earnings(None, None, "url", terms, "key", channels) == code  # type: ignore[arg-type]
+    assert ("lost since the machine started" in capsys.readouterr().out) == bool(lost)

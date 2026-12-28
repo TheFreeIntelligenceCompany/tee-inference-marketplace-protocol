@@ -59,6 +59,8 @@ class Alerts:
         self._closing = False
         self._due: dict[str, str] = {}
         self._gone: dict[str, float] = {}  # When a problem that the owner knows of was first absent.
+        self._kept: set[str] = set()  # Facts that the caller wants to know again after a restart.
+        self._unsaved = False
         self._told: dict[str, tuple[str, float, bool]] = self._load()  # Text, time, and whether it still exists.
         self._retry_at, self._failures = 0.0, 0
         self._thread = threading.Thread(target=self._run, daemon=True, name="timp-alerts")
@@ -73,6 +75,19 @@ class Alerts:
         """Keys of the problems that the owner knows of and that are not over, also from before a restart."""
         with self._lock:
             return [key for key, (_text, _at, exists) in self._told.items() if exists]
+
+    def kept(self) -> frozenset[str]:
+        """What `keep` was given, also before a restart."""
+        with self._lock:
+            return frozenset(self._kept)
+
+    def keep(self, fact: str) -> None:
+        """Write down one fact next to the alerts. Returns at once."""
+        with self._lock:
+            if fact not in self._kept:
+                self._kept.add(fact)
+                self._unsaved = True
+        self._wake.set()
 
     def update(self, problems: Mapping[str, str], unknown: Collection[str] = ()) -> None:
         """Report all problems that exist now, as {key: text}. Returns at once.
@@ -105,6 +120,9 @@ class Alerts:
             closing = self._closing
             self._wake.wait(0 if closing else RETRY_SECONDS)
             self._wake.clear()
+            if self._unsaved:
+                self._unsaved = False
+                self._save()
             if time.monotonic() >= self._retry_at or self._closing:
                 try:
                     self._deliver()
@@ -157,6 +175,7 @@ class Alerts:
         """Read what the owner was told before a restart."""
         try:
             data = json.loads(self._state_path.read_text("utf-8"))
+            self._kept = {str(fact) for fact in data.pop("kept", [])}
             return {str(key): (str(text), float(at), bool(exists)) for key, (text, at, exists) in data.items()}
         except FileNotFoundError:
             return {}
@@ -168,7 +187,7 @@ class Alerts:
         with self._lock:
             now = time.time()
             self._told = {k: v for k, v in self._told.items() if v[2] or 0 <= now - v[1] < REPEAT_SECONDS}
-            text = json.dumps(self._told)
+            text = json.dumps({**self._told, "kept": sorted(self._kept)})
         try:
             temporary = self._state_path.with_name(self._state_path.name + ".new")
             temporary.write_text(text, "utf-8")

@@ -394,49 +394,195 @@ def test_owner_hears_that_the_chain_has_stopped(watched: Watched, monkeypatch: p
     assert "chain_stopped" not in watched.watch.problems and not watched.watch._is_unknown("chain_stopped")
 
 
-def test_owner_hears_why_buyers_cannot_use_the_machine(
+class Listed:
+    """A keeper with one market machine. The real thread and `_find_listing` read a fake market and blocklist."""
+
+    def __init__(self, watched: Watched, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.watched, self.keeper, self.url = watched, watched.keeper, watched.url
+        self.origin = self.keeper._origin_key(watched.url)
+        self.rates = (1, 2, 3, 4)
+        self.path = tmp_path / "policy.json"
+        self.item = self.add(self.url)
+        self.alerts_file = tmp_path / "alerts.json"
+        self.hook_url = "http://127.0.0.1:9"  # Nothing listens: these tests look at the keys, not the messages.
+        self.blocklist, self.blocked = "0x" + "33" * 20, {"0x" + "33" * 20: frozenset()}
+        self.node_up = True
+        self.listings: dict[str, list[Any]] = {"m": [], "other": []}
+        policy = SimpleNamespace(approvals={b"a": "model, version 1"}, models=self.listings, gpus=[])
+        monkeypatch.setattr(
+            market_module.MarketPolicy, "load",
+            classmethod(lambda *_: SimpleNamespace(blocklist=self.blocklist, **vars(policy))),
+        )  # fmt: skip
+
+        def read_blocked(_w3: Any, blocklist: str, _ids: Any, *_at: Any) -> frozenset[bytes]:
+            assert self.node_up
+            return self.blocked[blocklist]
+
+        def read_listings(_w3: Any, _market: str, model: str, ids: Any = None, **_: Any) -> list[Any]:
+            assert self.node_up
+            return [x for x in self.listings[model] if ids is None or x.id in ids]
+
+        monkeypatch.setattr(market_module, "read_blocked", read_blocked)
+        monkeypatch.setattr(market_module, "read_listings", read_listings)
+        monkeypatch.setattr(keeper_module, "LISTING_CHECK_INTERVAL_SEC", 0.0)
+        monkeypatch.setenv("TIMP_MARKET_ADDRESS", "0x" + "22" * 20)
+        self.start()
+
+    def add(self, url: str) -> Any:
+        item = keeper_module._MarketOrigin(url, self.path, "", "0x" + "11" * 20, stale=False)
+        item.verified = SimpleNamespace(model="m", rates=self.rates, approvals=frozenset({b"a"}))
+        self.keeper._market_origins[self.keeper._origin_key(url)] = item
+        return item
+
+    def start(self, alerts: Any = None) -> None:
+        self.watch = KeeperWatch(self.keeper, alerts)
+
+    def listing(self, number: int, days: int, rates: Any = None, model: str = "m", url: str = "") -> Any:
+        found = SimpleNamespace(
+            id=number, provider=self.item.payee, url=url or self.url, rates=rates or self.rates,
+            paid_until=int(time.time()) + days * 86_400,
+        )  # fmt: skip
+        self.listings[model].append(found)
+        return found
+
+    def check(self) -> dict[str, str]:
+        for _ in range(2):  # The first cycle starts to read, the second one sees the result.
+            self.watch.after_cycle(None)
+            assert self.watch._listings_thread is not None
+            self.watch._listings_thread.join(20)
+        return {key.split()[0]: text for key, text in self.watch.problems.items() if key.endswith(self.origin)}
+
+    def over(self, kind: str) -> bool:
+        """Whether an open alert of this kind would now be called over."""
+        key = f"{kind} {self.origin}"
+        return key not in self.watch.problems and not self.watch._is_unknown(key)
+
+
+@pytest.fixture
+def listed(watched: Watched, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Listed:
+    return Listed(watched, tmp_path, monkeypatch)
+
+
+def test_owner_hears_why_buyers_cannot_use_the_machine(listed: Listed) -> None:
+    listed.node_up = False
+    assert listed.check() == {}
+    assert not listed.over("blocked") and not listed.over("listing"), "a node that fails says nothing"
+    listed.node_up = True
+    listed.blocked[listed.blocklist] = frozenset({b"a"})
+    ours = listed.listing(7, 40, rates=(9, 9, 9, 9))
+    problems = listed.check()
+    assert "model, version 1" in problems["blocked"] and "still paid" in problems["blocked"]
+    assert f"timp market update 7 {listed.url} --private-key-file KEY_FILE" in problems["price"]
+    listed.node_up = False
+    assert {"blocked", "price"} <= set(listed.check()), "a node that fails ends no alert"
+    assert not listed.over("listing")
+    listed.node_up = True
+    ours.rates = listed.rates
+    assert "price" not in listed.check() and listed.over("price")
+
+
+def test_a_replaced_blocklist_ends_the_alert(listed: Listed) -> None:
+    listed.blocked[listed.blocklist] = frozenset({b"a"})
+    assert "blocked" in listed.check()
+    listed.blocklist = "0x" + "44" * 20
+    listed.blocked[listed.blocklist] = frozenset()
+    assert "blocked" not in listed.check() and listed.over("blocked")
+
+
+def test_blocklist_of_a_stopped_chain_is_not_read(listed: Listed, monkeypatch: pytest.MonkeyPatch) -> None:
+    listed.keeper._chain_id = 8453
+    get_block = listed.keeper.w3.eth.get_block
+    monkeypatch.setattr(listed.keeper.w3.eth, "get_block", lambda *a: {**get_block(*a), "timestamp": 0})
+    listed.check()
+    assert not listed.over("blocked")
+
+
+def test_a_slow_provider_does_not_make_another_look_unlisted(
+    listed: Listed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed.listing(7, 40)
+    listed.check()
+    listed.add("https://slow.example")
+    reading, go_on = threading.Event(), threading.Event()
+    real = listed.watch._find_listing
+
+    def find(item: Any, *known: Any) -> Any:
+        if "slow" in item.url:
+            reading.set()
+            go_on.wait(20)
+        return real(item, *known)
+
+    listed.watch = KeeperWatch(listed.keeper)
+    monkeypatch.setattr(listed.watch, "_find_listing", find)
+    listed.watch._listed.add(listed.origin)
+    listed.watch.after_cycle(None)
+    assert reading.wait(20)  # The first provider is read, the second one is not.
+    listed.watch.after_cycle(None)
+    problems = list(listed.watch.problems)
+    go_on.set()
+    listed.watch._listings_thread.join(20)  # type: ignore[union-attr]
+    assert f"unlisted {listed.origin}" not in problems
+
+
+def test_a_listing_that_is_gone_replaces_the_alerts_about_it(listed: Listed) -> None:
+    listed.listing(7, 2, rates=(9, 9, 9, 9))
+    assert {"listing", "price"} <= set(listed.check())
+    listed.listings["m"].clear()
+    problems = listed.check()
+    assert "timp market register" in problems["unlisted"] and "--bond USDC --private-key-file KEY_FILE" in problems["unlisted"]
+    assert listed.over("listing") and listed.over("price")
+
+
+def test_listing_is_chosen_as_buyers_choose_it(listed: Listed) -> None:
+    listed.listing(1, 2)  # Buyers use this one, so its end matters.
+    listed.listing(2, 90, rates=(9, 9, 9, 9))
+    listed.listing(3, 90, model="other")
+    problems = listed.check()
+    assert "price" not in problems and "Listing 1 " in problems["listing"]
+    assert listed.watch.providers[0]["listing_id"] == 1
+    listed.listings["m"].pop(0)
+    assert "price" in listed.check() and listed.watch.providers[0]["listing_id"] == 2
+    listed.listings["m"].clear()
+    assert "unlisted" in listed.check(), "a listing of another model is of no use to buyers"
+
+
+def test_a_listing_that_disappears_while_the_keeper_is_down_is_reported(listed: Listed) -> None:
+    listed.listing(7, 40)
+    listed.start(first := Alerts(listed.hook_url, "keeper", listed.alerts_file))
+    assert listed.check() == {}
+    first.close()
+    listed.listings["m"].clear()
+    listed.start(second := Alerts(listed.hook_url, "keeper", listed.alerts_file))
+    assert "unlisted" in listed.check()
+    second.close()
+
+
+def test_one_keeper_run_waits_for_the_checks_of_the_machines(
     watched: Watched, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    keeper, watch = watched.keeper, watched.watch
-    origin = keeper._origin_key(watched.url)
-    rates = (1, 2, 3, 4)
-    item = keeper_module._MarketOrigin(watched.url, tmp_path / "policy.json", "", "0x" + "11" * 20, stale=False)
-    item.verified = SimpleNamespace(rates=rates, approvals=frozenset({b"a"}))
-    keeper._market_origins = {origin: item}
-    watch.market = "0x" + "22" * 20
-    watch.alerts = SimpleNamespace(open=lambda: [f"listing {origin}"], update=lambda *_: None)  # type: ignore[assignment]
-    monkeypatch.setattr(watch, "_start_listing_check", lambda: None)
-    blocked: list[Any] = [frozenset({b"a"})]
-    policy = SimpleNamespace(blocklist="0x" + "33" * 20, approvals={b"a": "model, version 1"}, models={})
+    """A check with NVIDIA can take minutes. A scheduled keeper that stops waiting would start it again for ever."""
+    (tmp_path / "policy.json").write_text("{}")
+    config = tmp_path / "keeper.json"
+    config.write_text(json.dumps({
+        "https://127.0.0.1:9": {"outbox_token": "t", "payee": "0x" + "11" * 20, "market_policy": "policy.json"},
+    }))  # fmt: skip
+
+    def slow_check(_keeper: Any, item: Any) -> None:
+        time.sleep(0.5)
+        item.terms = SimpleNamespace(provider=item.payee, meter="0x" + "22" * 20, tls_spki="0x" + "33" * 32)
+
+    policy = SimpleNamespace(gpus=[], require_tools=lambda: None)
     monkeypatch.setattr(market_module.MarketPolicy, "load", classmethod(lambda *_: policy))
-    monkeypatch.setattr(market_module, "read_blocked", lambda *_: blocked[0] if blocked else 1 / 0)
-    listing: list[Any] = [("model", 7, int(time.time()) + 40 * 86_400, (9, 9, 9, 9))]
-    monkeypatch.setattr(watch, "_find_listing", lambda *_: listing[0])
-
-    def check() -> dict[str, str]:
-        watch._check_listings()
-        watch.after_cycle(None)
-        return {key.split()[0]: text for key, text in watch.problems.items()}
-
-    watch.providers = [{"url": origin}]
-    assert watch._is_unknown(f"listing {origin}"), "nothing is read yet"
-    blocked.clear()
-    watch._check_listings()
-    assert watch._is_unknown(f"blocked {origin}"), "a node that fails says nothing"
-    blocked.append(frozenset({b"a"}))
-    problems = check()
-    assert "model, version 1" in problems["blocked"] and "still paid" in problems["blocked"]
-    assert f"timp market update 7 {origin}" in problems["price"]
-    blocked.clear()
-    assert "blocked" in check(), "a node that fails does not end the alert"
-    listing[0] = ("model", 7, listing[0][2], rates)
-    assert "price" not in check()
-    listing[0] = None
-    assert "no market listing" in check()["unlisted"]
-    assert watch._is_unknown(f"listing {origin}"), "a listing that is gone did not stop ending soon"
-    watch.alerts.open = lambda: []  # type: ignore[union-attr,method-assign]
-    watch._listed.clear()
-    assert "unlisted" not in check(), "an owner who never listed sells unlisted on purpose"
+    monkeypatch.setattr(keeper_module.KeeperService, "_check_market_origin", slow_check)
+    monkeypatch.setattr(keeper_module, "MARKET_FIRST_CHECK_SEC", 0.05)
+    monkeypatch.setattr(keeper_module, "KeeperService", lambda *_a, **_k: watched.keeper)
+    monkeypatch.setenv("TIMP_KEEPER_PRIVATE_KEY", "11" * 32)
+    keeper_module.main([
+        "--once", "--providers-config", str(config), "--rpc-url", "http://127.0.0.1:9",
+        "--contract", "0x" + "44" * 20, "--allow-ephemeral-tx-state",
+    ])  # fmt: skip
+    (item,) = watched.keeper._market_origins.values()
+    assert not item.stale
 
 
 @pytest.mark.parametrize("name", ["TIMP_ALERT_DEADLINE_SECONDS", "TIMP_ALERT_LISTING_DAYS", "TIMP_LOW_GAS_THRESHOLD_WEI"])
