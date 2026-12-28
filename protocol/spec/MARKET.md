@@ -190,6 +190,11 @@ restarts containers that it finds on that disk. The approved configuration there
 three costs: every start downloads the images and the model again, there are no encrypted variables,
 and there is no dstack gateway, so the operator publishes port 8788 directly.
 
+A policy can also approve machines of a host with a key service, such as Phala Cloud. Then `key_provider` is `"kms"`,
+and the policy names the service in `key_provider_id`. The disk is still erased at every start, the only encrypted
+variables are the RPC URL, the outbox token and the Hugging Face token, and a launch script is refused. The buyer
+then also trusts that key service: whoever controls it could open the disk while the machine runs.
+
 ## Running a provider
 
 The provider image is set up for one NVIDIA H200 and the model `Jaython/Qwen4-35B-A3B-FP8-Uncensored`. No image and no
@@ -222,7 +227,7 @@ You need a released provider image that contains the market code. The digests in
    `./vmm-cli.py logs VM_ID -f` shows the start. The model is downloaded at every start. `stop VM_ID` and `start VM_ID`
    restart the machine, and `update VM_ID --compose app-compose.json` gives it a new configuration while it is stopped.
    Its address is `https://YOUR_HOST:8788`. The sizes are a starting point, not a measurement. Hosting that adds a gateway
-   or encrypted variables cannot run a market machine.
+   or encrypted variables needs a policy that approves that host, as in "On Phala Cloud".
 3. Check, buy one answer, and only then list. A policy that names the market and the contract replaces two variables:
 
        export TIMP_RPC_URL=... TIMP_MARKET_ADDRESS=0x... TIMP_MARKET_POLICY=policy.json
@@ -233,6 +238,24 @@ You need a released provider image that contains the market code. The digests in
        timp market register https://host:8788 --bond 100 --private-key-file key
 
 `timp market mine --owner 0xYourPayee` later shows all your listings and what to do next for each.
+
+### On Phala Cloud
+
+Phala Cloud adds its own key service and gateway, so it needs a policy that approves them. Render the plain compose
+file, without `--market`, and put `TIMP_RPC_URL`, `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` into `secrets.env`:
+
+    TIMP_CHAIN_ID=8453 TIMP_CONTRACT_ADDRESS=0x... \
+      python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml > compose.phala.yml
+
+Order the GPU on Phala's page **Confidential GPU → Launch** with that file: production image, SSH access off. Then
+apply the settings that the policy requires:
+
+    phala deploy --cvm-id NAME --compose compose.phala.yml --env secrets.env \
+      --ephemeral-data-disk --no-pre-launch-script
+    phala cvms attestation NAME --json > attestation.json
+
+The author of the policy makes it from that output, with `--market-policy --hosted attestation.json`. The machine's
+address is `https://APP_ID-8788s.GATEWAY`. The `s` makes the gateway pass TLS through to the machine.
 
 ### Getting paid
 

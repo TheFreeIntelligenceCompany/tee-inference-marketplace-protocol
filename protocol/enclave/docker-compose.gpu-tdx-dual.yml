@@ -93,7 +93,7 @@ services:
       - "${TIMP_BIND_PORT_QWEN:-8788}:8788"
       - "${TIMP_BIND_PORT_DEEPSEEK:-8789}:8789"
     healthcheck:
-      disable: true
+      test: ["NONE"]  # Phala rejects `disable: true`.
 
   vllm-qwen:
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}

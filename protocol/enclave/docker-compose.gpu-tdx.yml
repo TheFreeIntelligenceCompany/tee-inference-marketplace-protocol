@@ -83,7 +83,7 @@ services:
       # Only port 8788, served by `timp-provider`. Port 8000 stays on loopback.
       - "${TIMP_BIND_PORT:-8788}:8788"
     healthcheck:
-      disable: true
+      test: ["NONE"]  # Phala rejects `disable: true`.
 
   vllm:
     # Pin by @sha256:... digest for production MRTD/RTMR3 reproducibility.

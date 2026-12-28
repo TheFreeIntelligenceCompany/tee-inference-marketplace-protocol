@@ -136,6 +136,24 @@ def test_approved_values_are_compared_with_their_types(market: LocalMarket) -> N
         market.policy._match_software(json.dumps({**document, "kms_enabled": 0}))
 
 
+HOSTED = {"key_provider": "kms", "key_provider_id": "30" * 91, "allowed_envs": ["TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "HF_TOKEN"]}
+
+
+def test_policy_can_name_a_key_service(market: LocalMarket) -> None:
+    data = json.loads(json.dumps(market.policy_data))
+    model = next(iter(data["models"].values()))
+    model["app_compose"].update(HOSTED)
+    policy = MarketPolicy(data)
+    compose = market.template.replace(PROVIDER_SLOT, "0x" + "11" * 20).replace(RATES_SLOT, "1,1,1,1")
+    document = {**model["app_compose"], "docker_compose_file": compose}
+    policy._match_software(json.dumps(document))
+    for bad in ({"key_provider_id": "31" * 91}, {"key_provider": "none"}, {"pre_launch_script": "add SSH keys"}):
+        with pytest.raises(ValueError, match="approved software"):
+            policy._match_software(json.dumps({**document, **bad}))
+    with pytest.raises(ValueError, match="approved software"):
+        market.policy._match_software(json.dumps(document))  # Other policies still refuse such a machine.
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -144,6 +162,11 @@ def test_approved_values_are_compared_with_their_types(market: LocalMarket) -> N
         {"manifest_version": "2"},
         {"manifest_version": 3},
         {"allowed_envs": ["COMPOSE_FILE"]},
+        {"allowed_envs": ["TIMP_RPC_URL"]},
+        {**HOSTED, "key_provider_id": ""},
+        {**HOSTED, "allowed_envs": ["TIMP_RPC_URL", "COMPOSE_FILE"]},
+        {**HOSTED, "pre_launch_script": "add SSH keys"},
+        {**HOSTED, "requirements": {"platforms": ["dstack-tdx"]}},
     ],
 )
 def test_policy_refuses_software_that_starts_on_a_used_disk(market: LocalMarket, change: dict[str, Any]) -> None:

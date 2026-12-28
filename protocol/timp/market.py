@@ -368,25 +368,35 @@ def measured_compose_hash(raw_events: Any, rtmr3: str) -> str:
     return compose_hash
 
 
+# Encrypted variables that a hosted machine may take from its operator. None can change what happens to a
+# prompt: a dishonest RPC can only deny service, and the model's files are compared with the measured manifest.
+_HOSTED_ENVS = frozenset({"TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "HF_TOKEN"})
+
+
 def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
     """Refuse to approve a configuration in which something from an earlier boot could survive.
 
     dstack measures the configuration, not the data disk, and Docker restarts containers found on
     that disk. Its owner could otherwise plant one, then start the approved software next to it.
+
+    The disk key is random (`none`), or it comes from a key service that the policy names. Whoever
+    runs that service could open the disk, so its name is a decision of the policy's author.
     """
-    needed = {
-        # A string "3" makes dstack versions that ignore `requirements` refuse to start.
-        "manifest_version": "3",
-        # A random disk key. With a key service, whoever runs that service could open the disk.
-        "key_provider": "none",
-        # Some names, such as COMPOSE_FILE, change what dstack runs.
-        "allowed_envs": [],
-    }
-    requirements = app_compose.get("requirements") or {}
-    if any(app_compose.get(k) != v for k, v in needed.items()) or requirements.get("ephemeral_data_disk") is not True:
+    # A string "3" makes dstack versions that ignore `requirements` refuse to start.
+    empty = app_compose.get("manifest_version") == "3" and (app_compose.get("requirements") or {}).get("ephemeral_data_disk") is True
+    envs = app_compose.get("allowed_envs")
+    if app_compose.get("key_provider") == "kms":
+        # Some names, such as COMPOSE_FILE, change what dstack runs. A host's launch script can add SSH keys.
+        known = isinstance(envs, list) and all(isinstance(e, str) and e in _HOSTED_ENVS for e in envs)
+        named = re.fullmatch(r"[0-9a-f]{64,512}", str(app_compose.get("key_provider_id")))
+        allowed = known and named and not app_compose.get("pre_launch_script")
+    else:
+        allowed = app_compose.get("key_provider") == "none" and envs == []
+    if not empty or not allowed:
         raise ValueError(
-            f"approved app_compose for {model!r} must set manifest_version \"3\", key_provider \"none\", "
-            "an empty allowed_envs and requirements.ephemeral_data_disk"
+            f"approved app_compose for {model!r} must set manifest_version \"3\", requirements.ephemeral_data_disk, and "
+            "either key_provider \"none\" with an empty allowed_envs, or key_provider \"kms\" with its key_provider_id, "
+            f"no pre_launch_script and no allowed_envs except {', '.join(sorted(_HOSTED_ENVS))}"
         )
 
 
