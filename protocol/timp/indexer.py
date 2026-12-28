@@ -22,7 +22,7 @@ from web3 import Web3
 
 from timp.alerts import Alerts
 from timp.market import clean_url, model_key
-from timp.recovery import get_logs_chunked
+from timp.recovery import _NodeConnection, get_logs_chunked
 
 STEP = 2_000  # Blocks saved in one transaction.
 FAILED_ROUNDS = 3  # This many failures in a row are worth an alert.
@@ -432,7 +432,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         alerts = Alerts.from_env("TIMP indexer", Path(args.db + ".alerts.json"))
     except ValueError as exc:
         parser.error(str(exc))
-    w3 = Web3(Web3.HTTPProvider(args.rpc_url, request_kwargs={"timeout": 30}))
+    w3 = Web3(_NodeConnection(args.rpc_url, request_kwargs={"timeout": 30}))
     db = open_db(args.db)
     failures, shown = 0, None
     try:

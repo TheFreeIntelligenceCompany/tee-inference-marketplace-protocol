@@ -55,6 +55,7 @@ from timp.e2ee import is_e2ee_messages
 from timp.enclave import REPORT_DATA_SCHEME, compute_report_data
 from timp.execution_recovery import _settlement_entry
 from timp.recovery import (
+    _NodeConnection,
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
     ERC20_ABI,
@@ -581,8 +582,12 @@ _NOT_STARTED_CODES = frozenset(
         "anchor_mismatch",
         "insufficient_confirmations",
         "missing_anchor_hash",
+        "chain_unavailable",
     }
 )
+# The connection ended without an answer. The provider does a job once and gives a repeat its stored answer.
+_CONNECTION_LOST = (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)
+_LOST_TRIES = 3
 
 
 def is_busy(exc: BaseException | None) -> bool:
@@ -602,25 +607,37 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
         waits_for_deposit = False
         pause = 0.25
         busy: ProviderHTTPError | None = None
+        lost: RuntimeError | None = None
+        tries = 0
         while True:
             try:
                 return send(*args, timeout=timeout, **kwargs)
-            except TLSPinMismatchError:
-                # Restarted between two tries. The callers take a pin mismatch for "the voucher never left",
-                # but the machine that was busy has it.
-                if busy is not None:
+            except RuntimeError as exc:
+                again = tries < _LOST_TRIES - 1 and time.monotonic() + pause < start + timeout
+                if isinstance(exc.__cause__, _CONNECTION_LOST) and again:
+                    lost = lost or exc
+                    tries += 1
+                elif lost is not None and not is_busy(exc):
+                    # The job may have started at the first try, whatever the provider says now.
+                    raise lost from lost.__cause__
+                elif isinstance(exc, TLSPinMismatchError) and busy is not None:
+                    # Restarted between two tries. The callers take a pin mismatch for "the voucher never left",
+                    # but the machine that was busy has it.
                     raise busy from None
-                raise
-            except ProviderHTTPError as exc:
-                limit = timeout
-                if exc.code == "insufficient_confirmations":
-                    limit = max(timeout, _DEPOSIT_WAIT_SEC)
-                if not is_busy(exc) or time.monotonic() + pause >= start + limit:
+                elif not isinstance(exc, ProviderHTTPError) or not is_busy(exc):
                     raise
-                if exc.code == "insufficient_confirmations" and not waits_for_deposit:
-                    waits_for_deposit = True
-                    _LOG.warning("Waiting for the deposit to be confirmed on the blockchain.")
-                busy = exc
+                else:
+                    limit = timeout
+                    if exc.code == "insufficient_confirmations":
+                        limit = max(timeout, _DEPOSIT_WAIT_SEC)
+                        if not waits_for_deposit:
+                            waits_for_deposit = True
+                            _LOG.warning("Waiting for the deposit to be confirmed on the blockchain.")
+                    if time.monotonic() + pause >= start + limit:
+                        if lost is not None:
+                            raise lost from lost.__cause__
+                        raise
+                    busy = exc
             time.sleep(pause)
             pause = min(pause * 2, 5.0)
 
@@ -2717,7 +2734,7 @@ class BuyerWallet:
         else:
             raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         contract_addr = to_checksum_address(contract_address)
         salt_b = secrets.token_bytes(32) if salt is None else _normalize_bytes32(salt, "salt")
 
@@ -3019,7 +3036,7 @@ class BuyerWallet:
             isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0
         ):
             raise ValueError("confirmations must be None or a non-negative integer")
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
         if expected_chain_id is not None:
             if isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int):
@@ -3607,7 +3624,7 @@ class BuyerWallet:
             isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
         ):
             raise ValueError("expected_chain_id must be an integer")
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         contract_addr = to_checksum_address(contract_address)
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         channel_contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
@@ -3649,7 +3666,7 @@ class BuyerWallet:
             isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
         ):
             raise ValueError("expected_chain_id must be an integer")
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         chain_id = int(w3.eth.chain_id)
         if expected_chain_id is not None and chain_id != int(expected_chain_id):
             raise ValueError(
@@ -4506,7 +4523,7 @@ class BuyerWallet:
              unused reservation for unpaid expired vouchers, including reorged `settled_pending_amount` rows).
         4. Rechecks that the anchor block hash is still canonical BEFORE committing any updates.
         """
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
         if expected_chain_id is not None:
             if isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int):
@@ -6769,7 +6786,7 @@ class BuyerProxyServer(LocalHTTPServer):
         with self._web3_cache_lock:
             cached = self._web3_cache.get(key)
             if cached is None:
-                cached = Web3(Web3.HTTPProvider(rpc))
+                cached = Web3(_NodeConnection(rpc))
                 self._web3_cache[key] = cached
             return cached
 

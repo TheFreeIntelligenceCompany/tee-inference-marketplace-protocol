@@ -54,6 +54,7 @@ from timp.buyer import (
     verify_provider_tls_attestation,
 )
 from timp.gpu_verification import verify_gpu_evidence
+from timp.recovery import _NodeConnection
 from timp.wire import MAX_BLOCK_AGE, PUBLIC_CHAIN_IDS
 from timp.registry import (
     FULL_MEASUREMENT_CHAIN_IDS,
@@ -368,25 +369,41 @@ def measured_compose_hash(raw_events: Any, rtmr3: str) -> str:
     return compose_hash
 
 
+# Encrypted variables that a hosted machine may take from its operator. None can change what happens to a
+# prompt: a dishonest RPC can only deny service, and the model's files are compared with the measured manifest.
+_HOSTED_ENVS = frozenset({"TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "HF_TOKEN"})
+
+
 def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
     """Refuse to approve a configuration in which something from an earlier boot could survive.
 
     dstack measures the configuration, not the data disk, and Docker restarts containers found on
     that disk. Its owner could otherwise plant one, then start the approved software next to it.
+
+    The disk key is random (`none`), or it comes from a key service that the policy names. That
+    service gives the same key to any software that the app's owner approves, so whoever controls the
+    host could change the disk of a running machine. `MarketPolicy` therefore also wants `ppids`.
     """
-    needed = {
-        # A string "3" makes dstack versions that ignore `requirements` refuse to start.
-        "manifest_version": "3",
-        # A random disk key. With a key service, whoever runs that service could open the disk.
-        "key_provider": "none",
-        # Some names, such as COMPOSE_FILE, change what dstack runs.
-        "allowed_envs": [],
-    }
+    # A string "3" makes dstack versions that ignore `requirements` refuse to start.
     requirements = app_compose.get("requirements") or {}
-    if any(app_compose.get(k) != v for k, v in needed.items()) or requirements.get("ephemeral_data_disk") is not True:
+    empty = app_compose.get("manifest_version") == "3" and requirements.get("ephemeral_data_disk") is True
+    # Another runner starts something else than the compose file. A GPU policy can turn off dstack's own GPU check.
+    empty = empty and app_compose.get("runner", "docker-compose") == "docker-compose" and not app_compose.get("gpu_policy")
+    empty = empty and not requirements.get("gpu_policy")
+    envs = app_compose.get("allowed_envs")
+    if app_compose.get("key_provider") == "kms":
+        # Some names, such as COMPOSE_FILE, change what dstack runs. A host's launch script can add SSH keys.
+        known = isinstance(envs, list) and all(isinstance(e, str) and e in _HOSTED_ENVS for e in envs)
+        named = re.fullmatch(r"[0-9a-f]{64,512}", str(app_compose.get("key_provider_id")))
+        allowed = known and named and not app_compose.get("pre_launch_script")
+    else:
+        allowed = app_compose.get("key_provider") == "none" and envs == []
+    if not empty or not allowed:
         raise ValueError(
-            f"approved app_compose for {model!r} must set manifest_version \"3\", key_provider \"none\", "
-            "an empty allowed_envs and requirements.ephemeral_data_disk"
+            f"approved app_compose for {model!r} must set manifest_version \"3\", requirements.ephemeral_data_disk, "
+            "no other runner than docker-compose, no gpu_policy, and "
+            "either key_provider \"none\" with an empty allowed_envs, or key_provider \"kms\" with its key_provider_id, "
+            f"no pre_launch_script and no allowed_envs except {', '.join(sorted(_HOSTED_ENVS))}"
         )
 
 
@@ -483,6 +500,8 @@ class MarketPolicy:
             self.approvals[name_in_blocklist] = f"{name}, version {len(self.models[name])}"
         if set(self.models) != set(data["models"]) or not self.models:
             raise ValueError("market policy approves no models, or no version of one")
+        if not self.ppids and any(v["app_compose"].get("key_provider") == "kms" for _, v in versions):
+            raise ValueError("a market policy that approves a key service must list the host's processors in ppids")
 
     @classmethod
     def load(cls, path: str | Path) -> MarketPolicy:
@@ -552,8 +571,9 @@ class MarketPolicy:
         )
         if self.ppids is not None:
             ppid = getattr(verified, "ppid", b"")
-            if (ppid if isinstance(ppid, str) else bytes(ppid).hex()).lower() not in self.ppids:
-                raise ValueError("the machine's processor is not on this buyer's list")
+            ppid = (ppid if isinstance(ppid, str) else bytes(ppid).hex()).lower()
+            if ppid not in self.ppids:
+                raise ValueError(f"the machine's processor is not on this buyer's list; Intel names it {ppid or 'nothing'}")
         approvals = {approval, approval_id(platform)}
         if self.gpus:
             approvals.add(approval_id(self._check_gpu(report, nonce, meter, tls_spki)))
@@ -817,7 +837,7 @@ class MarketRegistry(ProviderRegistry):
         if isinstance(w3.provider, Web3.HTTPProvider):
             options = {**w3.provider.get_request_kwargs(), "timeout": BLOCKLIST_TIMEOUT}
             self._impatient = Web3(
-                Web3.HTTPProvider(w3.provider.endpoint_uri, request_kwargs=options, exception_retry_configuration=None)
+                _NodeConnection(w3.provider.endpoint_uri, request_kwargs=options, exception_retry_configuration=None)
             )
         self._blocklist_read = self._blocklist_next = -math.inf
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
@@ -1064,8 +1084,14 @@ class MarketRegistry(ProviderRegistry):
                 break
         if not found or self._faults > 1:
             # Better than machines that fail: those that worked before, or that Intel's service could not judge.
-            resting = [url for url in every if seen[url][2] > now and (seen[url][0] > 0 or url in self._unknown)]
+            # In a small market, any: there is no flood to avoid, and nobody else to buy from.
+            resting = [
+                url
+                for url in every
+                if seen[url][2] > now and (len(every) <= WAVE or seen[url][0] > 0 or url in self._unknown)
+            ]
             resting.sort(key=lambda url: seen[url][0] == 0)  # Anyone can send a quote that Intel does not know.
+            left_alone -= len(resting[:WAVE])
             for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
                 if entry is not None:
                     found.append(entry)
@@ -1224,11 +1250,19 @@ class MarketRegistry(ProviderRegistry):
 # ---------------------------------------------------------------------------
 
 
-def _send(w3: Any, key: str, call: Any) -> Any:
+def _send(w3: Any, key: str, call: Any, after: Any = None) -> Any:
+    """Send one transaction and return its receipt. `after` is the receipt of the one that it builds on."""
     account = Account.from_key(key)
-    tx = call.build_transaction(
-        {"from": account.address, "nonce": w3.eth.get_transaction_count(account.address, "pending")}
-    )
+    options: dict[str, Any] = {"from": account.address}
+    if after is None:
+        options["nonce"] = w3.eth.get_transaction_count(account.address, "pending")
+    else:
+        # Ask at the block of the earlier one, because another node may not have it yet.
+        at = after["blockNumber"]
+        options["nonce"] = max(w3.eth.get_transaction_count(account.address, b) for b in (at, "pending"))
+        # A quarter more, because others can change what the call has to write in the meantime.
+        options["gas"] = call.estimate_gas({"from": account.address}, block_identifier=at) * 5 // 4
+    tx = call.build_transaction(options)
     check_tx_fee(tx, *gas_limits_from_env())
     sent = w3.eth.send_raw_transaction(account.sign_transaction(tx).raw_transaction)
     receipt = w3.eth.wait_for_transaction_receipt(sent, timeout=180)
@@ -1730,7 +1764,7 @@ def run_cli(args: argparse.Namespace) -> int:
     expected = getattr(args, "expected_chain_id", None) or os.environ.get("TIMP_EXPECTED_CHAIN_ID")
     if policy and expected and int(expected) != policy.chain_id:
         raise ValueError(f"the expected chain is {expected}, but the policy names {policy.chain_id}; correct one of them")
-    w3 = Web3(Web3.HTTPProvider(args.rpc_url))
+    w3 = Web3(_NodeConnection(args.rpc_url))
     chain = int(w3.eth.chain_id)
     want = policy.chain_id if policy else int(expected or chain)
     if chain != want:
@@ -1909,6 +1943,7 @@ def run_cli(args: argparse.Namespace) -> int:
             raise ValueError(_CONTRACT_ERRORS["NotActive"])
         if item.paid_until > w3.eth.get_block("latest")["timestamp"] + 30 * 86_400:
             raise ValueError(_CONTRACT_ERRORS["TooEarly"])
+    approved = None
     if args.action in ("register", "renew", "raise"):
         if args.action == "raise":
             fee = int(fns.raiseFee(args.id, args.bond).call())
@@ -1940,7 +1975,7 @@ def run_cli(args: argparse.Namespace) -> int:
             print("Dry run: nothing was sent.")
             return 0
         if int(token.functions.allowance(me, contract.address).call()) < cost:
-            _send(w3, key, token.functions.approve(contract.address, cost))
+            approved = _send(w3, key, token.functions.approve(contract.address, cost))
     if args.action == "register":
         assert terms is not None
         call = fns.register(model_key(terms.model), list(terms.rates), clean_url(args.url).encode(), args.bond)
@@ -1953,7 +1988,7 @@ def run_cli(args: argparse.Namespace) -> int:
         call = fns.withdraw(args.id, _payout_address(args.to) if args.to else me)
     else:
         call = getattr(fns, args.action)(args.id)
-    receipt = _send(w3, key, call)
+    receipt = _send(w3, key, call, after=approved)
     listed = keccak(text="Listed(uint256,address,bytes32,uint128)")
     listing_id = getattr(args, "id", None)
     for log in receipt["logs"]:

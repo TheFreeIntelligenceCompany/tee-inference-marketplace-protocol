@@ -136,6 +136,26 @@ def test_approved_values_are_compared_with_their_types(market: LocalMarket) -> N
         market.policy._match_software(json.dumps({**document, "kms_enabled": 0}))
 
 
+HOSTED = {"key_provider": "kms", "key_provider_id": "30" * 91, "allowed_envs": ["TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "HF_TOKEN"]}
+
+
+def test_policy_can_name_a_key_service(market: LocalMarket) -> None:
+    data = json.loads(json.dumps(market.policy_data))
+    model = next(iter(data["models"].values()))
+    model["app_compose"].update(HOSTED)
+    with pytest.raises(ValueError, match="ppids"):
+        MarketPolicy(data)
+    policy = MarketPolicy({**data, "ppids": ["ab" * 16]})
+    compose = market.template.replace(PROVIDER_SLOT, "0x" + "11" * 20).replace(RATES_SLOT, "1,1,1,1")
+    document = {**model["app_compose"], "docker_compose_file": compose}
+    policy._match_software(json.dumps(document))
+    for bad in ({"key_provider_id": "31" * 91}, {"key_provider": "none"}, {"pre_launch_script": "add SSH keys"}):
+        with pytest.raises(ValueError, match="approved software"):
+            policy._match_software(json.dumps({**document, **bad}))
+    with pytest.raises(ValueError, match="approved software"):
+        market.policy._match_software(json.dumps(document))  # Other policies still refuse such a machine.
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -144,6 +164,14 @@ def test_approved_values_are_compared_with_their_types(market: LocalMarket) -> N
         {"manifest_version": "2"},
         {"manifest_version": 3},
         {"allowed_envs": ["COMPOSE_FILE"]},
+        {"allowed_envs": ["TIMP_RPC_URL"]},
+        {"runner": "bash"},
+        {"gpu_policy": {"attest_gpu": False}},
+        {"requirements": {"platforms": ["dstack-tdx"], "ephemeral_data_disk": True, "gpu_policy": {"attest_gpu": False}}},
+        {**HOSTED, "key_provider_id": ""},
+        {**HOSTED, "allowed_envs": ["TIMP_RPC_URL", "COMPOSE_FILE"]},
+        {**HOSTED, "pre_launch_script": "add SSH keys"},
+        {**HOSTED, "requirements": {"platforms": ["dstack-tdx"]}},
     ],
 )
 def test_policy_refuses_software_that_starts_on_a_used_disk(market: LocalMarket, change: dict[str, Any]) -> None:
@@ -358,8 +386,19 @@ def test_one_probe_per_address(offline: Any, market: LocalMarket) -> None:
     reg, listings, contacted = offline
     listings += [listing(u, 10**12, i) for i, u in enumerate(["https://victim.example", "https://VICTIM.example:443/"] * 50)]
     reg.search(market.model)
-    reg.search(market.model)  # It failed, so it is left alone.
     assert contacted == ["https://victim.example"]
+
+
+@pytest.mark.parametrize(("others", "tries"), [(0, 2), (market_module.WAVE, 1)])
+def test_a_failed_machine_is_left_alone_only_when_there_are_many(
+    offline: Any, market: LocalMarket, others: int, tries: int
+) -> None:
+    """With one seller in the market, a passing problem must not mean 'no provider' for an hour."""
+    reg, listings, contacted = offline
+    listings += [listing(f"https://m{i}.example", 10**12, i) for i in range(others + 1)]
+    reg.search(market.model)
+    reg.search(market.model)
+    assert contacted.count("https://m0.example") == tries
 
 
 # --- Hostile addresses and answers ---------------------------------------------------------------
@@ -995,10 +1034,10 @@ def test_renewal_by_a_stranger_during_a_raise_costs_nothing(
     before = alone.usdc.functions.balanceOf(item.account.address).call()
     real = market_module._send
 
-    def renew_first(*args: Any) -> Any:
+    def renew_first(*args: Any, **options: Any) -> Any:
         monkeypatch.setattr(market_module, "_send", real)
         assert stranger.cli("renew", listing) == 0
-        return real(*args)
+        return real(*args, **options)
 
     monkeypatch.setattr(market_module, "_send", renew_first)
     assert item.cli("raise", listing, "--bond", "5000") == 1

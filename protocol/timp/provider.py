@@ -121,6 +121,7 @@ _MAX_BYTES_PER_OUTPUT_TOKEN = 8
 _SQL_IN_CHUNK_SIZE = 50
 # Maximum Retry-After delay honored on transient RPC responses (L-2)
 _MAX_RETRY_AFTER_SEC = 30.0
+_RPC_PATIENCE_SEC = 8.0  # In all, for one read: buyers and other jobs wait for it.
 
 # Minimal ABI subset of BilateralChannel / DeliveryChannel needed for confirmed reads.
 CHANNEL_CONTRACT_ABI: list[dict[str, Any]] = [
@@ -2340,6 +2341,7 @@ def _is_retryable_rpc_error(exc: BaseException) -> bool:
     if response is not None and getattr(response, "status_code", None) in (429, 502, 503, 504):
         return True
     if type(exc).__name__ in (
+        "BlockNotFound",
         "ConnectionError",
         "Timeout",
         "ReadTimeout",
@@ -2350,7 +2352,10 @@ def _is_retryable_rpc_error(exc: BaseException) -> bool:
     ):
         return True
     msg = str(exc).lower()
-    return "429" in msg or "too many requests" in msg or "rate limit" in msg
+    # The last two: a public address has several nodes, and one may not have the newest block yet.
+    return any(
+        s in msg for s in ("429", "too many requests", "rate limit", "block not found", "header not found")
+    )
 
 
 def _extract_retry_after_sec(exc: BaseException, *, max_sec: float = _MAX_RETRY_AFTER_SEC) -> float | None:
@@ -2403,7 +2408,7 @@ class Web3ChannelVerifier(ChannelVerifier):
         *,
         confirmations: int | None = None,
         anchor_cache_ttl_sec: float = 2.0,
-        rpc_max_retries: int = 3,
+        rpc_max_retries: int = 7,
         rpc_backoff_base_sec: float = 0.25,
     ) -> None:
         if confirmations is not None and confirmations <= 0:
@@ -2435,21 +2440,28 @@ class Web3ChannelVerifier(ChannelVerifier):
     def _rpc_call(self, fn: Callable[[], Any]) -> Any:
         """Execute an RPC call with exponential backoff, Retry-After support, and jitter."""
         last_exc: Exception | None = None
+        give_up = time.monotonic() + _RPC_PATIENCE_SEC
         for attempt in range(self.rpc_max_retries):
             try:
                 return fn()
             except ProviderError:
                 raise
             except Exception as exc:
-                if attempt + 1 >= self.rpc_max_retries or not _is_retryable_rpc_error(exc):
+                if not _is_retryable_rpc_error(exc):
                     raise
+                if attempt + 1 >= self.rpc_max_retries or time.monotonic() >= give_up:
+                    raise ProviderError(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "chain_unavailable",
+                        "the provider's blockchain node does not answer now",
+                    ) from None  # The cause names the node's address, which can hold an API key.
                 last_exc = exc
                 retry_after = _extract_retry_after_sec(exc, max_sec=_MAX_RETRY_AFTER_SEC)
                 if retry_after is not None:
                     delay = retry_after
                 else:
-                    delay = self.rpc_backoff_base_sec * (2**attempt) * random.uniform(0.8, 1.2)
-                time.sleep(delay)
+                    delay = min(self.rpc_backoff_base_sec * 2**attempt, 2.0) * random.uniform(0.8, 1.2)
+                time.sleep(max(0.0, min(delay, give_up - time.monotonic())))
         assert last_exc is not None
         raise last_exc
 
@@ -5624,7 +5636,7 @@ class ProviderServer(ThreadingHTTPServer):
         tls_san_dns: Sequence[str] = ("localhost",),
         tls_san_ips: Sequence[str] = ("127.0.0.1", "::1"),
         tls_valid_days: int = 365,
-        max_concurrent_requests: int = 64,
+        max_concurrent_requests: int = 256,
         socket_timeout_sec: float = 30.0,
         handshake_timeout_sec: float = 5.0,
         request_total_timeout_sec: float = 15.0,
@@ -6767,7 +6779,7 @@ def main() -> None:
     san_dns_raw = os.environ.get("TIMP_TLS_SAN_DNS", "localhost")
     san_dns = tuple(d.strip() for d in san_dns_raw.split(",") if d.strip())
     tls_valid_days = int(os.environ.get("TIMP_TLS_VALID_DAYS", "365"))
-    max_concurrent = int(os.environ.get("TIMP_MAX_CONCURRENT_REQUESTS", "64"))
+    max_concurrent = int(os.environ.get("TIMP_MAX_CONCURRENT_REQUESTS", "256"))
     socket_timeout = float(os.environ.get("TIMP_SOCKET_TIMEOUT_SEC", "30.0"))
     handshake_timeout = float(os.environ.get("TIMP_HANDSHAKE_TIMEOUT_SEC", "5.0"))
     request_total_timeout = float(os.environ.get("TIMP_REQUEST_TOTAL_TIMEOUT_SEC", "15.0"))
