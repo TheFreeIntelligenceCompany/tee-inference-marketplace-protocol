@@ -1084,7 +1084,12 @@ class MarketRegistry(ProviderRegistry):
                 break
         if not found or self._faults > 1:
             # Better than machines that fail: those that worked before, or that Intel's service could not judge.
-            resting = [url for url in every if seen[url][2] > now and (seen[url][0] > 0 or url in self._unknown)]
+            # In a small market, any: there is no flood to avoid, and nobody else to buy from.
+            resting = [
+                url
+                for url in every
+                if seen[url][2] > now and (len(every) <= WAVE or seen[url][0] > 0 or url in self._unknown)
+            ]
             resting.sort(key=lambda url: seen[url][0] == 0)  # Anyone can send a quote that Intel does not know.
             for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
                 if entry is not None:

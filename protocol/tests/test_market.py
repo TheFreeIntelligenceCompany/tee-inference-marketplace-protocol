@@ -386,8 +386,19 @@ def test_one_probe_per_address(offline: Any, market: LocalMarket) -> None:
     reg, listings, contacted = offline
     listings += [listing(u, 10**12, i) for i, u in enumerate(["https://victim.example", "https://VICTIM.example:443/"] * 50)]
     reg.search(market.model)
-    reg.search(market.model)  # It failed, so it is left alone.
     assert contacted == ["https://victim.example"]
+
+
+@pytest.mark.parametrize(("others", "tries"), [(0, 2), (market_module.WAVE, 1)])
+def test_a_failed_machine_is_left_alone_only_when_there_are_many(
+    offline: Any, market: LocalMarket, others: int, tries: int
+) -> None:
+    """With one seller in the market, a passing problem must not mean 'no provider' for an hour."""
+    reg, listings, contacted = offline
+    listings += [listing(f"https://m{i}.example", 10**12, i) for i in range(others + 1)]
+    reg.search(market.model)
+    reg.search(market.model)
+    assert contacted.count("https://m0.example") == tries
 
 
 # --- Hostile addresses and answers ---------------------------------------------------------------

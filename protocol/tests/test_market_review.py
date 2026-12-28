@@ -487,7 +487,8 @@ def test_buyer_learns_why_there_is_no_provider(
     command = [*arguments(alone, fresh), "chat", "--max-tokens", "16", "hello", "--model"]
     says(f"0 passed the check, 0 left alone for some minutes after an earlier check, 0 listings above the price limit, "
          f"0 below the bond that the policy asks for; one refusal: {item.url}: provider TLS")  # fmt: skip
-    says("1 left alone for some minutes")
+    says(f"1 left alone for some minutes after an earlier check, 0 listings above the price limit, "
+         f"0 below the bond that the policy asks for; one refusal: {item.url}: provider TLS")  # fmt: skip
 
 
 def test_wallet_without_gas_gets_a_sentence(alone: LocalMarket) -> None:
