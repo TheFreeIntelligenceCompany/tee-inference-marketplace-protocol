@@ -153,3 +153,21 @@ def test_buyer_does_not_repeat_other_errors() -> None:
     with pytest.raises(RuntimeError):
         send()
     assert len(tries) == 1
+
+
+@pytest.mark.parametrize("code", ["channel_busy", "draining", "duplicate_job"])
+def test_after_a_cut_connection_nothing_says_that_the_job_did_not_start(
+    code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise the client would buy the same answer again from another machine."""
+    monkeypatch.setattr("timp.buyer.time.sleep", lambda _: None)
+    errors: list[Exception] = [RuntimeError("provider connection error")]
+    errors[0].__cause__ = ConnectionResetError("cut")
+
+    @buyer._resend_while_busy
+    def send(*, timeout: float) -> None:
+        raise errors.pop(0) if errors else buyer.ProviderHTTPError(503, json.dumps({"error": code}))
+
+    with pytest.raises(RuntimeError, match="connection error") as caught:
+        send(timeout=0.0)
+    assert not buyer.is_busy(caught.value) and isinstance(caught.value.__cause__, ConnectionResetError)

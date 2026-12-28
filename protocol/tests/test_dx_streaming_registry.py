@@ -1272,6 +1272,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
             with _start_provider(workdir, "secondary_no_double", tls_enabled=False) as secondary:
                 hits: dict[str, int] = {"quote": 0, "infer": 0}
+                jobs: list[str] = []
                 release_hang = threading.Event()
 
                 class _TimeoutAfterSendHandler(BaseHTTPRequestHandler):
@@ -1303,8 +1304,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
                     def do_POST(self) -> None:
                         length = int(self.headers.get("Content-Length", "0"))
-                        if length > 0:
-                            self.rfile.read(length)
+                        jobs.append(json.loads(self.rfile.read(length))["voucher"]["job"])
                         hits["infer"] += 1
                         # Hold connection open past client's provider_timeout_sec so the
                         # voucher has been transmitted and the response is lost ambiguously.
@@ -1388,7 +1388,9 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         self.assertIsNotNone(stream_err.job_id_hex)
                         assert stream_err.job_id_hex is not None
                         self.assertIn(stream_err.job_id_hex, str(stream_err))
-                        self.assertEqual(hits["infer"], 2)
+                        # The server closed the connection without an answer: only the same job may be sent again.
+                        self.assertEqual(len(set(jobs)), 2)
+                        self.assertEqual(jobs[1:], [stream_err.job_id_hex] * 3)
                         secondary_channels_after = [
                             ch
                             for ch in client.wallet.list_channels(active_only=False)

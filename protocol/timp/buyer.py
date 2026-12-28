@@ -606,32 +606,37 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
         start = time.monotonic()
         waits_for_deposit = False
         pause = 0.25
-        busy: RuntimeError | None = None
-        lost = 0
+        busy: ProviderHTTPError | None = None
+        lost: RuntimeError | None = None
+        tries = 0
         while True:
             try:
                 return send(*args, timeout=timeout, **kwargs)
-            except TLSPinMismatchError:
-                # Restarted between two tries. The callers take a pin mismatch for "the voucher never left",
-                # but the machine that was busy has it.
-                if busy is not None:
-                    raise busy from None
-                raise
-            except ProviderHTTPError as exc:
-                limit = timeout
-                if exc.code == "insufficient_confirmations":
-                    limit = max(timeout, _DEPOSIT_WAIT_SEC)
-                if not is_busy(exc) or time.monotonic() + pause >= start + limit:
-                    raise
-                if exc.code == "insufficient_confirmations" and not waits_for_deposit:
-                    waits_for_deposit = True
-                    _LOG.warning("Waiting for the deposit to be confirmed on the blockchain.")
-                busy = exc
             except RuntimeError as exc:
-                lost += 1
-                if not isinstance(exc.__cause__, _CONNECTION_LOST) or lost >= _LOST_TRIES:
+                if isinstance(exc.__cause__, _CONNECTION_LOST) and tries < _LOST_TRIES - 1:
+                    lost = lost or exc
+                    tries += 1
+                elif lost is not None and not is_busy(exc):
+                    # The job may have started at the first try, whatever the provider says now.
+                    raise lost from lost.__cause__
+                elif isinstance(exc, TLSPinMismatchError) and busy is not None:
+                    # Restarted between two tries. The callers take a pin mismatch for "the voucher never left",
+                    # but the machine that was busy has it.
+                    raise busy from None
+                elif not isinstance(exc, ProviderHTTPError) or not is_busy(exc):
                     raise
-                busy = exc
+                else:
+                    limit = timeout
+                    if exc.code == "insufficient_confirmations":
+                        limit = max(timeout, _DEPOSIT_WAIT_SEC)
+                        if not waits_for_deposit:
+                            waits_for_deposit = True
+                            _LOG.warning("Waiting for the deposit to be confirmed on the blockchain.")
+                    if time.monotonic() + pause >= start + limit:
+                        if lost is not None:
+                            raise lost from lost.__cause__
+                        raise
+                    busy = exc
             time.sleep(pause)
             pause = min(pause * 2, 5.0)
 

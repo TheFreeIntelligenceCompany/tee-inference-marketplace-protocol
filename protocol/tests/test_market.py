@@ -1034,10 +1034,10 @@ def test_renewal_by_a_stranger_during_a_raise_costs_nothing(
     before = alone.usdc.functions.balanceOf(item.account.address).call()
     real = market_module._send
 
-    def renew_first(*args: Any) -> Any:
+    def renew_first(*args: Any, **options: Any) -> Any:
         monkeypatch.setattr(market_module, "_send", real)
         assert stranger.cli("renew", listing) == 0
-        return real(*args)
+        return real(*args, **options)
 
     monkeypatch.setattr(market_module, "_send", renew_first)
     assert item.cli("raise", listing, "--bond", "5000") == 1
