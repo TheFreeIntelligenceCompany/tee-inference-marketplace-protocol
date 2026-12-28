@@ -379,11 +379,14 @@ def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
     dstack measures the configuration, not the data disk, and Docker restarts containers found on
     that disk. Its owner could otherwise plant one, then start the approved software next to it.
 
-    The disk key is random (`none`), or it comes from a key service that the policy names. Whoever
-    runs that service could open the disk, so its name is a decision of the policy's author.
+    The disk key is random (`none`), or it comes from a key service that the policy names. That
+    service gives the same key to any software that the app's owner approves, so whoever controls the
+    host could change the disk of a running machine. `MarketPolicy` therefore also wants `ppids`.
     """
     # A string "3" makes dstack versions that ignore `requirements` refuse to start.
     empty = app_compose.get("manifest_version") == "3" and (app_compose.get("requirements") or {}).get("ephemeral_data_disk") is True
+    # Another runner starts something else than the compose file. A GPU policy can turn off dstack's own GPU check.
+    empty = empty and app_compose.get("runner", "docker-compose") == "docker-compose" and not app_compose.get("gpu_policy")
     envs = app_compose.get("allowed_envs")
     if app_compose.get("key_provider") == "kms":
         # Some names, such as COMPOSE_FILE, change what dstack runs. A host's launch script can add SSH keys.
@@ -394,7 +397,8 @@ def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
         allowed = app_compose.get("key_provider") == "none" and envs == []
     if not empty or not allowed:
         raise ValueError(
-            f"approved app_compose for {model!r} must set manifest_version \"3\", requirements.ephemeral_data_disk, and "
+            f"approved app_compose for {model!r} must set manifest_version \"3\", requirements.ephemeral_data_disk, "
+            "no other runner than docker-compose, no gpu_policy, and "
             "either key_provider \"none\" with an empty allowed_envs, or key_provider \"kms\" with its key_provider_id, "
             f"no pre_launch_script and no allowed_envs except {', '.join(sorted(_HOSTED_ENVS))}"
         )
@@ -493,6 +497,8 @@ class MarketPolicy:
             self.approvals[name_in_blocklist] = f"{name}, version {len(self.models[name])}"
         if set(self.models) != set(data["models"]) or not self.models:
             raise ValueError("market policy approves no models, or no version of one")
+        if not self.ppids and any(v["app_compose"].get("key_provider") == "kms" for _, v in versions):
+            raise ValueError("a market policy that approves a key service must list the host's processors in ppids")
 
     @classmethod
     def load(cls, path: str | Path) -> MarketPolicy:
@@ -562,8 +568,9 @@ class MarketPolicy:
         )
         if self.ppids is not None:
             ppid = getattr(verified, "ppid", b"")
-            if (ppid if isinstance(ppid, str) else bytes(ppid).hex()).lower() not in self.ppids:
-                raise ValueError("the machine's processor is not on this buyer's list")
+            ppid = (ppid if isinstance(ppid, str) else bytes(ppid).hex()).lower()
+            if ppid not in self.ppids:
+                raise ValueError(f"the machine's processor is not on this buyer's list; Intel names it {ppid or 'nothing'}")
         approvals = {approval, approval_id(platform)}
         if self.gpus:
             approvals.add(approval_id(self._check_gpu(report, nonce, meter, tls_spki)))

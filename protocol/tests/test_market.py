@@ -143,7 +143,9 @@ def test_policy_can_name_a_key_service(market: LocalMarket) -> None:
     data = json.loads(json.dumps(market.policy_data))
     model = next(iter(data["models"].values()))
     model["app_compose"].update(HOSTED)
-    policy = MarketPolicy(data)
+    with pytest.raises(ValueError, match="ppids"):
+        MarketPolicy(data)
+    policy = MarketPolicy({**data, "ppids": ["ab" * 16]})
     compose = market.template.replace(PROVIDER_SLOT, "0x" + "11" * 20).replace(RATES_SLOT, "1,1,1,1")
     document = {**model["app_compose"], "docker_compose_file": compose}
     policy._match_software(json.dumps(document))
@@ -163,6 +165,8 @@ def test_policy_can_name_a_key_service(market: LocalMarket) -> None:
         {"manifest_version": 3},
         {"allowed_envs": ["COMPOSE_FILE"]},
         {"allowed_envs": ["TIMP_RPC_URL"]},
+        {"runner": "bash"},
+        {"gpu_policy": {"attest_gpu": False}},
         {**HOSTED, "key_provider_id": ""},
         {**HOSTED, "allowed_envs": ["TIMP_RPC_URL", "COMPOSE_FILE"]},
         {**HOSTED, "pre_launch_script": "add SSH keys"},

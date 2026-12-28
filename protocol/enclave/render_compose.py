@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,8 @@ import re
 import sys
 from typing import Any
 
+# Phala Cloud's own start script, which only checks the signature of its user config (read on 28 December 2026).
+KNOWN_INIT_SCRIPTS = frozenset({"31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605"})
 SECRETS = frozenset({"HF_TOKEN", "TIMP_OUTBOX_TOKEN", "TIMP_RPC_URL", "TIMP_UPSTREAM_API_KEY"})
 _PLACEHOLDER = re.compile(r"(?<!\$)\$\{([A-Z0-9_]+)(?::([-?])([^}]*))?\}")
 _IMAGE = re.compile(r"^\s*image:\s*(\S+)", re.MULTILINE)
@@ -83,6 +86,10 @@ def hosted_app_compose(path: str, compose: str) -> dict[str, Any]:
         raise ValueError(f"{path} holds no app-compose; give the output of `phala cvms attestation NAME --json`") from None
     if running.strip("\n") != compose.strip("\n"):
         raise ValueError(f"the machine in {path} runs another compose file than this template and these settings give")
+    scripts = document.get("init_script") or []
+    for script in [scripts] if isinstance(scripts, str) else scripts:
+        if hashlib.sha256(script.encode()).hexdigest() not in KNOWN_INIT_SCRIPTS:
+            raise ValueError("the host runs an unknown init_script as root; read it, then add its hash to KNOWN_INIT_SCRIPTS")
     return document
 
 

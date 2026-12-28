@@ -192,8 +192,10 @@ and there is no dstack gateway, so the operator publishes port 8788 directly.
 
 A policy can also approve machines of a host with a key service, such as Phala Cloud. Then `key_provider` is `"kms"`,
 and the policy names the service in `key_provider_id`. The disk is still erased at every start, the only encrypted
-variables are the RPC URL, the outbox token and the Hugging Face token, and a launch script is refused. The buyer
-then also trusts that key service: whoever controls it could open the disk while the machine runs.
+variables are the RPC URL, the outbox token and the Hugging Face token, and a launch script is refused. The key service
+gives one disk key to all software that the app's owner approves. Whoever has that key and also controls the host could
+change the disk of a running machine. The policy must therefore list the host's processors in `ppids`, and the buyer
+trusts that host and its key service. `TIMP_MARKET_ADDRESS` cannot be set there, so only the payee's own key drains it.
 
 ## Running a provider
 
@@ -242,8 +244,10 @@ You need a released provider image that contains the market code. The digests in
 ### On Phala Cloud
 
 Phala Cloud adds its own key service and gateway, so it needs a policy that approves them. Render the plain compose
-file, without `--market`, and put `TIMP_RPC_URL`, `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` into `secrets.env`:
+file, without `--market`, and put `TIMP_RPC_URL`, `TIMP_OUTBOX_TOKEN` and `HF_TOKEN` into `secrets.env`.
+`my-provider.env` is the file of step 1 above. Check that it has no zero digests and your own prices:
 
+    set -a; . ./my-provider.env; set +a
     TIMP_CHAIN_ID=8453 TIMP_CONTRACT_ADDRESS=0x... \
       python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml > compose.phala.yml
 
@@ -251,10 +255,11 @@ Order the GPU on Phala's page **Confidential GPU → Launch** with that file: pr
 apply the settings that the policy requires:
 
     phala deploy --cvm-id NAME --compose compose.phala.yml --env secrets.env \
-      --ephemeral-data-disk --no-pre-launch-script
+      --ephemeral-data-disk --confirm-data-wipe --no-pre-launch-script
     phala cvms attestation NAME --json > attestation.json
 
-The author of the policy makes it from that output, with `--market-policy --hosted attestation.json`. The machine's
+The author of the policy makes it from that output, with `--market-policy --hosted attestation.json` and the same
+variables as above, and adds `platforms`, `gpus` and `ppids`. The machine's
 address is `https://APP_ID-8788s.GATEWAY`. The `s` makes the gateway pass TLS through to the machine.
 
 ### Getting paid

