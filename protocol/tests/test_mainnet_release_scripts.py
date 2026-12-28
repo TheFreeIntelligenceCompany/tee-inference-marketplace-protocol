@@ -82,6 +82,15 @@ def test_apply_replaces_every_old_pin(tmp_path, monkeypatch):
         assert old_contract not in (root / rel).read_text(encoding="utf-8").lower(), rel
 
 
+def test_apply_accepts_a_pin_containing_the_testnet_chain_id(tmp_path, monkeypatch):
+    root = _copy_targets(tmp_path)
+    config = _manifest(tmp_path)
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    cfg["pinned_mrtd"] = "a" * 10 + "84532" + "b" * 81
+    config.write_text(json.dumps(cfg), encoding="utf-8")
+    assert _run_apply(monkeypatch, root, config) == 0
+
+
 def test_apply_fails_when_an_old_value_survives(tmp_path, monkeypatch):
     root = _copy_targets(tmp_path)
     web = root / "demo/timp-web3-chat.js"

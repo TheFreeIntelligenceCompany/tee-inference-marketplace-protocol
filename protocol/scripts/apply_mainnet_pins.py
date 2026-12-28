@@ -34,7 +34,8 @@ TOKEN_RE = re.compile(
     r"|(?<![0-9a-fA-F])[0-9a-fA-F]{96}(?![0-9a-fA-F])"
     r"|" + ENCLAVE_ORIGIN_RE
 )
-TESTNET_WORDS_RE = re.compile(r"sepolia|testnet|faucet|84532", re.IGNORECASE)
+# 84532 only as a standalone number: real hex pins can contain those digits.
+TESTNET_WORDS_RE = re.compile(r"sepolia|testnet|faucet|\b84532\b", re.IGNORECASE)
 
 # Every pin-shaped value a substitution replaced, and the final text of every target.
 REPLACED_TOKENS: set[str] = set()
