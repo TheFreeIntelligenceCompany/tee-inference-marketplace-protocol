@@ -83,7 +83,9 @@ from timp.settings import (
 )
 from timp.wire import (
     AUTH_EOA_ONLY,
+    MAX_BLOCK_AGE,
     MAX_PACKAGE,
+    PUBLIC_CHAIN_IDS,
     RATE_DENOMINATOR,
     ChannelTerms,
     ClaimEnvelope,
@@ -3865,6 +3867,7 @@ class ProviderService:
                     "voucher signature does not recover funded channel buyer",
                 )
 
+            self._require_live_chain(state.chain_timestamp)
             now = max(self.clock(), state.chain_timestamp)
             if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(
@@ -4105,6 +4108,15 @@ class ProviderService:
             "charge": actual_charge,
             "usage": env_dict["receipt"]["counters"],
         }
+
+    def _require_live_chain(self, newest: int) -> None:
+        """Take no work while the chain or node has stopped: the job could not be settled in time."""
+        if self.config.chain_id in PUBLIC_CHAIN_IDS and time.time() - newest > MAX_BLOCK_AGE:
+            raise ProviderError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "chain_stale",
+                "the blockchain or its node has stopped, or the provider's clock is wrong; nothing was done",
+            )
 
     def _now_after_work(self) -> float:
         try:
@@ -4440,6 +4452,7 @@ class ProviderService:
                 messages, payload.get("tools"), payload.get("tool_choice"), payload.get("parallel_tool_calls")
             )
 
+            self._require_live_chain(state.chain_timestamp)
             now = max(self.clock(), state.chain_timestamp)
             if not (now + self._admission_margin() < voucher.valid_until <= state.terms.deadline):
                 raise ProviderError(

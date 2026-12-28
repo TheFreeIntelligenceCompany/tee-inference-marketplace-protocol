@@ -233,7 +233,7 @@ def test_failure_of_one_provider_leaves_the_others() -> None:
 
 def test_hung_cycle_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
     told: list[Any] = []
-    alerts = SimpleNamespace(update=lambda problems, unknown=(): told.append(dict(problems)), open=list)
+    alerts = SimpleNamespace(update=lambda problems, unknown=(): told.append(dict(problems)), open=list, kept=frozenset)
     watch = KeeperWatch(_EconomicsHarness().make_keeper(), alerts)  # type: ignore[arg-type]
     watch.check_stall()
     assert told == []

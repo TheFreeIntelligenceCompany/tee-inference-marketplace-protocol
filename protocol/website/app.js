@@ -3,6 +3,8 @@
 "use strict";
 
 const OLD_SECONDS = 2 * 3600; // The finalized block that the indexer reads is normally some 20 minutes old.
+const IDLE_SECONDS = 600; // The indexer writes `updated_at` about once a minute.
+const REFRESH_MS = 60 * 1000;
 const PAGE = 10;
 const CHAINS = { 8453: "Base", 84532: "Base Sepolia (test network)" };
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -59,6 +61,7 @@ function table(target, caption, columns, rows) {
   const body = el("tbody", { role: "rowgroup" });
   const head = columns.map(([name, , right]) => el("th", { role: "columnheader", scope: "col", class: right ? "r" : "" }, name));
   const more = el("button", { type: "button", class: "btn ghost" });
+  const open = target.querySelectorAll("tbody > tr").length; // Rows that the reader had opened.
   let shown = 0;
   const add = () => {
     const first = shown;
@@ -72,6 +75,7 @@ function table(target, caption, columns, rows) {
     return body.children[first];
   };
   add();
+  while (shown < Math.min(open, rows.length)) add();
   more.addEventListener("click", () => {
     const row = add();
     row.tabIndex = -1;
@@ -109,11 +113,26 @@ function showModels() {
 
   const names = rows.map((x) => x.model).filter((name) => PLAIN_NAME.test(name) && !HASH.test(name));
   $("pick-wrap").hidden = !names.length;
-  $("pick").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
-  fill("model", names[0] || "MODEL");
+  options($("pick"), names);
+  fill("model", $("pick").value || "MODEL");
   $("calc-pick").hidden = !names.length;
-  $("calc-model").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
-  lowestPrice();
+  options($("calc-model"), names);
+  suggest($("price"), lowestPrice());
+  showBusy();
+}
+
+/** Keeps the chosen name. An unchanged list stays as it is, so that an open one does not close. */
+function options(select, names) {
+  if (names.join("\n") === [...select.options].map((x) => x.value).join("\n")) return;
+  const chosen = select.value;
+  select.replaceChildren(...names.map((name) => el("option", { value: name }, name)));
+  if (names.includes(chosen)) select.value = chosen;
+}
+
+/** Fill a field, but never over what a person typed. */
+function suggest(input, value) {
+  if (!input.dataset.typed && input.value === (input.dataset.suggested || "")) input.value = value;
+  input.dataset.suggested = value;
 }
 
 function fill(name, text) {
@@ -142,8 +161,7 @@ function showCost() {
 /* Does it pay? */
 function lowestPrice() {
   const model = data.models.find((x) => x.model === $("calc-model").value);
-  $("price").value = model ? exactUsdc(BigInt(model.min_rates[2])).replace(/,| USDC/g, "") : "";
-  showBusy();
+  return model ? exactUsdc(BigInt(model.min_rates[2])).replace(/,| USDC/g, "") : "";
 }
 
 /** The share of the time that the machine must answer to pay for itself. */
@@ -174,10 +192,11 @@ function showBusy() {
         : "It cannot pay at these numbers: even busy all the time, it does not cover the server, the listing fee and the creator's share.";
   }
   $("busy").className = bad ? "bad" : "";
-  $("busy").textContent = result;
+  if ($("busy").textContent !== result) $("busy").textContent = result;
 }
 
 function facts(target, rows) {
+  if (target.textContent === rows.flat().join("")) return; // Live regions would be read again.
   target.replaceChildren(...rows.flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)]));
 }
 
@@ -207,13 +226,21 @@ function showProvider() {
   try {
     address = decodeURIComponent(address);
   } catch { /* Shown as it is, and refused below. */ }
-  $("address").value = address;
-  $("one-list").replaceChildren();
   const valid = ADDRESS.test(address);
   $("address").setAttribute("aria-invalid", String(!valid));
-  if (!valid) return nothing($("one"), "This is not an address. It must be 0x and 40 more characters.");
+  const none = (text) => {
+    $("one-list").replaceChildren();
+    nothing($("one"), text);
+  };
+  if (!valid) {
+    none("This is not an address. It must be 0x and 40 more characters.");
+    return address;
+  }
   const rows = data.listings.filter((x) => x.provider.toLowerCase() === address.toLowerCase());
-  if (!rows.length) return nothing($("one"), `No listing of this address up to ${when(data.block_time)}. A new one takes about 20 minutes to appear.`);
+  if (!rows.length) {
+    none(`No listing of this address up to ${when(data.block_time)}. A new one takes about 20 minutes to appear.`);
+    return address;
+  }
   const { provider_jobs: jobs, provider_gross: gross, provider_fees: fees } = rows[0];
   const list = el("dl", { class: "facts" });
   facts(list, [
@@ -223,7 +250,8 @@ function showProvider() {
     ["Creator's share", `${usdc(fees)} USDC`],
     ["Earnings, collected or not", `${usdc(gross - fees)} USDC`],
   ]);
-  $("one").replaceChildren(list, el("p", { class: "quiet" }, "Jobs and earnings are for all machines of this address together. Jobs that no keeper has settled are not included."));
+  const about = el("p", { class: "quiet" }, "Jobs and earnings are for all machines of this address together. Jobs that no keeper has settled are not included.");
+  if ($("one").textContent !== list.textContent + about.textContent) $("one").replaceChildren(list, about);
   table($("one-list"), "Listings of this provider", [
     ["Listing", (x) => el("span", {}, `No. ${x.id} `, el("span", { class: `pill ${x.state === "active" || x.state === "expired" ? x.state : ""}` }, STATES[x.state] || "Unknown"))],
     ["Model", (x) => modelCell(x.model)],
@@ -232,11 +260,13 @@ function showProvider() {
     ["Bond, USDC", (x) => usdc(x.bond), true],
     ["Fee paid until", paidUntil],
   ], [...rows].reverse());
+  return address;
 }
 
 function openProvider() {
   if (!data || !location.hash.startsWith("#provider=")) return;
-  showProvider();
+  $("one-list").replaceChildren();
+  $("address").value = showProvider();
   $("provider").scrollIntoView();
   $("provider-h").focus({ preventScroll: true });
 }
@@ -329,6 +359,9 @@ function showNumbers() {
 
 /* States */
 function status(kind, text, failed) {
+  const same = `${kind} ${text}`;
+  if ($("status").dataset.shown === same) return; // A screen reader would read it again.
+  $("status").dataset.shown = same;
   $("status").className = `status ${kind}`;
   $("status").replaceChildren(text, ...(failed ? [el("button", { type: "button", class: "btn", onclick: retry }, "Try again")] : []));
 }
@@ -340,30 +373,43 @@ function noData(state, text) {
 
 class Problem extends Error {}
 
-async function load() {
-  status("", "Loading the market data…");
-  noData("loading", "Loading…");
+const UNREADABLE = "The market data cannot be read. It may come from another version of the indexer.";
+
+async function fetchData() {
+  let found;
   try {
-    let found;
-    try {
-      const answer = await fetch(document.querySelector('meta[name="market-data"]').content, {
-        cache: "no-cache", credentials: "omit", signal: AbortSignal.timeout(30000),
-      });
-      if (!answer.ok) throw new Error();
-      found = await answer.text();
-    } catch {
-      throw new Problem("The market data cannot be reached.");
-    }
-    try {
-      data = JSON.parse(found);
-      if (data.schema !== 1) throw new Error();
-      if (data.block !== null) {
+    const answer = await fetch(document.querySelector('meta[name="market-data"]').content, {
+      cache: "no-cache", credentials: "omit", signal: AbortSignal.timeout(30000),
+    });
+    if (!answer.ok) throw new Error();
+    found = await answer.text();
+  } catch {
+    throw new Problem("The market data cannot be reached.");
+  }
+  try {
+    const parsed = JSON.parse(found);
+    if (parsed.schema !== 1) throw new Error();
+    return parsed;
+  } catch {
+    throw new Problem(UNREADABLE);
+  }
+}
+
+async function load(quiet) {
+  if (!quiet) {
+    status("", "Loading the market data…");
+    noData("loading", "Loading…");
+  }
+  try {
+    data = await fetchData();
+    if (data.block !== null) {
+      try {
         show();
         document.body.dataset.state = "ready";
         openProvider();
+      } catch {
+        throw new Problem(UNREADABLE);
       }
-    } catch {
-      throw new Problem("The market data cannot be read. It may come from another version of the indexer.");
     }
   } catch (error) {
     data = null;
@@ -374,6 +420,52 @@ async function load() {
     data = null;
     status("warn", "There is no market data yet. The indexer has not read its first block.", true);
     noData("error", "No market data yet.");
+  }
+}
+
+/** Read the file again. The reader's focus, place and typed values stay, and so does the last good data. */
+let refreshing = false;
+async function refresh() {
+  if (refreshing || document.hidden || document.body.dataset.state === "loading") return;
+  refreshing = true;
+  if (!data || data.block === null) { // Nothing was shown yet.
+    await load(true);
+    refreshing = false;
+    return;
+  }
+  const last = data;
+  try {
+    const next = await fetchData();
+    if (next.block === null) throw new Error();
+    const focused = document.activeElement;
+    const box = focused.parentElement && focused.parentElement.closest("[id]");
+    const controls = () => [...$(box.id).querySelectorAll("a, button, tr")].filter((x) => !x.hidden);
+    const place = box ? controls().indexOf(focused) : -1;
+    const href = focused.getAttribute("href");
+    try {
+      data = next;
+      show();
+      showProvider();
+    } catch (error) {
+      data = last;
+      show();
+      showProvider();
+      throw error;
+    } finally {
+      if (!focused.isConnected && place >= 0) { // A table was drawn again.
+        const now = controls();
+        const same = (x) => href && x && x.getAttribute("href") === href;
+        const node = same(now[place]) ? now[place] : now.find(same) || now[Math.min(place, now.length - 1)];
+        if (node) {
+          if (node.tagName === "TR") node.tabIndex = -1;
+          node.focus({ preventScroll: true });
+        }
+      }
+    }
+  } catch {
+    showAge(true);
+  } finally {
+    refreshing = false;
   }
 }
 
@@ -397,7 +489,7 @@ function show() {
     fill(name, data[name]);
   }
   showModels();
-  $("bond").value = exactUsdc(BigInt(data.terms.min_bond)).replace(/,|\.00 USDC| USDC/g, "");
+  suggest($("bond"), exactUsdc(BigInt(data.terms.min_bond)).replace(/,|\.00 USDC| USDC/g, ""));
   showCost();
   showBusy();
   showOffers();
@@ -408,11 +500,19 @@ function show() {
 
 const chainName = () => CHAINS[data.chain_id] || `Chain ${data.chain_id}`;
 
-function showAge() {
-  const age = Date.now() / 1000 - data.block_time;
+function showAge(unfetched) {
+  const now = Date.now() / 1000;
+  const age = now - data.block_time;
   const hours = Math.floor(age / 3600);
-  if (age > OLD_SECONDS) status("warn", `These numbers are old. They are from ${when(data.block_time)}, ${hours < 48 ? plural(hours, "hour") : plural(Math.floor(hours / 24), "day")} ago. Listings and prices may have changed.`);
-  else status("", `${chainName()}. ${data.listings.length ? "" : "Nobody has listed a machine yet. "}Numbers from ${when(data.block_time)}.`);
+  const late = `These numbers are old. They are from ${when(data.block_time)}, ${hours < 48 ? plural(hours, "hour") : plural(Math.floor(hours / 24), "day")} ago. Listings and prices may have changed.`;
+  if (unfetched) {
+    status("warn", `The latest market data could not be fetched. ${age > OLD_SECONDS ? late : `Still showing the numbers from ${when(data.block_time)}.`}`);
+  } else if (age > OLD_SECONDS) {
+    // A file without `updated_at` cannot say which of the two it is.
+    const idle = now - data.updated_at;
+    const why = idle > IDLE_SECONDS ? "The indexer has stopped. " : idle <= IDLE_SECONDS ? "The blockchain or its node is behind. " : "";
+    status("warn", why + late);
+  } else status("", `${chainName()}. ${data.listings.length ? "" : "Nobody has listed a machine yet. "}Numbers from ${when(data.block_time)}.`);
 }
 
 for (const block of document.querySelectorAll("pre")) {
@@ -431,7 +531,12 @@ for (const block of document.querySelectorAll("pre")) {
 }
 $("bond").addEventListener("input", showCost);
 $("pick").addEventListener("change", () => fill("model", $("pick").value));
-$("calc-model").addEventListener("change", lowestPrice);
+$("calc-model").addEventListener("change", () => {
+  $("price").dataset.typed = "";
+  $("price").value = $("price").dataset.suggested = lowestPrice(); // Another model: its price replaces a typed one.
+  showBusy();
+});
+for (const id of ["bond", "price"]) $(id).addEventListener("input", (event) => { event.target.dataset.typed = event.target.value && "yes"; });
 for (const id of ["bond", "server", "price", "speed"]) $(id).addEventListener("input", showBusy);
 $("range").addEventListener("change", showCharts);
 $("lookup").addEventListener("submit", (event) => {
@@ -441,6 +546,7 @@ $("lookup").addEventListener("submit", (event) => {
   else location.hash = hash;
 });
 window.addEventListener("hashchange", openProvider);
-// A page that stays open gets old, too.
-setInterval(() => { if (data && Date.now() / 1000 - data.block_time > OLD_SECONDS) showAge(); }, 10 * 60 * 1000);
+// A page that stays open keeps up. A hidden one asks nothing.
+setInterval(refresh, REFRESH_MS);
+document.addEventListener("visibilitychange", refresh);
 load();

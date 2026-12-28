@@ -25,6 +25,9 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any
 
+import requests
+
+from timp.buyer import CollateralError
 from timp.enclave import compute_report_data
 
 _POLICY_FIELDS = ("ueid", "hwmodel", "driver_version", "vbios_version")
@@ -94,12 +97,39 @@ _VERIFIER_ENV = (
 )  # fmt: skip
 
 
+# nvattest exits with its result_code, cut to one byte. NVIDIA/attestation-sdk: codes in
+# nv-attestation-sdk-cpp/include/nvat.h.in, exit status in nv-attestation-cli/src/attest.cpp.
+# Rate limited, no connection, OCSP responder failed, OCSP refuses this computer: evidence cannot cause these.
+_SERVICE_FAILURES = frozenset({15, 103, 202, 205})
+# INTERNAL_ERROR (also how an unreachable service ends, see src/nv_http.cpp), RIM_FORBIDDEN and
+# RIM_INTERNAL_ERROR. Evidence may cause these too, so they count only if NVIDIA does not answer us either.
+_RIM = "https://rim.attestation.nvidia.com"
+_UNCLEAR_FAILURES = {2: (_RIM, "https://ocsp.ndis.nvidia.com"), 101: (_RIM,), 102: (_RIM,)}
+NVATTEST_SECONDS = 180
+NVIDIA_PROBE_SECONDS = 10
+
+
+def _nvidia_is_down(services: tuple[str, ...]) -> bool:
+    """Ask NVIDIA ourselves. Nothing that a provider sends can change the answer."""
+    # ponytail: only the first page is asked. A service that answers it and lets the real request time out
+    # still counts as up, so the machine is refused. Ask a real certificate or RIM if that happens.
+    for url in services:
+        try:
+            if requests.head(url, timeout=NVIDIA_PROBE_SECONDS, allow_redirects=False).status_code >= 500:
+                return True
+        except requests.exceptions.SSLError:
+            continue  # It answers. A broken list of certificates here must not excuse a machine.
+        except requests.RequestException:
+            return True
+    return False
+
+
 def _appraise_with_nvattest(
     evidence: list[Any], nonce: bytes, nvattest_bin: str
 ) -> list[Mapping[str, Any]]:
     binary = shutil.which(nvattest_bin)
     if binary is None:
-        raise RuntimeError(
+        raise CollateralError(
             f"buyer-local NVIDIA GPU verification requires {nvattest_bin!r} on PATH"
         )
     with tempfile.TemporaryDirectory(prefix="timp-gpu-evidence-") as directory:
@@ -126,13 +156,18 @@ def _appraise_with_nvattest(
                 command,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=NVATTEST_SECONDS,
                 check=False,
                 env={name: os.environ[name] for name in _VERIFIER_ENV if name in os.environ},
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(f"buyer-local nvattest execution failed: {exc}") from exc
-    if completed.returncode != 0:
+            raise CollateralError(f"buyer-local nvattest could not run: {type(exc).__name__}") from exc
+    status = completed.returncode
+    if status in _SERVICE_FAILURES or (
+        status in _UNCLEAR_FAILURES and _nvidia_is_down(_UNCLEAR_FAILURES[status])
+    ):
+        raise CollateralError(f"NVIDIA's attestation services could not be used (nvattest exit {status})")
+    if status != 0:
         raise RuntimeError("buyer-local nvattest rejected GPU evidence")
     try:
         result = json.loads(completed.stdout)

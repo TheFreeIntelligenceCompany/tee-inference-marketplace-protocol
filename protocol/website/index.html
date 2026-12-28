@@ -38,7 +38,7 @@
 
       <section id="buy" aria-labelledby="buy-h">
         <h2 id="buy-h">Models and prices</h2>
-        <p class="quiet">Lowest advertised price of each kind, in USDC for a million tokens. They can come from different providers, and a very low one can be a fake that buyers' programs refuse. <a href="#offers-h">All listings, largest bond first</a></p>
+        <p class="quiet">Lowest listed price of each kind, not checked, in USDC for a million tokens. They can come from different providers, and a very low one can be a fake that buyers' programs refuse. <a href="#offers-h">All listings, largest bond first</a></p>
         <p class="nodata quiet"></p>
         <div class="data"><div id="models"></div></div>
 
@@ -101,7 +101,7 @@ export TIMP_MARKET_POLICY=policy.json</code></pre></li>
           <input id="server" type="text" inputmode="decimal" autocomplete="off">
           <label for="price">Your answer price in USDC for a million tokens</label>
           <input id="price" type="text" inputmode="decimal" autocomplete="off" aria-describedby="price-hint">
-          <p id="price-hint" class="quiet">Starts at the lowest price listed now for the model.</p>
+          <p id="price-hint" class="quiet">Starts at the lowest listed answer price of the model. This page has not checked it.</p>
           <label for="speed">Answer tokens a second, with all requests together</label>
           <input id="speed" type="text" inputmode="decimal" autocomplete="off">
           <p id="busy" aria-live="polite"></p>

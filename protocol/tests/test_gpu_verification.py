@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import requests
 
 from timp.gpu_verification import verify_collected_gpu_evidence, verify_gpu_evidence
 from timp.client import TimpClient
+from timp.market import MarketPolicy
 from timp.registry import ProviderEntry, ProviderRegistry
-from timp.buyer import BuyerWallet, bind_request_fingerprint_to_gpu_policy
+from timp.buyer import BuyerWallet, CollateralError, bind_request_fingerprint_to_gpu_policy
 
 
 POLICY = {
@@ -126,7 +128,7 @@ def test_gpu_verifier_rejects_stale_or_non_single_gpu_evidence(changes, message)
 
 def test_gpu_verifier_rejects_boolean_claims_when_local_appraisal_is_unavailable() -> None:
     with patch("timp.gpu_verification.shutil.which", return_value=None):
-        with pytest.raises(RuntimeError, match="nvattest"):
+        with pytest.raises(CollateralError, match="nvattest"):
             verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, POLICY)
 
 
@@ -619,4 +621,47 @@ def test_gpu_verifier_requires_rim_version_matches_strict_true(
         "timp.gpu_verification.subprocess.run", return_value=Result()
     ):
         with pytest.raises(ValueError, match="rim-version-match"):
+            verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, POLICY)
+
+
+@pytest.mark.parametrize(
+    "status, down, unjudged",
+    [
+        (15, False, True), (103, False, True), (202, False, True), (205, False, True),  # NVIDIA's services failed.
+        (2, True, True), (101, True, True), (102, True, True),  # Unclear, and NVIDIA does not answer us either.
+        (2, False, False), (102, False, False),  # NVIDIA answers, so the evidence is the suspect.
+        (12, True, False), (104, True, False), (252, True, False), (-9, True, False),  # Rejected.
+    ],
+)
+def test_only_an_unreachable_verifier_leaves_a_machine_unjudged(status, down, unjudged) -> None:
+    result = SimpleNamespace(returncode=status, stdout="", stderr="Final libcurl error: (7)")
+    answer = OSError if down else None
+    with patch("timp.gpu_verification.shutil.which", return_value="/usr/bin/nvattest"), patch(
+        "timp.gpu_verification.subprocess.run", return_value=result
+    ), patch(
+        "timp.gpu_verification.requests.head",
+        side_effect=requests.ConnectionError() if answer else None,
+        return_value=SimpleNamespace(status_code=404),
+    ):
+        with pytest.raises(CollateralError if unjudged else RuntimeError):
+            verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, POLICY)
+
+
+def test_market_check_passes_on_that_nothing_is_known() -> None:
+    market = SimpleNamespace(gpus=[POLICY])
+    with patch("timp.market.verify_gpu_evidence", side_effect=CollateralError("NVIDIA is away")):
+        with pytest.raises(CollateralError):
+            MarketPolicy._check_gpu(market, {}, NONCE, METER, TLS_SPKI.hex())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("status, unjudged", [(101, False), (102, False), (2, True)])
+def test_the_rim_service_alone_decides_about_its_own_errors(status: int, unjudged: bool) -> None:
+    def head(url: str, **_: object) -> SimpleNamespace:
+        return SimpleNamespace(status_code=503 if "ocsp" in url else 404)
+
+    result = SimpleNamespace(returncode=status, stdout="", stderr="")
+    with patch("timp.gpu_verification.shutil.which", return_value="/usr/bin/nvattest"), patch(
+        "timp.gpu_verification.subprocess.run", return_value=result
+    ), patch("timp.gpu_verification.requests.head", side_effect=head):
+        with pytest.raises(CollateralError if unjudged else RuntimeError):
             verify_gpu_evidence(_report(), NONCE, METER, TLS_SPKI, POLICY)

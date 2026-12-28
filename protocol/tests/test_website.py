@@ -128,7 +128,7 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
 
     index = (site / "index.html").read_text("utf-8")
 
-    def open_page(content: Any, fragment: str = "", script: str = "") -> Page:
+    def open_page(content: Any, fragment: str = "", script: str = "", milliseconds: int = 5000) -> Page:
         # What a person types: a script of the site, so that the page's policy lets it run.
         (site / "test-input.js").write_text(script, "utf-8")
         added = '<script src="test-input.js" defer></script></head>' if script else "</head>"
@@ -141,7 +141,7 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
         profile = tempfile.mkdtemp(dir=tmp_path)
         result = subprocess.run(
             [browser, "--headless", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}",
-             "--virtual-time-budget=5000", "--dump-dom", f"http://127.0.0.1:{server.server_address[1]}/{fragment}"],
+             f"--virtual-time-budget={milliseconds}", "--dump-dom", f"http://127.0.0.1:{server.server_address[1]}/{fragment}"],
             capture_output=True, text=True, timeout=60, check=True,
         )  # fmt: skip
         return Page(result.stdout)
@@ -272,3 +272,83 @@ def test_break_even(document: dict[str, Any], visit: Callable[..., Page]) -> Non
       for (const id of ["server", "price", "speed"]) document.getElementById("busy").append(`[${document.getElementById(id).value}]`);
     }, 10);""")
     assert "[][0.80][]" in start.texts["busy"].replace("|", "")
+
+
+def test_old_numbers_say_what_stopped(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    now = int(time.time())
+    late = {**document, "block_time": now - 3 * 3600}
+    stopped = visit({**late, "updated_at": now - 3 * 3600}).texts["status"]
+    assert "The indexer has stopped" in stopped and "These numbers are old" in stopped
+    behind = visit({**late, "updated_at": now}).texts["status"]
+    assert "its node is behind" in behind and "indexer has stopped" not in behind
+    # A file that was not written for a while, with a block that is still recent.
+    assert "stopped" not in visit({**document, "updated_at": now - 3600}).texts["status"]
+
+
+def _later(before: str, after: str) -> str:
+    """Run `before` when the page is ready, and `after` once it has read the file again.
+
+    A fake answer must not be a real `Response`: the simulated time runs on while the browser reads one.
+    """
+    return f"""const timer = setInterval(() => {{
+      if (document.body.dataset.state !== "ready") return;
+      clearInterval(timer);
+      const $ = (id) => document.getElementById(id);
+      {before}
+      setTimeout(() => {{ {after} }}, 70000);
+    }}, 10);"""
+
+
+def test_the_page_reads_the_file_again(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    newer = json.loads(json.dumps(document))
+    newer["block"] = 5678
+    next(x for x in newer["models"] if x["model"] == MODEL)["min_rates"] = [100_000, 30_000, 400_000, 450_000]
+    script = _later(
+        f"""$("bond").value = "300";
+        $("server").focus();
+        window.fetch = async () => ({{ok: true, text: async () => {json.dumps(json.dumps(newer))}}});""",
+        """$("busy").textContent = `[${$("bond").value}][${$("price").value}][${document.activeElement.id}]`;""",
+    )
+    page = visit(document, script=script, milliseconds=90_000)
+    assert "block 5,678" in page.texts["source"] and "0.10|0.03|0.40|0.45|" in page.texts["models"]
+    # The typed bond and the focus stay. The price, which nobody typed, follows the data.
+    assert "[300][0.40][server]" in page.texts["busy"]
+
+    failing = _later("window.fetch = async () => { throw new Error(); };", "")
+    page = visit(document, script=failing, milliseconds=90_000)
+    assert page.state() == "ready" and "could not be fetched" in page.texts["status"]
+    assert MODEL in page.texts["models"]
+
+
+def test_two_refreshes_keep_what_a_person_did(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    def priced(answer: int) -> str:
+        changed = json.loads(json.dumps(document))
+        next(x for x in changed["models"] if x["model"] == MODEL)["min_rates"][2] = answer
+        return json.dumps(json.dumps(changed))
+
+    # The typed price is what the next refresh suggests. The one after it must not take it for a suggestion.
+    script = _later(
+        f"""const answers = [{priced(600_000)}, {priced(400_000)}];
+        window.fetch = async () => ({{ok: true, text: async () => answers.length > 1 ? answers.shift() : answers[0]}});
+        $("price").value = "0.60";
+        $("price").dispatchEvent(new Event("input"));
+        const link = [...document.querySelectorAll('a[href^="#provider="]')].at(-1);
+        window.was = link.getAttribute("href");
+        link.focus();""",
+        """setTimeout(() => {
+          const now = document.activeElement.getAttribute("href");
+          $("busy").textContent = `[${$("price").value}][${now === window.was}]`;
+        }, 60000);""",
+    )
+    page = visit(document, script=script, milliseconds=150_000)
+    assert "0.40" in page.texts["models"] and "[0.60][true]" in page.texts["busy"]
+
+
+def test_a_page_opened_too_early_recovers_by_itself(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    script = f"""const timer = setInterval(() => {{
+      if (document.body.dataset.state !== "error") return;
+      clearInterval(timer);
+      window.fetch = async () => ({{ok: true, text: async () => {json.dumps(json.dumps(document))}}});
+    }}, 10);"""
+    page = visit({**document, "block": None}, script=script, milliseconds=90_000)
+    assert page.state() == "ready" and MODEL in page.texts["models"]

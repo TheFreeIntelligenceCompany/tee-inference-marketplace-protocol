@@ -255,6 +255,17 @@ def _aggregator_submit(fx, e2ee_messages, *, stream: bool = False, max_tokens: i
 
 
 class BlindProxyE2EETests(unittest.TestCase):
+    def test_no_work_is_taken_while_the_chain_has_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _make_enclave_and_aggregator(td)
+            verifier = fx["service"].verifier
+            current = verifier.verify_channel
+            old = int(time.time()) - 601
+            verifier.verify_channel = lambda *ids: dataclasses.replace(current(*ids), chain_timestamp=old)
+            for stream in (False, True):
+                with self.assertRaisesRegex(Exception, "blockchain or its node has stopped"):
+                    _aggregator_submit(fx, [{"role": "user", "content": "hi"}], stream=stream)
+
     def test_blind_proxy_non_streaming_hides_prompt_and_completion_while_metering(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fx = _make_enclave_and_aggregator(td)

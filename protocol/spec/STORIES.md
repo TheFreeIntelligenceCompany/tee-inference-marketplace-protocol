@@ -44,6 +44,11 @@ and list → buy one answer from it → run a keeper → collect earnings → re
 | P20 | I run a fleet of machines. | one listing for each machine | Partly: they can share a payee key and one keeper (`test_changed_configuration_is_loaded_without_a_restart`). Each needs its own bond, fee and drain. A failure of one ranks the others lower too, because buyers remember the payee |
 | P21 | I raise my bond when fakes outbid me. | `timp market raise` | Works: `test_bond_is_raised_without_leaving`, `test_raise_paysForTheAddedBondAndKeepsThePaidTime`. The fee for the added part covers at least 30 days |
 | P22 | I hear in time that my software version will no longer be accepted. | none | Partly: `timp market check` in a cron job fails when a policy has dropped my version, and says which of several versions matches. Nobody announces it in advance |
+| P23 | My payee key is lost or stolen. I know what I can still save, and in which order. | [MARKET.md](MARKET.md#payee-key-lost-or-stolen) | Partly: a listing cannot get another owner. A new payee needs a new listing and bond. A lost key loses the bond and the earnings |
+| P24 | My hardware fails, or I move to another host. | `drain --wait`, `timp market update` | Partly: the listing moves to a new address, `test_provider_life_cycle`. Jobs on a failed machine that no keeper settled are lost |
+| P25 | I switch to another model. | `timp market register`, `exit` | Partly: a listing keeps its model, `test_update_refuses_a_machine_with_another_model`. I need a new listing and a second bond for 7 days, and a policy that approves software for the model |
+| P26 | I collect my money after the machine is gone. | `timp market collect` | Works: `test_money_goes_to_the_named_address`. The command does not contact the machine. It moves settled jobs only |
+| P27 | I hear when buyers cannot use my machine. | alerts of the keeper | Works: keeper alerts for blocked software, a listing price that differs from the machine's, and a lost listing, `test_owner_hears_why_buyers_cannot_use_the_machine`. No alert says that the machine answers buyers with errors, or that my bond is too small for new buyers to find me |
 
 ## Consumer
 
@@ -74,6 +79,13 @@ with the OpenAI interface, so checks of machines stay in one code base.
 | C17 | A coding agent gets long answers. If one is cut off, it is told so. | provider | Partly: at most about 4,000 tokens or 32 KB per answer. A cut answer says so, `test_large_token_limits_work_and_a_cut_answer_says_so`, `test_answer_that_is_too_long_to_deliver_is_cut_and_paid`, `test_live_answer_that_is_too_long_to_deliver_is_cut_and_paid` |
 | C18 | My answers stay secret for ever. | reader key | Partly: every settled answer is published on the chain, encrypted, and can never be deleted. Whoever gets my reader key can open all of them |
 | C19 | Somebody who copies my files does not read my answers. | client | Missing: `wallet.db` keeps answers as plain text, so that a retry can return them. Only file permissions protect it |
+| C20 | I get the policy, and I know when it changes. | a file from its publisher | Missing: the package contains no policy, none is published, and nothing announces a new one |
+| C21 | Software that I use is blocked. I know what to do. | `timp market check --all`, a new policy file | Partly: the client pays nothing to blocked software and says why, `test_new_client_pays_nothing_to_blocked_software`, and uses another version if the policy has one, `test_running_client_leaves_blocked_software_and_uses_the_other_version`. I have to get the new file myself |
+| C22 | I see prices before I put money in. | `timp market list`, `timp models`, website | Works: `test_commands_show_the_true_state_of_a_listing`, `test_numbers_and_commands`. Listed prices are not checked |
+| C23 | I stop using one provider. | none | Missing: no command or policy field excludes a provider. `--provider` chooses one for `timp chat` |
+| C24 | My key has leaked. I move my money to a new one. | `timp withdraw`, `timp reclaim` | Partly: [the steps](MARKET.md#a-buyers-key-has-leaked) use these commands, `test_dry_run_sends_nothing_and_withdraw_sends_all`. Open deposits return to the old address only, where the thief can move them too. `timp` does not move ETH |
+| C25 | I stop buying, take my money and erase the local history. | `timp reclaim`, `export`, `withdraw` | Partly: [the steps](MARKET.md#leaving-as-a-buyer). No command erases the history; I delete the files |
+| C26 | My agent buys answers through MCP. | `timp mcp` | Partly: tools for chat, models, status and reclaim, `test_mcp_server_and_serve_stdio_e2e`. No test uses it with the market |
 
 ### A third party that pays for its users (reference buyer: the FreePi API)
 
@@ -87,7 +99,7 @@ Two modes. **Blind:** the user's program checks the machine and encrypts to it, 
 | --- | --- | --- | --- |
 | T1 | I pay for my users from one wallet, with many requests at once. | `timp up` | Works: `test_parallel_requests_share_the_budget_without_false_refusals`, `test_two_programs_with_one_wallet_file_fund_one_at_a_time`, `test_two_processes_cannot_exceed_the_daily_limit`. All processes must use the same wallet file |
 | T2 | My users' prompts stay hidden from me, and their program can prove it. | user's client + `timp up` | Partly: works for one fixed machine in FreePi. In the market, naming the machine is not enough: the user's own program must do the whole policy check on the machine that it seals to |
-| T3 | My users do not have to trust me about which machines are genuine. | user's client | Missing: the FreePi client takes the approved values from FreePi. It needs a policy from an independent signer (O7) |
+| T3 | My users do not have to trust me about which machines are genuine. | user's client | Missing: the FreePi client takes the approved values from FreePi. It needs a published policy that does not come from FreePi (O7) |
 | T4 | I know what each answer cost and for which user, and bill from that. | headers of `timp up` | Partly: `timp up` sends `x-timp-charge`, `x-timp-job` and `x-timp-channel`, and a live answer names its cost in the last event, `test_streamed_answer_names_its_cost`, `test_live_proxy_names_the_job_first_and_the_cost_last`. FreePi ignores them |
 | T5 | A retry after a lost connection does not pay twice. | `Idempotency-Key` | Partly: `timp up` does this, `test_retry_with_the_same_key_is_not_paid_twice`, `test_retry_after_a_lost_connection_gives_the_same_answer_for_one_payment`, and without a key it asks programs not to repeat a request that may be paid, `test_request_that_may_be_paid_is_not_repeated_automatically`. FreePi does not send the key. The key is shared by everybody who uses that wallet, so it needs a prefix for each user. Otherwise one user can get the stored answer of another, or a conflict |
 | T6 | I cap spending per day and the sum that is locked at any time. | `timp up` | Works: `test_two_processes_cannot_exceed_the_daily_limit`, `test_budget_counts_only_money_that_is_locked_now` |
@@ -109,7 +121,7 @@ settle → send an invoice.
 | --- | --- | --- | --- |
 | K1 | I settle the jobs of a provider that gives me its outbox token. The contract needs no permission. | `timp.keeper` | Works: `test_provider_is_paid_after_a_restart`, `test_keeper_command_keeps_running_and_says_what_it_does` |
 | K2 | I serve many providers with one keeper. | `--providers-config`, also in Docker | Works: `test_changed_configuration_is_loaded_without_a_restart`, `test_container_serves_many_providers_and_follows_a_restart`, `test_container_with_one_fixed_provider_needs_no_change`. No image is published, so you build it |
-| K3 | If I am down for an hour, nobody loses money. | client, keeper | Works: `test_keeper_outage_of_an_hour_loses_nothing`, `test_old_channel_is_replaced_at_half_of_its_life`. A payment authorization lasts two hours, and at least one when the channel is older. A buyer with other software, or with too little money for a new channel, may give less |
+| K3 | If I am down for an hour, nobody loses money. | client, keeper | Partly: holds for jobs of this client when the buyer's budget and balance allow a new channel. Such a job has an authorization of at least one hour, `test_keeper_outage_of_an_hour_loses_nothing`, `test_old_channel_is_replaced_at_half_of_its_life`. A buyer who cannot open a new channel uses the old one until 7.5 minutes before its end, and other software can sign one that lasts only 420 seconds. See "Short authorizations" in [MARKET.md](MARKET.md#what-this-does-not-solve) |
 | K4 | I wait and settle several jobs together when that saves gas. | `--min-batch-size` | Works: `test_min_batch_size_holds_until_threshold_met`, `test_hold_rules_end_long_before_the_deadline`. A hold ends after 15 minutes unless `--max-batch-wait-seconds` says otherwise, and at once when the provider drains. That word counts for 30 minutes in 6 hours, `test_word_draining_lifts_the_gas_rules_for_a_limited_time` |
 | K5 | I wait with jobs that cost more gas than they are worth. | `--max-gas-to-value-ratio` | Works: `test_max_gas_to_value_ratio_defers_unprofitable_batch`, `test_hold_rules_end_long_before_the_deadline`. It only delays them: after the hold they are settled at a loss. It needs `--eth-usd-price`, `test_keeper_refuses_a_gas_rule_that_would_do_nothing`. `--max-gas-per-provider-per-day` caps what one provider can cost, `test_daily_gas_limit_of_a_provider_survives_a_restart` |
 | K6 | A crash in the middle of a transaction neither pays twice nor loses a job. | keeper state file | Works: `test_wal_persisted_before_send_raw_transaction_and_survives_crash`, `test_ambiguous_send_timeout_and_failed_nonce_lookup_retain_intent`, `test_nonce_gap_is_filled_after_the_stuck_time` |
@@ -118,6 +130,8 @@ settle → send an invoice.
 | K9 | I am warned about low gas, a fee cap that stops me, old jobs and expired jobs. | `TIMP_ALERT_WEBHOOK_URL`, and in Docker `/healthz` and `/api/status` | Works: `test_owner_hears_about_low_gas`, `test_owner_hears_about_a_fee_limit_that_stops_settlement`, `test_owner_hears_about_jobs_that_are_close_to_their_end_or_lost`, `test_owner_hears_about_a_provider_that_stays_away`, `test_owner_hears_when_every_cycle_fails`, `test_alert_reaches_a_webhook_that_was_down`, `test_hung_cycle_is_reported_once`, `test_healthz_fails_when_no_cycle_ends`. A keeper that is not running sends nothing. Jobs that ended while it was down are not reported |
 | K10 | I am paid for my work. | agreement with the provider | Partly: the agreement is outside the protocol. The keeper keeps a ledger for the bill, `test_ledger_adds_up`, `test_statement_for_a_period` |
 | K11 | A provider can take away my access without cutting off its other keepers. | `timp market revoke-token` | Works: up to 16 tokens for each machine, `test_one_keeper_token_can_be_revoked`. A token cannot drain the machine |
+| K12 | I serve the old and the new payment contract while providers change over. | two `timp.keeper` processes | Partly: one process serves one contract. [Run two](MARKET.md#two-payment-contracts). No test walks through it |
+| K13 | I hand my providers to another keeper, or I stop. | [MARKET.md](MARKET.md#moving-or-stopping-a-keeper), `--once`, `--statement` | Partly: two keepers do not disturb each other, `test_second_keeper_sends_nothing_for_a_paid_job`, and the ledger gives the bill, `test_statement_for_a_period`. No test walks through the whole handover |
 
 ## Creator
 
@@ -127,13 +141,16 @@ settle → send an invoice.
 | O2 | I can compute my income from public data. | Works: `timp/indexer.py` and the website, `test_the_document_has_exact_numbers`, `test_an_answer_fee_is_counted_once`, `test_numbers_and_commands` |
 | O3 | I earn a share of every answer, at most 5%, fixed at deployment. | Works: `MarketChannel`, `test_feeIsSplitFromTheProvidersPart`, `test_constructorRefusesABadFee`, `invariant_conservationOfFundsWithFee` |
 | O4 | I can release a new contract version without taking anyone's money or trust. | Decided: new contracts and new servers next to the old ones, see "New versions" |
-| O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Decided: a new client version brings the new addresses and policy. Nothing announces it on the chain |
+| O5 | Clients, providers and keepers learn about a new version, and both versions work during the change. | Decided: a new policy file names the new addresses. Nothing announces it on the chain |
 | O6 | I release provider images, and anyone can rebuild them and compare. | Partly: images exist for the fixed provider. None with the market code is released |
-| O7 | I publish a signed policy. A new image is accepted next to the old one until providers have moved. | Partly: a policy can hold several versions of a model, `test_policy_can_accept_an_old_and_a_new_image`. It comes with the client. None is published |
+| O7 | I publish a policy. A new image is accepted next to the old one until providers have moved. | Partly: a policy can hold several versions of a model, `test_policy_can_accept_an_old_and_a_new_image`. The package contains no policy yet, and none is published. Policies are not signed (O10) |
 | O8 | If software that I approved is broken, I can withdraw approval quickly. | Works on a local chain: a Safe adds the software to `SoftwareBlocklist`, and running clients stop using it within about a minute, `test_running_client_leaves_blocked_software_and_uses_the_other_version`, `test_software_blocked_during_a_request_moves_it_to_another_provider`. It cannot approve software or move money |
 | O9 | I deploy the market with one checked command, first on a test network. | [LAUNCH.md](LAUNCH.md) has every step. Works on a local chain: `scripts/deploy_market.sh`, `test_all_contracts_are_deployed_and_recorded`, `test_deployment_stops_before_it_sends_anything` |
-| O10 | The key that signs releases and policies cannot be misused by one person, and survives loss and theft. | Decided: there is no such key. Whoever can publish the client package decides which software buyers trust. The Safe can only block software (O8) |
+| O10 | The key that signs releases and policies cannot be misused by one person, and survives loss and theft. | Decided: there is no such key. Whoever publishes the policy file that a buyer uses decides which software that buyer trusts. The Safe can only block software (O8) |
 | O11 | I can stop the market in an emergency. | Not possible, by design: neither `ProviderMarket` nor `MarketChannel` has an owner or a pause. I can only block approved software (O8), which stops new work on it. If every approved entry is blocked, clients buy nothing |
+| O12 | I hear when no provider passes the checks. | `timp market check --all MODEL` in a cron job | Partly: the command exits with an error, `test_check_all_gives_one_line_for_each_machine`. Nothing runs it or alerts me unless I set that up |
+| O13 | I retire a market. | [INCIDENT.md](INCIDENT.md#retiring-a-market) | Partly: no contract has a switch. I announce it, providers leave, and I can block the software |
+| O14 | The keys of the Safe are stolen, and I get the market back. | [INCIDENT.md](INCIDENT.md#if-a-key-of-the-safe-is-stolen) | Partly: a new blocklist and a new policy replace the blocklist Safe. No script or test does it. The Safe that receives the fees cannot be replaced |
 
 ### Income from use (O3)
 
@@ -149,12 +166,21 @@ the releases and the list of providers.
 
 There is no upgrade system. The one thing that can change remotely is that approved software gets blocked (O8). No contract is upgradeable: buyers and providers trust the contracts because nobody can
 change them, and an upgrade key could take every deposit. A new version is a new set of contracts, new servers and
-a new client version that knows their addresses and policy.
+a new policy file that names their addresses, with a new client version if the code changed.
 
 - The old version keeps working for everybody who has not moved. Old deposits return after their deadline, at most
   two hours after the last one, and keepers finish the old jobs.
 - A provider registers in the new market at once. Its old bond waits 7 days after `exit`, so it needs both bonds for
   that week.
+
+## Visitor
+
+Somebody who has not bought or sold yet.
+
+| # | Story | Software | Status |
+| --- | --- | --- | --- |
+| V1 | I see whether it works right now. | none | Missing: a system page is designed, not built. The website shows listings and settled jobs, and says when its data is old |
+| V2 | I check the privacy claims myself. | the source, `timp market check` | Partly: the code is open, and the check of a machine is the buyer's own, `test_changed_software_is_refused`. It needs a machine and a policy, and none is published. Tests use simulated hardware |
 
 ## Software around the market
 
