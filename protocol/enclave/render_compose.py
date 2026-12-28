@@ -10,6 +10,8 @@ only the secrets below as placeholders for Phala's encrypted environment.
 
 With `--market` it writes the whole dstack app-compose document for an open-market provider.
 With `--market-policy` it writes the matching buyer policy, with empty `platforms` and `gpus`.
+With `--hosted FILE` as well, it approves machines of a host with a key service, such as Phala Cloud.
+FILE is the output of `phala cvms attestation NAME --json` for a machine that runs the rendered file.
 With `--deployment FILE`, both take the chain and the contract addresses from a record of
 `scripts/deploy_market.sh`. A policy for Base mainnet needs one.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +28,8 @@ import re
 import sys
 from typing import Any
 
+# Phala Cloud's own start script, which only checks the signature of its user config (read on 28 December 2026).
+KNOWN_INIT_SCRIPTS = frozenset({"31bdb7e71f97cdfdbb9360976dfc7bc30edfb4cce58cbfe43e9481db6a5dd605"})
 SECRETS = frozenset({"HF_TOKEN", "TIMP_OUTBOX_TOKEN", "TIMP_RPC_URL", "TIMP_UPSTREAM_API_KEY"})
 _PLACEHOLDER = re.compile(r"(?<!\$)\$\{([A-Z0-9_]+)(?::([-?])([^}]*))?\}")
 _IMAGE = re.compile(r"^\s*image:\s*(\S+)", re.MULTILINE)
@@ -71,11 +76,33 @@ def market_app_compose(template: str, env: Mapping[str, str]) -> dict[str, Any]:
     return {**MARKET_APP_COMPOSE, "name": "timp-provider", "docker_compose_file": compose}
 
 
-def market_policy(template: str, env: Mapping[str, str]) -> dict[str, Any]:
+def hosted_app_compose(path: str, compose: str) -> dict[str, Any]:
+    """Read what a host such as Phala Cloud made of our compose file, for a machine that runs it."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        document = json.loads(json.loads(text[text.index("{") :])["tcb_info"]["app_compose"])
+        running = document["docker_compose_file"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError(f"{path} holds no app-compose; give the output of `phala cvms attestation NAME --json`") from None
+    if running.strip("\n") != compose.strip("\n"):
+        raise ValueError(f"the machine in {path} runs another compose file than this template and these settings give")
+    scripts = document.get("init_script") or []
+    for script in [scripts] if isinstance(scripts, str) else scripts:
+        if hashlib.sha256(script.encode()).hexdigest() not in KNOWN_INIT_SCRIPTS:
+            raise ValueError("the host runs an unknown init_script as root; read it, then add its hash to KNOWN_INIT_SCRIPTS")
+    return document
+
+
+def market_policy(template: str, env: Mapping[str, str], hosted: str | None = None) -> dict[str, Any]:
     """Write a buyer policy for this software. Its author adds the platforms and GPUs that they trust."""
-    approved = market_app_compose(template, {**env, "TIMP_PROVIDER_ADDRESS": "@PROVIDER@", "TIMP_RATES": "@RATES@"})
+    slots = {**env, "TIMP_PROVIDER_ADDRESS": "@PROVIDER@", "TIMP_RATES": "@RATES@"}
+    if hosted:
+        approved = hosted_app_compose(hosted, render(template, env))
+        approved["docker_compose_file"] = render(template, slots)
+    else:
+        approved = market_app_compose(template, slots)
     compose = approved.pop("docker_compose_file")
-    del approved["name"]
+    approved.pop("name", None)
     model = re.search(r'^\s*TIMP_MODEL_ID: "([^"]+)"', compose, re.MULTILINE)
     if model is None:
         raise ValueError("the compose file does not set TIMP_MODEL_ID")
@@ -103,6 +130,8 @@ def read_deployment(path: str, env: Mapping[str, str]) -> tuple[dict[str, str], 
     for name, value in values.items():
         if env.get(name) and env[name].lower() != value.lower():
             raise ValueError(f"{name} is {env[name]}, but the record has {value}; unset it or give another record")
+        # The same address in other letter case is another compose file, so keep the operator's spelling.
+        values[name] = env.get(name) or value
     return values, {"market": record["provider_market"], "blocklist": record["software_blocklist"]}
 
 
@@ -125,7 +154,10 @@ def main(argv: list[str] | None = None) -> None:
     kind.add_argument("--market", action="store_true", help="write the app-compose of an open-market provider")
     kind.add_argument("--market-policy", action="store_true", help="write the matching buyer policy")
     parser.add_argument("--deployment", metavar="FILE", help="record of deploy_market.sh")
+    parser.add_argument("--hosted", metavar="FILE", help="with --market-policy: attestation of a machine on Phala Cloud")
     args = parser.parse_args(argv)
+    if args.hosted and not args.market_policy:
+        parser.error("--hosted needs --market-policy")
     if args.deployment and not (args.market or args.market_policy):
         parser.error("--deployment needs --market or --market-policy")
     try:
@@ -136,7 +168,7 @@ def main(argv: list[str] | None = None) -> None:
             values, fields = read_deployment(args.deployment, env)
             env = {**env, **values}
         if args.market_policy:
-            policy = market_policy(text, env)
+            policy = market_policy(text, env, args.hosted)
             if policy["chain_id"] == 8453 and not args.deployment:
                 raise ValueError("a policy for Base mainnet needs --deployment with the record of the market")
             sys.stdout.write(json.dumps({**policy, **fields}, indent=2))
