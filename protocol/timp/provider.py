@@ -121,6 +121,7 @@ _MAX_BYTES_PER_OUTPUT_TOKEN = 8
 _SQL_IN_CHUNK_SIZE = 50
 # Maximum Retry-After delay honored on transient RPC responses (L-2)
 _MAX_RETRY_AFTER_SEC = 30.0
+_RPC_PATIENCE_SEC = 8.0  # In all, for one read: buyers and other jobs wait for it.
 
 # Minimal ABI subset of BilateralChannel / DeliveryChannel needed for confirmed reads.
 CHANNEL_CONTRACT_ABI: list[dict[str, Any]] = [
@@ -2340,6 +2341,7 @@ def _is_retryable_rpc_error(exc: BaseException) -> bool:
     if response is not None and getattr(response, "status_code", None) in (429, 502, 503, 504):
         return True
     if type(exc).__name__ in (
+        "BlockNotFound",
         "ConnectionError",
         "Timeout",
         "ReadTimeout",
@@ -2438,6 +2440,7 @@ class Web3ChannelVerifier(ChannelVerifier):
     def _rpc_call(self, fn: Callable[[], Any]) -> Any:
         """Execute an RPC call with exponential backoff, Retry-After support, and jitter."""
         last_exc: Exception | None = None
+        give_up = time.monotonic() + _RPC_PATIENCE_SEC
         for attempt in range(self.rpc_max_retries):
             try:
                 return fn()
@@ -2446,20 +2449,19 @@ class Web3ChannelVerifier(ChannelVerifier):
             except Exception as exc:
                 if not _is_retryable_rpc_error(exc):
                     raise
-                if attempt + 1 >= self.rpc_max_retries:
-                    # Nothing has started, so the buyer may send the same job again.
+                if attempt + 1 >= self.rpc_max_retries or time.monotonic() >= give_up:
                     raise ProviderError(
                         HTTPStatus.SERVICE_UNAVAILABLE,
                         "chain_unavailable",
                         "the provider's blockchain node does not answer now",
-                    ) from exc
+                    ) from None  # The cause names the node's address, which can hold an API key.
                 last_exc = exc
                 retry_after = _extract_retry_after_sec(exc, max_sec=_MAX_RETRY_AFTER_SEC)
                 if retry_after is not None:
                     delay = retry_after
                 else:
                     delay = min(self.rpc_backoff_base_sec * 2**attempt, 2.0) * random.uniform(0.8, 1.2)
-                time.sleep(delay)
+                time.sleep(max(0.0, min(delay, give_up - time.monotonic())))
         assert last_exc is not None
         raise last_exc
 

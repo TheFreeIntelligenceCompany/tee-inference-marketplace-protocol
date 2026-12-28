@@ -1091,6 +1091,7 @@ class MarketRegistry(ProviderRegistry):
                 if seen[url][2] > now and (len(every) <= WAVE or seen[url][0] > 0 or url in self._unknown)
             ]
             resting.sort(key=lambda url: seen[url][0] == 0)  # Anyone can send a quote that Intel does not know.
+            left_alone -= len(resting[:WAVE])
             for url, entry in self._check_all(resting[:WAVE], groups, nonce, model, patience, resting=True):
                 if entry is not None:
                     found.append(entry)
@@ -1258,8 +1259,9 @@ def _send(w3: Any, key: str, call: Any, after: Any = None) -> Any:
     else:
         # Ask at the block of the earlier one, because another node may not have it yet.
         at = after["blockNumber"]
-        options["nonce"] = w3.eth.get_transaction_count(account.address, at)
-        options["gas"] = call.estimate_gas({"from": account.address}, block_identifier=at)
+        options["nonce"] = max(w3.eth.get_transaction_count(account.address, b) for b in (at, "pending"))
+        # A quarter more, because others can change what the call has to write in the meantime.
+        options["gas"] = call.estimate_gas({"from": account.address}, block_identifier=at) * 5 // 4
     tx = call.build_transaction(options)
     check_tx_fee(tx, *gas_limits_from_env())
     sent = w3.eth.send_raw_transaction(account.sign_transaction(tx).raw_transaction)

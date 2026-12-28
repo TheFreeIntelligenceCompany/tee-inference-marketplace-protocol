@@ -2898,7 +2898,8 @@ class TimpClient:
         except Exception as exc:
             if not resumed_existing_voucher and self._wallet.get_idempotency_record(idem_key) is None:
                 raise  # Released above: nothing is pending.
-            if is_busy(exc) and not shown:
+            # An earlier call may have started a resumed job, whatever the provider says now.
+            if is_busy(exc) and not shown and not resumed_existing_voucher:
                 raise _busy_error(voucher, channel, exc) from exc
             # Ambiguous failure after voucher reservation: poll RecoveryReader. A buyer who has seen a part
             # of the answer learns at once that it is not complete.
@@ -3667,7 +3668,7 @@ class TimpClient:
                     ),
                 ):
                     raise
-                if is_busy(exc) and not yielded_any:
+                if is_busy(exc) and not yielded_any and not resumed_existing_voucher:
                     held = self._wallet.get_idempotency_record(attempt_idem)
                     if held is not None:
                         raise _busy_error(held.voucher, self._wallet.get_channel(held.channel_id), exc) from exc

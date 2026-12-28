@@ -613,7 +613,8 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
             try:
                 return send(*args, timeout=timeout, **kwargs)
             except RuntimeError as exc:
-                if isinstance(exc.__cause__, _CONNECTION_LOST) and tries < _LOST_TRIES - 1:
+                again = tries < _LOST_TRIES - 1 and time.monotonic() + pause < start + timeout
+                if isinstance(exc.__cause__, _CONNECTION_LOST) and again:
                     lost = lost or exc
                     tries += 1
                 elif lost is not None and not is_busy(exc):

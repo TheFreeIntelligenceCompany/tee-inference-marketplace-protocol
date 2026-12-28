@@ -319,7 +319,9 @@ class RecoveredDelivery:
 
 
 # How nodes say that they do not have a block (yet): Base, geth, erigon, reth.
-_NO_SUCH_BLOCK = re.compile(r"block not found|header not found|unknown block|block is out of range", re.IGNORECASE)
+_PASSING = re.compile(
+    r"block not found|header not found|unknown block|block is out of range|too many requests|rate limit", re.IGNORECASE
+)
 _LAG_SECONDS = 6.0
 
 
@@ -328,24 +330,28 @@ class _NodeConnection(Web3.HTTPProvider):
 
     Keeps the address of the node, which often holds an API key, out of errors, logs and tracebacks.
     A public address such as mainnet.base.org has several nodes behind it. One of them may not have
-    the newest block yet, so a read at that block is repeated for a few seconds.
+    the newest block yet, so a read at that block is repeated for a few seconds. So is one that is refused
+    because there were too many.
     """
 
     def make_request(self, method: Any, params: Any) -> Any:
         give_up = time.monotonic() + _LAG_SECONDS
-        try:
-            while True:
+        while True:
+            try:
                 response = super().make_request(method, params)
+            except RequestException as exc:
+                status = getattr(exc.response, "status_code", None)
+                if status != 429 or time.monotonic() >= give_up:
+                    detail = type(exc).__name__ + (f", HTTP {status}" if status else "")
+                    exc.args = (f"the blockchain node failed ({detail})",)
+                    raise exc from None
+            else:
                 error = response.get("error")
                 text = str(error.get("message") if isinstance(error, dict) else error or "")
-                if not _NO_SUCH_BLOCK.search(text) or time.monotonic() >= give_up:
+                missing = method == "eth_getBlockByNumber" and not error and response.get("result") is None
+                if not (missing or _PASSING.search(text)) or time.monotonic() >= give_up:
                     return response
-                time.sleep(0.5)
-        except RequestException as exc:
-            status = getattr(exc.response, "status_code", None)
-            detail = type(exc).__name__ + (f", HTTP {status}" if status else "")
-            exc.args = (f"the blockchain node failed ({detail})",)
-            raise exc from None
+            time.sleep(0.5)
 
 
 def _normalize_bytes32(value: bytes | str, name: str) -> bytes:

@@ -261,8 +261,8 @@ sets the order back to pending. Then apply the settings that the policy requires
     phala cvms start NAME
     phala cvms attestation NAME --json > attestation.json
 
-The update can leave the machine stopped; if it runs already, skip `start`. The author of the policy makes it from that output, with `--market-policy --hosted attestation.json` and the same
-variables as above, and adds `platforms`, `gpus` and `ppids`. The machine's
+The update can leave the machine stopped; if it runs already, skip `start`. The author of the policy makes it from that output, with
+`--market-policy --hosted attestation.json --deployment RECORD.json` and the same variables as above, and adds `platforms`, `gpus` and `ppids`. The machine's
 address is `https://APP_ID-8788s.GATEWAY`. The `s` makes the gateway pass TLS through to the machine.
 
 ### Getting paid

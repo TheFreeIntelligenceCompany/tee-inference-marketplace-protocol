@@ -84,8 +84,8 @@ def test_a_second_transaction_is_prepared_at_the_block_of_the_first(node: Any) -
 
     with pytest.raises(KeyboardInterrupt):
         market._send(w3, ME.key.hex(), Call(), after={"blockNumber": 1234})
-    assert prepared == {"at": 1234, "from": ME.address, "nonce": 7, "gas": 50_000}
-    assert node.asked == [("eth_getTransactionCount", [ME.address, hex(1234)])]
+    assert prepared == {"at": 1234, "from": ME.address, "nonce": 7, "gas": 62_500}
+    assert [a[1][1] for a in node.asked] == [hex(1234), "pending"]
 
 
 @pytest.mark.parametrize("error", ["429 Client Error: Too Many Requests", "block not found: 0x48cf416"])
@@ -169,5 +169,25 @@ def test_after_a_cut_connection_nothing_says_that_the_job_did_not_start(
         raise errors.pop(0) if errors else buyer.ProviderHTTPError(503, json.dumps({"error": code}))
 
     with pytest.raises(RuntimeError, match="connection error") as caught:
-        send(timeout=0.0)
+        send(timeout=0.5)
     assert not buyer.is_busy(caught.value) and isinstance(caught.value.__cause__, ConnectionResetError)
+
+
+def test_provider_does_not_wait_minutes_or_name_its_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    import traceback
+
+    now = [0.0]
+    monkeypatch.setattr("timp.provider.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("timp.provider.time.sleep", lambda s: now.__setitem__(0, now[0] + s))
+    chain = Web3ChannelVerifier.__new__(Web3ChannelVerifier)
+    chain.rpc_max_retries, chain.rpc_backoff_base_sec = 7, 0.25
+
+    def read() -> None:
+        error = RuntimeError("429 Client Error for url: https://node.example/v2/SECRET")
+        error.headers = {"Retry-After": "30"}  # type: ignore[attr-defined]
+        raise error
+
+    with pytest.raises(ProviderError) as caught:
+        chain._rpc_call(read)
+    assert now[0] <= 8.0
+    assert "SECRET" not in "".join(traceback.format_exception(caught.value))
