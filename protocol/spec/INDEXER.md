@@ -74,7 +74,9 @@ Then open `http://127.0.0.1:8000`. For a real market, let the indexer write to `
   cannot set for itself.
 - **Hostile text.** Names and addresses only become text, never HTML or a link. A model name with characters
   that a shell could interpret does not get into the commands.
-- **Old file.** The page warns when `block_time` is more than two hours ago.
+- **Old file.** The page warns when `block_time` is more than two hours ago. It says that the indexer has stopped if `updated_at` is
+  also more than 10 minutes old, and that the blockchain or its node is behind if `updated_at` is fresh. The page reads
+  the file again every minute while it is visible, and keeps the last good data if that fails.
 - **Before hosting.** The commands and links on the page need this code on `master`. The page says that no image and
   no policy are published: change both sentences when they are.
 

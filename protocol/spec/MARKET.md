@@ -256,7 +256,9 @@ times as above. Such a machine cannot be listed.
 Or an entry can hold fixed values from `timp market check`:
 `"tls_spki_sha256": "TLS key", "allowed_identities": [["0xYourPayee", "0xMeter"]]`. They change at every restart.
 
-Run the keeper all the time, with its own key that holds some ETH for gas:
+Run the keeper all the time, with its own key that holds some ETH for gas. If you start it on a schedule with `--once`
+instead, start it every few minutes. A payment authorization can have one hour left, or less for some buyers, and a
+job that is not settled when it ends is never paid.
 
     export TIMP_RPC_URL=... TIMP_CONTRACT_ADDRESS=0x... TIMP_KEEPER_PRIVATE_KEY=...
     python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json
@@ -330,7 +332,9 @@ for 5 minutes. If the webhook refuses a message or is down, the program tries ag
 | `TIMP_ALERT_LOW_USDC` | 1 | `timp up`: less USDC than this is left, open deposits included |
 
 The keeper also reports jobs that ended without payment, a fee limit that stops settlement, and, at once, a cycle that
-has not ended after 15 minutes. `timp up` looks for a
+has not ended after 15 minutes. It reports a provider whose software is blocked, and, on Base and Base Sepolia, a node
+whose newest block is more than 10 minutes old. With `TIMP_MARKET_ADDRESS`, it also reports a listing whose prices
+differ from the machine's, and a listing that is gone. `timp up` looks for a
 missing provider only after a request has failed.
 
 An alert names wallets, providers and models. It never contains a key, a token, the address of the blockchain node, a
@@ -380,7 +384,36 @@ The state file holds a transaction that may be on its way, and the ledger holds 
 4. Keep the ledger for your books. Send the remaining ETH away only when the state file names no transaction.
 
 To move with the same key instead, stop the old keeper, copy the key, `keeper.json`, the policy files, the state file and
-everything whose name begins with it, and only then start the new one. A keeper that can be down for an hour loses nothing: buyers' programs leave that much time.
+everything whose name begins with it, and only then start the new one. Buyers' programs normally leave an hour, but not always (see "Short authorizations" in
+[What this does not solve](#what-this-does-not-solve)), so keep the gap short.
+
+#### Noticing a dead keeper
+
+A keeper that does not run sends no alert. Watch it from another computer with `earnings`. It exits with code 1 if a
+job ends within 30 minutes, and also if the command fails, for example because the machine cannot be reached. Run it
+every 10 minutes, with your daily key:
+
+    */10 * * * * timp market earnings https://host:8788 --rpc-url URL --policy /path/policy.json --private-key-file /path/daily-key || YOUR_ALERT_COMMAND
+
+A daily key works only if the machine's user config holds `TIMP_MARKET_ADDRESS`. The policy file names the market and
+the payment contract. Use full paths if cron does not find `timp`.
+
+#### Two payment contracts
+
+A keeper process serves one payment contract, and refuses a market policy that names another. While machines on the old
+and on the new contracts both run, run two processes. Give each its own key, `keeper.json`, policy file and state file.
+In one terminal or service:
+
+    export TIMP_CONTRACT_ADDRESS=0xOLD TIMP_KEEPER_PRIVATE_KEY=OLD_KEEPER_KEY
+    python -m timp.keeper --providers-config keeper-old.json --tx-state-path keeper-old-tx.json
+
+In another:
+
+    export TIMP_CONTRACT_ADDRESS=0xNEW TIMP_KEEPER_PRIVATE_KEY=NEW_KEEPER_KEY
+    python -m timp.keeper --providers-config keeper-new.json --tx-state-path keeper-new-tx.json
+
+Both need `TIMP_RPC_URL`. Stop the old one when its machines are drained. If you move one machine to the new contracts,
+drain it with the old policy first.
 
 #### Collecting earnings
 
@@ -425,7 +458,9 @@ Between the restart and `update`, buyers refuse the machine because its price is
 A policy can approve two versions of a model at once, so there is time to move. `timp market check` says which one a
 machine runs, and warns when it is not the newest.
 
-1. Get the new policy file, the new release's digests, and check out its commit. Keep the old policy file.
+1. Get the new policy file, the new release's digests, and check out its commit. Keep the old policy file. If you hired
+   a keeper, send it a policy that approves both versions now, before you restart, and wait until it has replaced its
+   file. With only the old policy it refuses the new software, and jobs are not settled.
 2. Drain with the policy that approves the software that runs **now**:
 
        timp market drain https://host:8788 --policy policy-old.json --private-key-file key --wait
@@ -491,6 +526,68 @@ this model. `timp market show ID --warn-days 5` does the same for one listing. P
 `timp market renew ID`. With several listings of one model use `show` for each, because `list` cannot miss one that
 was removed. Anybody can pay a renewal, not only the owner. The keeper can warn you too, see [Alerts](#alerts).
 
+### Payee key lost or stolen
+
+The payee owns the listing, the bond and the earnings. No command gives a listing another owner. The commands below
+need the variables of step 3 of [Running a provider](#running-a-provider).
+
+**Lost.** The bond cannot be withdrawn, and earnings cannot be collected. Jobs that are settled later go to the same
+address, so they are lost too. A daily key that you named before can still drain the machine, but cannot move money.
+Make a new key, start the machine with the new `TIMP_PROVIDER_ADDRESS`, check it, `register` it with a new bond, and put
+the new `payee` in `keeper.json`. The old listing ends when its fee runs out.
+
+**Stolen, and you still have it.** You and the thief can do the same things. Whichever transaction that moves the money is
+mined first wins. A new daily key does not help, because the owner's key can replace it.
+
+1. Collect to a new address now. Make the new key on another computer:
+
+       timp key new new-key
+       timp market collect --private-key-file key --to 0xNewChecksummedAddress
+
+2. Leave, to start the 7 days of the bond. If it says that the listing is not active, `timp market mine --owner
+   0xOldPayee` shows from when the bond is free.
+
+       timp market exit ID --private-key-file key
+
+3. Drain while the keeper runs, then collect again:
+
+       timp market drain https://host:8788 --private-key-file key --wait
+       timp market collect --private-key-file key --to 0xNewChecksummedAddress
+
+4. Start the machine with the new payee, check it, `register` it with a new bond, and change `payee` in `keeper.json`.
+5. As soon as the bond is free, withdraw it. Keep some ETH for gas on the old address for this.
+
+       timp market withdraw ID --private-key-file key --to 0xNewChecksummedAddress
+
+### Hardware failed, or a move to another host
+
+Jobs that no keeper has settled are on the old machine's disk. If the machine is dead, they are lost. Settled earnings
+are safe, and `timp market collect` does not need the machine. For a planned move, drain first, with the keeper running:
+
+    timp market drain https://old-host:8788 --private-key-file key --wait
+
+Then start the new machine with the same `app-compose.json` and user config. Check it, buy one answer, and move the
+listing to it:
+
+    timp market check https://new-host:8788
+    timp chat --provider https://new-host:8788 --unlisted --model MODEL --private-key-file buyer-key "hello"
+    timp market update ID https://new-host:8788 --private-key-file key
+
+In `keeper.json`, change the address of the entry. The listing keeps its number, bond and paid time. A policy that names
+`ppids` accepts only those processors, and `check` says if it refuses the new one.
+
+### Change of model
+
+A listing keeps its model. You need a release, and a policy, with software for the new one. You also need a second bond
+until the old one is free.
+
+1. Drain with `--wait` while the keeper runs, then `timp market collect --private-key-file key`.
+2. Leave with the old listing: `timp market exit OLD_ID --private-key-file key`.
+3. Start the machine with the new release, check it and buy one answer, as in steps 1 to 3 of
+   [Running a provider](#running-a-provider). Give the keeper the new policy file.
+4. `timp market register https://host:8788 --bond 100 --private-key-file key`
+5. 7 days after step 2: `timp market withdraw OLD_ID --private-key-file key`
+
 ## Buying answers
 
 You can buy once a policy is published, or with a policy that you wrote yourself. A policy with GPUs, as on Base mainnet,
@@ -532,6 +629,42 @@ is not supported, such as `stop` or `response_format`, is refused before anythin
 The blockchain node is not trusted on its own. A voucher or a deposit attempt counts as expired only when the node's
 clock and your own clock both say so, and a job counts as cheaper than its authorized amount only with the meter's
 signature.
+
+### A buyer's key has leaked
+
+Whoever has the key can move the USDC and ETH of its address, and can take back and move its expired deposits. Act in
+this order. `TIMP_RPC_URL` and `TIMP_CONTRACT_ADDRESS` must be set.
+
+1. Stop `timp up` and every program that uses the key.
+2. Make a new key and send the USDC to it. `timp` does not move ETH.
+
+       timp key new new-key
+       timp withdraw 0xNewAddress --private-key-file key --expected-chain-id 8453
+
+3. Deposits that are still open return to the old address only. At most two hours later, take them and move them:
+
+       timp reclaim --private-key-file key
+       timp withdraw 0xNewAddress --private-key-file key --expected-chain-id 8453
+
+4. Move the remaining ETH with a wallet program.
+
+Use 84532 for Base Sepolia. If your files leaked too, the reader key can open the answers that are on the chain for
+this wallet, and nothing changes that. Give the new key a new wallet file and reader key in every command:
+`--db ~/.timp/new-wallet.db --reader-key-file ~/.timp/new-reader.key`.
+
+### Leaving as a buyer
+
+Set `TIMP_RPC_URL` and `TIMP_CONTRACT_ADDRESS` first.
+
+1. Stop `timp up`. Wait two hours after your last deposit.
+2. Take the deposits back: `timp reclaim --private-key-file key`
+3. Keep your books, if you need them: `timp export --private-key-file key > jobs.csv`
+4. Send the USDC to your other wallet:
+   `timp withdraw 0xYourAddress --private-key-file key --expected-chain-id 8453`
+5. Move the remaining ETH with a wallet program.
+6. Delete the wallet file (`~/.timp/wallet.db` and the files beside it that start with its name), the reader key
+   (`~/.timp/reader.key`) and your key file. The wallet file holds your answers as plain text. The encrypted answers
+   on the chain stay, and without the reader key you cannot open them any more.
 
 ### Reading an answer while it is written
 
