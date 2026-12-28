@@ -582,8 +582,12 @@ _NOT_STARTED_CODES = frozenset(
         "anchor_mismatch",
         "insufficient_confirmations",
         "missing_anchor_hash",
+        "chain_unavailable",
     }
 )
+# The connection ended without an answer. The provider does a job once and gives a repeat its stored answer.
+_CONNECTION_LOST = (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)
+_LOST_TRIES = 3
 
 
 def is_busy(exc: BaseException | None) -> bool:
@@ -602,7 +606,8 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
         start = time.monotonic()
         waits_for_deposit = False
         pause = 0.25
-        busy: ProviderHTTPError | None = None
+        busy: RuntimeError | None = None
+        lost = 0
         while True:
             try:
                 return send(*args, timeout=timeout, **kwargs)
@@ -621,6 +626,11 @@ def _resend_while_busy(send: Callable[..., Any]) -> Callable[..., Any]:
                 if exc.code == "insufficient_confirmations" and not waits_for_deposit:
                     waits_for_deposit = True
                     _LOG.warning("Waiting for the deposit to be confirmed on the blockchain.")
+                busy = exc
+            except RuntimeError as exc:
+                lost += 1
+                if not isinstance(exc.__cause__, _CONNECTION_LOST) or lost >= _LOST_TRIES:
+                    raise
                 busy = exc
             time.sleep(pause)
             pause = min(pause * 2, 5.0)

@@ -1,8 +1,9 @@
-"""Public node addresses have several nodes behind them, and one may not have the newest block yet."""
+"""Under load: a blockchain node that is behind or refuses, and a provider that cuts the connection."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import threading
@@ -13,7 +14,8 @@ from eth_account import Account
 import pytest
 from web3 import Web3
 
-from timp import market, recovery
+from timp import buyer, market, recovery
+from timp.provider import ProviderError, Web3ChannelVerifier
 
 ME = Account.create()
 
@@ -84,3 +86,70 @@ def test_a_second_transaction_is_prepared_at_the_block_of_the_first(node: Any) -
         market._send(w3, ME.key.hex(), Call(), after={"blockNumber": 1234})
     assert prepared == {"at": 1234, "from": ME.address, "nonce": 7, "gas": 50_000}
     assert node.asked == [("eth_getTransactionCount", [ME.address, hex(1234)])]
+
+
+@pytest.mark.parametrize("error", ["429 Client Error: Too Many Requests", "block not found: 0x48cf416"])
+def test_provider_outlasts_a_node_that_refuses_for_seconds(error: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    waited: list[float] = []
+    monkeypatch.setattr("timp.provider.time.sleep", waited.append)
+    chain = Web3ChannelVerifier.__new__(Web3ChannelVerifier)
+    chain.rpc_max_retries, chain.rpc_backoff_base_sec = 7, 0.25
+    answers = iter([RuntimeError(error)] * 6 + [5])
+
+    def read() -> int:
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    assert chain._rpc_call(read) == 5
+    assert 5 < sum(waited) < 12
+
+
+def test_provider_says_not_started_when_its_node_stays_away(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("timp.provider.time.sleep", lambda _: None)
+    chain = Web3ChannelVerifier.__new__(Web3ChannelVerifier)
+    chain.rpc_max_retries, chain.rpc_backoff_base_sec = 7, 0.25
+
+    def read() -> int:
+        raise RuntimeError("429 Client Error")
+
+    with pytest.raises(ProviderError) as caught:
+        chain._rpc_call(read)
+    detail = json.dumps({"error": caught.value.code, "message": caught.value.message})
+    assert buyer.is_busy(buyer.ProviderHTTPError(int(caught.value.status), detail)), "the buyer must send it again"
+
+
+@pytest.mark.parametrize(("cuts", "sent"), [(2, 3), (9, 3)])
+def test_buyer_sends_the_same_job_again_when_the_connection_is_cut(
+    cuts: int, sent: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("timp.buyer.time.sleep", lambda _: None)
+    jobs: list[str] = []
+
+    @buyer._resend_while_busy
+    def send(job: str, *, timeout: float) -> str:
+        jobs.append(job)
+        if len(jobs) <= cuts:
+            raise RuntimeError("provider connection error") from http.client.RemoteDisconnected("no answer")
+        return "answer"
+
+    if cuts < sent:
+        assert send("job-1") == "answer"
+    else:
+        with pytest.raises(RuntimeError, match="connection error"):
+            send("job-1")
+    assert jobs == ["job-1"] * sent
+
+
+def test_buyer_does_not_repeat_other_errors() -> None:
+    tries: list[int] = []
+
+    @buyer._resend_while_busy
+    def send(*, timeout: float) -> None:
+        tries.append(1)
+        raise RuntimeError("provider connection error") from ConnectionRefusedError("restarting")
+
+    with pytest.raises(RuntimeError):
+        send()
+    assert len(tries) == 1
