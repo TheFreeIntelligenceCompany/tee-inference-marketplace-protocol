@@ -302,7 +302,7 @@ def _later(before: str, after: str) -> str:
 def test_the_page_reads_the_file_again(document: dict[str, Any], visit: Callable[..., Page]) -> None:
     newer = json.loads(json.dumps(document))
     newer["block"] = 5678
-    newer["models"][0]["min_rates"] = [100_000, 30_000, 400_000, 450_000]
+    next(x for x in newer["models"] if x["model"] == MODEL)["min_rates"] = [100_000, 30_000, 400_000, 450_000]
     script = _later(
         f"""$("bond").value = "300";
         $("server").focus();
@@ -323,7 +323,7 @@ def test_the_page_reads_the_file_again(document: dict[str, Any], visit: Callable
 def test_two_refreshes_keep_what_a_person_did(document: dict[str, Any], visit: Callable[..., Page]) -> None:
     def priced(answer: int) -> str:
         changed = json.loads(json.dumps(document))
-        changed["models"][0]["min_rates"][2] = answer
+        next(x for x in changed["models"] if x["model"] == MODEL)["min_rates"][2] = answer
         return json.dumps(json.dumps(changed))
 
     # The typed price is what the next refresh suggests. The one after it must not take it for a suggestion.
