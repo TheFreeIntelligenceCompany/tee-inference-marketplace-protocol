@@ -251,9 +251,9 @@ file, without `--market`, and put `TIMP_RPC_URL`, `TIMP_OUTBOX_TOKEN` and `HF_TO
     TIMP_CHAIN_ID=8453 TIMP_CONTRACT_ADDRESS=0x... \
       python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml > compose.phala.yml
 
-Order the GPU on Phala's page **Confidential GPU → Launch** with that file: production image, SSH access off, and the
-three values of `secrets.env` as encrypted secrets. Without them the first start fails, and Phala removes the machine and
-sets the order back to pending. Then apply the settings that the policy requires:
+Phala's command line cannot create a GPU machine. Order it on the page **Confidential GPU → Launch**, with Phala's own
+"Custom" template unchanged, SSH access off and no secrets. Wait until it runs, then put your file, your secrets and the
+settings that the policy requires on it:
 
     phala deploy --cvm-id NAME --compose compose.phala.yml --env secrets.env \
       --ephemeral-data-disk --confirm-data-wipe --no-pre-launch-script \
@@ -261,7 +261,9 @@ sets the order back to pending. Then apply the settings that the policy requires
     phala cvms start NAME
     phala cvms attestation NAME --json > attestation.json
 
-The update can leave the machine stopped; if it runs already, skip `start`. The author of the policy makes it from that output, with
+The update can leave the machine stopped; if it runs already, skip `start`. The machine downloads and loads the model at
+every start, which took 14 to 22 minutes on an H200 with the 35B model. If `phala cvms get NAME` reports `error`, read
+`phala logs --cvm-id NAME --serial` and run `phala cvms restart NAME`. The author of the policy makes it from that output, with
 `--market-policy --hosted attestation.json --deployment RECORD.json` and the same variables as above, and adds `platforms`, `gpus` and `ppids`. The machine's
 address is `https://APP_ID-8788s.GATEWAY`. The `s` makes the gateway pass TLS through to the machine.
 
