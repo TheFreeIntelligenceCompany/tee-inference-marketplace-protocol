@@ -384,9 +384,11 @@ def _require_empty_start(model: str, app_compose: Mapping[str, Any]) -> None:
     host could change the disk of a running machine. `MarketPolicy` therefore also wants `ppids`.
     """
     # A string "3" makes dstack versions that ignore `requirements` refuse to start.
-    empty = app_compose.get("manifest_version") == "3" and (app_compose.get("requirements") or {}).get("ephemeral_data_disk") is True
+    requirements = app_compose.get("requirements") or {}
+    empty = app_compose.get("manifest_version") == "3" and requirements.get("ephemeral_data_disk") is True
     # Another runner starts something else than the compose file. A GPU policy can turn off dstack's own GPU check.
     empty = empty and app_compose.get("runner", "docker-compose") == "docker-compose" and not app_compose.get("gpu_policy")
+    empty = empty and not requirements.get("gpu_policy")
     envs = app_compose.get("allowed_envs")
     if app_compose.get("key_provider") == "kms":
         # Some names, such as COMPOSE_FILE, change what dstack runs. A host's launch script can add SSH keys.

@@ -167,6 +167,7 @@ def test_policy_can_name_a_key_service(market: LocalMarket) -> None:
         {"allowed_envs": ["TIMP_RPC_URL"]},
         {"runner": "bash"},
         {"gpu_policy": {"attest_gpu": False}},
+        {"requirements": {"platforms": ["dstack-tdx"], "ephemeral_data_disk": True, "gpu_policy": {"attest_gpu": False}}},
         {**HOSTED, "key_provider_id": ""},
         {**HOSTED, "allowed_envs": ["TIMP_RPC_URL", "COMPOSE_FILE"]},
         {**HOSTED, "pre_launch_script": "add SSH keys"},
