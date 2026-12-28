@@ -141,7 +141,9 @@ services:
       network:
         condition: service_started
       vllm:
-        condition: service_healthy
+        # Not service_healthy: a crash while the model loads would end `docker compose up`, and with it the
+        # machine. The provider waits for the model itself, and Docker restarts the model server.
+        condition: service_started
     environment:
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
       TIMP_HOST: "0.0.0.0"
@@ -215,7 +217,7 @@ services:
         ]
       interval: 15s
       timeout: 5s
-      start_period: 15s
+      start_period: 900s  # The model loads first.
       retries: 5
 
 volumes:
