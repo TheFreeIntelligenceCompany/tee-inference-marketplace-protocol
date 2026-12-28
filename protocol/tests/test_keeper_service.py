@@ -34,6 +34,7 @@ from test_keeper_stories import ASK, _by_policy, _chat, _keeper, _outbox  # noqa
 from timp import alerts as alerts_module  # noqa: E402
 from timp import cli  # noqa: E402
 from timp import keeper as keeper_module  # noqa: E402
+from timp import market as market_module  # noqa: E402
 from timp.alerts import Alerts  # noqa: E402
 from timp.keeper import KeeperConfig, KeeperWatch, SettlementReport  # noqa: E402
 
@@ -373,6 +374,69 @@ def test_hostile_provider_cannot_fill_the_memory_or_hide_others(watched: Watched
     for _ in range(10):
         watched.watch.after_cycle(SettlementReport(chain_time=watched.chain.now))
     assert "1 job(s)" in watched.watch.problems[f"expired {b}"]
+
+
+def test_owner_hears_that_the_chain_has_stopped(watched: Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = watched.chain.now
+    newest = [now - 700]
+    get_block = watched.chain.w3.eth.get_block
+    monkeypatch.setattr(watched.chain.w3.eth, "get_block", lambda *a: {**get_block(*a), "timestamp": newest[0]})
+    watched.watch.after_cycle(None)
+    assert "chain_stopped" not in watched.watch.problems, "a local chain makes no block while idle"
+    watched.keeper._chain_id = 8453
+    watched.watch.after_cycle(None)
+    assert "stopped, or this computer's clock is wrong" in watched.watch.problems["chain_stopped"]
+    newest[0] = None  # The node does not answer this.
+    watched.watch.after_cycle(None)
+    assert watched.watch._is_unknown("chain_stopped")
+    newest[0] = now
+    watched.watch.after_cycle(None)
+    assert "chain_stopped" not in watched.watch.problems and not watched.watch._is_unknown("chain_stopped")
+
+
+def test_owner_hears_why_buyers_cannot_use_the_machine(
+    watched: Watched, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper, watch = watched.keeper, watched.watch
+    origin = keeper._origin_key(watched.url)
+    rates = (1, 2, 3, 4)
+    item = keeper_module._MarketOrigin(watched.url, tmp_path / "policy.json", "", "0x" + "11" * 20, stale=False)
+    item.verified = SimpleNamespace(rates=rates, approvals=frozenset({b"a"}))
+    keeper._market_origins = {origin: item}
+    watch.market = "0x" + "22" * 20
+    watch.alerts = SimpleNamespace(open=lambda: [f"listing {origin}"], update=lambda *_: None)  # type: ignore[assignment]
+    monkeypatch.setattr(watch, "_start_listing_check", lambda: None)
+    blocked: list[Any] = [frozenset({b"a"})]
+    policy = SimpleNamespace(blocklist="0x" + "33" * 20, approvals={b"a": "model, version 1"}, models={})
+    monkeypatch.setattr(market_module.MarketPolicy, "load", classmethod(lambda *_: policy))
+    monkeypatch.setattr(market_module, "read_blocked", lambda *_: blocked[0] if blocked else 1 / 0)
+    listing: list[Any] = [("model", 7, int(time.time()) + 40 * 86_400, (9, 9, 9, 9))]
+    monkeypatch.setattr(watch, "_find_listing", lambda *_: listing[0])
+
+    def check() -> dict[str, str]:
+        watch._check_listings()
+        watch.after_cycle(None)
+        return {key.split()[0]: text for key, text in watch.problems.items()}
+
+    watch.providers = [{"url": origin}]
+    assert watch._is_unknown(f"listing {origin}"), "nothing is read yet"
+    blocked.clear()
+    watch._check_listings()
+    assert watch._is_unknown(f"blocked {origin}"), "a node that fails says nothing"
+    blocked.append(frozenset({b"a"}))
+    problems = check()
+    assert "model, version 1" in problems["blocked"] and "still paid" in problems["blocked"]
+    assert f"timp market update 7 {origin}" in problems["price"]
+    blocked.clear()
+    assert "blocked" in check(), "a node that fails does not end the alert"
+    listing[0] = ("model", 7, listing[0][2], rates)
+    assert "price" not in check()
+    listing[0] = None
+    assert "no market listing" in check()["unlisted"]
+    assert watch._is_unknown(f"listing {origin}"), "a listing that is gone did not stop ending soon"
+    watch.alerts.open = lambda: []  # type: ignore[union-attr,method-assign]
+    watch._listed.clear()
+    assert "unlisted" not in check(), "an owner who never listed sells unlisted on purpose"
 
 
 @pytest.mark.parametrize("name", ["TIMP_ALERT_DEADLINE_SECONDS", "TIMP_ALERT_LISTING_DAYS", "TIMP_LOW_GAS_THRESHOLD_WEI"])

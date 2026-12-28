@@ -55,6 +55,8 @@ from .wire import (
     AUTH_EOA_ONLY,
     MAX_PACKAGE,
     MIN_PACKAGE,
+    MAX_BLOCK_AGE,
+    PUBLIC_CHAIN_IDS,
     ClaimEnvelope,
     address_from_privkey,
     compute_charge,
@@ -1253,6 +1255,7 @@ class _MarketOrigin:
     checked_at: float = -math.inf
     thread: threading.Thread | None = None
     terms: Any = None
+    verified: Any = None  # The terms that are applied.
     error: str = "the check has not finished"
 
     @property
@@ -1707,6 +1710,7 @@ class KeeperService:
                 logger.warning("Provider %s was not verified: %s", item.url, item.error)
                 continue
             terms, item.terms, item.stale = item.terms, None, False
+            item.verified = terms
             logger.info("Verified provider %s: meter %s", item.url, terms.meter)
             self._origin_tls_pin_bytes[origin] = _normalize_bytes32(terms.tls_spki)
             self.origin_tls_pins[origin] = self._origin_tls_pin_bytes[origin].hex()
@@ -5645,8 +5649,13 @@ class KeeperWatch:
         self._down: dict[str, tuple[float, str]] = {}  # Since when, and whether it is unreachable or unverified.
         self._jobs: dict[str, dict[tuple[bytes, bytes], int]] = {}
         self._expired: dict[str, tuple[int, float]] = {}  # Number of jobs, and when the last one ended.
-        self._listings: dict[str, tuple[str, int, int]] = {}  # Model, number, and end of the paid time.
+        # Model, number, end of the paid time, and prices.
+        self._listings: dict[str, tuple[str, int, int, tuple[int, ...]]] = {}
         self._listings_read: set[str] = set()
+        self._listed: set[str] = set()  # Had a listing while this process ran.
+        self._blocked: frozenset[bytes] = frozenset()  # Nothing is ever unblocked.
+        self._blocklist_read: dict[str, tuple[frozenset[bytes], dict[bytes, str]]] = {}  # Asked about, and names.
+        self._block_age: float | None = None
         self._listings_at = -math.inf
         self._listings_thread: threading.Thread | None = None
         self.cycle_ended = time.monotonic()
@@ -5689,13 +5698,38 @@ class KeeperWatch:
             return self._fee_limit is None
         if key == "failing":
             return self._failing_since is not None
+        if key == "chain_stopped":
+            return self._block_age is None
         if origin not in {item["url"] for item in self.providers}:
             return False
         if kind == "expired":  # This process does not remember the jobs that an earlier one lost.
             return 0 <= time.time() - self._started < REPEAT_SECONDS
-        if kind == "listing":
-            return self.market is not None and origin not in self._listings_read
+        if kind == "blocked":
+            return self._blocked_software(origin) is None
+        if kind in ("listing", "unlisted", "price"):
+            if self.market is None:
+                return False
+            if kind == "price" and self._rates(origin) is None:
+                return True
+            # A listing that is gone did not stop ending soon.
+            return origin not in self._listings_read or (kind != "unlisted" and origin not in self._listings)
         return origin in self._down or origin not in self._reached
+
+    def _rates(self, origin: str) -> tuple[int, ...] | None:
+        """What the machine charges now, if that is known."""
+        item = self.keeper._market_origins.get(origin)
+        return None if item is None or item.stale or item.verified is None else getattr(item.verified, "rates", None)
+
+    def _blocked_software(self, origin: str) -> list[str] | None:
+        """Names of what the machine runs and is blocked. None if that is not known."""
+        item = self.keeper._market_origins.get(origin)
+        if item is None or not isinstance(item.policy, Path):
+            return []  # Pinned measurements have no blocklist.
+        approvals = getattr(item.verified, "approvals", None)
+        asked, names = self._blocklist_read.get(origin, (frozenset(), {}))
+        if item.stale or approvals is None or not approvals <= asked:
+            return None
+        return sorted(names.get(i, "software that the policy no longer lists") for i in approvals & self._blocked)
 
     def _observe(self, report: SettlementReport | None) -> None:
         keeper, now = self.keeper, time.time()
@@ -5725,6 +5759,12 @@ class KeeperWatch:
         self._down = {origin: value for origin, value in self._down.items() if origin in urls}
         self._reached &= urls.keys()
         near = self._watch_jobs(report, urls, now)
+        self._block_age = None
+        try:
+            public = keeper._get_chain_id() in PUBLIC_CHAIN_IDS
+            self._block_age = now - int(keeper.w3.eth.get_block("latest")["timestamp"]) if public else 0.0
+        except Exception:
+            pass  # A node that does not answer is the problem "failing".
         self._start_listing_check()
         listings = dict(self._listings)
 
@@ -5749,6 +5789,12 @@ class KeeperWatch:
                 "The keeper cannot do its work. Its blockchain node does not answer, or every cycle fails. "
                 "The log of the keeper says why."
             )
+        if self._block_age is not None and self._block_age > MAX_BLOCK_AGE:
+            problems["chain_stopped"] = (
+                f"The newest block of the keeper's node is more than {MAX_BLOCK_AGE // 60} minutes old. The "
+                "blockchain or its node has stopped, or this computer's clock is wrong. Until that ends, jobs may "
+                "not be settled in time."
+            )
         self.providers = []
         for origin in urls:
             down = self._down.get(origin)
@@ -5763,7 +5809,29 @@ class KeeperWatch:
             expired, at = self._expired.get(origin, (0, -math.inf))
             if expired:
                 problems[f"expired {origin}"] = f"{expired} job(s) of provider {origin} ended without payment."
+            blocked = self._blocked_software(origin)
+            if blocked:
+                problems[f"blocked {origin}"] = (
+                    f"The publisher of the market policy has blocked what provider {origin} runs: {'; '.join(blocked)}. "
+                    "Buyers send it nothing. Install the version that the policy accepts now. Finished jobs are "
+                    "still paid."
+                )
             listing = listings.get(origin)
+            if listing is not None:
+                self._listed.add(origin)
+                rates = self._rates(origin)
+                if rates is not None and listing[2] >= now and tuple(listing[3]) != tuple(rates):
+                    problems[f"price {origin}"] = (
+                        f"Listing {listing[1]} of provider {origin} shows other prices than the machine charges, so "
+                        f"buyers refuse it. Change it with `timp market update {listing[1]} {origin}`."
+                    )
+            elif self.market is not None and origin in self._listings_read:
+                known = self.alerts.open() if self.alerts is not None else []
+                if origin in self._listed or any(f"{k} {origin}" in known for k in ("listing", "unlisted", "price")):
+                    problems[f"unlisted {origin}"] = (
+                        f"Provider {origin} has no market listing any more, so market buyers do not find it. If "
+                        "that is not what you want, list it again with `timp market register`."
+                    )
             if listing is not None and listing[2] < now + self.listing_days * 86_400:
                 day = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(listing[2]))
                 problems[f"listing {origin}"] = (
@@ -5828,16 +5896,19 @@ class KeeperWatch:
     def _start_listing_check(self) -> None:
         """Read the listings in a thread, because a flood of listings makes it slow."""
         running = self._listings_thread is not None and self._listings_thread.is_alive()
-        if self.market is None or running or time.monotonic() - self._listings_at < LISTING_CHECK_INTERVAL_SEC:
+        if running or time.monotonic() - self._listings_at < LISTING_CHECK_INTERVAL_SEC:
             return
         self._listings_at = time.monotonic()
         self._listings_thread = threading.Thread(target=self._check_listings, daemon=True, name="timp-listings")
         self._listings_thread.start()
 
     def _check_listings(self) -> None:
-        found: dict[str, tuple[str, int, int]] = {}
+        found: dict[str, tuple[str, int, int, tuple[int, ...]]] = {}
         for origin, item in list(self.keeper._market_origins.items()):
             if not isinstance(item.policy, Path):  # Pinned measurements: not a market machine, so no listing.
+                continue
+            self._check_blocklist(origin, item)
+            if self.market is None:
                 continue
             known = self._listings.get(origin)
             try:
@@ -5851,7 +5922,24 @@ class KeeperWatch:
                     found[origin] = known
         self._listings = found
 
-    def _find_listing(self, item: _MarketOrigin, known: tuple[str, int, int] | None) -> tuple[str, int, int] | None:
+    def _check_blocklist(self, origin: str, item: _MarketOrigin) -> None:
+        from .market import MarketPolicy, read_blocked
+
+        approvals = getattr(item.verified, "approvals", None)
+        if approvals is None:
+            return
+        try:
+            policy, names = MarketPolicy.load(item.policy), {}
+            if policy.blocklist is not None:
+                self._blocked |= read_blocked(self.keeper.w3, policy.blocklist, list(approvals))
+                names = policy.approvals
+            self._blocklist_read[origin] = (approvals, names)
+        except Exception as exc:  # Only the type: the text can hold the address of the node.
+            logger.warning("Could not read the software blocklist for %s: %s", origin, type(exc).__name__)
+
+    def _find_listing(
+        self, item: _MarketOrigin, known: tuple[str, int, int, tuple[int, ...]] | None
+    ) -> tuple[str, int, int, tuple[int, ...]] | None:
         from .market import MarketPolicy, read_listings
 
         def is_ours(listing: Any) -> bool:
@@ -5862,7 +5950,12 @@ class KeeperWatch:
 
         w3, market = self.keeper.w3, str(self.market)
         ours = []
-        if known is not None and known[2] >= time.time() + self.listing_days * 86_400:
+        rates = self._rates(_canonical_origin(item.url))
+        if (
+            known is not None
+            and known[2] >= time.time() + self.listing_days * 86_400
+            and (rates is None or tuple(known[3]) == tuple(rates))
+        ):
             # Reading one listing is cheap. Search if it left the market, or ends soon and could have a successor.
             ours = [(known[0], x) for x in read_listings(w3, market, known[0], [known[1]], expired=True) if is_ours(x)]
         if not ours:
@@ -5872,7 +5965,7 @@ class KeeperWatch:
         if not ours:
             return None
         model, listing = max(ours, key=lambda pair: pair[1].paid_until)
-        return model, listing.id, listing.paid_until
+        return model, listing.id, listing.paid_until, listing.rates
 
 
 # ---------------------------------------------------------------------------

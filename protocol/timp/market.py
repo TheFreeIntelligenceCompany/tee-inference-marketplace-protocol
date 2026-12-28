@@ -54,6 +54,7 @@ from timp.buyer import (
     verify_provider_tls_attestation,
 )
 from timp.gpu_verification import verify_gpu_evidence
+from timp.wire import MAX_BLOCK_AGE, PUBLIC_CHAIN_IDS
 from timp.registry import (
     FULL_MEASUREMENT_CHAIN_IDS,
     TDX_REGISTERS,
@@ -567,6 +568,8 @@ class MarketPolicy:
             try:
                 verify_gpu_evidence(report, nonce, meter, spki, {**profile, "ueid": "*"})
                 return profile
+            except CollateralError:
+                raise  # Nothing could be checked, which is not a refusal.
             except ValueError as exc:
                 last = exc
         raise ValueError(f"the machine's GPU was refused: {last}")
@@ -836,7 +839,10 @@ class MarketRegistry(ProviderRegistry):
                 try:
                     # Nothing is ever unblocked, so a node that is behind cannot take a name back.
                     self._blocked |= read_blocked(self._impatient, self.policy.blocklist, list(self.policy.approvals))
-                    self._blocklist_read = now
+                    # A stopped node answers as if all were well, and cannot show a block that is newer.
+                    behind = self.policy.chain_id in PUBLIC_CHAIN_IDS and (
+                        now - self._impatient.eth.get_block("latest")["timestamp"] > MAX_BLOCK_AGE
+                    )
                 except Exception as exc:
                     if too_old:
                         # This type says that no provider is at fault. The cause can hold the node's API key.
@@ -845,6 +851,17 @@ class MarketRegistry(ProviderRegistry):
                             f"the connection to the blockchain node failed ({type(exc).__name__})"
                         ) from None
                     _LOG.warning("could not read the software blocklist: %s", type(exc).__name__)
+                else:
+                    if not behind:
+                        self._blocklist_read = now
+                    elif too_old:
+                        raise Web3Exception(
+                            "the blockchain or its node has stopped, or this computer's clock is wrong: the newest "
+                            f"block is more than {MAX_BLOCK_AGE // 60} minutes old. So the software blocklist is not "
+                            "known and nothing was sent to a provider"
+                        )
+                    else:
+                        _LOG.warning("the newest block of the blockchain node is more than %d minutes old", MAX_BLOCK_AGE // 60)
                 self._blocklist_next = time.time() + BLOCKLIST_SECONDS
             return self._blocked
 

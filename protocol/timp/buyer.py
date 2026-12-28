@@ -127,7 +127,7 @@ class ProviderRestartedError(RuntimeError):
 
 
 class CollateralError(ValueError):
-    """Intel's certificates could not be downloaded, so nothing is known about the machine."""
+    """Intel's or NVIDIA's verification could not run, so nothing is known about the machine."""
 
 
 class BlockedSoftwareError(ValueError):

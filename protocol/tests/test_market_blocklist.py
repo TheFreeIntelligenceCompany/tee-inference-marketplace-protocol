@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import json
+import math
 from pathlib import Path
 import sys
+import threading
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from web3.exceptions import Web3Exception
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROTOCOL / "scripts"), str(PROTOCOL / "tests")]
@@ -16,8 +21,10 @@ sys.path[:0] = [str(PROTOCOL / "scripts"), str(PROTOCOL / "tests")]
 from market_simulator import LocalMarket, Provider, local_market  # noqa: E402
 from test_keeper_stories import _by_policy, _keeper  # noqa: E402
 
+from timp import market as market_module  # noqa: E402
 from timp.client import TimpClient  # noqa: E402
-from timp.market import MAX_BLOCKLIST_AGE, MarketPolicy, epoch_nonces  # noqa: E402
+from timp.market import MAX_BLOCKLIST_AGE, MarketPolicy, MarketRegistry, epoch_nonces  # noqa: E402
+from timp.wire import MAX_BLOCK_AGE  # noqa: E402
 
 ASK = [{"role": "user", "content": "hello"}]
 NEW = ("services:", "# version 2\nservices:")
@@ -253,3 +260,29 @@ def test_mainnet_policy_needs_a_blocklist(alone: LocalMarket) -> None:
     del data["blocklist"]
     with pytest.raises(ValueError, match="must name a blocklist"):
         MarketPolicy(data)
+
+
+@pytest.mark.parametrize("chain_id, stops", [(8453, True), (84532, True), (31337, False)])
+def test_a_stopped_chain_does_not_look_healthy(chain_id: int, stops: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without Anvil: the node answers, but its newest block is old."""
+    newest = [time.time()]
+    registry = object.__new__(MarketRegistry)
+    registry.policy = SimpleNamespace(chain_id=chain_id, blocklist="0x" + "11" * 20, approvals={b"a": "model, version 1"})
+    registry._impatient = SimpleNamespace(eth=SimpleNamespace(get_block=lambda _: {"timestamp": newest[0]}))
+    registry._blocklist_lock = threading.Lock()
+    registry._blocklist_read = registry._blocklist_next = -math.inf
+    registry._blocked = frozenset()
+    monkeypatch.setattr(market_module, "read_blocked", lambda *_: frozenset({b"a"}))
+    assert registry.read_blocklist() == {b"a"}
+    newest[0] -= MAX_BLOCK_AGE + 60
+    registry._blocklist_read = registry._blocklist_next = -math.inf
+    registry._blocked = frozenset()
+    if stops:
+        with pytest.raises(Web3Exception, match="stopped, or this computer's clock is wrong.*nothing was sent"):
+            registry.read_blocklist()
+        assert registry._blocked == {b"a"}, "what was seen as blocked still counts"
+        # Within some minutes of the last good read, the old answer still serves.
+        registry._blocklist_read = time.time()
+        assert registry.read_blocklist() == {b"a"}
+    else:
+        assert registry.read_blocklist() == {b"a"}

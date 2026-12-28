@@ -28,6 +28,11 @@ from nacl.public import SealedBox
 MIN_PACKAGE = 40
 MAX_PACKAGE = 32_768
 
+# Base and Base Sepolia make a block every few seconds, so an old newest block means a chain or node that has
+# stopped. A local Anvil chain makes none while idle.
+PUBLIC_CHAIN_IDS = frozenset({8453, 84532})
+MAX_BLOCK_AGE = 600
+
 # Immutable buyer authorization modes (BilateralChannel.sol)
 AUTH_EOA_ONLY = 0
 AUTH_EIP1271 = 1
