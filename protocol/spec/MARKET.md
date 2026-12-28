@@ -256,9 +256,9 @@ times as above. Such a machine cannot be listed.
 Or an entry can hold fixed values from `timp market check`:
 `"tls_spki_sha256": "TLS key", "allowed_identities": [["0xYourPayee", "0xMeter"]]`. They change at every restart.
 
-Run the keeper all the time, with its own key that holds some ETH for gas. If you start it on a schedule with `--once`
-instead, start it every few minutes. A payment authorization can have one hour left, or less for some buyers, and a
-job that is not settled when it ends is never paid.
+Run the keeper all the time, with its own key that holds some ETH for gas. A job that
+is not settled when its authorization ends is never paid. That is normally after an hour or more, and after 7 minutes at the
+least. `--once` runs one cycle, for tests and for a last settlement. It sends no alerts, so do not use it on a schedule.
 
     export TIMP_RPC_URL=... TIMP_CONTRACT_ADDRESS=0x... TIMP_KEEPER_PRIVATE_KEY=...
     python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json
@@ -390,10 +390,10 @@ everything whose name begins with it, and only then start the new one. Buyers' p
 #### Noticing a dead keeper
 
 A keeper that does not run sends no alert. Watch it from another computer with `earnings`. It exits with code 1 if a
-job ends within 30 minutes, and also if the command fails, for example because the machine cannot be reached. Run it
-every 10 minutes, with your daily key:
+job ends within 30 minutes or was lost, and also if the command fails, for example because the machine cannot be reached. Run it
+every 2 minutes, because the shortest authorization that a machine accepts lasts 7 minutes. Use your daily key:
 
-    */10 * * * * timp market earnings https://host:8788 --rpc-url URL --policy /path/policy.json --private-key-file /path/daily-key || YOUR_ALERT_COMMAND
+    */2 * * * * timp market earnings https://host:8788 --rpc-url URL --policy /path/policy.json --private-key-file /path/daily-key || YOUR_ALERT_COMMAND
 
 A daily key works only if the machine's user config holds `TIMP_MARKET_ADDRESS`. The policy file names the market and
 the payment contract. Use full paths if cron does not find `timp`.
@@ -643,9 +643,11 @@ this order. `TIMP_RPC_URL` and `TIMP_CONTRACT_ADDRESS` must be set.
 
 3. Deposits that are still open return to the old address only. At most two hours later, take them and move them:
 
-       timp reclaim --private-key-file key
+       timp reclaim --all-contracts --private-key-file key
        timp withdraw 0xNewAddress --private-key-file key --expected-chain-id 8453
 
+   `--all-contracts` also takes deposits back from earlier payment contracts. Repeat both until `timp status` shows no
+   deposit and no USDC.
 4. Move the remaining ETH with a wallet program.
 
 Use 84532 for Base Sepolia. If your files leaked too, the reader key can open the answers that are on the chain for
@@ -657,12 +659,15 @@ this wallet, and nothing changes that. Give the new key a new wallet file and re
 Set `TIMP_RPC_URL` and `TIMP_CONTRACT_ADDRESS` first.
 
 1. Stop `timp up`. Wait two hours after your last deposit.
-2. Take the deposits back: `timp reclaim --private-key-file key`
+2. Take the deposits back, also those in earlier payment contracts:
+   `timp reclaim --all-contracts --private-key-file key`
 3. Keep your books, if you need them: `timp export --private-key-file key > jobs.csv`
 4. Send the USDC to your other wallet:
    `timp withdraw 0xYourAddress --private-key-file key --expected-chain-id 8453`
-5. Move the remaining ETH with a wallet program.
-6. Delete the wallet file (`~/.timp/wallet.db` and the files beside it that start with its name), the reader key
+5. Run `timp status`. If it still shows a deposit or USDC, repeat steps 2 and 4: only this key can take them. If you ever
+   lost or replaced the wallet file, first look for older deposits with `timp reclaim --from-block N`.
+6. Move the remaining ETH with a wallet program.
+7. Only then delete the wallet file (`~/.timp/wallet.db` and the files beside it that start with its name), the reader key
    (`~/.timp/reader.key`) and your key file. The wallet file holds your answers as plain text. The encrypted answers
    on the chain stay, and without the reader key you cannot open them any more.
 

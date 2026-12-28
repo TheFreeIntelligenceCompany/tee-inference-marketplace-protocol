@@ -286,7 +286,10 @@ def test_old_numbers_say_what_stopped(document: dict[str, Any], visit: Callable[
 
 
 def _later(before: str, after: str) -> str:
-    """Run `before` when the page is ready, and `after` once it has read the file again."""
+    """Run `before` when the page is ready, and `after` once it has read the file again.
+
+    A fake answer must not be a real `Response`: the simulated time runs on while the browser reads one.
+    """
     return f"""const timer = setInterval(() => {{
       if (document.body.dataset.state !== "ready") return;
       clearInterval(timer);
@@ -303,7 +306,7 @@ def test_the_page_reads_the_file_again(document: dict[str, Any], visit: Callable
     script = _later(
         f"""$("bond").value = "300";
         $("server").focus();
-        window.fetch = async () => new Response({json.dumps(json.dumps(newer))});""",
+        window.fetch = async () => ({{ok: true, text: async () => {json.dumps(json.dumps(newer))}}});""",
         """$("busy").textContent = `[${$("bond").value}][${$("price").value}][${document.activeElement.id}]`;""",
     )
     page = visit(document, script=script, milliseconds=90_000)
@@ -315,3 +318,37 @@ def test_the_page_reads_the_file_again(document: dict[str, Any], visit: Callable
     page = visit(document, script=failing, milliseconds=90_000)
     assert page.state() == "ready" and "could not be fetched" in page.texts["status"]
     assert MODEL in page.texts["models"]
+
+
+def test_two_refreshes_keep_what_a_person_did(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    def priced(answer: int) -> str:
+        changed = json.loads(json.dumps(document))
+        changed["models"][0]["min_rates"][2] = answer
+        return json.dumps(json.dumps(changed))
+
+    # The typed price is what the next refresh suggests. The one after it must not take it for a suggestion.
+    script = _later(
+        f"""const answers = [{priced(600_000)}, {priced(400_000)}];
+        window.fetch = async () => ({{ok: true, text: async () => answers.length > 1 ? answers.shift() : answers[0]}});
+        $("price").value = "0.60";
+        $("price").dispatchEvent(new Event("input"));
+        const link = [...document.querySelectorAll('a[href^="#provider="]')].at(-1);
+        window.was = link.getAttribute("href");
+        link.focus();""",
+        """setTimeout(() => {
+          const now = document.activeElement.getAttribute("href");
+          $("busy").textContent = `[${$("price").value}][${now === window.was}]`;
+        }, 60000);""",
+    )
+    page = visit(document, script=script, milliseconds=150_000)
+    assert "0.40" in page.texts["models"] and "[0.60][true]" in page.texts["busy"]
+
+
+def test_a_page_opened_too_early_recovers_by_itself(document: dict[str, Any], visit: Callable[..., Page]) -> None:
+    script = f"""const timer = setInterval(() => {{
+      if (document.body.dataset.state !== "error") return;
+      clearInterval(timer);
+      window.fetch = async () => ({{ok: true, text: async () => {json.dumps(json.dumps(document))}}});
+    }}, 10);"""
+    page = visit({**document, "block": None}, script=script, milliseconds=90_000)
+    assert page.state() == "ready" and MODEL in page.texts["models"]

@@ -81,7 +81,8 @@ To get buyers going again, replace the blocklist. The market and payment contrac
        cast call 0xNEW_BLOCKLIST "owner()(address)" --rpc-url $TIMP_RPC_URL
 
 4. In a copy of the policy file, set `blocklist` to the new address. Leave out any software that was blocked for a real
-   fault. Set `software_blocklist` in the record of the deployment too, so that later policies name it.
+   fault. Make a new copy of the deployment's record for later policies, too. Set
+   `software_blocklist`, `software_blocklist_tx`, `software_blocklist_block` and `blocklist_owner` in it to the new values.
 5. Check it. Every line says `approved`. Give only policy files that name the new blocklist.
 
        timp market software --policy policy-new.json

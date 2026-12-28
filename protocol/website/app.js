@@ -131,7 +131,7 @@ function options(select, names) {
 
 /** Fill a field, but never over what a person typed. */
 function suggest(input, value) {
-  if (input.value === (input.dataset.suggested || "")) input.value = value;
+  if (!input.dataset.typed && input.value === (input.dataset.suggested || "")) input.value = value;
   input.dataset.suggested = value;
 }
 
@@ -395,9 +395,11 @@ async function fetchData() {
   }
 }
 
-async function load() {
-  status("", "Loading the market data…");
-  noData("loading", "Loading…");
+async function load(quiet) {
+  if (!quiet) {
+    status("", "Loading the market data…");
+    noData("loading", "Loading…");
+  }
   try {
     data = await fetchData();
     if (data.block !== null) {
@@ -424,15 +426,20 @@ async function load() {
 /** Read the file again. The reader's focus, place and typed values stay, and so does the last good data. */
 let refreshing = false;
 async function refresh() {
-  if (!data || refreshing || document.hidden) return;
+  if (refreshing || document.hidden || document.body.dataset.state === "loading") return;
   refreshing = true;
+  if (!data || data.block === null) { // Nothing was shown yet.
+    await load(true);
+    refreshing = false;
+    return;
+  }
   const last = data;
   try {
     const next = await fetchData();
     if (next.block === null) throw new Error();
     const focused = document.activeElement;
     const box = focused.parentElement && focused.parentElement.closest("[id]");
-    const controls = () => [...$(box.id).querySelectorAll("a, button, tr")];
+    const controls = () => [...$(box.id).querySelectorAll("a, button, tr")].filter((x) => !x.hidden);
     const place = box ? controls().indexOf(focused) : -1;
     const href = focused.getAttribute("href");
     try {
@@ -446,7 +453,9 @@ async function refresh() {
       throw error;
     } finally {
       if (!focused.isConnected && place >= 0) { // A table was drawn again.
-        const node = controls().find((x) => href && x.getAttribute("href") === href) || controls()[place];
+        const now = controls();
+        const same = (x) => href && x && x.getAttribute("href") === href;
+        const node = same(now[place]) ? now[place] : now.find(same) || now[Math.min(place, now.length - 1)];
         if (node) {
           if (node.tagName === "TR") node.tabIndex = -1;
           node.focus({ preventScroll: true });
@@ -523,9 +532,11 @@ for (const block of document.querySelectorAll("pre")) {
 $("bond").addEventListener("input", showCost);
 $("pick").addEventListener("change", () => fill("model", $("pick").value));
 $("calc-model").addEventListener("change", () => {
+  $("price").dataset.typed = "";
   $("price").value = $("price").dataset.suggested = lowestPrice(); // Another model: its price replaces a typed one.
   showBusy();
 });
+for (const id of ["bond", "price"]) $(id).addEventListener("input", (event) => { event.target.dataset.typed = event.target.value && "yes"; });
 for (const id of ["bond", "server", "price", "speed"]) $(id).addEventListener("input", showBusy);
 $("range").addEventListener("change", showCharts);
 $("lookup").addEventListener("submit", (event) => {
