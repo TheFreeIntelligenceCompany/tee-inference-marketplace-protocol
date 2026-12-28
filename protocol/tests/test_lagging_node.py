@@ -191,3 +191,23 @@ def test_provider_does_not_wait_minutes_or_name_its_node(monkeypatch: pytest.Mon
         chain._rpc_call(read)
     assert now[0] <= 8.0
     assert "SECRET" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_provider_waits_until_the_model_server_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    from urllib.error import HTTPError, URLError
+
+    from timp import provider
+
+    answers: list[Any] = [URLError("refused"), ConnectionResetError(), HTTPError("u", 503, "loading", None, None), None]  # type: ignore[arg-type]
+    asked: list[str] = []
+
+    def urlopen(url: str, timeout: float) -> Any:
+        asked.append(url)
+        if (answer := answers.pop(0)) is not None:
+            raise answer
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(provider.urllib_request, "urlopen", urlopen)
+    provider.wait_for_model("http://model:8000/", pause=0)
+    assert asked == ["http://model:8000/health"] * 4

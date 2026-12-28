@@ -6733,6 +6733,24 @@ def _build_service_from_env() -> ProviderService:
     )
 
 
+def wait_for_model(url: str, *, pause: float = 5.0) -> None:
+    """Return once the model server answers. It takes minutes to load, and Docker restarts it if it crashes meanwhile."""
+    told = False
+    while True:
+        try:
+            with urllib_request.urlopen(url.rstrip("/") + "/health", timeout=3):
+                return
+        except urllib_error.HTTPError as exc:
+            if exc.code < 500:  # It runs, but has no such page.
+                return
+        except OSError:
+            pass
+        if not told:
+            print("waiting for the model server", file=sys.stderr, flush=True)
+            told = True
+        time.sleep(pause)
+
+
 def check_usage_reporting(service: ProviderService) -> None:
     """Refuse to start if the model server does not report what the configured prices depend on."""
     config = service.config
@@ -6786,6 +6804,7 @@ def main() -> None:
 
     service = _build_service_from_env()
     if isinstance(service.backend, OpenAICompatBackend):
+        wait_for_model(os.environ.get("TIMP_UPSTREAM_URL", "http://vllm:8000"))
         check_usage_reporting(service)
     server = ProviderServer(
         (host, port),
