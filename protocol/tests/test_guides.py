@@ -33,7 +33,7 @@ def test_every_command_in_the_guides_is_accepted(capsys: pytest.CaptureFixture[s
             start = next((name for name in PARSED if command.startswith(name + " ")), None)
             if start is None:
                 continue
-            words = ["1" if w in ("ID", "N") else w for w in shlex.split(command[len(start) :])]
+            words = ["1" if w in ("ID", "OLD_ID", "N") else w for w in shlex.split(command[len(start) :].split(" > ")[0])]
             seen += 1
             try:
                 PARSED[start]().parse_args(words)
