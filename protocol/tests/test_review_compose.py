@@ -59,10 +59,13 @@ def test_record_and_policy_agree(  # TEST-001
         assert (policy["chain_id"], policy["contract"].lower(), policy["market"], policy["blocklist"]) == (
             8453, RECORD["market_channel"], RECORD["provider_market"], RECORD["software_blocklist"],
         )  # fmt: skip
+        # The machine runs what its operator typed, and buyers compare the text.
+        (software,) = policy["models"].values()
+        assert (environment.get("TIMP_CONTRACT_ADDRESS") or RECORD["market_channel"]) in software["compose"]
 
     render_compose.main(["--market", "--deployment", _record(tmp_path), TEMPLATE])
     printed = capsys.readouterr()
-    assert RECORD["market_channel"] in json.loads(printed.out)["docker_compose_file"]
+    assert "0x" + "BB" * 20 in json.loads(printed.out)["docker_compose_file"]
     assert printed.err == (
         "Prices per million tokens: input 0.30 USDC, cached input 0.06 USDC, output 1.20 USDC, reasoning 1.20 USDC\n"
     )

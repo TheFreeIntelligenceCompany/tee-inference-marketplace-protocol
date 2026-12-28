@@ -130,6 +130,8 @@ def read_deployment(path: str, env: Mapping[str, str]) -> tuple[dict[str, str], 
     for name, value in values.items():
         if env.get(name) and env[name].lower() != value.lower():
             raise ValueError(f"{name} is {env[name]}, but the record has {value}; unset it or give another record")
+        # The same address in other letter case is another compose file, so keep the operator's spelling.
+        values[name] = env.get(name) or value
     return values, {"market": record["provider_market"], "blocklist": record["software_blocklist"]}
 
 

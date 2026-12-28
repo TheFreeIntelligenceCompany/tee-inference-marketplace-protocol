@@ -43,14 +43,13 @@ from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Reque
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_utils import keccak, to_checksum_address
-from requests.exceptions import RequestException
 from web3 import Web3
 from web3.contract import Contract
 from web3.exceptions import ContractLogicError, TimeExhausted, TransactionNotFound, Web3Exception
 from web3.logs import DISCARD
 
 from .alerts import REPEAT_SECONDS, Alerts, setting
-from .recovery import DELIVERY_CHANNEL_ABI
+from .recovery import DELIVERY_CHANNEL_ABI, _NodeConnection
 from .wire import (
     AUTH_EOA_ONLY,
     MAX_PACKAGE,
@@ -6548,19 +6547,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             help=f"{help_text} UTC day of --statement, included (default: no limit).",
         )
     return parser
-
-
-class _NodeConnection(Web3.HTTPProvider):
-    """Keeps the address of the node, which often holds an API key, out of errors, logs and tracebacks."""
-
-    def make_request(self, method: Any, params: Any) -> Any:
-        try:
-            return super().make_request(method, params)
-        except RequestException as exc:
-            status = getattr(exc.response, "status_code", None)
-            detail = type(exc).__name__ + (f", HTTP {status}" if status else "")
-            exc.args = (f"the blockchain node failed ({detail})",)
-            raise exc from None
 
 
 def main(argv: Sequence[str] | None = None) -> int:

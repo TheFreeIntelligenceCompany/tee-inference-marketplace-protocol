@@ -55,6 +55,7 @@ from timp.e2ee import is_e2ee_messages
 from timp.enclave import REPORT_DATA_SCHEME, compute_report_data
 from timp.execution_recovery import _settlement_entry
 from timp.recovery import (
+    _NodeConnection,
     DEFAULT_LOG_CHUNK_SIZE,
     DELIVERY_CHANNEL_ABI,
     ERC20_ABI,
@@ -2717,7 +2718,7 @@ class BuyerWallet:
         else:
             raise ValueError(f"unsupported provider URL scheme: {scheme!r}")
 
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         contract_addr = to_checksum_address(contract_address)
         salt_b = secrets.token_bytes(32) if salt is None else _normalize_bytes32(salt, "salt")
 
@@ -3019,7 +3020,7 @@ class BuyerWallet:
             isinstance(confirmations, bool) or not isinstance(confirmations, int) or confirmations < 0
         ):
             raise ValueError("confirmations must be None or a non-negative integer")
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
         if expected_chain_id is not None:
             if isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int):
@@ -3607,7 +3608,7 @@ class BuyerWallet:
             isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
         ):
             raise ValueError("expected_chain_id must be an integer")
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         contract_addr = to_checksum_address(contract_address)
         ch_id = _normalize_bytes32(channel_id, "channel_id")
         channel_contract = w3.eth.contract(address=contract_addr, abi=DELIVERY_CHANNEL_ABI)
@@ -3649,7 +3650,7 @@ class BuyerWallet:
             isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int)
         ):
             raise ValueError("expected_chain_id must be an integer")
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         chain_id = int(w3.eth.chain_id)
         if expected_chain_id is not None and chain_id != int(expected_chain_id):
             raise ValueError(
@@ -4506,7 +4507,7 @@ class BuyerWallet:
              unused reservation for unpaid expired vouchers, including reorged `settled_pending_amount` rows).
         4. Rechecks that the anchor block hash is still canonical BEFORE committing any updates.
         """
-        w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         rpc_chain_id = int(w3.eth.chain_id)
         if expected_chain_id is not None:
             if isinstance(expected_chain_id, bool) or not isinstance(expected_chain_id, int):
@@ -6769,7 +6770,7 @@ class BuyerProxyServer(LocalHTTPServer):
         with self._web3_cache_lock:
             cached = self._web3_cache.get(key)
             if cached is None:
-                cached = Web3(Web3.HTTPProvider(rpc))
+                cached = Web3(_NodeConnection(rpc))
                 self._web3_cache[key] = cached
             return cached
 

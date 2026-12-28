@@ -54,6 +54,7 @@ from timp.buyer import (
     verify_provider_tls_attestation,
 )
 from timp.gpu_verification import verify_gpu_evidence
+from timp.recovery import _NodeConnection
 from timp.wire import MAX_BLOCK_AGE, PUBLIC_CHAIN_IDS
 from timp.registry import (
     FULL_MEASUREMENT_CHAIN_IDS,
@@ -836,7 +837,7 @@ class MarketRegistry(ProviderRegistry):
         if isinstance(w3.provider, Web3.HTTPProvider):
             options = {**w3.provider.get_request_kwargs(), "timeout": BLOCKLIST_TIMEOUT}
             self._impatient = Web3(
-                Web3.HTTPProvider(w3.provider.endpoint_uri, request_kwargs=options, exception_retry_configuration=None)
+                _NodeConnection(w3.provider.endpoint_uri, request_kwargs=options, exception_retry_configuration=None)
             )
         self._blocklist_read = self._blocklist_next = -math.inf
         self._left: set[str] = set()  # Meter keys of machines that restarted or are about to.
@@ -1243,11 +1244,18 @@ class MarketRegistry(ProviderRegistry):
 # ---------------------------------------------------------------------------
 
 
-def _send(w3: Any, key: str, call: Any) -> Any:
+def _send(w3: Any, key: str, call: Any, after: Any = None) -> Any:
+    """Send one transaction and return its receipt. `after` is the receipt of the one that it builds on."""
     account = Account.from_key(key)
-    tx = call.build_transaction(
-        {"from": account.address, "nonce": w3.eth.get_transaction_count(account.address, "pending")}
-    )
+    options: dict[str, Any] = {"from": account.address}
+    if after is None:
+        options["nonce"] = w3.eth.get_transaction_count(account.address, "pending")
+    else:
+        # Ask at the block of the earlier one, because another node may not have it yet.
+        at = after["blockNumber"]
+        options["nonce"] = w3.eth.get_transaction_count(account.address, at)
+        options["gas"] = call.estimate_gas({"from": account.address}, block_identifier=at)
+    tx = call.build_transaction(options)
     check_tx_fee(tx, *gas_limits_from_env())
     sent = w3.eth.send_raw_transaction(account.sign_transaction(tx).raw_transaction)
     receipt = w3.eth.wait_for_transaction_receipt(sent, timeout=180)
@@ -1749,7 +1757,7 @@ def run_cli(args: argparse.Namespace) -> int:
     expected = getattr(args, "expected_chain_id", None) or os.environ.get("TIMP_EXPECTED_CHAIN_ID")
     if policy and expected and int(expected) != policy.chain_id:
         raise ValueError(f"the expected chain is {expected}, but the policy names {policy.chain_id}; correct one of them")
-    w3 = Web3(Web3.HTTPProvider(args.rpc_url))
+    w3 = Web3(_NodeConnection(args.rpc_url))
     chain = int(w3.eth.chain_id)
     want = policy.chain_id if policy else int(expected or chain)
     if chain != want:
@@ -1928,6 +1936,7 @@ def run_cli(args: argparse.Namespace) -> int:
             raise ValueError(_CONTRACT_ERRORS["NotActive"])
         if item.paid_until > w3.eth.get_block("latest")["timestamp"] + 30 * 86_400:
             raise ValueError(_CONTRACT_ERRORS["TooEarly"])
+    approved = None
     if args.action in ("register", "renew", "raise"):
         if args.action == "raise":
             fee = int(fns.raiseFee(args.id, args.bond).call())
@@ -1959,7 +1968,7 @@ def run_cli(args: argparse.Namespace) -> int:
             print("Dry run: nothing was sent.")
             return 0
         if int(token.functions.allowance(me, contract.address).call()) < cost:
-            _send(w3, key, token.functions.approve(contract.address, cost))
+            approved = _send(w3, key, token.functions.approve(contract.address, cost))
     if args.action == "register":
         assert terms is not None
         call = fns.register(model_key(terms.model), list(terms.rates), clean_url(args.url).encode(), args.bond)
@@ -1972,7 +1981,7 @@ def run_cli(args: argparse.Namespace) -> int:
         call = fns.withdraw(args.id, _payout_address(args.to) if args.to else me)
     else:
         call = getattr(fns, args.action)(args.id)
-    receipt = _send(w3, key, call)
+    receipt = _send(w3, key, call, after=approved)
     listed = keccak(text="Listed(uint256,address,bytes32,uint128)")
     listing_id = getattr(args, "id", None)
     for log in receipt["logs"]:

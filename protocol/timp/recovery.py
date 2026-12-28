@@ -23,6 +23,7 @@ from typing import Any
 
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
+from requests.exceptions import RequestException
 from web3 import Web3
 
 from timp.wire import MAX_PACKAGE, MIN_PACKAGE, decrypt_delivery, domain_separator
@@ -315,6 +316,36 @@ class RecoveredDelivery:
     def assurance(self) -> str:
         """State the assurance of v1 recovery without implying private execution verification."""
         return "v1_delivery_only_execution_unverified"
+
+
+# How nodes say that they do not have a block (yet): Base, geth, erigon, reth.
+_NO_SUCH_BLOCK = re.compile(r"block not found|header not found|unknown block|block is out of range", re.IGNORECASE)
+_LAG_SECONDS = 6.0
+
+
+class _NodeConnection(Web3.HTTPProvider):
+    """A connection to a blockchain node for programs that read at a block they were just told about.
+
+    Keeps the address of the node, which often holds an API key, out of errors, logs and tracebacks.
+    A public address such as mainnet.base.org has several nodes behind it. One of them may not have
+    the newest block yet, so a read at that block is repeated for a few seconds.
+    """
+
+    def make_request(self, method: Any, params: Any) -> Any:
+        give_up = time.monotonic() + _LAG_SECONDS
+        try:
+            while True:
+                response = super().make_request(method, params)
+                error = response.get("error")
+                text = str(error.get("message") if isinstance(error, dict) else error or "")
+                if not _NO_SUCH_BLOCK.search(text) or time.monotonic() >= give_up:
+                    return response
+                time.sleep(0.5)
+        except RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            detail = type(exc).__name__ + (f", HTTP {status}" if status else "")
+            exc.args = (f"the blockchain node failed ({detail})",)
+            raise exc from None
 
 
 def _normalize_bytes32(value: bytes | str, name: str) -> bytes:
@@ -655,7 +686,7 @@ class RecoveryReader:
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
             raise ValueError("chunk_size must be a positive integer")
 
-        self.w3 = Web3(Web3.HTTPProvider(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
+        self.w3 = Web3(_NodeConnection(rpc_or_w3)) if isinstance(rpc_or_w3, str) else rpc_or_w3
         self.contract_address = to_checksum_address(contract_address)
         self.confirmations = confirmations
         self.chunk_size = chunk_size

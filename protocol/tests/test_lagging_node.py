@@ -1,0 +1,86 @@
+"""Public node addresses have several nodes behind them, and one may not have the newest block yet."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+from eth_account import Account
+import pytest
+from web3 import Web3
+
+from timp import market, recovery
+
+ME = Account.create()
+
+
+@pytest.fixture
+def node() -> Iterator[Any]:
+    """Refuses the first `lag` reads at a block, as mainnet.base.org did on 28 December 2026."""
+    state = SimpleNamespace(lag=0, asked=[], url="")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state.asked.append((call["method"], call["params"]))
+            answer: dict[str, Any] = {"jsonrpc": "2.0", "id": call["id"]}
+            if state.lag > 0:
+                state.lag -= 1
+                answer["error"] = {"code": -32001, "message": "block not found: 0x48cf416"}
+            else:
+                answer["result"] = "0x7"
+            body = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{server.server_port}"
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_read_waits_for_a_node_that_is_behind(node: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(recovery.time, "sleep", lambda _: None)
+    w3 = Web3(recovery._NodeConnection(node.url))
+    node.lag = 2
+    assert w3.eth.get_balance(ME.address, 76_346_390) == 7
+    assert len(node.asked) == 3
+
+
+def test_a_block_that_never_comes_is_still_an_error(node: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(recovery, "_LAG_SECONDS", 0.0)
+    node.lag = 1
+    with pytest.raises(Exception, match="block not found"):
+        Web3(recovery._NodeConnection(node.url)).eth.get_balance(ME.address, 1)
+
+
+def test_a_second_transaction_is_prepared_at_the_block_of_the_first(node: Any) -> None:
+    """`register` right after `approve`: a node that is behind would see no approval and an old nonce."""
+    w3 = Web3(recovery._NodeConnection(node.url))
+    prepared: dict[str, Any] = {}
+
+    class Call:
+        def estimate_gas(self, _: Any, block_identifier: int) -> int:
+            prepared["at"] = block_identifier
+            return 50_000
+
+        def build_transaction(self, options: dict[str, Any]) -> Any:
+            prepared.update(options)
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        market._send(w3, ME.key.hex(), Call(), after={"blockNumber": 1234})
+    assert prepared == {"at": 1234, "from": ME.address, "nonce": 7, "gas": 50_000}
+    assert node.asked == [("eth_getTransactionCount", [ME.address, hex(1234)])]
