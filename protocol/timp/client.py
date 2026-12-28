@@ -648,6 +648,15 @@ def _is_draining(exc: ProviderHTTPError) -> bool:
     return exc.status == 503 and exc.code == "draining"
 
 
+def _chain_unavailable(exc: BaseException | None) -> bool:
+    """The provider says this before it looks for a stored answer, so an earlier call may have started the job."""
+    while exc is not None:
+        if isinstance(exc, ProviderHTTPError):
+            return exc.code == "chain_unavailable"
+        exc = exc.__cause__
+    return False
+
+
 def _has_new_keys(exc: BaseException | None) -> bool:
     while exc is not None:
         if isinstance(exc, (TLSPinMismatchError, ProviderRestartedError)):
@@ -2898,8 +2907,7 @@ class TimpClient:
         except Exception as exc:
             if not resumed_existing_voucher and self._wallet.get_idempotency_record(idem_key) is None:
                 raise  # Released above: nothing is pending.
-            # An earlier call may have started a resumed job, whatever the provider says now.
-            if is_busy(exc) and not shown and not resumed_existing_voucher:
+            if is_busy(exc) and not shown and not (resumed_existing_voucher and _chain_unavailable(exc)):
                 raise _busy_error(voucher, channel, exc) from exc
             # Ambiguous failure after voucher reservation: poll RecoveryReader. A buyer who has seen a part
             # of the answer learns at once that it is not complete.
@@ -3668,7 +3676,7 @@ class TimpClient:
                     ),
                 ):
                     raise
-                if is_busy(exc) and not yielded_any and not resumed_existing_voucher:
+                if is_busy(exc) and not yielded_any and not (resumed_existing_voucher and _chain_unavailable(exc)):
                     held = self._wallet.get_idempotency_record(attempt_idem)
                     if held is not None:
                         raise _busy_error(held.voucher, self._wallet.get_channel(held.channel_id), exc) from exc
