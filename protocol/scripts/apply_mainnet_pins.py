@@ -13,6 +13,8 @@ hardware quote. The pinned values are the five measurements, contract, provider,
 
 Reads the single JSON manifest and updates every target with strict required-match checks,
 validates bash syntax on generated installers, and fails if any target file is missing.
+It writes no file unless the whole run passes. It fails if any value it replaced (old contract, provider,
+measurement or enclave URL) or any testnet wording is still present in a target file.
 """
 
 from __future__ import annotations
@@ -34,6 +36,18 @@ CSP_FIXED_ORIGINS = (
     "https://certificates.trustedservices.intel.com",
 )
 ENCLAVE_ORIGIN_RE = r"https://[a-z0-9-]+-8788s\.dstack-[a-z0-9.-]+"
+# Pin-shaped tokens: 20-byte address, 48-byte TDX register, enclave origin.
+TOKEN_RE = re.compile(
+    r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])"
+    r"|(?<![0-9a-fA-F])[0-9a-fA-F]{96}(?![0-9a-fA-F])"
+    r"|" + ENCLAVE_ORIGIN_RE
+)
+# 84532 only as a standalone number: real hex pins can contain those digits.
+TESTNET_WORDS_RE = re.compile(r"sepolia|testnet|faucet|\b84532\b", re.IGNORECASE)
+
+# Every pin-shaped value a substitution replaced, and (original, updated) text of every target.
+REPLACED_TOKENS: set[str] = set()
+TEXTS: dict[Path, tuple[str, str]] = {}
 
 
 def _norm_hex(value: str, *, prefix: bool) -> str:
@@ -44,6 +58,8 @@ def _norm_hex(value: str, *, prefix: bool) -> str:
 
 
 def _sub_required(text: str, pattern: str, replacement: str, *, label: str, count: int = 0) -> str:
+    for m in re.finditer(pattern, text, flags=re.MULTILINE):
+        REPLACED_TOKENS.update(TOKEN_RE.findall(m.group(0)))
     new_text, n = re.subn(pattern, replacement, text, count=count, flags=re.MULTILINE)
     if n == 0:
         raise ValueError(f"Pattern did not match for {label}: {pattern}")
@@ -65,14 +81,14 @@ def _update_file(path: Path, updater, *, check: bool, required: bool = True) -> 
         return False
     original = path.read_text(encoding="utf-8")
     updated = updater(original)
+    TEXTS[path] = (original, updated)
     if updated == original:
         print(f"  [ok]   {path} (already up to date)")
         return False
     if check:
         print(f"  [diff] {path} (would update)")
         return True
-    path.write_text(updated, encoding="utf-8")
-    print(f"  [edit] {path}")
+    print(f"  [edit] {path} (written after the stale-value scan passes)")
     return True
 
 
@@ -205,8 +221,7 @@ def main() -> int:
         target = root / rel
         if _update_file(target, upd_setup, check=args.check):
             changed += 1
-        if not args.check:
-            subprocess.run(["bash", "-n", str(target)], check=True)
+        subprocess.run(["bash", "-n"], input=TEXTS[target][1], text=True, check=True)
 
     # 5. demo/index.html (origin-only replacement + all "Verify it yourself" rows)
     def upd_index(s: str) -> str:
@@ -288,6 +303,25 @@ def main() -> int:
 
         if _update_file(freepi_defaults, upd_freepi, check=args.check):
             changed += 1
+
+    # Fail if anything this run replaced, or any testnet wording, survived in a target.
+    new_tokens = {t.lower() for t in [contract, provider, usdc, enclave_url, *pins.values()]}
+    stale = sorted(t for t in REPLACED_TOKENS if t.lower() not in new_tokens)
+    leftovers: list[str] = []
+    for path, (_, text) in TEXTS.items():
+        lowered = text.lower()
+        leftovers += [f"{path}: stale value {t}" for t in stale if t.lower() in lowered]
+        # The relay keeps its host name, which may hold one of the words.
+        for line_no, line in enumerate(text.replace(relay_url, "").replace(relay_origin, "").splitlines(), 1):
+            if TESTNET_WORDS_RE.search(line):
+                leftovers.append(f"{path}:{line_no}: testnet wording: {line.strip()[:120]}")
+    if leftovers:
+        print("\nFAIL: stale release values remain (no file was written):\n  " + "\n  ".join(leftovers))
+        return 1
+    if not args.check:
+        for path, (original, text) in TEXTS.items():
+            if text != original:
+                path.write_text(text, encoding="utf-8")
 
     if args.check and changed > 0:
         print(f"\n{changed} file(s) need updates.")
