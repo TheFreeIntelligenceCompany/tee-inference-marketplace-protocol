@@ -1,0 +1,44 @@
+name: timp
+label: TIMP (TEE Private Inference)
+kind: standalone
+version: 0.1.0
+manifest_version: 2
+author: The Free Intelligence Company
+license: MIT
+homepage: https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
+description: >-
+  Hardware-attested private AI inference (Intel TDX + NVIDIA H200) settled in USDC
+  on Base mainnet: agent tools (status, proof inspection, zero-cost provider attestation
+  check, private enclave inference), `/timp` slash commands (setup, status, fund, proof,
+  reclaim, withdraw), `hermes timp` CLI, and bundled TIMP skill.
+requires_hermes: ">=0.21.4"
+tags: [tee, privacy, base, usdc, timp, attestation, confidential-computing]
+provides_tools:
+  - timp_status
+  - timp_proof
+  - timp_verify_provider
+  - timp_private_inference
+provides_hooks: []
+optional_env:
+  - name: TIMP_RPC_URL
+    description: "Base mainnet JSON-RPC URL (default: https://base-rpc.publicnode.com)"
+    password: false
+  - name: TIMP_MARKET_POLICY
+    description: "Optional custom TIMP market policy JSON path (defaults to bundled Base mainnet policy)"
+    password: false
+  - name: TIMP_WALLET_KEY_FILE
+    description: "Optional path to wallet.key (defaults to ~/.hermes/timp/wallet.key or ~/.typo/timp/wallet.key)"
+    password: false
+  - name: TIMP_PROXY_URL
+    description: "Optional external TIMP proxy URL (default: plugin manages a local verifying proxy)"
+    password: false
+  - name: TIMP_API_KEY
+    description: "Optional bearer token for an external TIMP proxy"
+    password: true
+external_dependencies:
+  - name: timp
+    check: "timp --help"
+    install: "curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/install.sh | bash"
+  - name: nvattest
+    check: "nvattest version"
+    install: "curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/install.sh | bash"

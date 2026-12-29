@@ -1,0 +1,56 @@
+name: timp-provider
+label: TIMP (TEE Private Inference)
+kind: model-provider
+version: 0.1.0
+manifest_version: 2
+description: >-
+  Run Hermes Agent on hardware-attested private AI inference (Intel TDX + NVIDIA H200)
+  settled in native USDC on Base mainnet via a local verifying TIMP proxy.
+author: The Free Intelligence Company
+license: MIT
+homepage: https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
+tags: [model-provider, tee, privacy, base, usdc, timp, confidential-computing]
+requires_hermes: ">=0.21.4"
+platforms: []
+optional_env:
+  - TIMP_PROXY_URL
+  - TIMP_API_KEY
+  - TIMP_RPC_URL
+  - TIMP_MARKET_ADDRESS
+  - TIMP_CONTRACT_ADDRESS
+  - TIMP_MARKET_POLICY
+  - TIMP_WALLET_KEY_FILE
+  - TIMP_PYTHON
+external_dependencies:
+  - name: timp
+    check: "timp --help"
+    install: "curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/install.sh | bash"
+  - name: nvattest
+    check: "nvattest version"
+    install: "curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/install.sh | bash"
+config_schema:
+  rpc_url:
+    type: string
+    default: "https://base-rpc.publicnode.com"
+    label: Base RPC URL
+    description: JSON-RPC endpoint for Base mainnet (chain 8453).
+  market_address:
+    type: string
+    default: "0x15753349264a3b813348ce38493f13859ab264f4"
+    label: ProviderMarket contract
+    description: Base mainnet ProviderMarket address.
+  contract_address:
+    type: string
+    default: "0xb93dd3c9570d60fa8cf316b9cdf8a73430aba7d2"
+    label: MarketChannel contract
+    description: Base mainnet MarketChannel payment contract address.
+  policy_path:
+    type: string
+    default: ""
+    label: Custom market policy JSON path
+    description: Optional path to a custom TIMP market policy JSON (defaults to the bundled Base mainnet policy).
+  wallet_key_file:
+    type: string
+    default: ""
+    label: Wallet private key path
+    description: Optional path to wallet.key (defaults to ~/.hermes/timp/wallet.key or ~/.typo/timp/wallet.key).
