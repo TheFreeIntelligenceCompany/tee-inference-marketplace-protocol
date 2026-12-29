@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# TIMP one-line installer for the local verifying proxy (`timp`) + NVIDIA `nvattest`.
+#
+#   curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/master/install.sh | bash
+#
+# Safe to re-run. Installs only inside your home directory (no sudo) and never
+# creates or modifies any wallet files:
+#   ~/.timp-demo/protocol/.venv   Python venv with `timp[dcap]` and `nvattest`
+#   ~/.local/bin/nvattest         (symlink/copy for standalone CLI use)
+set -euo pipefail
+
+REPO_URL="${TIMP_REPO_URL:-https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol.git}"
+REPO_REF="${TIMP_REPO_REF:-master}"
+INSTALL_DIR="${TIMP_DEMO_DIR:-$HOME/.timp-demo}"
+VENV_DIR="$INSTALL_DIR/protocol/.venv"
+BIN_DIR="$HOME/.local/bin"
+
+MACOS_NVAT_URL="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/releases/download/nvattest-macos-v2.1.0/nvattest-macos-arm64-2.1.0.tar.gz"
+MACOS_NVAT_SHA256="0cb67843b6ce17a9babc4ab9ed044377cd182f65bf5403ce5e915a74d385eddf"
+
+LINUX_NVAT_URL="https://developer.download.nvidia.com/compute/nvat/redist/libnvat/linux-x86_64/libnvat-linux-x86_64-2.1.0.1795211591-archive.tar.xz"
+LINUX_NVAT_SHA256="d0ba170ab0c1df8ca6fb79090a8f0ba4875744d8dbc82bca05ef1b2d52f99030"
+
+step() { printf '\n==> %s\n' "$*"; }
+die()  { printf '\nError: %s\n' "$*" >&2; exit 1; }
+
+sha256_check() {
+  local expected="$1" file="$2" actual
+  if command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  else
+    die "neither shasum nor sha256sum is installed"
+  fi
+  [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch for $file (got $actual, expected $expected)"
+}
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS/$ARCH" in
+  Darwin/arm64|Linux/x86_64) ;;
+  *) die "unsupported platform $OS/$ARCH (supported: macOS arm64, Linux x86_64)" ;;
+esac
+
+command -v curl >/dev/null 2>&1 || die "curl is required"
+command -v git  >/dev/null 2>&1 || die "git is required"
+
+mkdir -p "$INSTALL_DIR/protocol" "$BIN_DIR"
+
+step "Installing TIMP verifying proxy into $VENV_DIR"
+PKG_SPEC="timp[dcap] @ git+${REPO_URL}@${REPO_REF}#subdirectory=protocol"
+if command -v uv >/dev/null 2>&1; then
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    uv venv --python 3.12 "$VENV_DIR" 2>/dev/null || uv venv "$VENV_DIR"
+  fi
+  uv pip install --python "$VENV_DIR/bin/python" --quiet --upgrade "$PKG_SPEC"
+else
+  command -v python3 >/dev/null 2>&1 || die "python3 (3.10+) or uv is required"
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    python3 -m venv "$VENV_DIR"
+  fi
+  "$VENV_DIR/bin/pip" install --quiet --upgrade pip
+  "$VENV_DIR/bin/pip" install --quiet --upgrade "$PKG_SPEC"
+fi
+
+step "Installing SHA-256-verified NVIDIA nvattest 2.1.0 ($OS/$ARCH)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+if [[ "$OS/$ARCH" == "Darwin/arm64" ]]; then
+  curl -fsSL "$MACOS_NVAT_URL" -o "$TMP/nvattest.tar.gz"
+  sha256_check "$MACOS_NVAT_SHA256" "$TMP/nvattest.tar.gz"
+  tar -xzf "$TMP/nvattest.tar.gz" -C "$TMP"
+  install -m 0755 "$TMP/nvattest" "$VENV_DIR/bin/nvattest"
+  install -m 0755 "$TMP/nvattest" "$BIN_DIR/nvattest"
+else
+  curl -fsSL "$LINUX_NVAT_URL" -o "$TMP/libnvat.tar.xz"
+  sha256_check "$LINUX_NVAT_SHA256" "$TMP/libnvat.tar.xz"
+  mkdir -p "$TMP/nvat" "$VENV_DIR/lib"
+  tar -xJf "$TMP/libnvat.tar.xz" --strip-components=1 -C "$TMP/nvat"
+  cp -a "$TMP/nvat/lib/libnvat.so"* "$VENV_DIR/lib/"
+  install -m 0755 "$TMP/nvat/bin/nvattest" "$VENV_DIR/bin/nvattest.real"
+  cat > "$VENV_DIR/bin/nvattest" <<WRAP
+#!/usr/bin/env bash
+export LD_LIBRARY_PATH="$VENV_DIR/lib:\${LD_LIBRARY_PATH:-}"
+exec "$VENV_DIR/bin/nvattest.real" "\$@"
+WRAP
+  chmod 0755 "$VENV_DIR/bin/nvattest"
+  ln -sf "$VENV_DIR/bin/nvattest" "$BIN_DIR/nvattest"
+fi
+
+step "Verifying installation"
+"$VENV_DIR/bin/nvattest" version
+"$VENV_DIR/bin/timp" --help >/dev/null
+printf '\nTIMP verifier installed!\n'
+printf 'Next:\n'
+printf '  1. Run Typo:       npx -y free-typo-code\n'
+printf '  2. Inside Typo:    /timp setup   (creates your Base wallet + QR code)\n'
+printf '  3. Switch to TIMP: /model  or  npx -y free-typo-code --provider timp\n'
