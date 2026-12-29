@@ -49,6 +49,18 @@ command -v git  >/dev/null 2>&1 || die "git is required"
 
 mkdir -p "$INSTALL_DIR/protocol" "$BIN_DIR"
 
+# A Python that TIMP runs on. On a Mac it must be built for Apple Silicon only: an Intel or
+# universal Python can load packages of the wrong architecture (ckzg then fails to import).
+PY_CHECK='import sys, sysconfig
+native = sys.platform != "darwin" or sysconfig.get_platform().endswith("-arm64")
+sys.exit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) and native else 1)'
+python_ok() { "$1" -c "$PY_CHECK" 2>/dev/null; }
+UV_PYTHON_REQUEST="3.12"
+if [[ "$OS" == Darwin ]]; then
+  UV_PYTHON_REQUEST="cpython-3.12-macos-aarch64-none"
+  export UV_PYTHON_PREFERENCE=only-managed
+fi
+
 # Find uv, or a compatible Python 3.12/3.13, or bootstrap uv (which fetches Python 3.12 automatically).
 UV_BIN=""
 for cand in "$(command -v uv 2>/dev/null || true)" "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
@@ -59,7 +71,7 @@ PY_BIN=""
 if [[ -z "$UV_BIN" ]]; then
   for p in python3.12 python3.13 python3; do
     if command -v "$p" >/dev/null 2>&1; then
-      if "$p" -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+      if python_ok "$p"; then
         PY_BIN="$(command -v "$p")"
         break
       fi
@@ -76,13 +88,14 @@ fi
 step "Installing TIMP verifying proxy into $VENV_DIR"
 PKG_SPEC="timp-protocol[dcap] @ git+${REPO_URL}@${REPO_REF}#subdirectory=protocol"
 if [[ -n "$UV_BIN" ]]; then
-  if [[ ! -x "$VENV_DIR/bin/python" ]] || ! "$VENV_DIR/bin/python" -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+  if ! python_ok "$VENV_DIR/bin/python"; then
     rm -rf "$VENV_DIR"
-    "$UV_BIN" venv --python 3.12 "$VENV_DIR"
+    "$UV_BIN" venv --python "$UV_PYTHON_REQUEST" "$VENV_DIR"
   fi
   "$UV_BIN" pip install --python "$VENV_DIR/bin/python" --upgrade "$PKG_SPEC"
 else
-  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  if ! python_ok "$VENV_DIR/bin/python"; then
+    rm -rf "$VENV_DIR"
     "$PY_BIN" -m venv "$VENV_DIR"
   fi
   "$VENV_DIR/bin/pip" install --upgrade pip
@@ -117,6 +130,7 @@ WRAP
 fi
 
 step "Verifying installation"
+"$VENV_DIR/bin/python" -I -c 'import ckzg, eth_account, web3' || die "the Python packages in $VENV_DIR do not load"
 "$VENV_DIR/bin/nvattest" version
 "$VENV_DIR/bin/timp" --help >/dev/null
 
