@@ -34,8 +34,8 @@ from private_transport import (PRIVATE_DELTA_MAX_FRAGMENTS, PRIVATE_TRANSPORT_VE
 from private_funding import (MAX_FUNDING_ACK_BYTES, MAX_FUNDING_REQUEST_BYTES,
                              funding_request, validate_funding,
                              verify_funding_ack)
+from private_gpu_policy import verify as verify_nvidia
 from qwen_buyer import MODEL
-from qwen_gpu import verify as verify_nvidia
 from qwen_link import check_policy, digest, encode, session
 from timp.wire import (ChannelTerms, JobVoucher, address_from_privkey, channel_id,
                        domain_separator, envelope_from_dict, sign_voucher,
