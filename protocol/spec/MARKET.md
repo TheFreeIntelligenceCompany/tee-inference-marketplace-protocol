@@ -4,7 +4,7 @@ Any operator can list a machine, and any buyer can use it, without anyone's appr
 open; **trust is not granted by listing**. Each buyer's client checks the machine itself before it
 sends money or a prompt.
 
-Status: built and tested locally. Not deployed on any public chain.
+Status: beta, deployed on Base mainnet. [`website/policy.json`](../website/policy.json) names the contracts and the approved software.
 
 ## Parts
 

@@ -4,7 +4,7 @@ You install the `timp` command, make a key, put a little money on it, and ask.
 
 ## Before you start
 
-- **Linux on an x86-64 processor.** On Base, your computer checks the provider's GPU with NVIDIA's `nvattest` program. There are no steps for a Mac: NVIDIA's download used here is for Linux.
+- **Linux on an x86-64 processor, or a Mac with Apple silicon.** On Base, your computer checks the provider's GPU with NVIDIA's `nvattest` program.
 - **Python 3.12 or 3.13**, `git`, and `sudo` rights to install `nvattest`. Check with `python3 --version`. Some systems, Debian 12 among them, come with an older Python.
 - **USDC and a little ETH on Base.** USDC pays for answers. ETH pays the network fee, called gas.
 
@@ -22,7 +22,11 @@ You should be able to run `timp --help` and see a list of commands. In a new ter
 
 ## 2. Install NVIDIA's verifier
 
-`nvattest` checks NVIDIA's signature on the GPU report. The package names are those of Debian 12. On another Linux, install the same libraries with its package manager.
+`nvattest` checks NVIDIA's signature on the GPU report.
+
+### On Linux
+
+The package names are those of Debian 12. On another Linux, install the same libraries with its package manager.
 
 ```
 sudo apt-get update
@@ -37,6 +41,19 @@ nvattest version
 ```
 
 The `sha256sum` line should say `OK`. The last line should print a version. Stop if either does not.
+
+### On a Mac
+
+NVIDIA publishes the program for Linux only, so this script builds it from NVIDIA's source code. It needs Apple's command line tools (`xcode-select --install`). It checks every download against a fingerprint in the repository, and works in `~/tmp/nvattest-mac`.
+
+```
+scripts/nvattest-macos/build.sh
+sudo mkdir -p /usr/local/bin
+sudo cp ~/tmp/nvattest-mac/nvattest /usr/local/bin/
+nvattest version
+```
+
+The last line should print a version.
 
 ## 3. Get the policy file
 

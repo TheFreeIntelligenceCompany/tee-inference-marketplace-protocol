@@ -7,7 +7,7 @@ Typo is a coding agent that works in your terminal. It can use a model from the 
 ## What you need
 
 - **Typo 0.1.54 or later.**
-- **The `timp` command** and **`nvattest`**, from steps 1 and 2 of [Ask your first question](quickstart.html). Typo does not include them, so this needs Linux on x86-64.
+- **The `timp` command** and **`nvattest`**, from steps 1 and 2 of [Ask your first question](quickstart.html). Typo does not include them.
 - **USDC and a little ETH on Base.**
 
 ## 1. Install Typo
@@ -27,7 +27,7 @@ Use the path of the folder that you cloned `timp` into.
 export TIMP_PYTHON="$HOME/tee-inference-marketplace-protocol/protocol/.venv/bin/python"
 ```
 
-Add the line to your shell profile, such as `~/.bashrc`, to keep it.
+Add the line to your shell profile, such as `~/.zshrc` or `~/.bashrc`, to keep it.
 
 ## 3. Make and fund the wallet
 

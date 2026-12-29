@@ -1,12 +1,14 @@
 # List a machine
 
-You run a model on your machine, buyers pay for its answers, and you are paid in USDC. You need no one's approval. Buyers' programs accept your machine only if it passes their [checks](checks.html).
+You run a model on your machine, buyers pay for its answers, and you are paid in USDC. Anybody can list. Buyers' programs use your machine only if it passes their [checks](checks.html).
+
+**Get your processor added first.** The policy file on this site names each processor that it accepts, and Typo uses the same list. `timp market check` prints the ID of yours if it is not on the list. Send that ID in a [GitHub issue](https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/issues) before you post a bond.
 
 ## What you need
 
 - **Hardware.** A server with Intel TDX and an NVIDIA GPU in confidential-computing mode. The provider software is set up for one H200. No server? [Rent one on Phala](phala.html).
 - **System.** dstack 0.6.3 or later, the software that runs confidential machines, and port 8788 open to the internet.
-- **A computer to manage it from**, with Linux on x86-64, `timp` and `nvattest`. Do steps 1 and 2 of [Ask your first question](quickstart.html) there.
+- **A computer to manage it from**, with `timp` and `nvattest`. Do steps 1 and 2 of [Ask your first question](quickstart.html) there.
 - **Money.** A bond and a listing fee in USDC, and ETH for gas, on Base.
 
 ## 1. Get the files
