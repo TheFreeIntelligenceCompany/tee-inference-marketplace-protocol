@@ -49,7 +49,7 @@ command -v git  >/dev/null 2>&1 || die "git is required"
 mkdir -p "$INSTALL_DIR/protocol" "$BIN_DIR"
 
 step "Installing TIMP verifying proxy into $VENV_DIR"
-PKG_SPEC="timp[dcap] @ git+${REPO_URL}@${REPO_REF}#subdirectory=protocol"
+PKG_SPEC="timp-protocol[dcap] @ git+${REPO_URL}@${REPO_REF}#subdirectory=protocol"
 if command -v uv >/dev/null 2>&1; then
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     uv venv --python 3.12 "$VENV_DIR" 2>/dev/null || uv venv "$VENV_DIR"
