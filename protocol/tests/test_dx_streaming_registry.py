@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import make_dataclass
 import io
 import json
 import os
@@ -31,6 +32,7 @@ import threading
 import time
 from typing import Any
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -155,8 +157,9 @@ class _MeasuredDevSigner(LocalDevSigner):
         nonce: bytes,
         *,
         tls_pubkey_sha256: bytes | None = None,
+        e2ee_pubkey: bytes | None = None,
     ) -> dict[str, Any]:
-        report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+        report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
         report["mrtd"] = self.mrtd
         report["rtmr3"] = self.rtmr3
         return report
@@ -403,6 +406,199 @@ def _parse_sse_body(raw_body: str) -> tuple[list[dict[str, Any]], bool]:
 
 
 class TestDXStreamingAndRegistry(unittest.TestCase):
+    def _gpu_registry_entry(self, url: str, *, required: bool = True) -> ProviderEntry:
+        return ProviderEntry(
+            provider_id="buyer-approved-gpu",
+            url=url,
+            models=[MODEL_ID],
+            chain_id=CHAIN_ID,
+            contract_address=CONTRACT_ADDR,
+            expected_mrtd="0x" + "ab" * 48,
+            expected_rtmr3="0x" + "cd" * 48,
+            expected_meter_address="0x" + "11" * 20,
+            require_gpu_attestation=required,
+            gpu_policy={
+                "ueid": "0x" + "22" * 20,
+                "hwmodel": "NVIDIA H100",
+                "driver_version": "550.90.07",
+                "vbios_version": "96.00.9F.00.01",
+            } if required else None,
+        )
+
+    def _strict_gpu_client(
+        self,
+        workdir: Path,
+        registry: ProviderRegistry,
+        *,
+        provider_urls: tuple[str, ...] = (),
+    ) -> TimpClient:
+        return TimpClient(
+            TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=provider_urls,
+                private_key="0x" + SigningKey().secret.hex(),
+                db_path=workdir / "strict-gpu-wallet.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                attestation_verifier=lambda *_args: None,
+                registry=registry,
+                require_gpu_attestation=True,
+            ),
+            w3=_FakeWeb3(),  # type: ignore[arg-type]
+        )
+
+    def test_required_gpu_selection_intersects_configured_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            selected_url = "https://selected-gpu.example.test"
+            other_gpu_url = "https://other-gpu.example.test"
+            cpu_url = "https://cpu.example.test"
+            registry = ProviderRegistry.from_entries([
+                self._gpu_registry_entry(selected_url),
+                self._gpu_registry_entry(other_gpu_url),
+                self._gpu_registry_entry(cpu_url, required=False),
+            ])
+            with self._strict_gpu_client(
+                workdir, registry, provider_urls=(selected_url, cpu_url)
+            ) as client:
+                candidates = client._resolve_candidates(MODEL_ID)
+                self.assertEqual([url for url, _ in candidates], [selected_url])
+                self.assertEqual(candidates[0][1].url, selected_url)
+
+            with self._strict_gpu_client(
+                workdir, registry, provider_urls=(cpu_url,)
+            ) as client:
+                funded: list[bool] = []
+                client._verify_entry_allowlist = lambda _entry: funded.append(True)  # type: ignore[method-assign]
+                with self.assertRaisesRegex(ValueError, "configured provider URLs"):
+                    client._resolve_candidates(MODEL_ID)
+                with self.assertRaisesRegex(ValueError, "configured provider URLs"):
+                    client.ensure_channel(MODEL_ID, 1)
+                self.assertEqual(funded, [])
+
+    def test_required_gpu_mode_rejects_missing_prerequisites_at_config_time(self) -> None:
+        base = dict(
+            rpc_url="http://127.0.0.1:8545",
+            contract_address=CONTRACT_ADDR,
+            provider_urls=(),
+            private_key="0x" + SigningKey().secret.hex(),
+            db_path=":memory:",
+            reader_private_key=bytes(X25519PrivateKey.generate()),
+            require_gpu_attestation=True,
+        )
+        with self.assertRaisesRegex(ValueError, "registry"):
+            TimpConfig(**base)
+        with self.assertRaisesRegex(ValueError, "attestation_verifier"):
+            TimpConfig(**base, registry=ProviderRegistry.from_entries([]))
+        with self.assertRaisesRegex(ValueError, "dev attestation"):
+            TimpConfig(**base, registry=ProviderRegistry.from_entries([]),
+                       attestation_verifier=lambda *_args: None,
+                       allow_unverified_dev_attestation=True)
+
+    def test_required_gpu_mode_refuses_cpu_and_unregistered_entries_before_funding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            cpu_url = "https://cpu.example.test"
+            gpu_url = "https://gpu.example.test"
+            registry = ProviderRegistry.from_entries([
+                self._gpu_registry_entry(cpu_url, required=False),
+                self._gpu_registry_entry(gpu_url),
+            ])
+            with self._strict_gpu_client(workdir, registry) as client:
+                funded: list[bool] = []
+                sent: list[bool] = []
+                client.ensure_channel = lambda *_a, **_k: funded.append(True)  # type: ignore[method-assign]
+                client._chat_single = lambda **_kwargs: sent.append(True)  # type: ignore[method-assign]
+                for url in (cpu_url, "https://not-registered.example.test"):
+                    with self.subTest(url=url), self.assertRaisesRegex(ValueError, "GPU"):
+                        client.chat(
+                            MODEL_ID,
+                            [{"role": "user", "content": "synthetic prompt"}],
+                            provider_url=url,
+                        )
+                    with self.subTest(stream_url=url), self.assertRaisesRegex(ValueError, "GPU"):
+                        list(client.chat_stream(
+                            MODEL_ID,
+                            [{"role": "user", "content": "synthetic prompt"}],
+                            provider_url=url,
+                        ))
+                self.assertEqual(funded, [])
+                self.assertEqual(sent, [])
+
+    def test_gpu_registry_stream_prerequisites_precede_funding_without_global_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            url = "https://gpu.example.test"
+            entry = self._gpu_registry_entry(url)
+            cfg = TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=(),
+                private_key="0x" + SigningKey().secret.hex(),
+                db_path=workdir / "unverified-gpu-wallet.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                registry=ProviderRegistry.from_entries([entry]),
+            )
+            with TimpClient(cfg, w3=_FakeWeb3()) as client:  # type: ignore[arg-type]
+                funded: list[bool] = []
+                client._rates_for_candidate = lambda *_a, **_k: RATES  # type: ignore[method-assign]
+                client.ensure_channel = lambda *_a, **_k: funded.append(True)  # type: ignore[method-assign]
+                with self.assertRaisesRegex(ValueError, "authenticated TDX verification"):
+                    list(client.chat_stream(
+                        MODEL_ID,
+                        [{"role": "user", "content": "synthetic prompt"}],
+                    ))
+                self.assertEqual(funded, [])
+
+    def test_required_gpu_mode_uses_registry_policy_and_local_appraisal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            url = "https://gpu.example.test"
+            entry = self._gpu_registry_entry(url)
+            base_calls: list[tuple[Any, ...]] = []
+            config = TimpConfig(
+                rpc_url="http://127.0.0.1:8545",
+                contract_address=CONTRACT_ADDR,
+                provider_urls=(),
+                private_key="0x" + SigningKey().secret.hex(),
+                db_path=workdir / "positive-gpu-wallet.db",
+                reader_private_key=bytes(X25519PrivateKey.generate()),
+                attestation_verifier=lambda *args: base_calls.append(args),
+                registry=ProviderRegistry.from_entries([entry]),
+                require_gpu_attestation=True,
+            )
+            with TimpClient(config, w3=_FakeWeb3()) as client, patch(
+                "timp.client.verify_gpu_evidence"
+            ) as verify_gpu:
+                candidates = client._resolve_candidates(MODEL_ID)
+                self.assertEqual(candidates, [(url, entry)])
+                verifier = client._attestation_verifier_for_entry(entry, model=MODEL_ID)
+                self.assertIsNotNone(verifier)
+                assert verifier is not None
+                report = {
+                    "mrtd": "0x" + "ab" * 48,
+                    "rtmr3": "0x" + "cd" * 48,
+                    "meter_address": "0x" + "11" * 20,
+                }
+                verifier(report, b"n" * 32, "0x" + "11" * 20, "0x" + "33" * 32)
+                self.assertEqual(len(base_calls), 1)
+                verify_gpu.assert_called_once_with(
+                    report, b"n" * 32, "0x" + "11" * 20, b"3" * 32,
+                    entry.gpu_policy,
+                )
+                self.assertTrue(client._require_gpu_stream_verification(entry, url, verifier))
+                routed: list[dict[str, Any]] = []
+                client._chat_single = lambda **kwargs: routed.append(kwargs) or "synthetic result"  # type: ignore[method-assign]
+                self.assertEqual(
+                    client.chat(
+                        MODEL_ID,
+                        [{"role": "user", "content": "synthetic request"}],
+                    ),
+                    "synthetic result",
+                )
+                self.assertEqual(len(routed), 1)
+                self.assertTrue(routed[0]["cand_entry"].require_gpu_attestation)
+
     def test_public_exports(self) -> None:
         import timp
 
@@ -503,7 +699,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                     expected_tls_pubkey_sha256=prov["tls_spki_hex"],
                     expected_meter_address=prov["meter_addr"],
                     price_per_1m_input_micro_usdc=RATES[0],
-                    price_per_1m_output_micro_usdc=RATES[2],
+                    price_per_1m_output_micro_usdc=max(RATES[2:]),
                     priority=10,
                 )
                 signed = sign_manifest(
@@ -793,7 +989,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                     chain_id=CHAIN_ID,
                     contract_address=CONTRACT_ADDR,
                     price_per_1m_input_micro_usdc=RATES[0],
-                    price_per_1m_output_micro_usdc=RATES[2],
+                    price_per_1m_output_micro_usdc=max(RATES[2:]),
                 )
                 signed = sign_manifest(
                     RegistryManifest(providers=[entry]).to_dict(include_signature=False),
@@ -1076,6 +1272,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
             with _start_provider(workdir, "secondary_no_double", tls_enabled=False) as secondary:
                 hits: dict[str, int] = {"quote": 0, "infer": 0}
+                jobs: list[str] = []
                 release_hang = threading.Event()
 
                 class _TimeoutAfterSendHandler(BaseHTTPRequestHandler):
@@ -1107,8 +1304,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
                     def do_POST(self) -> None:
                         length = int(self.headers.get("Content-Length", "0"))
-                        if length > 0:
-                            self.rfile.read(length)
+                        jobs.append(json.loads(self.rfile.read(length))["voucher"]["job"])
                         hits["infer"] += 1
                         # Hold connection open past client's provider_timeout_sec so the
                         # voucher has been transmitted and the response is lost ambiguously.
@@ -1192,7 +1388,9 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         self.assertIsNotNone(stream_err.job_id_hex)
                         assert stream_err.job_id_hex is not None
                         self.assertIn(stream_err.job_id_hex, str(stream_err))
-                        self.assertEqual(hits["infer"], 2)
+                        # The server closed the connection without an answer: only the same job may be sent again.
+                        self.assertEqual(len(set(jobs)), 2)
+                        self.assertEqual(jobs[1:], [stream_err.job_id_hex] * 3)
                         secondary_channels_after = [
                             ch
                             for ch in client.wallet.list_channels(active_only=False)
@@ -1244,7 +1442,8 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 self.assertIsNone(ch.opened_block)
 
                 seen_from_blocks: list[int | None] = []
-                sentinel = object()
+                sentinel = make_dataclass("_Delivery", ["amount", "tx_hash", "package_hash"])(0, b"", b"")
+                client.wallet.signed_charge = lambda *_a, **_k: 7  # type: ignore[method-assign]
 
                 class _FakePaidFunctions:
                     def paidJob(self, _c: bytes, _j: bytes) -> _FakeCall:
@@ -1272,7 +1471,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
 
                 client._recovery_reader = _FakeRecoveryReader()  # type: ignore[assignment]
                 recovered = client._try_recover_once(ch, job_id)
-                self.assertIs(recovered, sentinel)
+                self.assertEqual(recovered.amount, 7)
                 self.assertEqual(seen_from_blocks, [0])
 
     def test_strict_mode_rejects_dev_unverified_pins_even_with_hardware_shaped_report(self) -> None:
@@ -1286,13 +1485,15 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 nonce: bytes,
                 *,
                 tls_pubkey_sha256: bytes | None = None,
+                e2ee_pubkey: bytes | None = None,
             ) -> dict[str, Any]:
-                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                 # Claim hardware mode with structurally valid (but unverified) TDX v4 quote bytes.
                 header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
                 body = bytearray(584)
                 body[136:184] = bytes.fromhex(self.mrtd[2:])
                 body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                body[520:584] = bytes.fromhex(report["report_data"][2:]).ljust(64, b"\0")
                 sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
                 report["mode"] = "tdx-hardware"
                 report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()
@@ -1403,7 +1604,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 journal.close()
 
     def test_h4_legacy_verified_dcap_v2_pin_rejected_and_reappraised_to_v3(self) -> None:
-        """H4: Pre-existing 'verified_dcap_v2' SQLite pin MUST be rejected/re-appraised in strict mode, while fresh 'verified_dcap_v3' is accepted."""
+        """H4: Pre-existing 'verified_dcap_v2' SQLite pin MUST be rejected/re-appraised in strict mode, while fresh 'verified_dcap_v4' is accepted."""
         good_mrtd = "0x" + ("12" * 48)
         good_rtmr3 = "0x" + ("34" * 48)
 
@@ -1413,12 +1614,14 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 nonce: bytes,
                 *,
                 tls_pubkey_sha256: bytes | None = None,
+                e2ee_pubkey: bytes | None = None,
             ) -> dict[str, Any]:
-                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                report = super().attestation_report(nonce, tls_pubkey_sha256=tls_pubkey_sha256, e2ee_pubkey=e2ee_pubkey)
                 header = struct.pack("<HHI", 4, 2, 0x00000081) + (b"\x00" * 40)
                 body = bytearray(584)
                 body[136:184] = bytes.fromhex(self.mrtd[2:])
                 body[472:520] = bytes.fromhex(self.rtmr3[2:])
+                body[520:584] = bytes.fromhex(report["report_data"][2:]).ljust(64, b"\0")
                 sig_block = struct.pack("<I", 4) + b"\xde\xad\xbe\xef"
                 report["mode"] = "tdx-hardware"
                 report["tdx_quote"] = "0x" + (header + bytes(body) + sig_block).hex()
@@ -1468,7 +1671,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                 reader_sk = bytes(X25519PrivateKey.generate())
 
                 # 1. Seed a legacy SQLite DB containing a pre-existing 'verified_dcap_v2' pin
-                #    under the old Round 1 CHECK constraint (lacking 'verified_dcap_v3').
+                #    under the old Round 1 CHECK constraint (lacking 'verified_dcap_v4').
                 conn = sqlite3.connect(db_path)
                 conn.execute(
                     """
@@ -1542,7 +1745,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         strict_client._ensure_provider_transport_pinned(ch)
 
                 # 3. Strict mode with a cryptographic attestation_verifier MUST force fresh
-                #    appraisal, upgrade the pin to 'verified_dcap_v3', and then accept/reuse it.
+                #    appraisal, upgrade the pin to 'verified_dcap_v4', and then accept/reuse it.
                 verifier_calls = 0
 
                 def _cryptographic_verifier(
@@ -1574,7 +1777,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         verified_client.wallet.get_pin_appraisal_mode(
                             server.base_url, signer.address
                         ),
-                        "verified_dcap_v3",
+                        "verified_dcap_v4",
                     )
                     self.assertEqual(
                         verified_client.wallet.get_pinned_spki(
@@ -1586,7 +1789,7 @@ class TestDXStreamingAndRegistry(unittest.TestCase):
                         verified_client._find_pinned_spki_for_url(server.base_url),
                         server.tls_pubkey_sha256,
                     )
-                    # Second call MUST accept the persisted 'verified_dcap_v3' pin without re-appraising.
+                    # Second call MUST accept the persisted 'verified_dcap_v4' pin without re-appraising.
                     pin_again = verified_client._ensure_provider_transport_pinned(ch)
                     self.assertEqual(pin_again, server.tls_pubkey_sha256)
                     self.assertEqual(verifier_calls, 1)

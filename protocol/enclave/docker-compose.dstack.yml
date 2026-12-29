@@ -7,8 +7,8 @@
 #
 # Phala Cloud L4 SNI TLS Passthrough URL (`-8788s`):
 #   With `TIMP_TLS_ENABLED=1`, `timp-provider` terminates TLS inside the enclave
-#   using a deterministic P-256 key derived in CVM memory from `/var/run/dstack.sock`
-#   and binds its SPKI SHA-256 into fresh TDX quotes (`timp.attest.v1`).
+#   using a new random P-256 key at each start,
+#   and binds its SPKI SHA-256 into fresh TDX quotes (`timp.attest.v2`).
 #   Buyers and keepers MUST connect via the trailing-`s` passthrough hostname:
 #     https://<app-id>-8788s.<gateway>
 #   (The non-`s` `-8788` route expects plaintext HTTP and will fail TLS handshakes.)
@@ -16,6 +16,8 @@
 # For a self-contained H100 Confidential Computing CVM running local vLLM on
 # loopback (`127.0.0.1:8000`) with `nvattest` GPU attestation, use
 # `docker-compose.gpu-tdx.yml` instead.
+# Render with `enclave/render_compose.py` before deploying so every non-secret value is
+# measured into RTMR3 (see DSTACK_SPIKE.md section 6).
 
 services:
   timp-provider:
@@ -29,14 +31,13 @@ services:
       # Hardcoded (no env substitution) so an operator cannot disable enclave TLS
       # or switch away from dstack signer mode without changing Intel TDX RTMR3.
       TIMP_TLS_ENABLED: "1"
-      # In dstack mode, the P-256 TLS key is derived in CVM memory from
-      # /var/run/dstack.sock via DstackTdxSigner.derive_tls_key_pem() and never
-      # written to disk.
+      # In dstack mode, the P-256 TLS key is made in memory at each start by
+      # DstackTdxSigner.new_tls_key_pem() and never written to disk.
       TIMP_TLS_SAN_DNS: "${TIMP_TLS_SAN_DNS:-localhost}"
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_EPHEMERAL_KEYS: "1"
       TIMP_ENABLE_GPU_ATTESTATION: "${TIMP_ENABLE_GPU_ATTESTATION:-0}"
       TIMP_BACKEND: "${TIMP_BACKEND:-openai}"
       # SECURITY (RTMR3): Production CPU-TDX deployments should hardcode the
@@ -59,9 +60,9 @@ services:
       TIMP_RPC_URL: "${TIMP_RPC_URL:?Set TIMP_RPC_URL}"
       TIMP_CONFIRMATIONS: "${TIMP_CONFIRMATIONS:-15}"
       TIMP_RATES: "${TIMP_RATES:-300000,60000,1200000,1200000}"
-      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-90}"
+      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-300}"
       TIMP_OUTBOX_TOKEN: "${TIMP_OUTBOX_TOKEN:?Set TIMP_OUTBOX_TOKEN}"
-      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-64}"
+      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-256}"
       TIMP_SOCKET_TIMEOUT_SEC: "${TIMP_SOCKET_TIMEOUT_SEC:-30}"
       TIMP_HANDSHAKE_TIMEOUT_SEC: "${TIMP_HANDSHAKE_TIMEOUT_SEC:-5}"
       TIMP_REQUEST_TOTAL_TIMEOUT_SEC: "${TIMP_REQUEST_TOTAL_TIMEOUT_SEC:-15}"

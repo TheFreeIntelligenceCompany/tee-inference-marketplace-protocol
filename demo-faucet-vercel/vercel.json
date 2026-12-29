@@ -1,0 +1,10 @@
+{
+  "functions": {
+    "api/relay.js": {
+      "maxDuration": 180
+    }
+  },
+  "rewrites": [
+    { "source": "/relay/:path*", "destination": "/api/relay?path=:path*" }
+  ]
+}

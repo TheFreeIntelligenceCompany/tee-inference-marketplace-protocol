@@ -1,0 +1,91 @@
+{
+  "generation_defaults": {
+    "bos_token_id": 151643,
+    "do_sample": true,
+    "eos_token_id": [
+      151645,
+      151643
+    ],
+    "pad_token_id": 151643,
+    "repetition_penalty": 1.05,
+    "temperature": 0.7,
+    "top_k": 20,
+    "top_p": 0.8,
+    "transformers_version": "4.37.0"
+  },
+  "identity": {
+    "files": [
+      {
+        "digest": "sha256:7463bb0ea78315365e6c6b74de4e73bbcc8359dfb0c5a737584e077d42c0b03c",
+        "path": "config.json",
+        "role": "architecture",
+        "size": 663
+      },
+      {
+        "digest": "sha256:3a8f9087e486054c8a4a08dae2e5a3ba62e23da212b5b8c08bc42cb983c3459f",
+        "path": "generation_config.json",
+        "role": "architecture",
+        "size": 243
+      },
+      {
+        "digest": "sha256:599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+        "path": "merges.txt",
+        "role": "tokenizer",
+        "size": 1671839
+      },
+      {
+        "digest": "sha256:a1333e6293854747c481288ea83b348226af178dd565c49b6f9495ba1966aba7",
+        "path": "model-00001-of-00004.safetensors",
+        "role": "weights",
+        "size": 3945441440
+      },
+      {
+        "digest": "sha256:f5d25a2772cb825164a2a2c0fb6d51a87e282abf21e4dd75bc5cfb3cd0ea6185",
+        "path": "model-00002-of-00004.safetensors",
+        "role": "weights",
+        "size": 3864726352
+      },
+      {
+        "digest": "sha256:8efdec4c1bc12317ae1a38dc42b595ce777738a64deea3fcb8a0a91381bcdfd5",
+        "path": "model-00003-of-00004.safetensors",
+        "role": "weights",
+        "size": 3864726424
+      },
+      {
+        "digest": "sha256:1a72d403cdf0c1ec3cb7f289f17b394a01e64394c2e9b3c0f94dbce3faf879bd",
+        "path": "model-00004-of-00004.safetensors",
+        "role": "weights",
+        "size": 3556377672
+      },
+      {
+        "digest": "sha256:624bf7c47cd12468fdc16e38a47cf4f19e0415b859a223ba3c027eed2f0e1028",
+        "path": "model.safetensors.index.json",
+        "role": "weights",
+        "size": 27752
+      },
+      {
+        "digest": "sha256:c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+        "path": "tokenizer.json",
+        "role": "tokenizer",
+        "size": 7031645
+      },
+      {
+        "digest": "sha256:5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583",
+        "path": "tokenizer_config.json",
+        "role": "chat-template",
+        "size": 7305
+      },
+      {
+        "digest": "sha256:ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        "path": "vocab.json",
+        "role": "tokenizer",
+        "size": 2776833
+      }
+    ],
+    "quantization": "none",
+    "version": 1
+  },
+  "model_id": "sha256:4721e7e0495c9c8cc2ce86f048afbdb1f49c68b8d174495864ddab3e0aeff8e7",
+  "revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+  "synthetic": false
+}

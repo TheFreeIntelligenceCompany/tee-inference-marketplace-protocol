@@ -38,6 +38,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from fake_sse import sse
 from coincurve import PrivateKey as SigningKey
 from eth_utils import keccak, to_checksum_address
 from nacl.public import PrivateKey as X25519PrivateKey
@@ -357,6 +358,11 @@ class PreInfraHardeningTests(unittest.TestCase):
             address=CONTRACT_ADDR,
             functions=SimpleNamespace(
                 settleMany=_settle_many,
+                state=lambda channel: SimpleNamespace(
+                    call=lambda: (
+                        (KEEPER_ADDR, KEEPER_ADDR, b"\x01" * 32, 2**40, (1, 1, 1, 1)), KEEPER_ADDR, 10**9, 0, False
+                    )
+                ),
                 domainSeparator=lambda: SimpleNamespace(
                     call=lambda: domain_separator(CHAIN_ID, CONTRACT_ADDR)
                 ),
@@ -368,6 +374,7 @@ class PreInfraHardeningTests(unittest.TestCase):
         )
 
         fake_w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=lambda *_: {"result": hex(1_000_000_000)}),
             eth=SimpleNamespace(
                 chain_id=CHAIN_ID,
                 max_priority_fee=1_000_000_000,
@@ -392,6 +399,8 @@ class PreInfraHardeningTests(unittest.TestCase):
             fake_w3,
             fake_contract,
             sender=KEEPER_ADDR,
+            max_fee_per_gas_wei=50_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
             private_key=KEEPER_PRIVKEY,
             max_fee_bumps=2,
             tx_receipt_timeout_sec=0.1,
@@ -667,10 +676,9 @@ class PreInfraHardeningTests(unittest.TestCase):
         self.assertLess(argv.index("--format"), argv.index("collect-evidence"))
         self.assertEqual(argv[argv.index("--format") + 1], "json")
 
-        # 2. Verify 400/422 fallback across dstack UDS endpoints & thread-safe _ensure_key.
+        # 2. Verify 400/422 fallback across dstack UDS endpoints & one key per signer.
         request_log: list[str] = []
         req_lock = threading.Lock()
-        key_derive_hits = {"count": 0}
 
         class _FallbackDstackHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -682,19 +690,12 @@ class PreInfraHardeningTests(unittest.TestCase):
                 with req_lock:
                     request_log.append(self.path)
 
-                if self.path in ("/GetKey", "/GetQuote"):
+                if self.path == "/GetQuote":
                     body = b'{"error":"bad request"}'
                     self.send_response(400)
-                elif self.path in ("/prpc/Dstack.GetKey", "/prpc/Dstack.GetQuote"):
+                elif self.path == "/prpc/Dstack.GetQuote":
                     body = b'{"error":"unprocessable entity"}'
                     self.send_response(422)
-                elif self.path == "/prpc/Tappd.DeriveKey":
-                    # Small delay to expose any concurrency race in _ensure_key.
-                    time.sleep(0.03)
-                    with req_lock:
-                        key_derive_hits["count"] += 1
-                    body = json.dumps({"key": "0x" + ("44" * 32)}).encode("utf-8")
-                    self.send_response(200)
                 elif self.path == "/prpc/Tappd.TdxQuote":
                     body = json.dumps({"quote": "0x" + ("55" * 64), "event_log": "[]"}).encode("utf-8")
                     self.send_response(200)
@@ -740,16 +741,11 @@ class PreInfraHardeningTests(unittest.TestCase):
 
                 self.assertEqual(len(derived_addrs), 8)
                 self.assertEqual(len(set(derived_addrs)), 1)
-                # Double-checked lock guarantees only ONE key derivation RPC round-trip.
-                self.assertEqual(key_derive_hits["count"], 1)
 
                 report = signer.attestation_report(b"0123456789abcdef")
                 self.assertTrue(report["tdx_quote_collected"])
                 self.assertEqual(report["tdx_quote_bytes"], 64)
                 # Confirm 400 and 422 endpoints were tried before falling back to Tappd.*.
-                self.assertIn("/GetKey", request_log)
-                self.assertIn("/prpc/Dstack.GetKey", request_log)
-                self.assertIn("/prpc/Tappd.DeriveKey", request_log)
                 self.assertIn("/GetQuote", request_log)
                 self.assertIn("/prpc/Dstack.GetQuote", request_log)
                 self.assertIn("/prpc/Tappd.TdxQuote", request_log)
@@ -772,7 +768,7 @@ class PreInfraHardeningTests(unittest.TestCase):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 _ = self.rfile.read(length)
-                body = json.dumps(response_plan["payload"]).encode("utf-8")
+                body = sse(response_plan["payload"])
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -961,6 +957,7 @@ class PreInfraHardeningTests(unittest.TestCase):
 
         fake_contract = SimpleNamespace(address=CONTRACT_ADDR)
         fake_w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=lambda *_: {"result": hex(1_000_000_000)}),
             eth=SimpleNamespace(
                 chain_id=CHAIN_ID,
                 max_priority_fee=1_000_000_000,
@@ -986,6 +983,8 @@ class PreInfraHardeningTests(unittest.TestCase):
             fake_w3,
             fake_contract,
             sender=KEEPER_ADDR,
+            max_fee_per_gas_wei=50_000_000_000,
+            max_priority_fee_per_gas_wei=5_000_000_000,
             private_key=KEEPER_PRIVKEY,
             max_fee_bumps=0,
             tx_receipt_timeout_sec=0.05,
@@ -1052,7 +1051,7 @@ class PreInfraHardeningTests(unittest.TestCase):
                         "number": 100,
                         "hash": b"\x99" * 32,
                     },
-                    get_transaction_count=lambda addr, tag="pending": 7,
+                    get_transaction_count=lambda addr, tag="pending": 8 if tag == "pending" and sent_params else 7,
                     get_transaction_receipt=lambda h: None,
                     send_raw_transaction=_send_raw,
                     wait_for_transaction_receipt=mock.Mock(
@@ -1442,6 +1441,7 @@ class PreInfraHardeningTests(unittest.TestCase):
                 "TIMP_RATES": "300000,60000,1200000,1200000",
                 "TIMP_STRICT_USAGE": "0",
                 "TIMP_PREFIX_CACHING_ENABLED": "1",
+                "TIMP_SEND_CACHE_SALT": "1",
             }
             with mock.patch.dict(os.environ, env, clear=True):
                 service = _build_service_from_env()
@@ -1451,6 +1451,19 @@ class PreInfraHardeningTests(unittest.TestCase):
                     self.assertFalse(service.backend.require_reasoning_tokens)
                 finally:
                     service.journal.close()
+
+            # Explicit TIMP_REQUIRE_CACHED_TOKENS=0 opt-out for vLLM (which omits
+            # prompt_tokens_details on 0-cached-token misses via exclude_none=True).
+            with mock.patch.dict(
+                os.environ, {**env, "TIMP_REQUIRE_CACHED_TOKENS": "0"}, clear=True
+            ):
+                service_vllm = _build_service_from_env()
+                try:
+                    assert isinstance(service_vllm.backend, OpenAICompatBackend)
+                    self.assertFalse(service_vllm.require_cached_tokens)
+                    self.assertFalse(service_vllm.backend.require_cached_tokens)
+                finally:
+                    service_vllm.journal.close()
 
         with self.assertRaisesRegex(ValueError, "cached_tokens is required"):
             OpenAICompatBackend.parse_usage(
@@ -1471,6 +1484,22 @@ class PreInfraHardeningTests(unittest.TestCase):
             require_cached_tokens=True,
         )
         self.assertEqual(ok_counts, MeterCounts(uncached=20, cached=5, visible=10, reasoning=0))
+
+        # vLLM emits `"prompt_tokens_details": null` (and `"completion_tokens_details": null`)
+        # when cached/reasoning tokens are 0 on cold misses.
+        vllm_cold_counts = OpenAICompatBackend.parse_usage(
+            {
+                "prompt_tokens": 25,
+                "completion_tokens": 10,
+                "prompt_tokens_details": None,
+                "completion_tokens_details": None,
+            },
+            max_tokens=64,
+            strict=False,
+            require_cached_tokens=True,
+            require_reasoning_tokens=True,
+        )
+        self.assertEqual(vllm_cold_counts, MeterCounts(uncached=25, cached=0, visible=10, reasoning=0))
 
         # MEDIUM 5: TIMP_ENABLE_GPU_ATTESTATION=1 without nvattest fails startup fast.
         with tempfile.TemporaryDirectory() as td:

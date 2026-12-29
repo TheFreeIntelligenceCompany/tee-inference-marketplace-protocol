@@ -48,6 +48,7 @@ from coincurve import PrivateKey as SigningKey
 from eth_utils import keccak
 from nacl.public import PrivateKey as X25519PrivateKey
 
+from test_audit_round5 import _build_fake_tdx_quote_v4
 from timp.buyer import (
     BuyerProxyServer,
     BuyerWallet,
@@ -403,10 +404,11 @@ class TestAuditRound3Regressions(unittest.TestCase):
                 # Inject a non-dev report with quote bytes so it reaches the verifier
                 orig_attest = fx["service"].signer.attestation_report
 
-                def _fake_hw_attest(nonce: bytes, *, tls_pubkey_sha256: bytes | None = None) -> dict[str, Any]:
-                    rep = orig_attest(nonce, tls_pubkey_sha256=tls_pubkey_sha256)
+                def _fake_hw_attest(nonce: bytes, **keys: Any) -> dict[str, Any]:
+                    rep = orig_attest(nonce, **keys)
                     rep["mode"] = "dstack-tdx"
-                    rep["quote"] = "0x" + ("ab" * 64)
+                    bound = bytes.fromhex(rep["report_data"][2:])
+                    rep["quote"] = "0x" + _build_fake_tdx_quote_v4(bound, mrtd=b"\x11" * 48, rtmr3=b"\x22" * 48).hex()
                     rep["quote_collected"] = True
                     return rep
 

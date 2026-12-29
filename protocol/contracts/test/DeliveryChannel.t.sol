@@ -17,6 +17,7 @@ interface Vm {
     function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
         external;
     function etch(address target, bytes calldata newRuntimeBytecode) external;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
 }
 
 /// @dev USDT-style token whose transfer/transferFrom return no data.
@@ -671,6 +672,100 @@ contract DeliveryChannelTest {
     }
 
     // -------------------------------------------------------------------------
+    // Deadline limit, payout to the contract, EIP-7702 buyers
+    // -------------------------------------------------------------------------
+
+    function testOpenRefusesDeadlineBeyondThirtyDays() public {
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        uint64 latest = uint64(block.timestamp + 30 days);
+
+        vm.startPrank(buyer);
+        token.approve(address(channel), 2);
+        token.mint(buyer, 2);
+        terms.deadline = latest + 1;
+        vm.expectRevert(BilateralChannel.InvalidFunding.selector);
+        channel.open(bytes32("too-long"), terms, 1);
+        // A deadline in milliseconds.
+        terms.deadline = uint64((block.timestamp + 1 days) * 1_000);
+        vm.expectRevert(BilateralChannel.InvalidFunding.selector);
+        channel.open(bytes32("millis"), terms, 1);
+        terms.deadline = latest;
+        channel.open(bytes32("longest"), terms, 1);
+        vm.stopPrank();
+    }
+
+    function testCreditCannotBeSentToTheContractItself() public {
+        vm.warp(deadline);
+        channel.close(first);
+        uint256 credit = channel.credit(buyer);
+        uint256 sigDeadline = block.timestamp + 300;
+        bytes memory sig = _sign(BUYER_KEY, channel.withdrawToDigest(buyer, address(channel), 0, sigDeadline));
+
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        vm.prank(buyer);
+        channel.withdrawTo(address(channel));
+        vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
+        channel.withdrawToWithSig(buyer, address(channel), 0, sigDeadline, sig);
+        require(channel.credit(buyer) == credit && credit != 0, "credit kept");
+    }
+
+    /// @dev Under EIP-7702 a delegated account's code is 0xef0100 and the delegate's address.
+    function testEIP7702DelegatedBuyerOpensClaimsAndWithdraws() public {
+        vm.etch(buyer, abi.encodePacked(hex"ef0100", address(new RevertingERC1271Wallet())));
+        require(buyer.code.length == 23, "delegation designator");
+        // The delegate's code is never asked for anything.
+        vm.expectCall(buyer, "", 0);
+
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        token.mint(buyer, 20_000);
+        vm.startPrank(buyer);
+        token.approve(address(channel), 10_000);
+        bytes32 direct = channel.open(bytes32("7702"), terms, 10_000);
+        vm.stopPrank();
+
+        uint256 sigDeadline = block.timestamp + 300;
+        bytes memory openSig = _sign(
+            BUYER_KEY, channel.openChannelDigest(buyer, bytes32("7702-sig"), terms, 10_000, 0, sigDeadline)
+        );
+        vm.prank(buyer);
+        token.approve(address(channel), 10_000);
+        channel.openChannelWithPermit(
+            buyer, bytes32("7702-sig"), terms, 10_000, 0, sigDeadline, openSig, sigDeadline, 27, 0, 0
+        );
+
+        DeliveryChannel.Entry memory e = _makeEntry(
+            direct, bytes32("one"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
+        DeliveryChannel.Entry[] memory batch = new DeliveryChannel.Entry[](1);
+        batch[0] = _makeEntry(
+            direct, bytes32("two"), [uint32(0), 0, 1_000, 0], 1_500, deadline, BUYER_KEY, METER_KEY, new bytes(64), RELEASE
+        );
+        require(channel.settleMany(batch) == 1, "batch claim");
+
+        vm.warp(deadline);
+        channel.close(direct);
+        address recipient = address(0xCAFE);
+        bytes memory wSig = _sign(BUYER_KEY, channel.withdrawToDigest(buyer, recipient, 0, block.timestamp));
+        uint256 amount = channel.withdrawToWithSig(buyer, recipient, 0, block.timestamp, wSig);
+        require(amount == 7_600 && token.balanceOf(recipient) == 7_600, "withdrawn by signature");
+    }
+
+    function testOnlyAnExactDelegationCountsAsAKey() public {
+        BilateralChannel.Terms memory terms = _terms(PROVIDER, meter);
+        // As long as a delegation, and one byte of ordinary code. EIP-3541 and Foundry refuse other 0xef code.
+        bytes[2] memory codes = [abi.encodePacked(hex"600100", address(this)), bytes(hex"00")];
+        for (uint256 i; i < codes.length; ++i) {
+            vm.etch(buyer, codes[i]);
+            vm.prank(buyer);
+            vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+            channel.open(bytes32("not-7702"), terms, 1);
+            vm.expectRevert(BilateralChannel.InvalidAuthMode.selector);
+            channel.openChannelWithPermit(buyer, bytes32("not-7702"), terms, 1, 0, block.timestamp, "", 0, 27, 0, 0);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // H-4 Regression: EIP-7702 Delegation TOCTOU Immunity
     // -------------------------------------------------------------------------
 
@@ -938,6 +1033,31 @@ contract DeliveryChannelTest {
         channel.claimFromBatch(
             eHigh.channel, eHigh.ceiling, eHigh.validUntil, eHigh.voucher, eHigh.receipt, eHigh.witness, eHigh.encrypted, eHigh.release
         );
+    }
+
+    /// @dev Mirrors `_estimate_entry_gas` + the batch minimum in timp/keeper.py. Below this
+    ///      limit `settleMany` skips the first valid row for lack of gas.
+    function testKeeperBatchGasSettlesEveryRow() public {
+        uint256[4] memory sizes = [uint256(1_000), 8_000, 16_000, 32_768];
+        for (uint256 s; s < sizes.length; ++s) {
+            uint256 per = 280_000 + sizes[s] * 32 + 130 * 16;
+            uint256 n = 8;
+            while (50_000 + n * per > 6_000_000) --n;
+            DeliveryChannel.Entry[] memory e = new DeliveryChannel.Entry[](n);
+            bytes memory pkg = new bytes(sizes[s]);
+            for (uint256 j; j < pkg.length; ++j) pkg[j] = 0xab;
+            for (uint256 i; i < n; ++i) {
+                e[i] = _makeEntry(
+                    first, keccak256(abi.encode("gas", s, i)), [uint32(0), 0, 100, 0], 200, deadline,
+                    BUYER_KEY, METER_KEY, pkg, RELEASE
+                );
+            }
+            bytes memory cd = abi.encodeCall(channel.settleMany, (e));
+            uint256 intrinsic = 21_000;
+            for (uint256 j; j < cd.length; ++j) intrinsic += cd[j] == 0 ? 4 : 16;
+            (bool ok, bytes memory r) = address(channel).call{gas: 100_000 + n * per - intrinsic}(cd);
+            require(ok && abi.decode(r, (uint256)) == n, "keeper batch gas skipped a valid row");
+        }
     }
 
     function testL1SettleManyBoundsAndLargePackageReserve() public {
@@ -1466,11 +1586,11 @@ contract DeliveryChannelTest {
         channel.claim(e.channel, e.ceiling, e.validUntil, e.voucher, e.receipt, e.witness, e.encrypted, e.release);
         require(channel.credit(PROVIDER) == actual, "fuzz credit accrued");
 
-        if (recipient == address(0)) {
+        if (recipient == address(0) || recipient == address(channel)) {
             vm.prank(PROVIDER);
             vm.expectRevert(BilateralChannel.InvalidIdentity.selector);
             channel.withdrawTo(recipient);
-            require(channel.credit(PROVIDER) == actual, "fuzz credit preserved on zero recipient");
+            require(channel.credit(PROVIDER) == actual, "fuzz credit preserved on refused recipient");
             return;
         }
 
@@ -1479,11 +1599,7 @@ contract DeliveryChannelTest {
         channel.withdrawTo(recipient);
 
         require(channel.credit(PROVIDER) == 0, "fuzz credit zeroed");
-        if (recipient == address(channel)) {
-            require(token.balanceOf(recipient) == recipientBefore, "self-transfer keeps escrow balance");
-        } else {
-            require(token.balanceOf(recipient) == recipientBefore + actual, "fuzz recipient credited");
-        }
+        require(token.balanceOf(recipient) == recipientBefore + actual, "fuzz recipient credited");
 
         vm.prank(PROVIDER);
         vm.expectRevert(BilateralChannel.NothingToWithdraw.selector);
@@ -1915,9 +2031,17 @@ contract DeliveryChannelHandler {
     uint256 private totalMinted;
     uint256 private saltNonce;
 
+    function _deploy(ChannelToken asset) internal virtual returns (DeliveryChannel) {
+        return new DeliveryChannel(asset);
+    }
+
+    function _otherCredit() internal view virtual returns (uint256) {
+        return 0;
+    }
+
     constructor() {
         token = new MockUSDC();
-        channel = new DeliveryChannel(ChannelToken(address(token)));
+        channel = _deploy(ChannelToken(address(token)));
         buyers[0] = vm.addr(BUYER_BASE_KEY);
         buyers[1] = vm.addr(BUYER_BASE_KEY + 1);
 
@@ -2055,7 +2179,7 @@ contract DeliveryChannelHandler {
 
         uint256 totalUnclaimedCredits =
             channel.credit(buyers[0]) + channel.credit(buyers[1]) + channel.credit(providers[0])
-                + channel.credit(providers[1]);
+                + channel.credit(providers[1]) + _otherCredit();
 
         uint256 totalPartyBalances =
             token.balanceOf(buyers[0]) + token.balanceOf(buyers[1]) + token.balanceOf(providers[0])
