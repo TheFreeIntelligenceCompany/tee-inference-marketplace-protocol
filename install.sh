@@ -5,7 +5,7 @@
 #
 # Safe to re-run. Installs only inside your home directory (no sudo) and never
 # creates or modifies any wallet files:
-#   ~/.timp-demo/protocol/.venv   Python venv with `timp[dcap]` and `nvattest`
+#   ~/.timp-demo/protocol/.venv   Python venv with `timp-protocol[dcap]` and `nvattest`
 #   ~/.local/bin/nvattest         (symlink/copy for standalone CLI use)
 set -euo pipefail
 
