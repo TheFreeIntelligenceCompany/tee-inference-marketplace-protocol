@@ -66,7 +66,7 @@ python -m http.server 8000 --bind 127.0.0.1 --directory website
 
 Then open `http://127.0.0.1:8000`. For a real market, let the indexer write to `--out website/market.json`.
 
-- **Another address for the file.** Change `<meta name="market-data">` in `index.html`. If it is on another
+- **Another address for the file.** Change `<meta name="market-data">` in `market.html`. If it is on another
   server, also add that server to `connect-src` in the Content-Security-Policy above it. That server must allow the page with
   `Access-Control-Allow-Origin`. The address is not a parameter of the link: a stranger could then
   send people to this page with their own contract addresses in the commands.
