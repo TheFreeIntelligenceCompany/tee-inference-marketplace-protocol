@@ -27,7 +27,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 step "Fetching TIMP Hermes plugins ($REPO_REF)"
 git clone --depth 1 --branch "$REPO_REF" --filter=blob:none --sparse "$REPO_URL" "$TMP/repo" >/dev/null 2>&1
-git -C "$TMP/repo" sparse-checkout set plugins/hermes install.sh >/dev/null 2>&1
+git -C "$TMP/repo" sparse-checkout set plugins/hermes >/dev/null 2>&1
 
 step "Installing plugins into $PLUGINS_DIR"
 mkdir -p "$PLUGINS_DIR"
