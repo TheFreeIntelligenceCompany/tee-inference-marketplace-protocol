@@ -634,6 +634,9 @@ def verify_measurement_allowlist(entry: ProviderEntry, report: Mapping[str, Any]
 class ProviderRegistry:
     """Thread-safe provider discovery registry with health failover and allowlist checks."""
 
+    # True when entries come from strangers, so any provider fault moves the buyer on.
+    open_market = False
+
     def __init__(
         self,
         entries: Sequence[ProviderEntry] = (),
@@ -646,6 +649,10 @@ class ProviderRegistry:
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
         self._lock = threading.RLock()
         self._unhealthy_until: dict[str, float] = {}
+
+    def check_url(self, model: str, url: str) -> ProviderEntry:
+        """Check one address that the buyer chose. Only an open market can do this."""
+        raise NotImplementedError
 
     @property
     def entries(self) -> list[ProviderEntry]:
@@ -862,6 +869,13 @@ class ProviderRegistry:
                 self._unhealthy_until.pop(key, None)
             else:
                 self._unhealthy_until[key] = self._clock() + float(ttl_s)
+
+    def provider_failed(self, entry: ProviderEntry, new_keys: bool = False) -> None:
+        """Record a fault during a request. `new_keys` means that the machine has other keys than `entry`."""
+        self.mark_unhealthy(entry.url)
+
+    def close(self) -> None:
+        """Release what the registry holds open."""
 
     def mark_healthy(self, url: str) -> None:
         """Clear any unhealthy mark for a provider URL immediately."""

@@ -1,0 +1,11 @@
+{
+  "name": "timp-web-chat-test",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test web-chat.test.mjs" },
+  "devDependencies": {
+    "ethers": "6.13.5",
+    "libsodium-wrappers": "0.7.15",
+    "playwright": "1.62.0"
+  }
+}

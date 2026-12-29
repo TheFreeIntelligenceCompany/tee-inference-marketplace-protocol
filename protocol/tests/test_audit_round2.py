@@ -34,6 +34,7 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from fake_sse import sse
 from coincurve import PrivateKey as SigningKey
 from eth_utils import keccak
 from nacl.public import PrivateKey as X25519PrivateKey
@@ -45,7 +46,7 @@ from timp.buyer import (
     default_provider_infer,
     verify_provider_tls_attestation,
 )
-from timp.enclave import DstackTdxSigner, LocalDevSigner, REPORT_DATA_SCHEME_V1
+from timp.enclave import DstackTdxSigner, LocalDevSigner, REPORT_DATA_SCHEME
 from timp.keeper import KeeperService, _CycleGasBudget
 from timp.provider import (
     AdmissionJournal,
@@ -419,7 +420,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                     allow_unverified_dev_attestation=True,
                 )
                 self.assertEqual(spki, server.tls_pubkey_sha256)
-                self.assertEqual(report["report_data_scheme"], REPORT_DATA_SCHEME_V1)
+                self.assertEqual(report["report_data_scheme"], REPORT_DATA_SCHEME)
                 self.assertEqual(report["tls_pubkey_sha256"], "0x" + spki.hex())
 
                 # 2. Real HTTPS inference succeeds when expected_spki_sha256 matches
@@ -967,14 +968,17 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                 v_exp_8453, _ = w.authorize_job(ch_b, ceiling=100, valid_until=now + 50)
 
                 class _FakePaidFn:
+                    def __init__(self, paid: bool) -> None:
+                        self.paid = paid
+
                     def call(self, block_identifier: Any = None) -> bool:
-                        return False
+                        return self.paid
 
                 class _FakeContract:
                     class functions:
                         @staticmethod
                         def paidJob(ch: bytes, jb: bytes) -> _FakePaidFn:
-                            return _FakePaidFn()
+                            return _FakePaidFn(jb == voucher_a.job)  # A settled job stays paid.
 
                 class _FakeEth:
                     chain_id = 31337
@@ -1009,7 +1013,7 @@ class TestDaybreakAuditRound2(unittest.TestCase):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 _ = self.rfile.read(length)
-                body = json.dumps(
+                body = sse(
                     {
                         "id": "chatcmpl-wrong",
                         "object": "chat.completion",
@@ -1023,9 +1027,9 @@ class TestDaybreakAuditRound2(unittest.TestCase):
                         ],
                         "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
                     }
-                ).encode("utf-8")
+                )
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

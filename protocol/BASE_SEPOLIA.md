@@ -241,6 +241,9 @@ export TIMP_PROXY_TOKEN="$TIMP_PROXY_TOKEN"
 uv run --project protocol python -m timp.buyer proxy \
   --db ./timp-data/buyer.db \
   --reader-key-file ./timp-data/reader.key \
+  --chain-id 84532 \
+  --contract "$TIMP_CONTRACT_ADDRESS" \
+  --provider-url "https://127.0.0.1:8788" \
   --host 127.0.0.1 \
   --port 8787 \
   --reconcile-rpc "$TIMP_RPC_URL" \

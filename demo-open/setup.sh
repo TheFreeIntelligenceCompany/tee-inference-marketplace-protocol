@@ -13,6 +13,9 @@ set -euo pipefail
 
 PROTOCOL_TAR_URL="${TIMP_PROTOCOL_TAR_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.1.0-timp/timp-protocol-v0.1.0.tar.gz}"
 NC_RELEASE_URL="${TIMP_NC_RELEASE_URL:-https://github.com/TheFreeIntelligenceCompany/nanocode-timp/releases/download/v0.1.0-timp/nc-timp-darwin-arm64.tar.gz}"
+PROTOCOL_SHA256="${TIMP_PROTOCOL_SHA256:-e42cdce56db78c447bcf7331006ab1adf429d0fac807bc8d0eac96024bbdea4f}"
+NC_SHA256="${TIMP_NC_SHA256:-66467dd862239df10411d3be7b0856cd9a93d3c59131de1c6edd1b28e5f5564d}"
+UV_VERSION=0.14.0
 INSTALL_DIR="${TIMP_OPEN_DIR:-$HOME/.timp}"
 BIN_DIR="$HOME/.local/bin"
 LAUNCHER="$BIN_DIR/timp-open"
@@ -29,41 +32,59 @@ ARCH="$(uname -m)"
 [[ "$OS" == Darwin || "$OS" == Linux ]] || die "macOS or Linux is required (detected: $OS)."
 
 command -v curl >/dev/null 2>&1 || die "curl is required (install it with your OS package manager)."
+command -v lsof >/dev/null 2>&1 || die "lsof is required (install it with your OS package manager)."
+
+sha256_of() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
+# fetch_checked URL SHA256 FILE
+fetch_checked() {
+  curl -fsSL "$1" -o "$3" || die "could not download $1. Check your internet connection."
+  [[ "$(sha256_of "$3")" == "$2" ]] || die "$1 does not match the expected SHA-256. Nothing from it was installed."
+}
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Sets UV_BIN to exactly uv $UV_VERSION, kept inside the install folder.
+install_uv() {
+  local target sum dir="$INSTALL_DIR/uv-$UV_VERSION"
+  UV_BIN="$dir/uv"
+  [[ -x "$UV_BIN" ]] && return 0
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)  target=aarch64-apple-darwin;      sum=9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1 ;;
+    Darwin-x86_64) target=x86_64-apple-darwin;       sum=07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45 ;;
+    Linux-x86_64)  target=x86_64-unknown-linux-gnu;  sum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu; sum=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
+    *) die "no uv $UV_VERSION build is pinned for $(uname -s) $(uname -m)." ;;
+  esac
+  fetch_checked "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$target.tar.gz" "$sum" "$TMP_DIR/uv.tar.gz"
+  mkdir -p "$dir"
+  tar -xzf "$TMP_DIR/uv.tar.gz" -C "$dir" --strip-components=1
+}
 
 mkdir -p "$BIN_DIR" "$WALLET_DIR"
 
 # --- 1. TIMP verifying proxy + CLI -----------------------------------------
 step "1/3 Installing open-source TIMP verifying proxy & CLI (with Intel TDX DCAP verifier)"
-UV_BIN="$(command -v uv || true)"
-if [[ -z "$UV_BIN" ]]; then
-  echo "Installing uv (Python package manager) into $BIN_DIR ..."
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$BIN_DIR" UV_NO_MODIFY_PATH=1 sh
-  UV_BIN="$BIN_DIR/uv"
-fi
-[[ -x "$UV_BIN" ]] || die "uv could not be installed. See https://docs.astral.sh/uv/ and re-run."
+fetch_checked "$PROTOCOL_TAR_URL" "$PROTOCOL_SHA256" "$TMP_DIR/timp-protocol.tar.gz"
+install_uv
+tar -xzf "$TMP_DIR/timp-protocol.tar.gz" -C "$INSTALL_DIR"
 
-tmp_proto="$(mktemp /tmp/timp-protocol.XXXXXX.tar.gz)"
-curl -fsSL "$PROTOCOL_TAR_URL" -o "$tmp_proto" \
-  || { rm -f "$tmp_proto"; die "could not download TIMP protocol tarball from $PROTOCOL_TAR_URL. Check your internet connection."; }
-tar -xzf "$tmp_proto" -C "$INSTALL_DIR"
-rm -f "$tmp_proto"
-
-(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap) \
+# This release has no lock file, so take no Python package that is newer than this script.
+(cd "$INSTALL_DIR/protocol" && "$UV_BIN" sync --quiet --extra dcap --exclude-newer 2026-12-24) \
   || die "the Python environment in $INSTALL_DIR/protocol could not be built (see the uv error above)."
 
 # --- 2. Optional nanocode terminal harness (nc-timp) -----------------------
 step "2/3 Installing nc-timp (open-source nanocode terminal harness, optional)"
 NC_BIN=""
 if [[ "$OS" == Darwin && "$ARCH" == arm64 ]]; then
-  tmp_tar="$(mktemp /tmp/nc-timp.XXXXXX.tar.gz)"
-  if curl -fsSL "$NC_RELEASE_URL" -o "$tmp_tar" && tar -xzf "$tmp_tar" -C "$BIN_DIR" nc-timp; then
+  if curl -fsSL "$NC_RELEASE_URL" -o "$TMP_DIR/nc-timp.tar.gz"; then
+    [[ "$(sha256_of "$TMP_DIR/nc-timp.tar.gz")" == "$NC_SHA256" ]] || die "$NC_RELEASE_URL does not match the expected SHA-256. Nothing from it was installed."
+    tar -xzf "$TMP_DIR/nc-timp.tar.gz" -C "$BIN_DIR" nc-timp
     chmod +x "$BIN_DIR/nc-timp"
     NC_BIN="$BIN_DIR/nc-timp"
     echo "Installed nc-timp -> $NC_BIN"
   else
     echo "Note: could not download prebuilt nc-timp binary; continuing with standalone TIMP CLI + OpenAI proxy." >&2
   fi
-  rm -f "$tmp_tar"
 else
   echo "Prebuilt nc-timp binary is currently macOS arm64; skipping (standalone TIMP CLI + OpenAI proxy work everywhere)."
 fi
@@ -80,12 +101,25 @@ key_path = pathlib.Path(sys.argv[1])
 key_path.parent.mkdir(parents=True, exist_ok=True)
 if key_path.exists():
     raw = key_path.read_text().strip()
+    digits = raw[2:] if raw.startswith("0x") else raw
+    if 0 < len(digits) < 64:
+        # An earlier setup dropped leading zeros. Keep that file and write the full key.
+        backup = os.open(str(key_path) + ".orig", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(backup, "w") as f:
+            f.write(raw + "\n")
+        raw = "0x" + digits.zfill(64)
+        tmp = str(key_path) + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(raw + "\n")
+        os.replace(tmp, key_path)
     acct = Account.from_key(raw)
 else:
     acct = Account.create()
     fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write("0x" + acct.key.hex().lstrip("0x") + "\n")
+        f.write("0x" + bytes(acct.key).hex() + "\n")
+    if Account.from_key(key_path.read_text().strip()).address != acct.address:
+        raise SystemExit("the wallet key could not be read back from " + str(key_path))
 print(acct.address)
 PY
 )" || die "could not create or read local wallet at $WALLET_KEY."
@@ -108,15 +142,22 @@ export TIMP_CONTRACT_ADDRESS="${TIMP_CONTRACT_ADDRESS:-0xA54538446Add7a6cCbb6208
 export TIMP_PROVIDERS="${TIMP_PROVIDERS:-https://536e8313ae69369f7a81b091726fb51cc9e44172-8788s.dstack-pha1-use1.phala.network}"
 export TIMP_EXPECTED_CHAIN_ID="${TIMP_EXPECTED_CHAIN_ID:-84532}"
 export TIMP_CONFIRMATIONS="${TIMP_CONFIRMATIONS:-16}"
-export TIMP_PROXY_TOKEN="${TIMP_PROXY_TOKEN:-timp-local}"
+# A random token of this install. Only this user can read the file.
+TOKEN_FILE="$HOME/.timp/proxy.token"
+if [[ ! -s "$TOKEN_FILE" ]]; then
+  (umask 077; mkdir -p "$HOME/.timp"; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$TOKEN_FILE")
+fi
+chmod 600 "$TOKEN_FILE"
+export TIMP_PROXY_TOKEN="$(cat "$TOKEN_FILE")"
+PIDFILE="$INSTALL_DIR/proxy-$PORT.pid"
 PINNED='{"mrtd":["83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97"],"rtmr3":["5d1efa3e2a1d34f2e867c85cb946d20c0b8d7586fa331558274a275e4934970dfe2dc0c2cc5dda3c94ab952aacc46f3b"]}'
 export TIMP_EXPECTED_MEASUREMENTS="${TIMP_EXPECTED_MEASUREMENTS:-$PINNED}"
 export TIMP_PYTHON="$INSTALL_DIR/protocol/.venv/bin/python3"
-export TIMP_PROXY_URL="http://127.0.0.1:$PORT/v1"
-export TIMP_API_KEY="$TIMP_PROXY_TOKEN"
 
 timp() { local cmd="$1"; shift; (cd "$INSTALL_DIR/protocol" && exec "$TIMP_PYTHON" -m timp "$cmd" --private-key-file "$KEY" "$@"); }
-proxy_up() { curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q timp-autopilot-proxy; }
+# Only a proxy that this launcher started is used: another listener must never get the token.
+our_proxy() { local pid; pid="$(cat "$PIDFILE" 2>/dev/null)" && lsof -nP -a -p "$pid" -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
+proxy_up() { our_proxy && curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q timp-autopilot-proxy; }
 port_busy() { curl --noproxy '*' -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; }
 
 wallet_addr() {
@@ -158,12 +199,13 @@ cleanup() { [[ -n "$PROXY_PID" ]] && kill "$PROXY_PID" 2>/dev/null || true; }
 start_proxy() {
   if proxy_up; then return 0; fi
   if port_busy; then
-    echo "Port $PORT is used by another program. Pick another port: TIMP_PORT=8790 ~/.local/bin/timp-open" >&2
+    echo "Port $PORT is used by a program that timp-open did not start. Pick another port: TIMP_PORT=8790 ~/.local/bin/timp-open" >&2
     exit 1
   fi
   echo "Starting verifying proxy on 127.0.0.1:$PORT (pinning H200 TDX measurements)..." >&2
   (cd "$INSTALL_DIR/protocol" && exec "$TIMP_PYTHON" -m timp up --private-key-file "$KEY" --port "$PORT") >"$LOG" 2>&1 &
   PROXY_PID=$!
+  echo "$PROXY_PID" >"$PIDFILE"
   for _ in $(seq 1 60); do
     proxy_up && return 0
     if ! kill -0 "$PROXY_PID" 2>/dev/null; then
@@ -189,6 +231,7 @@ run_nc() {
   check_funds
   trap cleanup EXIT INT TERM
   start_proxy
+  export TIMP_PROXY_URL="http://127.0.0.1:$PORT/v1" TIMP_API_KEY="$TIMP_PROXY_TOKEN"
   OPENAI_BASE_URL="http://127.0.0.1:$PORT/v1" OPENAI_API_KEY="$TIMP_PROXY_TOKEN" \
     "$NC_BIN" "$@"
 }
@@ -200,6 +243,7 @@ timp-open: Zero-FreePi open-source TIMP + live confidential H200 (Qwen/Qwen4-35B
   timp-open verify             Cryptographically verify H200 TDX quote & TLS pin (no tokens needed!)
   timp-open "your question"    Send one verified prompt directly to the H200
   timp-open nc                 Open the nanocode (nc-timp) terminal coding agent
+  timp-open token              Print the API key of the local proxy
   timp-open up                 Run OpenAI-compatible proxy at http://127.0.0.1:8787/v1
   timp-open wallet             Show your Base Sepolia wallet address & faucet links
   timp-open status             Show ETH/USDC balances, active channels, and proxy status
@@ -228,9 +272,6 @@ print(json.dumps({
     "provider_url": url,
     "meter_address": report.get("meter_address"),
     "tls_spki_sha256": "0x" + pin.hex(),
-    "tdx_quote_collected": report.get("tdx_quote_collected"),
-    "gpu_collected": (report.get("gpu_evidence") or {}).get("collected"),
-    "tdx_gpu_report_data_match": report.get("report_data") == (report.get("gpu_evidence") or {}).get("nonce"),
 }, indent=2))
 PY
   )
@@ -240,7 +281,13 @@ case "${1:-}" in
   ""|help|-h|--help)  usage ;;
   verify)             verify_enclave ;;
   nc|nanocode)        shift; run_nc "$@" ;;
-  up)                 shift; timp up --port "$PORT" "$@" ;;
+  token)              echo "$TIMP_PROXY_TOKEN" ;;
+  up)
+    shift
+    if port_busy; then echo "Port $PORT is already in use." >&2; exit 1; fi
+    cd "$INSTALL_DIR/protocol"
+    echo $$ >"$PIDFILE"   # exec keeps this process ID
+    exec "$TIMP_PYTHON" -m timp up --private-key-file "$KEY" --port "$PORT" "$@" ;;
   wallet|fund)
     addr="$(wallet_addr)"
     echo "Wallet address: $addr"
@@ -256,7 +303,7 @@ case "${1:-}" in
     ;;
   proof)
     if ! proxy_up; then echo "Start the proxy first: ~/.local/bin/timp-open up" >&2; exit 1; fi
-    curl --noproxy '*' -fsS -H "Authorization: Bearer $TIMP_PROXY_TOKEN" "http://127.0.0.1:$PORT/timp/proof"
+    printf 'Authorization: Bearer %s\n' "$TIMP_PROXY_TOKEN" | curl --noproxy '*' -fsS -H @- "http://127.0.0.1:$PORT/timp/proof"
     echo ""
     ;;
   reclaim|models|mcp) cmd="$1"; shift; timp "$cmd" "$@" ;;

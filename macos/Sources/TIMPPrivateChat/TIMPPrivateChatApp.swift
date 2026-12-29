@@ -26,9 +26,8 @@ struct TIMPPrivateChatApp: App {
                 .onAppear {
                     let vm = viewModel
                     appDelegate.onTerminate = { [weak vm] in
-                        Task { @MainActor in
-                            vm?.shutdown()
-                        }
+                        // Not a queued task: the process exits before one would run.
+                        MainActor.assumeIsolated { vm?.shutdown() }
                     }
                 }
                 .task {

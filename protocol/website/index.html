@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Freepi Inference Market</title>
+  <meta name="description" content="Ask a private question. An open market where your own computer checks the machine before it sends a word.">
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="stylesheet" href="home.css">
+  <script src="flow.js" defer></script>
+  <script src="home.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar wrap">
+    <a class="brand" href="#main"><img src="logo.svg" alt="" width="28" height="28"><span>Freepi</span><span class="prod">Inference Market</span></a>
+    <nav aria-label="Pages">
+      <a href="market.html">Market</a>
+      <a href="docs/index.html">Docs</a>
+      <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" rel="noopener noreferrer">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <div class="wrap hero">
+      <p class="mark">Beta, open now on Base</p>
+      <h1>Ask a private question.</h1>
+      <p class="lede">An open market for AI answers. Your computer checks the machine first: the processor, the graphics card and the software it runs. Only then does it send a word, sealed so that only that machine can read it.</p>
+      <p class="row"><a class="pill" href="docs/quickstart.html">Ask your first question</a><a class="pill line" href="docs/sell.html">Sell answers</a></p>
+    </div>
+
+    <section class="stage" aria-label="How a question becomes a payment">
+      <div class="picture">
+        <canvas id="flow" role="img" aria-label="Blue threads run from people on the left into machines in the middle. One machine is closed, and its threads stop before it. Orange threads leave the open machines, pass through one point and spread out to the machines' owners."></canvas>
+      </div>
+      <ol class="wrap stations" id="stations">
+        <li data-at="0.45"><h2>You ask</h2><p>Your words are locked on your own computer. The blue threads are sealed all the way.</p></li>
+        <li data-at="1"><h2>A machine proves itself</h2><p>It shows signed proof of its hardware and software. If the proof fails, nothing is sent.</p></li>
+        <li data-at="1.5"><h2>A keeper claims the pay</h2><p>The answer comes back to you, and a program takes the bill to the blockchain.</p></li>
+        <li data-at="1.95"><h2>The owner is paid</h2><p>In USDC. What you did not use comes back to you.</p></li>
+      </ol>
+      <p class="wrap row"><button class="pill line" id="follow" type="button" hidden>Follow one question</button><button class="quiet-btn" id="pause" type="button" hidden>Pause</button></p>
+    </section>
+
+    <section class="wrap" aria-labelledby="typo-h">
+      <h2 id="typo-h">Typo, on a private model</h2>
+      <p class="intro">Typo is our coding agent for the terminal. Here it finds two bugs, fixes them and runs the tests. The model was on a machine from the market, and the four answers cost $0.0044, paid on Base.</p>
+      <figure><img src="img/typo-session.png" width="1773" height="1657" loading="lazy" alt="Typo reads a failing test, edits ledger.py and reports that both tests pass."></figure>
+      <p class="row"><a class="pill line" href="docs/typo.html">Set up Typo</a></p>
+    </section>
+
+    <section class="wrap" aria-labelledby="ways-h">
+      <h2 id="ways-h">Three ways in</h2>
+      <div class="ways">
+        <div><h3>Ask</h3><p>One command in the terminal finds a machine that passes, asks it, and pays.</p><p><a href="docs/quickstart.html">Your first question</a></p></div>
+        <div><h3>Build</h3><p>Run a small proxy and point any program with an OpenAI setting at it.</p><p><a href="docs/api.html">Use it from any program</a></p></div>
+        <div><h3>Sell</h3><p>Rent an NVIDIA H200 on Phala, set your price, lock a bond and list it.</p><p><a href="docs/sell.html">List a machine</a></p></div>
+      </div>
+    </section>
+
+    <section class="wrap" aria-labelledby="proof-h">
+      <h2 id="proof-h">Your computer decides</h2>
+      <p class="intro">Anybody can list a machine, so a listing proves nothing. Your own program checks the machine before it sends anything, against a list of hardware and software that you hold. It refuses one that fails, or one that charges more than it advertised.</p>
+      <p class="intro"><a href="docs/checks.html">What the check proves, and what it does not</a></p>
+    </section>
+  </main>
+
+  <footer class="wrap"><p>Freepi. Runs on the open TIMP protocol.</p></footer>
+</body>
+</html>

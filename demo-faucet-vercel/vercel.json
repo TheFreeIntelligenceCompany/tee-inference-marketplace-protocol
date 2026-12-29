@@ -1,12 +1,10 @@
 {
   "functions": {
     "api/relay.js": {
-      "maxDuration": 60
+      "maxDuration": 180
     }
   },
   "rewrites": [
-    { "source": "/healthz", "destination": "/api/healthz" },
-    { "source": "/drip", "destination": "/api/drip" },
     { "source": "/relay/:path*", "destination": "/api/relay?path=:path*" }
   ]
 }

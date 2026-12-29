@@ -25,7 +25,7 @@ struct ChatView: View {
             composerBar
         }
         .background(bg)
-        .navigationTitle(viewModel.attestation.modelId)
+        .navigationTitle(TIMPConfig.defaultModel)
         .navigationSubtitle("Phala Intel TDX · NVIDIA H200 · Local-only history")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {

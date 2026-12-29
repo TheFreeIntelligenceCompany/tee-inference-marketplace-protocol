@@ -130,7 +130,7 @@ def test_quote_above_listed_price_or_buyer_cap_is_not_funded() -> None:
 # --- funding ---------------------------------------------------------------
 
 
-def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
+def test_interrupted_open_is_adopted_and_counts_as_locked(tmp_path) -> None:
     with _live_stack() as stack:
         key, addr = stack.fund_buyer(1_000_000)
         cfg = TimpConfig(
@@ -155,13 +155,9 @@ def test_interrupted_open_is_adopted_and_budget_is_cumulative(tmp_path) -> None:
             assert channel.deposit == deposited
             assert before - balance() == deposited, "retry must not deposit twice"
 
-            # Only the spent part of an expired channel counts against the budget.
-            spent = deposited // 4
-            with (
-                mock.patch.object(client._wallet, "channel_capacity", return_value=deposited - spent),
-                mock.patch("timp.client.time.time", return_value=channel.deadline + 1),
-            ):
-                assert client._committed_budget() == spent
+            # An expired channel counts with what it still holds: here everything, until it is reclaimed.
+            with mock.patch("timp.client.time.time", return_value=channel.deadline + 1):
+                assert client._committed_budget() == deposited
 
 
 def _open_but_do_not_adopt(client) -> int:
@@ -229,7 +225,11 @@ def test_unadopted_channel_closed_by_someone_else_is_refunded(tmp_path) -> None:
             assert result.errors == []
             assert result.withdrawn_micro_usdc == deposited
             assert client._get_usdc_balance() == start
-            assert client._unfinished_opens() == [] and client._committed_budget() == 0
+            assert client._unfinished_opens() == []
+            # Only the node's clock passed the deadline, so the deposit still counts until the local one does.
+            assert client._committed_budget() == deposited
+            with mock.patch("time.time", return_value=time.time() + 700):
+                assert client._committed_budget() == 0
 
 
 def test_reclaim_continues_when_an_earlier_open_is_unresolved(tmp_path) -> None:
@@ -348,6 +348,23 @@ def test_unchanged_stuck_batch_resumes_and_refused_replacement_keeps_the_old_tx(
     with pytest.raises(TimeExhausted):
         keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
     assert sent[-1]["nonce"] == 7 and sent[-1]["maxFeePerGas"] > old.max_fee
+
+
+def test_dropped_batch_is_sent_again_at_todays_fees_without_a_bump() -> None:
+    keeper, sent, TimeExhausted = _keeper(7)
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    # Sent at the fee cap; then the node dropped it and the base fee fell.
+    keeper.max_fee_per_gas_wei = sent[0]["maxFeePerGas"]
+    keeper.w3.eth.get_block = lambda _i: {
+        "baseFeePerGas": 100_000_000, "timestamp": int(time.time()), "number": 2, "hash": b"\x99" * 32
+    }
+    keeper._inflight_tx = dataclasses.replace(keeper._inflight_tx, created_at=time.time() - 301)
+    with pytest.raises(TimeExhausted):
+        keeper._broadcast_tx(_Fn(b"\xaa"), 200_000)
+    assert [tx["nonce"] for tx in sent] == [7, 7]
+    assert sent[1]["maxFeePerGas"] < sent[0]["maxFeePerGas"]
+    assert keeper._inflight_tx.bump_count == 0
 
 
 def test_entry_gas_matches_the_formula_checked_against_the_contract() -> None:

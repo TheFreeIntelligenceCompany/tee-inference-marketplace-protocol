@@ -1,0 +1,49 @@
+/* Documentation pages. Colours and base rules come from style.css. */
+body { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }
+.docs .layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 0 56px; align-items: start; }
+.docs main { grid-column: 2; grid-row: 1; padding: 48px 0 80px; min-width: 0; }
+.side { grid-column: 1; grid-row: 1; border: 0; border-radius: 0; padding: 40px 0; }
+.side > summary { display: none; }
+.side nav { display: block; margin: 0; }
+.side p, .toc p { font-size: 12px; color: var(--muted); margin: 24px 0 6px; }
+.side p:first-child, .toc p { margin-top: 0; }
+.side ul, .toc ul { list-style: none; margin: 0; padding: 0; }
+.toc { margin: 0; }
+.docs .side a, .docs .toc a { display: block; min-height: 0; padding: 6px 0; font-size: 14px; line-height: 1.35; text-decoration: none; color: var(--muted); }
+.docs .side a:hover, .docs .toc a:hover, .docs .side a[aria-current="page"], .docs .bar a[aria-current] { color: var(--ink); }
+.docs .side a[aria-current="page"] { border-left: 1px solid var(--ink); margin-left: -13px; padding-left: 12px; }
+.toc { display: none; }
+article { max-width: 720px; }
+article h1 { font-size: clamp(2rem, 4.5vw, 3rem); font-weight: 300; letter-spacing: -.035em; margin: 0 0 24px; }
+article h2 { font-size: 1.6rem; font-weight: 300; letter-spacing: -.03em; border-top: 1px solid var(--line); padding-top: 32px; margin: 48px 0 14px; }
+article h3 { font-size: 1.15rem; font-weight: 400; margin: 28px 0 10px; }
+article pre { margin: 0 0 18px; padding-right: 92px; min-height: 52px; }
+article p code, article li code, article td code { background: var(--wash); border-radius: 4px; padding: 1px 4px; }
+article table { margin: 0 0 24px; }
+article th:first-child { width: 34%; }
+article td { overflow-wrap: anywhere; }
+article figure { margin: 28px 0; }
+article figure img { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; }
+.turn { display: flex; flex-wrap: wrap; gap: 16px; margin: 64px 0 0; max-width: 720px; border-top: 1px solid var(--line); padding-top: 20px; }
+.turn a { display: block; padding: 0; color: var(--ink); font-size: 16px; }
+.turn span { display: block; font-size: 12px; color: var(--muted); }
+.turn .next { margin-left: auto; text-align: right; }
+
+@media (min-width: 1100px) {
+  .docs.wrap { max-width: 1240px; }
+  .docs .layout { grid-template-columns: 220px minmax(0, 1fr) 180px; }
+  .toc { display: block; grid-column: 3; grid-row: 1; position: sticky; top: 0; padding: 56px 0 24px; }
+}
+@media (max-width: 760px) {
+  .docs .layout { display: block; }
+  .docs main { padding-top: 32px; }
+  .side { border-bottom: 1px solid var(--line); padding: 0; }
+  .side > summary { display: block; min-height: 44px; }
+  .side nav { padding-bottom: 16px; }
+  .docs .side a { padding: 11px 0; }
+  .docs .side a[aria-current="page"] { border: 0; margin: 0; padding-left: 0; text-decoration: underline; }
+  /* With two columns the header of the second adds nothing. */
+  article td:nth-child(2):last-child { display: block; text-align: left; }
+  article td:nth-child(2):last-child::before { content: none; }
+  article pre { padding: 48px 16px 16px; }
+}

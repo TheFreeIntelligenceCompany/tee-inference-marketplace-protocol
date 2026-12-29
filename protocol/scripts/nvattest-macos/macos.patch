@@ -1,0 +1,53 @@
+--- a/nv-attestation-sdk-cpp/CMakeLists.txt	2026-12-27 23:53:13
++++ b/nv-attestation-sdk-cpp/CMakeLists.txt	2026-12-27 23:55:12
+@@ -344,7 +344,7 @@
+       "CC=${_EP_CC}"
+       "CFLAGS=${_EP_CFLAGS}"
+       --prefix=${OPENSSL_INSTALL_DIR}
+-      --openssldir=${OPENSSL_INSTALL_DIR}
++      --openssldir=/private/etc/ssl
+       --libdir=lib
+       no-shared
+       no-tests      # Skip ~100+ test binaries — not needed, saves link-time memory
+@@ -354,7 +354,7 @@
+       no-engine     # Disable deprecated ENGINE API — unused with static linking
+       no-dtls       # Disable DTLS — SDK uses TLS only, not UDP-based DTLS
+     BUILD_COMMAND make -j${NVAT_BUILD_JOBS}
+-    INSTALL_COMMAND make install_sw install_ssldirs
++    INSTALL_COMMAND make install_sw
+     BUILD_IN_SOURCE 1
+   )
+ 
+@@ -402,7 +402,7 @@
+   set_target_properties(LibXml2::LibXml2 PROPERTIES
+     IMPORTED_LOCATION "${LIBXML2_INSTALL_DIR}/lib/libxml2.a"
+     INTERFACE_INCLUDE_DIRECTORIES "${LIBXML2_INCLUDE_DIR}"
+-    INTERFACE_LINK_LIBRARIES "ZLIB::ZLIB"
++    INTERFACE_LINK_LIBRARIES "ZLIB::ZLIB;iconv"
+   )
+   add_dependencies(LibXml2::LibXml2 libxml2_external)
+ 
+@@ -471,7 +471,7 @@
+   set_target_properties(CURL::libcurl PROPERTIES
+     IMPORTED_LOCATION "${CURL_INSTALL_DIR}/lib/libcurl.a"
+     INTERFACE_INCLUDE_DIRECTORIES "${CURL_INCLUDE_DIR}"
+-    INTERFACE_LINK_LIBRARIES "OpenSSL::SSL;OpenSSL::Crypto;z;pthread"
++    INTERFACE_LINK_LIBRARIES "OpenSSL::SSL;OpenSSL::Crypto;z;pthread;-framework CoreFoundation;-framework CoreServices;-framework SystemConfiguration"
+   )
+ 
+   find_package(xmlsec REQUIRED)
+@@ -660,12 +660,14 @@
+   COMPONENT Development
+ )
+ 
++if(BUILD_SHARED_LIBS)
+ install(EXPORT nvatTargets
+   FILE nvatTargets.cmake
+   NAMESPACE nvat::
+   DESTINATION ${CMAKE_INSTALL_DATADIR}/cmake/nvat
+   COMPONENT Development
+ )
++endif()
+ 
+ install(FILES
+     cmake/FindLibXml2.cmake

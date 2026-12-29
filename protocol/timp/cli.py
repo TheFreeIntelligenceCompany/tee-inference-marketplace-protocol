@@ -9,41 +9,67 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import csv
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from decimal import Decimal, InvalidOperation
 import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
+import shlex
 import signal
 import sys
 import threading
 import time
 from typing import Any
+import uuid
 
+from eth_account import Account
+from web3 import Web3
+from web3.exceptions import Web3Exception
+
+from timp.alerts import Alerts, setting
 from timp.buyer import (
+    DEFAULT_MAX_TOKENS,
+    BuyerWallet,
+    CollateralError,
+    LocalHTTPHandler,
+    LocalHTTPServer,
     _completion_to_sse_chunks,
     _normalize_bytes32,
     _read_secret_file,
 )
 from timp.client import (
+    _MAX_OUTPUT_TOKENS,
+    ExpiredAuthorizationError,
+    ProviderBusyError,
     IdempotencyConflictError,
     InsufficientBalanceError,
     InsufficientBudgetError,
     InsufficientChannelCapacityError,
-    ProviderInferenceError,
     ProviderNotFoundError,
     TLSPinMismatchError,
     TimpClient,
     TimpClientError,
     TimpConfig,
+    WORTH_RECLAIMING_MICRO_USDC,
+    _load_or_create_reader_key,
+    default_wallet_reader_key,
+    error_text,
+    format_usdc,
+    format_utc,
+    unsupported_field,
 )
+from timp.e2ee import is_e2ee_messages
+from timp.keeper import _NodeConnection
 
 _DEFAULT_DB_PATH = Path.home() / ".timp" / "wallet.db"
 _DEFAULT_READER_KEY_PATH = Path.home() / ".timp" / "reader.key"
 _MAX_PROXY_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB
+_NETWORK_NAMES = {8453: "Base Mainnet", 84532: "Base Sepolia"}
 
 
 # ---------------------------------------------------------------------------
@@ -64,6 +90,25 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
+
+
+def _host_of(netloc: str) -> str:
+    """Return `host` of a Host header, or "" if it is malformed."""
+    match = re.fullmatch(r"(\[[^\[\]]*\]|[^:\[\]]*)(?::\d*)?", netloc.strip())
+    return match[1] if match else ""
+
+
+def _parse_origins(values: Sequence[str]) -> frozenset[str]:
+    """Return exact web origins as browsers send them: scheme, host and port, without a path."""
+    origins = set()
+    for raw in values:
+        value = raw.strip().rstrip("/").lower()
+        if not re.fullmatch(r"[a-z][a-z0-9+.-]*://[^/?#@*\s]+", value):
+            raise ValueError(f"--allow-origin needs an exact origin like https://example.com, not {raw!r}")
+        # Browsers leave out the default port.
+        default = {"https": ":443", "http": ":80"}.get(value.split(":")[0], "")
+        origins.add(value.removesuffix(default))
+    return frozenset(origins)
 
 
 def _env_flag(name: str) -> bool:
@@ -96,7 +141,7 @@ def _resolve_reader_key_config(
         return None, _normalize_bytes32(raw_env.strip(), "TIMP_READER_PRIVATE_KEY")
     if db_path == ":memory:":
         return None, None
-    return _DEFAULT_READER_KEY_PATH, None
+    return default_wallet_reader_key(db_path) or _DEFAULT_READER_KEY_PATH, None
 
 
 def _resolve_proxy_token(
@@ -129,18 +174,42 @@ def _parse_providers(raw: str | None) -> tuple[str, ...]:
     return tuple(p.strip().rstrip("/") for p in source.split(",") if p.strip())
 
 
-def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
-    """Build a `TimpConfig` from parsed CLI arguments and environment variables."""
-    rpc_url = getattr(args, "rpc_url", None) or os.environ.get("TIMP_RPC_URL")
-    if not rpc_url or not str(rpc_url).strip():
-        raise ValueError("--rpc-url or TIMP_RPC_URL environment variable is required")
+def _db_path(args: argparse.Namespace) -> str:
+    return getattr(args, "db", None) or os.environ.get("TIMP_DB_PATH") or str(_DEFAULT_DB_PATH)
 
-    contract = getattr(args, "contract", None) or os.environ.get("TIMP_CONTRACT_ADDRESS")
-    if not contract or not str(contract).strip():
-        raise ValueError("--contract or TIMP_CONTRACT_ADDRESS environment variable is required")
 
+def _confirmations(args: argparse.Namespace) -> int:
+    given = getattr(args, "confirmations", None)
+    return int(given if given is not None else os.environ.get("TIMP_CONFIRMATIONS", "").strip() or 2)
+
+
+def _usd_setting(args: argparse.Namespace, name: str) -> int | None:
+    """Return a dollar amount as micro-USDC, from `--<name>` or `TIMP_<NAME>`."""
+    raw = getattr(args, name, None)
+    if raw is None:
+        raw = os.environ.get(f"TIMP_{name.upper()}", "").strip() or None
+    if raw is None:
+        return None
+    flag = "--" + name.replace("_", "-")
+    usd = float(raw)
+    if not math.isfinite(usd) or usd <= 0:
+        raise ValueError(f"{flag} must be a positive finite number")
+    if round(usd * 1_000_000) <= 0:
+        raise ValueError(f"{flag} must be at least 0.000001 USD (1 micro-USDC)")
+    return round(usd * 1_000_000)
+
+
+def build_config_from_args(
+    args: argparse.Namespace, *, require_provider: bool = False, **overrides: Any
+) -> TimpConfig:
+    """Build a `TimpConfig` from parsed CLI arguments and environment variables.
+
+    `overrides` are `TimpConfig` fields that a program passes itself; they win.
+    """
+    rpc_url = getattr(args, "rpc_url", None) or os.environ.get("TIMP_RPC_URL", "").strip()
+    contract = getattr(args, "contract", None) or os.environ.get("TIMP_CONTRACT_ADDRESS", "").strip()
     providers = _parse_providers(getattr(args, "providers", None))
-    private_key = _resolve_private_key(getattr(args, "private_key_file", None))
+    key_file = getattr(args, "private_key_file", None)
 
     registry_raw = getattr(args, "registry", None)
     registry_path: str | None = None
@@ -163,34 +232,19 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
     if isinstance(registry_signer, str):
         registry_signer = registry_signer.strip() or None
 
-    db_raw = getattr(args, "db", None) or os.environ.get("TIMP_DB_PATH") or str(_DEFAULT_DB_PATH)
+    db_raw = _db_path(args)
     reader_key_path, reader_private_key = _resolve_reader_key_config(
         getattr(args, "reader_key_file", None),
         db_path=str(db_raw),
     )
 
-    budget_usd_raw = getattr(args, "budget_usd", None)
-    if budget_usd_raw is None:
-        env_budget = os.environ.get("TIMP_BUDGET_USD")
-        budget_usd = float(env_budget) if env_budget and env_budget.strip() else 1.0
-    else:
-        budget_usd = float(budget_usd_raw)
-    if not math.isfinite(budget_usd) or budget_usd <= 0:
-        raise ValueError("--budget-usd must be a positive finite number")
-    budget_micro_usdc = round(budget_usd * 1_000_000)
-    if budget_micro_usdc <= 0:
-        raise ValueError("--budget-usd must be at least 0.000001 USD (1 micro-USDC)")
+    budget_micro_usdc = _usd_setting(args, "budget_usd") or 1_000_000
 
     expected_chain_id = getattr(args, "expected_chain_id", None)
     if expected_chain_id is None:
         env_chain = os.environ.get("TIMP_EXPECTED_CHAIN_ID")
         if env_chain and env_chain.strip():
             expected_chain_id = int(env_chain.strip())
-
-    confirmations = getattr(args, "confirmations", None)
-    if confirmations is None:
-        env_conf = os.environ.get("TIMP_CONFIRMATIONS")
-        confirmations = int(env_conf.strip()) if env_conf and env_conf.strip() else 2
 
     env_max_price = os.environ.get("TIMP_MAX_PRICE_PER_1M_USD", "").strip()
     price_cap = (
@@ -234,7 +288,7 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
             reg_entries = [
                 p
                 for p in reg.select_providers(chain_id=expected_chain_id)
-                if p.contract_address.lower() == str(contract).strip().lower()
+                if p.contract_address.lower() == str(contract or "").strip().lower()
                 and not lacks_required_registers(p)
             ]
             mrtds = sorted({p.expected_mrtd for p in reg_entries if p.expected_mrtd})
@@ -253,25 +307,49 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
                     expected_measurements=reg_measurements
                 )
 
-    return TimpConfig(
+    # Settings for a provider's own listing often stay in the environment. They must not get in the
+    # way of a buyer command that names its provider.
+    named = getattr(args, "providers", None) or registry_raw or overrides.get("registry")
+    market_address = getattr(args, "market", None) or (None if named else os.environ.get("TIMP_MARKET_ADDRESS"))
+    market_policy = getattr(args, "market_policy", None) or (None if named else os.environ.get("TIMP_MARKET_POLICY"))
+
+    missing = []  # All of them at once, so that one run tells everything.
+    if not str(rpc_url or "").strip():
+        missing.append("--rpc-url (TIMP_RPC_URL)")
+    if not (overrides.get("private_key") or key_file or os.environ.get("TIMP_BUYER_PRIVATE_KEY", "").strip()):
+        missing.append("--private-key-file (TIMP_BUYER_PRIVATE_KEY)")
+    if not (str(contract or "").strip() or market_policy):
+        missing.append("--contract (TIMP_CONTRACT_ADDRESS) or --market-policy (TIMP_MARKET_POLICY)")
+    if require_provider and not (
+        providers or market_address or market_policy or registry_path or registry_url or overrides.get("registry")
+    ):
+        missing.append("--providers (TIMP_PROVIDERS) or --market-policy (TIMP_MARKET_POLICY)")
+    if missing:
+        raise ValueError(f"missing settings: {'; '.join(missing)}")
+
+    options: dict[str, Any] = dict(
         rpc_url=str(rpc_url).strip(),
-        contract_address=str(contract).strip(),
+        contract_address=str(contract or "").strip(),
         provider_urls=providers,
-        private_key=private_key,
+        private_key=overrides.get("private_key") or _resolve_private_key(key_file),
         db_path=db_raw,
         reader_key_path=reader_key_path,
         reader_private_key=reader_private_key,
         expected_chain_id=expected_chain_id,
         budget_micro_usdc=budget_micro_usdc,
-        confirmations=int(confirmations),
+        daily_micro_usdc=_usd_setting(args, "daily_usd"),
+        confirmations=_confirmations(args),
         attestation_verifier=attestation_verifier,
         allow_unverified_dev_attestation=allow_dev_attestation,
         allow_insecure_http=allow_insecure_http,
         registry_path=registry_path,
         registry_url=registry_url,
         registry_signer=registry_signer,
+        market_address=market_address or None,
+        market_policy=market_policy or None,
         **price_cap,
     )
+    return TimpConfig(**(options | overrides))
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +357,116 @@ def build_config_from_args(args: argparse.Namespace) -> TimpConfig:
 # ---------------------------------------------------------------------------
 
 
-class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
+# Request fields that the proxy reads or that change nothing. Others are accepted and named once.
+_SHARED_FIELDS = frozenset(
+    "model temperature tools tool_choice parallel_tool_calls stream user metadata store stream_options service_tier "
+    "stop n top_p response_format seed presence_penalty frequency_penalty logit_bias logprobs top_logprobs "
+    "modalities functions function_call max_tokens".split()
+)
+_KNOWN_FIELDS = {
+    "chat": _SHARED_FIELDS | {"messages", "max_completion_tokens", "cache_salt"},
+    "responses": _SHARED_FIELDS
+    | {"input", "instructions", "max_output_tokens", "text", "previous_response_id", "background", "conversation"},
+}
+
+
+def _is_function_tool(tool: Any, *, flat: bool = False) -> bool:
+    """A function tool as Chat Completions writes it, or with `flat` also as the Responses API does."""
+    if not isinstance(tool, Mapping) or tool.get("type") != "function":
+        return False
+    function = tool.get("function", tool if flat else None)
+    return (
+        isinstance(function, Mapping)
+        and isinstance(function.get("name"), str)
+        and bool(function["name"])
+        and isinstance(function.get("parameters"), (Mapping, type(None)))
+    )
+
+
+def _is_temperature(value: Any) -> bool:
+    return value is None or (type(value) in (int, float) and 0 <= value <= 2)
+
+
+def _is_chat_text(content: Any) -> bool:
+    """What a provider accepts. It is checked here too, because a deposit comes before the provider is asked."""
+    return content is None or isinstance(content, str) or (
+        isinstance(content, list)
+        and all(
+            isinstance(p, dict) and set(p) == {"type", "text"} and p["type"] == "text" and isinstance(p["text"], str)
+            for p in content
+        )
+    )
+
+
+def _responses_text(content: Any) -> str:
+    """Join the text parts of a Responses API message. Anything else would be paid for and never read."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                kind = part.get("type", "text")
+                part = part.get("refusal" if kind == "refusal" else "text") if kind in _TEXT_PARTS else None
+            if not isinstance(part, str):
+                break
+            parts.append(part)
+        else:
+            return "\n".join(parts)
+    raise ValueError("`input`: only text content is supported")
+
+
+def _responses_messages(raw_input: Any) -> list[dict[str, Any]]:
+    """Convert Responses API `input` to chat messages. Raises ValueError for what would be left out."""
+    if isinstance(raw_input, str):
+        return [{"role": "user", "content": raw_input}]
+    if not isinstance(raw_input, list):
+        return []
+    messages: list[dict[str, Any]] = []
+    for item in raw_input:
+        if not isinstance(item, dict):
+            raise ValueError("`input`: every item must be an object")
+        itype = item.get("type")
+        if itype == "reasoning":  # The model's own earlier thoughts, which a client sends back.
+            continue
+        if itype == "function_call":
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": str(item.get("call_id") or item.get("id") or "call_0"),
+                    "type": "function",
+                    "function": {
+                        "name": str(item.get("name") or ""),
+                        "arguments": str(item.get("arguments") or "{}"),
+                    },
+                }],
+            })
+        elif itype == "function_call_output":
+            out = item.get("output")
+            if isinstance(out, list) and any(
+                isinstance(p, dict) and p.get("type") in ("input_image", "input_file", "input_audio") for p in out
+            ):
+                raise ValueError("`input`: only text content is supported")
+            messages.append({
+                "role": "tool",
+                "tool_call_id": str(item.get("call_id") or ""),
+                "content": out if isinstance(out, str) else json.dumps(out),
+            })
+        elif itype in (None, "message"):
+            role = str(item.get("role") or "user")
+            if role == "developer":
+                role = "system"
+            messages.append({"role": role, "content": _responses_text(item.get("content"))})
+        else:
+            raise ValueError(f"`input`: an item of type {str(itype)[:40]!r} is not supported")
+    return messages
+
+
+_TEXT_PARTS = ("input_text", "output_text", "text", "refusal")
+
+
+class _AutoPilotProxyHandler(LocalHTTPHandler):
     server: AutoPilotProxyServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -288,49 +475,143 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
     def _check_auth(self) -> bool:
         expected = f"Bearer {self.server.api_key}"
         provided = self.headers.get("Authorization", "")
-        return secrets.compare_digest(provided, expected)
+        return secrets.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8"))
 
-    def _send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header(
-            "Access-Control-Expose-Headers",
-            "x-timp-channel, x-timp-job, x-timp-charge, x-timp-recovered",
-        )
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Max-Age", "86400")
+    def parse_request(self) -> bool:
+        """Refuse web pages before anything else, whatever the method or path.
+
+        Any page that the user opens can send requests here. Programs send no Origin. A foreign Host
+        means that a page's own name was pointed at this computer (DNS rebinding).
+        """
+        if not super().parse_request():
+            return False
+        if not all(is_loopback_host(_host_of(host)) for host in self.headers.get_all("Host", [])):
+            refusal = "this proxy only answers to a loopback Host"
+        elif not all(origin in self.server.allow_origins for origin in self.headers.get_all("Origin", [])):
+            refusal = "web pages may not use this proxy; start it with --allow-origin to permit this origin"
+        else:
+            return True
+        self.close_connection = True
+        self._send_error_json(403, refusal, "forbidden")
+        return False
+
+    def end_headers(self) -> None:
+        origin = self.headers.get("Origin") if hasattr(self, "headers") else None
+        if origin in self.server.allow_origins:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, Idempotency-Key, x-timp-provider",
+            )
+            self.send_header(
+                "Access-Control-Expose-Headers",
+                "x-timp-channel, x-timp-job, x-timp-charge, x-timp-recovered",
+            )
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Max-Age", "86400")
+        super().end_headers()
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self._send_cors_headers()
         self.send_header("Content-Length", "0")
         self.end_headers()
-
-    def _send_json(
-        self,
-        status: int,
-        payload: Mapping[str, Any],
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self._send_cors_headers()
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(raw)
 
     def _send_error_json(
         self,
         status: int,
         message: str,
         err_type: str = "invalid_request_error",
+        extra_headers: Mapping[str, str] | None = None,
+        code: str | None = None,
     ) -> None:
-        self._send_json(status, {"error": {"message": message, "type": err_type}})
+        error = {"message": message, "type": err_type} | ({"code": code} if code else {})
+        self._send_json(status, {"error": error}, extra_headers=extra_headers)
+
+    def _refuse_unsupported(self, body: Mapping[str, Any], responses: bool) -> bool:
+        """Answer 400 before any payment if the request asks for something that would be ignored."""
+        name = unsupported_field(body, responses=responses)
+        if responses and name is None:
+            tools = body.get("tools")
+            if isinstance(tools, list) and any(not isinstance(t, dict) or t.get("type") != "function" for t in tools):
+                name = "tools"
+            choice = body.get("tool_choice")
+            if isinstance(choice, Mapping) and choice.get("type") != "function":
+                name = "tool_choice"
+        if name is None:
+            known = _KNOWN_FIELDS["responses" if responses else "chat"]
+            logged = self.server.logged_fields
+            for field_name in body.keys() - known:
+                if field_name not in logged and len(logged) < 100:
+                    logged.add(field_name)
+                    print(f"proxy: request field {field_name[:80]!r} has no effect", file=sys.stderr, flush=True)
+            return False
+        what = "only function tools are supported" if name in ("tools", "tool_choice") else "it is not supported"
+        self._send_error_json(400, f"`{name}`: {what}; leave it out", code="unsupported_parameter")
+        return True
+
+    def _note_failure(self, exc: Exception, model: str) -> None:
+        """Let the watcher look whether this model still has a provider."""
+        if isinstance(exc, (RuntimeError, CollateralError)) and not isinstance(
+            exc, (InsufficientBudgetError, InsufficientBalanceError)
+        ):
+            # Only a name from the policy goes into an alert, never text of a request.
+            known = self._open_market() and model in self.server.client.registry.policy.models
+            self.server.failed_models.add(model if known else "")
+
+    def _send_client_error(self, exc: Exception, model: str = "") -> None:
+        self._note_failure(exc, model)
+        text = error_text(exc)
+        if isinstance(exc, IdempotencyConflictError):
+            self._send_error_json(409, text, "idempotency_conflict")
+        elif isinstance(exc, ExpiredAuthorizationError):
+            # OpenAI's libraries repeat a 409 by themselves.
+            self._send_error_json(409, text, "authorization_expired", {"x-should-retry": "false"})
+        elif isinstance(exc, ProviderBusyError):
+            # A retry is the same job only with the same key. Without one it would be a new, second job.
+            retry = "true" if self._idempotency_key() else "false"
+            self._send_error_json(429, text, "provider_busy", {"x-should-retry": retry})
+        elif isinstance(exc, ProviderNotFoundError):
+            self._send_error_json(404, text, "model_not_found")
+        elif isinstance(exc, InsufficientBudgetError):
+            self._send_error_json(402, text, "insufficient_budget")
+        elif isinstance(exc, (InsufficientBalanceError, InsufficientChannelCapacityError)):
+            self._send_error_json(402, text, "insufficient_balance")
+        elif isinstance(exc, TLSPinMismatchError):
+            self._send_error_json(502, text, "tls_pin_mismatch")
+        elif isinstance(exc, ValueError):
+            self._send_error_json(400, text, "invalid_request_error")
+        elif isinstance(exc, RuntimeError):  # Such as a provider that was named and does not answer.
+            headers = {}
+            if getattr(exc, "ambiguous_commitment", False):
+                # The provider may still be paid for this job. OpenAI's libraries repeat a 502 by themselves,
+                # and each repetition without an Idempotency-Key would be a new job.
+                headers = {"x-should-retry": "false", "x-timp-job": str(getattr(exc, "job_id_hex", None) or "")}
+            self._send_error_json(502, text, "upstream_error", headers)
+        else:
+            self._send_error_json(500, f"internal proxy error: {text}", "internal_error")
+
+    def _open_market(self) -> bool:
+        return getattr(getattr(self.server.client, "registry", None), "open_market", False)
+
+    def _idempotency_key(self) -> str | None:
+        return self.headers.get("Idempotency-Key", "").strip() or None
+
+    def _provider_choice(self) -> dict[str, str]:
+        """Return the `provider_url` option that the x-timp-provider header asks for."""
+        url = self.headers.get("x-timp-provider", "").strip()
+        if not url:
+            return {}
+        if not self._open_market():
+            raise ValueError("x-timp-provider needs a proxy that uses the open market (--market)")
+        return {"provider_url": url}
+
+    def _is_delivered(self, idempotency_key: str | None) -> bool:
+        if idempotency_key is None:
+            return False
+        record = self.server.client.wallet.get_idempotency_record(idempotency_key)
+        return record is not None and record.status == "delivered"
 
     def _send_completion(
         self,
@@ -356,7 +637,6 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         body_bytes = b"".join(_completion_to_sse_chunks(completion))
         self.send_response(200)
-        self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(body_bytes)))
@@ -379,7 +659,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                     payload["wallet"] = asdict(bal)
                 except Exception as exc:
                     payload["status"] = "degraded"
-                    payload["error"] = str(exc)
+                    payload["error"] = error_text(exc)
             self._send_json(200, payload)
             return
 
@@ -391,7 +671,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             try:
                 proof = self.server.client.proof_snapshot()
             except Exception as exc:
-                self._send_error_json(500, f"failed to build proof snapshot: {exc}", "internal_error")
+                self._send_error_json(500, f"failed to build proof snapshot: {error_text(exc)}", "internal_error")
                 return
             self._send_json(200, proof)
             return
@@ -403,7 +683,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         try:
             raw_models = self.server.client.list_models()
         except Exception as exc:
-            self._send_error_json(502, f"failed to list models: {exc}", "upstream_error")
+            self._send_error_json(502, f"failed to list models: {error_text(exc)}", "upstream_error")
             return
 
         now = int(time.time())
@@ -445,6 +725,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "request body must be a JSON object")
             return
 
+        if self._refuse_unsupported(body, path == "/v1/responses"):
+            return
+
         if path == "/v1/responses":
             self._handle_responses_post(body)
             return
@@ -457,6 +740,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             self._send_error_json(400, "missing or invalid 'messages'")
             return
+        if not all(_is_chat_text(m.get("content")) for m in messages):
+            self._send_error_json(400, "`messages`: only text content is supported", code="unsupported_content")
+            return
 
         stream = bool(body.get("stream", False))
         raw_max_tokens = body.get("max_completion_tokens")
@@ -466,12 +752,11 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "max_tokens / max_completion_tokens must be a positive integer")
             return
 
-        raw_temp = body.get("temperature", 0.0)
-        if raw_temp is None:
-            raw_temp = 0.0
-        if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
-            self._send_error_json(400, "temperature must be a number")
+        raw_temp = body.get("temperature")
+        if not _is_temperature(raw_temp):
+            self._send_error_json(400, "temperature must be a number from 0 to 2")
             return
+        raw_temp = raw_temp or 0.0
 
         raw_cache_salt = body.get("cache_salt")
         if raw_cache_salt is not None and not isinstance(raw_cache_salt, str):
@@ -480,9 +765,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         raw_tools = body.get("tools")
         if raw_tools is not None and (
-            not isinstance(raw_tools, list) or not all(isinstance(t, Mapping) for t in raw_tools)
+            not isinstance(raw_tools, list) or not all(_is_function_tool(t) for t in raw_tools)
         ):
-            self._send_error_json(400, "tools must be a list of tool objects")
+            self._send_error_json(400, "tools must be a list of function tools, each with a name")
             return
 
         raw_tool_choice = body.get("tool_choice")
@@ -495,12 +780,15 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "parallel_tool_calls must be a boolean")
             return
 
-        raw_idem = self.headers.get("Idempotency-Key")
-        idempotency_key = (
-            raw_idem.strip()
-            if isinstance(raw_idem, str) and raw_idem.strip()
-            else None
-        )
+        # Agents ask for more than one answer can hold. It ends with finish_reason "length" if it is cut.
+        max_tokens = min(raw_max_tokens, _MAX_OUTPUT_TOKENS)
+
+        idempotency_key = self._idempotency_key()
+        try:
+            provider_choice = self._provider_choice()
+        except ValueError as exc:
+            self._send_client_error(exc)
+            return
 
         use_buffered_stream = False
         if stream:
@@ -517,41 +805,35 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
 
         if stream and not use_buffered_stream:
             stream_iter: Any = None
+            result_meta: Mapping[str, Any] = {}
             try:
                 stream_iter = self.server.client.chat_stream(
                     model=model.strip(),
                     messages=messages,
-                    max_tokens=raw_max_tokens,
+                    max_tokens=max_tokens,
                     temperature=float(raw_temp),
                     idempotency_key=idempotency_key,
                     cache_salt=raw_cache_salt,
                     tools=raw_tools,
                     tool_choice=raw_tool_choice,
                     parallel_tool_calls=raw_parallel_tool_calls,
+                    **provider_choice,
                 )
+                if self._is_delivered(idempotency_key) or (self._open_market() and is_e2ee_messages(messages)):
+                    # The whole answer exists before its first byte, so its cost is known too.
+                    chunks = list(stream_iter)
+                    result_meta = chunks[-1].get("timp") or {}
+                    stream_iter = iter(chunks)
                 first_chunk = next(stream_iter, None)
+                if not result_meta and first_chunk is not None:
+                    result_meta = first_chunk.get("timp") or {}
             except BaseException as exc:
                 close_fn = getattr(stream_iter, "close", None)
                 if callable(close_fn):
                     close_fn()
-                if isinstance(exc, IdempotencyConflictError):
-                    self._send_error_json(409, str(exc), "idempotency_conflict")
-                elif isinstance(exc, ProviderNotFoundError):
-                    self._send_error_json(404, str(exc), "model_not_found")
-                elif isinstance(exc, InsufficientBudgetError):
-                    self._send_error_json(402, str(exc), "insufficient_budget")
-                elif isinstance(exc, (InsufficientBalanceError, InsufficientChannelCapacityError)):
-                    self._send_error_json(402, str(exc), "insufficient_balance")
-                elif isinstance(exc, TLSPinMismatchError):
-                    self._send_error_json(502, str(exc), "tls_pin_mismatch")
-                elif isinstance(exc, ValueError):
-                    self._send_error_json(400, str(exc), "invalid_request_error")
-                elif isinstance(exc, (ProviderInferenceError, TimpClientError)):
-                    self._send_error_json(502, str(exc), "upstream_error")
-                elif isinstance(exc, Exception):
-                    self._send_error_json(500, f"internal proxy error: {exc}", "internal_error")
-                else:
+                if not isinstance(exc, Exception):
                     raise
+                self._send_client_error(exc, model.strip())
                 return
 
             self.close_connection = True
@@ -559,6 +841,10 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            # A live answer has no price yet. Its last event names it.
+            for name, key in (("channel", "channel_id"), ("job", "job_id"), ("charge", "actual_charge")):
+                if key in result_meta:
+                    self.send_header(f"x-timp-{name}", str(result_meta[key]))
             self.end_headers()
 
             try:
@@ -575,8 +861,9 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
+                self._note_failure(exc, model.strip())
                 err_frame = (
-                    f"data: {json.dumps({'error': {'message': str(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
+                    f"data: {json.dumps({'error': {'message': error_text(exc), 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n"
                 ).encode("utf-8")
                 try:
                     self.wfile.write(err_frame)
@@ -593,37 +880,17 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             result = self.server.client.chat(
                 model=model.strip(),
                 messages=messages,
-                max_tokens=raw_max_tokens,
+                max_tokens=max_tokens,
                 temperature=float(raw_temp),
                 idempotency_key=idempotency_key,
                 cache_salt=raw_cache_salt,
                 tools=raw_tools,
                 tool_choice=raw_tool_choice,
                 parallel_tool_calls=raw_parallel_tool_calls,
+                **provider_choice,
             )
-        except IdempotencyConflictError as exc:
-            self._send_error_json(409, str(exc), "idempotency_conflict")
-            return
-        except ProviderNotFoundError as exc:
-            self._send_error_json(404, str(exc), "model_not_found")
-            return
-        except InsufficientBudgetError as exc:
-            self._send_error_json(402, str(exc), "insufficient_budget")
-            return
-        except (InsufficientBalanceError, InsufficientChannelCapacityError) as exc:
-            self._send_error_json(402, str(exc), "insufficient_balance")
-            return
-        except TLSPinMismatchError as exc:
-            self._send_error_json(502, str(exc), "tls_pin_mismatch")
-            return
-        except ValueError as exc:
-            self._send_error_json(400, str(exc), "invalid_request_error")
-            return
-        except (ProviderInferenceError, TimpClientError) as exc:
-            self._send_error_json(502, str(exc), "upstream_error")
-            return
         except Exception as exc:
-            self._send_error_json(500, f"internal proxy error: {exc}", "internal_error")
+            self._send_client_error(exc, model.strip())
             return
 
         self._send_completion(
@@ -645,96 +912,83 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         if model_id.startswith("timp/"):
             model_id = model_id[len("timp/"):]
 
-        messages: list[dict[str, Any]] = []
         instructions = body.get("instructions")
-        if isinstance(instructions, str) and instructions.strip():
-            messages.append({"role": "system", "content": instructions})
-
-        raw_input = body.get("input")
-        if isinstance(raw_input, str):
-            messages.append({"role": "user", "content": raw_input})
-        elif isinstance(raw_input, list):
-            for item in raw_input:
-                if not isinstance(item, dict):
-                    continue
-                itype = item.get("type")
-                if itype == "function_call":
-                    messages.append({
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [{
-                            "id": str(item.get("call_id") or item.get("id") or "call_0"),
-                            "type": "function",
-                            "function": {
-                                "name": str(item.get("name") or ""),
-                                "arguments": str(item.get("arguments") or "{}"),
-                            },
-                        }],
-                    })
-                elif itype == "function_call_output":
-                    out = item.get("output")
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": str(item.get("call_id") or ""),
-                        "content": out if isinstance(out, str) else json.dumps(out),
-                    })
-                else:
-                    role = str(item.get("role") or "user")
-                    if role == "developer":
-                        role = "system"
-                    content = item.get("content", "")
-                    if isinstance(content, list):
-                        parts = []
-                        for p in content:
-                            if isinstance(p, dict) and isinstance(p.get("text"), str):
-                                parts.append(p["text"])
-                            elif isinstance(p, str):
-                                parts.append(p)
-                        content = "\n".join(parts)
-                    messages.append({"role": role, "content": str(content)})
+        if not isinstance(instructions, (str, type(None))):
+            self._send_error_json(400, "instructions must be a string")
+            return
+        try:
+            messages = _responses_messages(body.get("input"))
+        except ValueError as exc:
+            self._send_error_json(400, str(exc), code="unsupported_content")
+            return
         if not messages:
             self._send_error_json(400, "missing or invalid 'input'")
             return
+        if instructions and instructions.strip():
+            messages.insert(0, {"role": "system", "content": instructions})
 
         stream = bool(body.get("stream", False))
-        raw_max = body.get("max_output_tokens") or body.get("max_tokens") or self.server.default_max_tokens
-        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= 0:
+        raw_max = body.get("max_output_tokens")
+        if raw_max is None:
+            raw_max = body.get("max_tokens")
+        if raw_max is None:
             raw_max = self.server.default_max_tokens
-        raw_temp = body.get("temperature", 0.0)
-        if raw_temp is None or isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
-            raw_temp = 0.0
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= 0:
+            self._send_error_json(400, "max_output_tokens must be a positive integer")
+            return
+        raw_temp = body.get("temperature")
+        if not _is_temperature(raw_temp):
+            self._send_error_json(400, "temperature must be a number from 0 to 2")
+            return
+        raw_temp = raw_temp or 0.0
 
         # Convert Responses API function tools into Chat Completions function tools
         chat_tools: list[dict[str, Any]] | None = None
-        if isinstance(body.get("tools"), list):
-            converted: list[dict[str, Any]] = []
-            for t in body["tools"]:
-                if not isinstance(t, dict) or t.get("type") != "function":
-                    continue
-                if isinstance(t.get("function"), dict):
-                    converted.append(t)
-                elif isinstance(t.get("name"), str):
-                    converted.append({
-                        "type": "function",
-                        "function": {
-                            "name": t["name"],
-                            "description": t.get("description", ""),
-                            "parameters": t.get("parameters", {"type": "object", "properties": {}}),
-                        },
-                    })
-            if converted:
-                chat_tools = converted
+        raw_tools = body.get("tools")
+        if raw_tools is not None:
+            if not isinstance(raw_tools, list) or not all(_is_function_tool(t, flat=True) for t in raw_tools):
+                self._send_error_json(400, "tools must be a list of function tools, each with a name")
+                return
+            chat_tools = [
+                t
+                if "function" in t
+                else {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                }
+                for t in raw_tools
+            ] or None
+
+        # Without tools they mean nothing, and a provider refuses them.
+        tool_choice = body.get("tool_choice") if chat_tools else None
+        if isinstance(tool_choice, Mapping) and "function" not in tool_choice:
+            tool_choice = {"type": "function", "function": {"name": tool_choice.get("name")}}
+        parallel = body.get("parallel_tool_calls") if chat_tools else None
+        if tool_choice is not None and not isinstance(tool_choice, (str, Mapping)):
+            self._send_error_json(400, "tool_choice must be a string or object")
+            return
+        if parallel is not None and not isinstance(parallel, bool):
+            self._send_error_json(400, "parallel_tool_calls must be a boolean")
+            return
 
         try:
             result = self.server.client.chat(
                 model=model_id,
                 messages=messages,
-                max_tokens=int(raw_max),
+                max_tokens=min(int(raw_max), _MAX_OUTPUT_TOKENS),
                 temperature=float(raw_temp),
+                idempotency_key=self._idempotency_key(),
                 tools=chat_tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel,
+                **self._provider_choice(),
             )
         except Exception as exc:
-            self._send_error_json(502, str(exc), "upstream_error")
+            self._send_client_error(exc, model_id)
             return
 
         resp_id = f"resp_{result.job_id_hex[2:18]}"
@@ -787,11 +1041,13 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         usage_raw = result.raw_response.get("usage") if isinstance(result.raw_response.get("usage"), dict) else {}
         in_tok = int(usage_raw.get("prompt_tokens", 0) or 0)
         out_tok = int(usage_raw.get("completion_tokens", 0) or 0)
+        cut = result.finish_reason == "length"
         response_obj: dict[str, Any] = {
             "id": resp_id,
             "object": "response",
             "created_at": created_at,
-            "status": "completed",
+            "status": "incomplete" if cut else "completed",
+            "incomplete_details": {"reason": "max_output_tokens"} if cut else None,
             "model": result.model,
             "output": output_items,
             "output_text": text_content if isinstance(text_content, str) else "",
@@ -811,7 +1067,7 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
             return
 
         events: list[tuple[str, dict[str, Any]]] = [
-            ("response.created", {"type": "response.created", "response": {**response_obj, "status": "in_progress", "output": []}}),
+            ("response.created", {"type": "response.created", "response": {**response_obj, "status": "in_progress", "incomplete_details": None, "output": []}}),
         ]
         for idx, item in enumerate(output_items):
             events.append(("response.output_item.added", {"type": "response.output_item.added", "output_index": idx, "item": item}))
@@ -831,7 +1087,8 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
                     "text": text_content,
                 }))
             events.append(("response.output_item.done", {"type": "response.output_item.done", "output_index": idx, "item": item}))
-        events.append(("response.completed", {"type": "response.completed", "response": response_obj}))
+        final = f"response.{response_obj['status']}"
+        events.append((final, {"type": final, "response": response_obj}))
 
         body_bytes = b"".join(
             f"event: {ev}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
@@ -848,11 +1105,12 @@ class _AutoPilotProxyHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-class AutoPilotProxyServer(ThreadingHTTPServer):
+class AutoPilotProxyServer(LocalHTTPServer):
     """Lightweight OpenAI-compatible HTTP proxy backed by `TimpClient`."""
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128  # The default of 5 resets connections when requests arrive together.
 
     def __init__(
         self,
@@ -860,14 +1118,14 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         client: TimpClient,
         *,
         api_key: str,
-        default_max_tokens: int = 256,
-        allow_remote_bind: bool = False,
+        default_max_tokens: int = DEFAULT_MAX_TOKENS,
+        allow_origins: Sequence[str] = (),
     ) -> None:
         host, _port = server_address
         if not is_loopback_host(host):
             raise ValueError(
                 f"refusing to bind plaintext HTTP proxy to non-loopback host {host!r}; "
-                "bind to 127.0.0.1/localhost/::1 and front with TLS/SSH/Tailscale for remote access"
+                "bind to 127.0.0.1/localhost/::1 and use SSH, or a TLS front end that sends Host: 127.0.0.1, for remote access"
             )
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("api_key must be a non-empty string")
@@ -877,6 +1135,9 @@ class AutoPilotProxyServer(ThreadingHTTPServer):
         self.client = client
         self.api_key = api_key
         self.default_max_tokens = default_max_tokens
+        self.allow_origins = _parse_origins(allow_origins)
+        self.failed_models: set[str] = set()  # "" stands for a model that no policy names.
+        self.logged_fields: set[str] = set()
         self._thread: threading.Thread | None = None
         super().__init__(server_address, _AutoPilotProxyHandler)
 
@@ -918,13 +1179,99 @@ def _format_usdc(micro: int) -> str:
     return f"${micro / 1_000_000:.6f}"
 
 
+def _auto_reclaim(client: TimpClient, stop: threading.Event, interval: float = 600.0) -> None:
+    """Take expired deposits back until `stop` is set. Never raises, and prints a repeated failure once."""
+    reported: set[str] = set()
+    while not stop.is_set():
+        try:
+            errors = client.reclaim(
+                min_unused_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
+                min_withdraw_micro_usdc=WORTH_RECLAIMING_MICRO_USDC,
+                all_contracts=True,
+            ).errors
+        except Exception as exc:
+            errors = [error_text(exc) or type(exc).__name__]
+        # Hashes, blocks and times differ each time, but the failure is the same.
+        failures = {re.sub(r"0x[0-9a-fA-F]+|\d+", "#", error): error for error in errors}
+        if not stop.is_set():
+            for failure in failures.keys() - reported:
+                print(f"automatic reclaim: {failures[failure]}", file=sys.stderr, flush=True)
+        reported = set(failures)
+        stop.wait(interval)
+
+
+def _finds_provider(client: TimpClient, model: str) -> bool:
+    """Look for a provider now, without the memory of earlier searches."""
+    registry = client.registry
+    if model and registry is not None and registry.open_market:
+        known = registry.history.known_listings()
+        return bool((known and registry.search(model, known)) or registry.search(model))
+    try:
+        return not client.config.provider_urls or bool(client.discover_providers(force_refresh=True))
+    except TLSPinMismatchError:
+        return False
+
+
+def _watch_wallet(
+    client: TimpClient, alerts: Alerts, failed_models: set[str], stop: threading.Event, *,
+    low_usdc: float, low_eth_wei: float, down_seconds: float, interval: float = 60.0,
+) -> None:  # fmt: skip
+    """Tell the owner about low money and missing providers until `stop` is set. Never raises."""
+    low: dict[str, str] = {}
+    missing: dict[str, float] = {}
+    node_down: float | None = None
+    judged = False
+    for key in alerts.open():  # From before a restart. Look again whether the provider is still missing.
+        kind, _, model = key.partition(" ")
+        if kind == "no_provider" and (not model or model in getattr(getattr(client.registry, "policy", None), "models", ())):
+            failed_models.add(model)
+    while not stop.is_set():
+        now = time.monotonic()
+        try:
+            status = client.status()
+            usdc = (status.usdc_balance_micro + status.total_remaining_micro_usdc) / 1_000_000
+            low, node_down, judged = {}, None, True
+            if usdc < low_usdc:
+                low["low_usdc"] = (
+                    f"The wallet {status.buyer_address} has only {usdc:.2f} USDC left for answers, open deposits included."
+                )
+            if status.eth_balance_wei < low_eth_wei:
+                low["low_eth"] = (
+                    f"The wallet {status.buyer_address} holds only {status.eth_balance_wei / 1e18:.6f} ETH for gas. "
+                    "Without gas it can neither make deposits nor take them back."
+                )
+        except Exception:
+            node_down = now if node_down is None else node_down
+        for model in list(failed_models):
+            try:
+                if _finds_provider(client, model):
+                    failed_models.discard(model)
+                    missing.pop(model, None)
+                else:
+                    missing.setdefault(model, now)
+            except Exception:  # Such as a blockchain node that is down. This says nothing about providers.
+                continue
+        problems = dict(low)
+        now = time.monotonic()
+        for model, since in missing.items():
+            if now - since >= down_seconds:
+                problems[f"no_provider {model}"] = f"No provider was found{f' for model {model}' if model else ''}."
+        if node_down is not None and now - node_down >= down_seconds:
+            problems["node"] = "The blockchain node does not answer, so there are no new deposits and no answers."
+        unknown = [f"no_provider {model}" for model in list(failed_models)]
+        unknown += ["node"] if node_down is not None else []
+        unknown += [] if judged else ["low_usdc", "low_eth"]
+        alerts.update(problems, [key for key in unknown if key not in problems])
+        stop.wait(interval)
+
+
 def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     host = str(args.host)
     port = int(args.port)
     if not is_loopback_host(host):
         raise ValueError(
             f"refusing to bind plaintext HTTP proxy to non-loopback host {host!r}; "
-            "bind to 127.0.0.1/localhost/::1 and front with TLS/SSH/Tailscale for remote access"
+            "bind to 127.0.0.1/localhost/::1 and use SSH, or a TLS front end that sends Host: 127.0.0.1, for remote access"
         )
 
     token, is_ephemeral = _resolve_proxy_token(
@@ -932,11 +1279,19 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
         allow_ephemeral=True,
     )
 
+    limits = {
+        "low_usdc": setting("TIMP_ALERT_LOW_USDC", 1.0),
+        "low_eth_wei": setting("TIMP_LOW_GAS_THRESHOLD_WEI", 1e15),  # 0.001 ETH
+        "down_seconds": setting("TIMP_ALERT_PROVIDER_DOWN_SECONDS", 300.0),
+    }
+    alerts = Alerts.from_env("timp up", Path(f"{client.config.db_path}.alerts.json").expanduser())
     server = AutoPilotProxyServer(
         (host, port),
         client,
         api_key=token,
         default_max_tokens=int(args.default_max_tokens),
+        allow_origins=args.allow_origin
+        or [o for o in os.environ.get("TIMP_PROXY_ALLOW_ORIGIN", "").split(",") if o.strip()],
     )
 
     stop_event = threading.Event()
@@ -950,6 +1305,13 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     server.start_background()
+    reclaimer = threading.Thread(target=_auto_reclaim, args=(client, stop_event), daemon=True)
+    if not args.no_auto_reclaim:
+        reclaimer.start()
+    if alerts is not None:
+        threading.Thread(
+            target=_watch_wallet, args=(client, alerts, server.failed_models, stop_event), kwargs=limits, daemon=True
+        ).start()
     api_key_hint = token if is_ephemeral else "<your TIMP_PROXY_TOKEN>"
     print(
         f"TIMP Auto-Pilot Proxy ready ({client.buyer_address}, chain {client.chain_id})\n"
@@ -966,7 +1328,12 @@ def _cmd_up(client: TimpClient, args: argparse.Namespace) -> int:
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
+        stop_event.set()
         server.stop()
+        if reclaimer.is_alive():
+            reclaimer.join(timeout=5.0)
+        if alerts is not None:
+            alerts.close()
 
     return 0
 
@@ -985,53 +1352,84 @@ def _cmd_chat(client: TimpClient, args: argparse.Namespace) -> int:
         messages.append({"role": "system", "content": args.system})
     messages.append({"role": "user", "content": prompt})
 
-    if getattr(args, "stream", False):
-        emitted_text = False
-        stream_iter = client.chat_stream(
-            model=args.model,
-            messages=messages,
-            max_tokens=int(args.max_tokens),
-            temperature=float(args.temperature),
-            idempotency_key=args.idempotency_key,
-            cache_salt=args.cache_salt,
-        )
-        try:
-            for chunk in stream_iter:
-                if args.json:
-                    print(json.dumps(chunk), flush=True)
-                else:
-                    choices = chunk.get("choices")
-                    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-                        delta = choices[0].get("delta")
-                        if isinstance(delta, Mapping):
-                            content = delta.get("content")
-                            if isinstance(content, str) and content:
-                                sys.stdout.write(content)
-                                sys.stdout.flush()
-                                emitted_text = True
-        finally:
-            close_fn = getattr(stream_iter, "close", None)
-            if callable(close_fn):
-                close_fn()
-        if not args.json and emitted_text:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-        return 0
+    if args.unlisted and not args.provider:
+        raise ValueError("--unlisted needs --provider URL: name the machine to ask")
 
-    result = client.chat(
+    def notice(kind: str, text: str) -> None:
+        if kind != "deposit" or not args.quiet:
+            print(text, file=sys.stderr, flush=True)
+
+    client.on_notice = notice
+    # A key of our own, so that a second run can get the same answer without a second payment.
+    key = args.idempotency_key or f"timp-cli-{uuid.uuid4().hex}"
+    request: dict[str, Any] = dict(
         model=args.model,
         messages=messages,
         max_tokens=int(args.max_tokens),
         temperature=float(args.temperature),
-        idempotency_key=args.idempotency_key,
+        idempotency_key=key,
         cache_salt=args.cache_salt,
+        provider_url=args.provider,
     )
-
-    if args.json:
-        print(json.dumps(asdict(result), indent=2))
-    else:
-        print(result.content)
+    if args.unlisted:
+        request["unlisted"] = True
+    try:
+        charge, job, finish = _print_answer(client, args, request)
+    except (ExpiredAuthorizationError, IdempotencyConflictError):
+        raise  # This key cannot give an answer.
+    except BaseException:
+        if client.wallet.get_idempotency_record(key) is not None:
+            print(
+                "A payment for this request may exist. To get the answer without paying twice, run the same "
+                f"command again with: --idempotency-key {shlex.quote(key)} --max-tokens {int(args.max_tokens)}",
+                file=sys.stderr,
+            )
+        raise
+    if not args.quiet and charge is not None:
+        print(f"cost {format_usdc(charge)}, job {job}", file=sys.stderr)
+    if finish == "length":
+        print(f"the answer was cut: raise --max-tokens (at most {_MAX_OUTPUT_TOKENS:,} tokens)", file=sys.stderr)
     return 0
+
+
+def _print_answer(
+    client: TimpClient, args: argparse.Namespace, request: dict[str, Any]
+) -> tuple[int | None, str, str | None]:
+    """Print the answer to stdout. Return its cost, job and finish reason."""
+    if not args.stream:
+        result = client.chat(**request)
+        print(json.dumps(asdict(result), indent=2) if args.json else result.content, flush=True)
+        return result.charge_micro_usdc, result.job_id_hex, result.finish_reason
+
+    charge, job, finish, emitted_text = None, "", None, False
+    stream_iter = client.chat_stream(**request)
+    try:
+        for chunk in stream_iter:
+            timp = chunk.get("timp")
+            if isinstance(timp, Mapping) and "actual_charge" in timp:
+                charge, job = timp["actual_charge"], str(timp.get("job_id") or "")
+            choices = chunk.get("choices")
+            first = choices[0] if isinstance(choices, list) and choices else None
+            if not isinstance(first, Mapping):
+                first = {}
+            finish = first.get("finish_reason") or finish
+            if args.json:
+                print(json.dumps(chunk), flush=True)
+                continue
+            delta = first.get("delta")
+            content = delta.get("content") if isinstance(delta, Mapping) else None
+            if isinstance(content, str) and content:
+                sys.stdout.write(content)
+                sys.stdout.flush()
+                emitted_text = True
+    finally:
+        close_fn = getattr(stream_iter, "close", None)
+        if callable(close_fn):
+            close_fn()
+    if emitted_text:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    return charge, job, finish
 
 
 def _cmd_models(client: TimpClient, args: argparse.Namespace) -> int:
@@ -1063,13 +1461,21 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
 
     eth_str = f"{st.eth_balance_wei / 1e18:.6f} ETH"
     print(f"Buyer:            {st.buyer_address}")
+    print(f"Network:          {_NETWORK_NAMES.get(st.chain_id, 'unknown network')}")
     print(f"Chain ID:         {st.chain_id}")
+    print(f"USDC Contract:    {client._get_token_address()}")
     print(f"ETH Balance:      {eth_str}")
     print(f"USDC Balance:     {_format_usdc(st.usdc_balance_micro)} ({st.usdc_balance_micro} micro-USDC)")
     print(
         f"Channel Capacity: {_format_usdc(st.total_remaining_micro_usdc)} "
         f"across {len(st.active_channels)} active channel(s)"
     )
+    if st.expired_micro_usdc:
+        bound = "up to " if st.expired_is_upper_bound else ""
+        print(f"Expired Deposits: {bound}{format_usdc(st.expired_micro_usdc)} can come back now. Run `timp reclaim`.")
+    if st.credit_micro_usdc:
+        print(f"Credit:           {format_usdc(st.credit_micro_usdc)} in the payment contract. Run `timp reclaim`.")
+    _print_other_contracts(st.other_contracts)
     print(f"Pending Vouchers: {st.pending_vouchers}")
     if st.expiring_soon_count:
         print(f"Expiring Soon:    {st.expiring_soon_count} channel(s) <= 10m")
@@ -1084,8 +1490,63 @@ def _cmd_status(client: TimpClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_other_contracts(found: Sequence[Mapping[str, Any]]) -> None:
+    for item in found:
+        bound = "up to " if item.get("unused_is_upper_bound") else ""
+        credit = item["credit_micro_usdc"]
+        print(
+            f"Other payment contract {item['contract_address']}: {bound}{format_usdc(item['unused_micro_usdc'])} in "
+            f"deposits not returned, {'unknown' if credit is None else format_usdc(credit)} credit. "
+            "Run `timp reclaim --all-contracts`."
+        )
+
+
+def _cmd_withdraw(client: TimpClient, args: argparse.Namespace) -> int:
+    if client.config.expected_chain_id is None:
+        raise ValueError("--expected-chain-id (or TIMP_EXPECTED_CHAIN_ID) is required to move money")
+    amount = None
+    if args.amount is not None:
+        try:
+            micro = Decimal(args.amount) * 1_000_000
+            if micro != int(micro) or micro <= 0:
+                raise ValueError
+        except (InvalidOperation, ValueError, OverflowError):
+            raise ValueError("--amount must be a positive USDC amount with at most 6 decimals") from None
+        amount = int(micro)
+    network = _NETWORK_NAMES.get(client.chain_id, f"chain {client.chain_id}")
+    try:
+        sent, tx_hash = client.send_usdc(args.to, amount, dry_run=args.dry_run)
+        # Say so before anything else can fail: without the hash a user might send twice.
+        if tx_hash is None:
+            print(f"Dry run: would send {_format_usdc(sent)} to {args.to} on {network}. Nothing was sent.", flush=True)
+        else:
+            print(f"Sent {_format_usdc(sent)} to {args.to} on {network}.\nTransaction: {tx_hash}", flush=True)
+    finally:
+        _print_locked_funds(client)
+    return 0
+
+
+def _print_locked_funds(client: TimpClient) -> None:
+    try:
+        deposits, credit = client.locked_funds()
+    except Exception as exc:  # Only a hint: it must not hide the result of the transfer.
+        print(f"Could not check for open deposits ({type(exc).__name__}). See `status`.", file=sys.stderr)
+        return
+    if deposits or credit:
+        print(
+            f"Not included: {_format_usdc(deposits)} in open deposits and {_format_usdc(credit)} of "
+            "withdrawable credit. Run `reclaim` (deposits only after their deadline), then withdraw again.",
+            file=sys.stderr,
+        )
+
+
 def _cmd_reclaim(client: TimpClient, args: argparse.Namespace) -> int:
-    res = client.reclaim()
+    from_block = args.from_block
+    if from_block is None and os.environ.get("TIMP_FROM_BLOCK", "").strip():
+        from_block = int(os.environ["TIMP_FROM_BLOCK"])
+    if from_block is not None and from_block < 0:
+        raise ValueError("--from-block must not be negative")
+    res = client.reclaim(from_block, all_contracts=args.all_contracts)
     if args.json:
         print(json.dumps(asdict(res), indent=2))
         return 1 if res.errors else 0
@@ -1099,12 +1560,84 @@ def _cmd_reclaim(client: TimpClient, args: argparse.Namespace) -> int:
     )
     if res.withdraw_tx_hash:
         print(f"Withdraw Tx:     {res.withdraw_tx_hash}")
+    for ch_id, amount, deadline in res.waiting:
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(deadline))
+        print(f"Found {ch_id} with {_format_usdc(amount)}. Run this again after {when} to take it back.")
+    _print_other_contracts(res.other_contracts)
+    if from_block is None and not res.closed_channels and not res.errors:
+        print(
+            "No expired deposit found in this wallet file. If the file was lost or replaced, find its deposits "
+            "on the chain with --from-block N, where N is a block before your first deposit."
+        )
     if res.errors:
         print("Errors:", file=sys.stderr)
         for err in res.errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
     return 0
+
+
+def _cmd_key(args: argparse.Namespace) -> int:
+    """Make a key file, or show its address. Needs no blockchain node, and never prints the key."""
+    path = Path(args.file).expanduser()
+    if args.action == "address":
+        secret = _read_secret_file(str(path), "private_key")
+        try:
+            address = Account.from_key(secret).address
+        except Exception:  # The error can quote the file's content.
+            raise ValueError(f"{path} does not hold a private key") from None
+        print(address)
+        return 0
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    account = Account.create()
+    try:
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ValueError(f"{path} exists and is not overwritten; name a new file") from None
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        os.fchmod(out.fileno(), 0o600)
+        out.write("0x" + bytes(account.key).hex() + "\n")
+    print(account.address)
+    print(
+        "This address needs USDC to pay for answers and a little ETH for gas, on the chain of your market policy. "
+        f"If you lose {path}, you lose the money.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    """Print every job as CSV. Works without a blockchain connection, so it does not need a `TimpClient`."""
+    db_path = Path(_db_path(args)).expanduser()
+    if not db_path.is_file():
+        raise ValueError(f"no wallet file at {db_path}")
+    reader_path, reader_key = _resolve_reader_key_config(args.reader_key_file, db_path=str(db_path))
+    reader = _load_or_create_reader_key(db_path, reader_path, reader_key)
+    with BuyerWallet(db_path, _resolve_private_key(args.private_key_file), reader) as wallet:
+        try:
+            rpc_url = args.rpc_url or os.environ.get("TIMP_RPC_URL")
+            if not rpc_url:
+                raise ValueError("--rpc-url or TIMP_RPC_URL is not set")
+            wallet.reconcile_expired(
+                Web3(_NodeConnection(rpc_url)),
+                expected_chain_id=args.expected_chain_id,
+                confirmations=_confirmations(args),
+            )
+        except Exception as exc:
+            print(f"warning: could not compare with the chain, so states may be old: {error_text(exc)}", file=sys.stderr)
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(
+            "time job channel chain_id contract provider provider_url model ceiling charge status settled "
+            "idempotency_key".split()
+        )
+        for row in wallet.export_jobs():
+            writer.writerow([_plain_cell(value) for value in row])
+    return 0
+
+
+def _plain_cell(value: Any) -> Any:
+    """Keep a spreadsheet from running text as a formula: providers and callers choose some of it."""
+    return "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
 
 
 def _cmd_mcp(client: TimpClient, _args: argparse.Namespace) -> int:
@@ -1153,6 +1686,16 @@ def _add_common_args(
         **_kw(None),
     )
     parser.add_argument(
+        "--market",
+        help="Find providers in this ProviderMarket contract (or TIMP_MARKET_ADDRESS). Needs --market-policy.",
+        **_kw(None),
+    )
+    parser.add_argument(
+        "--market-policy",
+        help="JSON file with the software and hardware you accept (or TIMP_MARKET_POLICY).",
+        **_kw(None),
+    )
+    parser.add_argument(
         "--private-key-file",
         help="Path to file containing buyer private key (fallback: TIMP_BUYER_PRIVATE_KEY env var).",
         **_kw(None),
@@ -1173,7 +1716,10 @@ def _add_common_args(
     parser.add_argument(
         "--budget-usd",
         type=float,
-        help="Maximum auto-funding budget in USD (default: 1.0, or TIMP_BUDGET_USD).",
+        help=(
+            "Most money locked in deposits at one time, in USD (default: 1.0, or TIMP_BUDGET_USD). "
+            "What you do not use comes back after each deposit's deadline."
+        ),
         **_kw(None),
     )
     parser.add_argument(
@@ -1202,6 +1748,18 @@ def _add_common_args(
     )
 
 
+def _add_daily_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--daily-usd",
+        type=float,
+        default=None,
+        help=(
+            "Most money spent on answers in any 24 hours, in USD (default: same as --budget-usd, or "
+            "TIMP_DAILY_USD). Requests above it are refused until earlier spending is 24 hours old."
+        ),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level `timp` argument parser."""
     parser = argparse.ArgumentParser(
@@ -1212,18 +1770,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    from timp.market import add_cli
+
+    add_cli(subparsers)
+
+    p_key = subparsers.add_parser("key", help="Make a new key file, or show the address of one.")
+    key_actions = p_key.add_subparsers(dest="action", required=True)
+    key_actions.add_parser("new", help="Create a random key in a new file.").add_argument("file")
+    key_actions.add_parser("address", help="Print the address of a key file.").add_argument("file")
+
     # timp up
     p_up = subparsers.add_parser(
         "up",
         help="Start the Auto-Pilot OpenAI-compatible HTTP proxy.",
     )
     _add_common_args(p_up, suppress_defaults=True)
+    _add_daily_arg(p_up)
     p_up.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
-    p_up.add_argument(
-        "--allow-remote-bind",
-        action="store_true",
-        help="Explicitly allow binding a non-loopback host (unsafe without a bearer token).",
-    )
     p_up.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
     p_up.add_argument(
         "--bearer-token-file",
@@ -1233,8 +1796,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument(
         "--default-max-tokens",
         type=int,
-        default=256,
-        help="Default max_tokens when omitted in OpenAI requests (default: 256).",
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Default max_tokens when omitted in OpenAI requests (default: {DEFAULT_MAX_TOKENS}).",
+    )
+    p_up.add_argument(
+        "--allow-origin",
+        action="append",
+        metavar="URL",
+        help=(
+            "Let web pages of this exact origin, such as https://example.com, use the proxy and spend from "
+            "the wallet. Repeatable (or comma-separated in TIMP_PROXY_ALLOW_ORIGIN). Default: no web page."
+        ),
+    )
+    p_up.add_argument(
+        "--no-auto-reclaim",
+        action="store_true",
+        help=(
+            "Do not take unused deposits back automatically. Otherwise the proxy does so at start and every "
+            "10 minutes, for amounts of at least 0.01 USD. A request that needs the money of an expired deposit "
+            "to stay within --budget-usd still takes it back."
+        ),
     )
     p_up.set_defaults(_handler=_cmd_up)
 
@@ -1244,12 +1825,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run a single TEE-verified chat completion.",
     )
     _add_common_args(p_chat, suppress_defaults=True)
+    _add_daily_arg(p_chat)
     p_chat.add_argument("prompt", nargs="?", default=None, help="User prompt text (or '-' for stdin).")
     p_chat.add_argument("--model", required=True, help="Target model ID.")
     p_chat.add_argument("--system", default=None, help="Optional system prompt.")
-    p_chat.add_argument("--max-tokens", type=int, default=256, help="Max output tokens (default: 256).")
+    p_chat.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Max output tokens (default: {DEFAULT_MAX_TOKENS}).",
+    )
     p_chat.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0).")
-    p_chat.add_argument("--idempotency-key", default=None, help="Optional logical idempotency key.")
+    p_chat.add_argument("--provider", default=None, help="Use only this provider URL, for example your own.")
+    p_chat.add_argument(
+        "--unlisted",
+        action="store_true",
+        help="Ask the --provider machine although it has no market listing. Needs a market policy.",
+    )
+    p_chat.add_argument(
+        "--idempotency-key",
+        default=None,
+        help="Name this request, to get the same answer again without a second payment. Default: a new name.",
+    )
+    p_chat.add_argument("--quiet", action="store_true", help="Do not print the cost and the deposit.")
     p_chat.add_argument("--cache-salt", default=None, help="Optional cache salt.")
     p_chat.add_argument("--stream", action="store_true", help="Stream tokens to stdout as they arrive.")
     p_chat.add_argument("--json", action="store_true", help="Output structured JSON result.")
@@ -1273,14 +1871,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_status.set_defaults(_handler=_cmd_status)
 
+    # timp withdraw
+    p_withdraw = subparsers.add_parser("withdraw", help="Send this wallet's USDC to another address.")
+    _add_common_args(p_withdraw, suppress_defaults=True)
+    p_withdraw.add_argument("to", help="Recipient address (0x...).")
+    p_withdraw.add_argument("--amount", metavar="USDC", help="How much to send (default: all).")
+    p_withdraw.add_argument("--dry-run", action="store_true", help="Check everything, send nothing.")
+    p_withdraw.set_defaults(_handler=_cmd_withdraw)
+
     # timp reclaim
     p_reclaim = subparsers.add_parser(
         "reclaim",
         help="Close expired channels and withdraw accrued USDC credit.",
     )
     _add_common_args(p_reclaim, suppress_defaults=True)
+    p_reclaim.add_argument(
+        "--from-block",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Also search the chain from block N for deposits of this key that the wallet file does not know "
+            "(or TIMP_FROM_BLOCK). Use it after losing the file."
+        ),
+    )
+    p_reclaim.add_argument(
+        "--all-contracts",
+        action="store_true",
+        help="Also take money back from the other payment contracts that the wallet file names.",
+    )
     p_reclaim.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_reclaim.set_defaults(_handler=_cmd_reclaim)
+
+    # timp export
+    p_export = subparsers.add_parser(
+        "export",
+        help="Print every job as CSV: time, cost, channel and whether it was settled on the chain.",
+        description=(
+            "Print every job of the wallet file as CSV. Amounts are in micro-USDC. The provider was paid the "
+            "charge of the jobs with settled = yes. settled = unconfirmed means that the chain shows a payment "
+            "that can still change, or whose amount is not verified yet. Jobs with status expired were not paid."
+        ),
+    )
+    _add_common_args(p_export, suppress_defaults=True)
 
     # timp mcp
     p_mcp = subparsers.add_parser(
@@ -1298,15 +1931,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
-        if args.command == "up" and not args.allow_remote_bind and not is_loopback_host(str(args.host)):
-            raise ValueError(
-                f"refusing to bind non-loopback host {args.host!r}; pass --allow-remote-bind explicitly"
-            )
+        if args.command == "market":
+            from timp.market import explain_error, run_cli
+
+            try:
+                return run_cli(args)
+            except (RuntimeError, OSError, Web3Exception) as exc:
+                text = error_text(exc)  # Not the node's address.
+                raise ValueError(explain_error(exc) if text == str(exc) else text) from None
+        if args.command == "key":
+            return _cmd_key(args)
+        if args.command == "export":
+            return _cmd_export(args)
         config = build_config_from_args(args)
         with TimpClient(config) as client:
             return int(args._handler(client, args))
-    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (ValueError, TimpClientError, TLSPinMismatchError, IdempotencyConflictError, InsufficientChannelCapacityError, RuntimeError, OSError, Web3Exception) as exc:
+        print(f"error: {error_text(exc)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
@@ -1319,3 +1960,6 @@ __all__ = [
     "is_loopback_host",
     "main",
 ]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

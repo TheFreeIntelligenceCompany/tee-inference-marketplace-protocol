@@ -23,14 +23,17 @@ struct CommandActionResult {
     let message: String
 }
 
-/// Manages the local TIMP Python verifying proxy (`127.0.0.1:8787`), Base Sepolia wallet file,
+/// Manages the local TIMP Python verifying proxy (`127.0.0.1:8787`), Base wallet file,
 /// channel deposit/withdraw commands, and OpenAI-compatible E2EE chat requests.
 final class TimpBackendManager: @unchecked Sendable {
     private let lock = NSLock()
     private var proxyProcess: Process?
     private let session: URLSession
+    let port: Int
 
-    init() {
+    init(port: Int = TIMPConfig.localProxyPort) {
+        self.port = port
+        try? Self.repairShortKey(at: TIMPConfig.walletKeyFile)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 180
@@ -92,6 +95,29 @@ final class TimpBackendManager: @unchecked Sendable {
 
     // MARK: - Wallet Management
 
+    /// Earlier versions could save a key without its leading zeros. Writes the full key and keeps
+    /// the original file as `wallet.key.orig`.
+    static func repairShortKey(at file: URL) throws {
+        guard let raw = try? String(contentsOf: file, encoding: .utf8) else { return }
+        var digits = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if digits.hasPrefix("0x") { digits.removeFirst(2) }
+        guard !digits.isEmpty, digits.count < 64, digits.allSatisfy(\.isHexDigit) else { return }
+        let fm = FileManager.default
+        let backup = file.appendingPathExtension("orig")
+        if !fm.fileExists(atPath: backup.path) {
+            try fm.copyItem(at: file, to: backup)
+        }
+        let full = "0x" + String(repeating: "0", count: 64 - digits.count) + digits + "\n"
+        let tmp = file.appendingPathExtension("tmp")
+        guard fm.createFile(atPath: tmp.path, contents: Data(full.utf8), attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        _ = try fm.replaceItemAt(file, withItemAt: tmp)
+        // replaceItemAt keeps the old file's mode.
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+    }
+
     func readWalletAddress() -> String? {
         if let raw = try? String(contentsOf: TIMPConfig.walletAddrFile, encoding: .utf8) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,7 +155,9 @@ final class TimpBackendManager: @unchecked Sendable {
             acct = Account.create()
             fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
-                f.write("0x" + acct.key.hex().lstrip("0x") + "\\n")
+                f.write("0x" + bytes(acct.key).hex() + "\\n")
+            if Account.from_key(key_file.read_text().strip()).address != acct.address:
+                raise SystemExit("the wallet key could not be read back from " + str(key_file))
         addr_file.write_text(acct.address + "\\n")
         print(acct.address)
         """
@@ -149,18 +177,33 @@ final class TimpBackendManager: @unchecked Sendable {
 
     // MARK: - Local Proxy Lifecycle (127.0.0.1:8787)
 
-    func isProxyHealthy() async -> Bool {
-        guard let url = URL(string: "\(TIMPConfig.localProxyBaseURL)/healthz") else { return false }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 2.5
-        do {
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return text.contains("timp-autopilot-proxy")
-        } catch {
-            return false
-        }
+    /// True when the proxy that this app started is the one listening on the port. Nothing else
+    /// is ever sent the token or a prompt.
+    func ownsListener() async -> Bool {
+        let child = lock.withLock { proxyProcess }
+        guard let child, child.isRunning else { return false }
+        let (code, _, _) = await runSubprocess(
+            executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
+            arguments: ["-nP", "-a", "-p", String(child.processIdentifier), "-iTCP:\(port)", "-sTCP:LISTEN"],
+            workingDirectory: URL(fileURLWithPath: "/"),
+            environment: [:]
+        )
+        return code == 0
+    }
+
+    private func isPortTaken() -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = inet_addr(TIMPConfig.localProxyHost)
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        } == 0
     }
 
     private func setProxyProcess(_ proc: Process?) {
@@ -176,8 +219,15 @@ final class TimpBackendManager: @unchecked Sendable {
     }
 
     func startProxy() async -> CommandActionResult {
-        if await isProxyHealthy() {
-            return CommandActionResult(ok: true, message: "Local verifying proxy is already running on 127.0.0.1:\(TIMPConfig.localProxyPort).")
+        if await ownsListener() {
+            return CommandActionResult(ok: true, message: "Local verifying proxy is already running on 127.0.0.1:\(port).")
+        }
+        stopManagedProxy()
+        if isPortTaken() {
+            return CommandActionResult(
+                ok: false,
+                message: "Port \(port) is used by a program that this app did not start. Quit it (or an old TIMP proxy) and try again."
+            )
         }
 
         let wallet = await ensureWalletExists()
@@ -199,7 +249,7 @@ final class TimpBackendManager: @unchecked Sendable {
             "-m", "timp", "up",
             "--private-key-file", TIMPConfig.walletKeyFile.path,
             "--host", TIMPConfig.localProxyHost,
-            "--port", String(TIMPConfig.localProxyPort)
+            "--port", String(port)
         ]
         proc.environment = baseEnvironment()
 
@@ -215,7 +265,7 @@ final class TimpBackendManager: @unchecked Sendable {
 
         setProxyProcess(proc)
 
-        // Poll /healthz for up to 25 seconds
+        // Wait for up to 25 seconds until our own child is the listener
         for _ in 0..<50 {
             if !proc.isRunning {
                 let errData = logPipe.fileHandleForReading.availableData
@@ -225,14 +275,14 @@ final class TimpBackendManager: @unchecked Sendable {
                     message: errText.isEmpty ? "Proxy exited during startup (code \(proc.terminationStatus))." : String(errText.suffix(260))
                 )
             }
-            if await isProxyHealthy() {
+            if await ownsListener() {
                 return CommandActionResult(ok: true, message: "Local verifying proxy started on \(TIMPConfig.localProxyOpenAIBaseURL).")
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
 
         stopManagedProxy()
-        return CommandActionResult(ok: false, message: "Timed out waiting for local proxy on 127.0.0.1:\(TIMPConfig.localProxyPort).")
+        return CommandActionResult(ok: false, message: "Timed out waiting for local proxy on 127.0.0.1:\(port).")
     }
 
     func stopManagedProxy() {
@@ -241,15 +291,24 @@ final class TimpBackendManager: @unchecked Sendable {
         proxyProcess = nil
         lock.unlock()
 
-        if let proc, proc.isRunning {
-            proc.terminate()
-        }
+        if let proc { Self.stop(proc) }
+    }
+
+    /// Returns only when the process is gone: the app exits right after calling this.
+    static func stop(_ proc: Process, grace: TimeInterval = 3) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(grace)
+        while proc.isRunning && Date() < deadline { usleep(20_000) }
+        if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        proc.waitUntilExit()
     }
 
     // MARK: - Channel Status, Deposit & Withdraw
 
     func fetchProxyStatus() async -> ProxyStatusPayload? {
-        guard let url = URL(string: "\(TIMPConfig.localProxyBaseURL)/healthz") else { return nil }
+        guard await ownsListener(),
+              let url = URL(string: "http://\(TIMPConfig.localProxyHost):\(port)/healthz") else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
         req.setValue("Bearer \(TIMPConfig.localProxyToken)", forHTTPHeaderField: "Authorization")
@@ -457,22 +516,15 @@ final class TimpBackendManager: @unchecked Sendable {
         maxTokens: Int = 1024,
         temperature: Double = 0.6
     ) async throws -> ChatCompletionResponse {
-        // Ensure local verifying proxy is running
-        if !(await isProxyHealthy()) {
-            let started = await startProxy()
-            if !started.ok {
-                throw NSError(domain: "TIMPChat", code: -1, userInfo: [
-                    NSLocalizedDescriptionKey: started.message
-                ])
-            }
+        // Ensure our own verifying proxy is running
+        let started = await startProxy()
+        guard started.ok else {
+            throw NSError(domain: "TIMPChat", code: -1, userInfo: [NSLocalizedDescriptionKey: started.message])
         }
-
-        // Another program or an older proxy can hold this port. Never send a prompt to one that
-        // does not enforce this app's pins.
-        guard let proof = await AttestationClient().fetchLocalProxyProof(),
-              proof.measurementsMatchPins, proof.status != .mismatch else {
+        guard let proof = await AttestationClient.fetchLocalProxyProof(port: port),
+              proof.status != .mismatch else {
             throw NSError(domain: "TIMPChat", code: -4, userInfo: [
-                NSLocalizedDescriptionKey: "The local proxy is not enforcing this app's pinned measurements. Quit any other TIMP proxy and try again."
+                NSLocalizedDescriptionKey: "The local proxy is not enforcing this app's pinned measurements, so nothing was sent."
             ])
         }
 
@@ -528,14 +580,8 @@ final class TimpBackendManager: @unchecked Sendable {
         let completionTokens = usage?["completion_tokens"] as? Int
         let totalTokens = usage?["total_tokens"] as? Int
 
-        // Prefer exact micro-USDC cost from proxy if present, else compute from rates
-        var costMicro = (json["timp_cost_micro_usdc"] as? Int)
-            ?? ((json["timp"] as? [String: Any])?["cost_micro_usdc"] as? Int)
-        if costMicro == nil, let p = promptTokens, let c = completionTokens {
-            let inCost = Double(p) * TIMPConfig.defaultRatesMicroPerMillion[0] / 1_000_000.0
-            let outCost = Double(c) * TIMPConfig.defaultRatesMicroPerMillion[2] / 1_000_000.0
-            costMicro = max(1, Int((inCost + outCost).rounded()))
-        }
+        // The charge that the proxy reports. No estimate is shown when there is none.
+        let costMicro = http.value(forHTTPHeaderField: "x-timp-charge").flatMap { Int($0) }
 
         return ChatCompletionResponse(
             content: cleanContent,

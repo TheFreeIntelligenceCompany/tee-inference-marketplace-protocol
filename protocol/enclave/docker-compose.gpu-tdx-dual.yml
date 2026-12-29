@@ -2,7 +2,7 @@
 #
 # Serves TWO verified confidential models side-by-side on a single H200 with:
 #   - Per-buyer isolated vLLM prefix caching (`TIMP_PREFIX_CACHING_ENABLED=1` + `TIMP_SEND_CACHE_SALT=1`)
-#   - `TIMP-E2EE-v1` blind-proxy end-to-end encryption
+#   - `TIMP-E2EE-v2` blind-proxy end-to-end encryption
 #   - Joint Intel TDX v4 + NVIDIA H200 CC attestation
 #
 # Ports (Phala L4 SNI TLS passthrough):
@@ -78,11 +78,30 @@ services:
     volumes:
       - model_snapshot_deepseek:/model-snapshot
 
+  network:
+    # Owns the network namespace and the published ports, and only waits. A server that shares the
+    # namespace of the model server loses its network when the model server restarts, and then its
+    # unsettled jobs expire. Both join this one instead.
+    image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    entrypoint: ["python", "-c", "import signal; signal.pause()"]
+    ports:
+      - "${TIMP_BIND_PORT_QWEN:-8788}:8788"
+      - "${TIMP_BIND_PORT_DEEPSEEK:-8789}:8789"
+    healthcheck:
+      test: ["NONE"]  # Phala rejects `disable: true`.
+
   vllm-qwen:
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
     read_only: true
     depends_on:
+      network:
+        condition: service_started
       model-fetch-qwen:
         condition: service_completed_successfully
     cap_drop:
@@ -94,9 +113,7 @@ services:
       core:
         soft: 0
         hard: 0
-    ports:
-      - "${TIMP_BIND_PORT_QWEN:-8788}:8788"
-      - "${TIMP_BIND_PORT_DEEPSEEK:-8789}:8789"
+    network_mode: "service:network"
     environment:
       TIMP_MODEL_PROFILE: "qwen4-35b-a3b-fp8"
       TIMP_PREFIX_CACHING_ENABLED: "${TIMP_PREFIX_CACHING_ENABLED:-1}"
@@ -130,8 +147,10 @@ services:
     image: ${VLLM_VERIFIED_IMAGE:?Set pinned timp-vllm-verified@sha256:...}
     restart: unless-stopped
     read_only: true
-    network_mode: "service:vllm-qwen"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       model-fetch-deepseek:
         condition: service_completed_successfully
       vllm-qwen:
@@ -178,8 +197,10 @@ services:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
     user: "0:0"
     restart: unless-stopped
-    network_mode: "service:vllm-qwen"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       vllm-qwen:
         condition: service_healthy
     environment:
@@ -191,7 +212,7 @@ services:
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_EPHEMERAL_KEYS: "1"
       TIMP_REQUIRE_GPU_ATTESTATION: "0"
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
@@ -215,9 +236,9 @@ services:
       TIMP_RPC_URL: "${TIMP_RPC_URL:?Set TIMP_RPC_URL}"
       TIMP_CONFIRMATIONS: "${TIMP_CONFIRMATIONS:-15}"
       TIMP_RATES: "${TIMP_RATES:-300000,60000,1200000,1200000}"
-      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-90}"
+      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-300}"
       TIMP_OUTBOX_TOKEN: "${TIMP_OUTBOX_TOKEN:?Set TIMP_OUTBOX_TOKEN}"
-      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-64}"
+      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-256}"
       TIMP_SOCKET_TIMEOUT_SEC: "${TIMP_SOCKET_TIMEOUT_SEC:-30}"
       TIMP_HANDSHAKE_TIMEOUT_SEC: "${TIMP_HANDSHAKE_TIMEOUT_SEC:-5}"
       TIMP_REQUEST_TOTAL_TIMEOUT_SEC: "${TIMP_REQUEST_TOTAL_TIMEOUT_SEC:-15}"
@@ -247,8 +268,10 @@ services:
     image: ${TIMP_PROVIDER_IMAGE:?Set pinned timp-provider@sha256:...}
     user: "0:0"
     restart: unless-stopped
-    network_mode: "service:vllm-qwen"
+    network_mode: "service:network"
     depends_on:
+      network:
+        condition: service_started
       vllm-deepseek:
         condition: service_healthy
     environment:
@@ -260,7 +283,7 @@ services:
       TIMP_TLS_VALID_DAYS: "${TIMP_TLS_VALID_DAYS:-365}"
       TIMP_SIGNER_MODE: "dstack"
       DSTACK_SOCKET: /var/run/dstack.sock
-      TIMP_DSTACK_KEY_PATH: "${TIMP_DSTACK_KEY_PATH:-timp/v1/meter}"
+      TIMP_EPHEMERAL_KEYS: "1"
       TIMP_REQUIRE_GPU_ATTESTATION: "0"
       TIMP_ENABLE_GPU_ATTESTATION: "1"
       TIMP_NVATTEST_BIN: "${TIMP_NVATTEST_BIN:-nvattest}"
@@ -284,9 +307,9 @@ services:
       TIMP_RPC_URL: "${TIMP_RPC_URL:?Set TIMP_RPC_URL}"
       TIMP_CONFIRMATIONS: "${TIMP_CONFIRMATIONS:-15}"
       TIMP_RATES: "${TIMP_RATES:-300000,60000,1200000,1200000}"
-      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-90}"
+      TIMP_MIN_MARGIN_SECONDS: "${TIMP_MIN_MARGIN_SECONDS:-300}"
       TIMP_OUTBOX_TOKEN: "${TIMP_OUTBOX_TOKEN:?Set TIMP_OUTBOX_TOKEN}"
-      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-64}"
+      TIMP_MAX_CONCURRENT_REQUESTS: "${TIMP_MAX_CONCURRENT_REQUESTS:-256}"
       TIMP_SOCKET_TIMEOUT_SEC: "${TIMP_SOCKET_TIMEOUT_SEC:-30}"
       TIMP_HANDSHAKE_TIMEOUT_SEC: "${TIMP_HANDSHAKE_TIMEOUT_SEC:-5}"
       TIMP_REQUEST_TOTAL_TIMEOUT_SEC: "${TIMP_REQUEST_TOTAL_TIMEOUT_SEC:-15}"

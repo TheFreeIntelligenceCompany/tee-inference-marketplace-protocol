@@ -7,12 +7,10 @@
   "provider_address": "0xREPLACE_WITH_MAINNET_PROVIDER_PAYOUT_ADDRESS",
   "enclave_url": "https://REPLACE_APP_ID-8788s.dstack-pha1-use1.phala.network",
   "relay_url": "https://REPLACE_WITH_MAINNET_RELAY_DOMAIN/relay",
-  "meter_address": "0xREPLACE_WITH_ENCLAVE_METER_ADDRESS",
   "pinned_mrtd": "REPLACE_WITH_TDX_MRTD_HEX",
   "pinned_rtmr0": "REPLACE_WITH_TDX_RTMR0_HEX",
   "pinned_rtmr1": "REPLACE_WITH_TDX_RTMR1_HEX",
   "pinned_rtmr2": "REPLACE_WITH_TDX_RTMR2_HEX",
   "pinned_rtmr3": "REPLACE_WITH_TDX_RTMR3_HEX",
-  "pinned_tls_spki_sha256": "0xREPLACE_WITH_TLS_SPKI_SHA256",
   "model_id": "Jaython/Qwen4-35B-A3B-FP8-Uncensored"
 }

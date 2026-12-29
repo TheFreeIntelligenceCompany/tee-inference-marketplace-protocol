@@ -1,20 +1,21 @@
 # TIMP Private Chat (macOS)
 
-Native SwiftUI macOS 14+ app for end-to-end encrypted, hardware-attested private chat with the live **Phala Intel TDX + NVIDIA H200** TIMP enclave (`Jaython/Qwen4-35B-A3B-FP8-Uncensored`) on **Base Sepolia**.
+Native SwiftUI macOS 14+ app for end-to-end encrypted, hardware-attested private chat with the **Phala Intel TDX + NVIDIA H200** TIMP enclave (`Jaython/Qwen4-35B-A3B-FP8-Uncensored`) on **Base Mainnet**, paid with real USDC.
 
 ## Features
 
-- **Native Swift Hardware TEE Verification (zero external dependencies)**:
-  - Connects directly to the Phala enclave, extracts the live X.509 `SubjectPublicKeyInfo` ASN.1 DER from the TLS handshake, and verifies its SHA-256 against the pinned TLS SPKI (`0x636781c7...`).
-  - Parses the live Intel TDX v4/v5 binary quote (`/v1/attestation?nonce=...`) to verify `MRTD`, `RTMR0`–`RTMR3`, `report_data`, `e2ee_x25519_pubkey`, and NVIDIA H200 Confidential Computing nonce binding.
-- **Base Sepolia Wallet & Channel Management**:
+- **Verification by the app's own local proxy**:
+  - The app starts the TIMP verifying proxy, which checks the Intel TDX quote, all five pinned measurements and the TLS key the quote binds. The app says "verified" only when that proxy reports a current check.
+  - It talks only to the proxy it started, with an API key that is new at every launch, and stops it on quit.
+  - The GPU is checked at boot by the measured dstack image.
+- **Base Wallet & Channel Management**:
   - Live native JSON-RPC reads for Wallet ETH, USDC (`balanceOf`), and `DeliveryChannel` withdrawable credit (`credit`).
-  - One-click **Drip Faucet** (`https://timp-sepolia-faucet.vercel.app/drip`), **Deposit** (fund a `DeliveryChannel`), and **Withdraw** (close expired channels & reclaim unused USDC).
+  - **Deposit** (fund a `DeliveryChannel`) and **Withdraw** (close expired channels & reclaim unused USDC).
 - **Local Verifying OpenAI Proxy (`127.0.0.1:8787`)**:
-  - Toggle switch to start/stop the local TIMP verifying proxy (`http://127.0.0.1:8787/v1`) with one-click URL and `curl` copy for use in any OpenAI-compatible SDK or coding agent.
+  - Toggle to start/stop it, with one-click copy of the URL and of a `curl` request that includes this launch's API key.
 - **Private Local-Only Chat**:
   - Chat history stays strictly on your Mac (`~/Library/Application Support/TIMPPrivateChat/chat_history.json`) with a one-click **Clear** button.
-  - Per-turn token count, micro-USDC cost, latency, E2EE lock badge, and collapsible model reasoning block.
+  - Per-turn token count, the charge the proxy reports, latency, E2EE lock badge, and collapsible model reasoning block.
 
 ## Build & Install
 
