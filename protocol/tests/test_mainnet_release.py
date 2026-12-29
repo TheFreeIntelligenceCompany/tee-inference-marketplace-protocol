@@ -138,7 +138,6 @@ def _client_pins() -> dict[str, dict[str, str]]:
 
 
 @pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
-@pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
 def test_apply_writes_nothing_while_an_old_value_survives(tmp_path: Path) -> None:
     for rel in TARGETS:
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +177,7 @@ def test_apply_writes_nothing_while_an_old_value_survives(tmp_path: Path) -> Non
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+@pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
 def test_every_checked_in_client_has_the_same_pins() -> None:
     pins = _client_pins()
     first = pins["demo/timp-web3-chat.js"]
