@@ -11,7 +11,7 @@ You install the `timp` command, make a key, put a little money on it, and ask.
 ## 1. Install timp
 
 ```
-git clone https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
+git clone -b market-beta-1 https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
 cd tee-inference-marketplace-protocol/protocol
 python3 -m venv .venv
 . .venv/bin/activate
@@ -31,25 +31,26 @@ The package names are those of Debian 12. On another Linux, install the same lib
 ```
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl xz-utils python3-venv libcurl4 libssl3 libxml2 libxmlsec1 libxmlsec1-openssl
-curl -fsSLo libnvat.tar.xz https://developer.download.nvidia.com/compute/nvat/redist/libnvat/linux-x86_64/libnvat-linux-x86_64-2.1.0.1795211591-archive.tar.xz
-echo "d0ba170ab0c1df8ca6fb79090a8f0ba4875744d8dbc82bca05ef1b2d52f99030  libnvat.tar.xz" | sha256sum -c -
-mkdir nvat && tar -xJf libnvat.tar.xz --strip-components=1 -C nvat
-sudo cp nvat/bin/nvattest /usr/local/bin/
-sudo cp -a nvat/lib/libnvat.so* /usr/local/lib/
-sudo ldconfig
+curl -fsSLo libnvat.tar.xz https://developer.download.nvidia.com/compute/nvat/redist/libnvat/linux-x86_64/libnvat-linux-x86_64-2.1.0.1795211591-archive.tar.xz &&
+echo "d0ba170ab0c1df8ca6fb79090a8f0ba4875744d8dbc82bca05ef1b2d52f99030  libnvat.tar.xz" | sha256sum -c - &&
+mkdir -p nvat &&
+tar -xJf libnvat.tar.xz --strip-components=1 -C nvat &&
+sudo cp nvat/bin/nvattest /usr/local/bin/ &&
+sudo cp -a nvat/lib/libnvat.so* /usr/local/lib/ &&
+sudo ldconfig &&
 nvattest version
 ```
 
-The `sha256sum` line should say `OK`. The last line should print a version. Stop if either does not.
+The `sha256sum` line should say `OK`, and the last line should print a version. If a step fails, the steps after it do not run.
 
 ### On a Mac
 
-NVIDIA publishes the program for Linux only, so this script builds it from NVIDIA's source code. It needs Apple's command line tools (`xcode-select --install`). It checks every download against a fingerprint in the repository, and works in `~/tmp/nvattest-mac`.
+NVIDIA publishes the program for Linux only, so this script builds it from NVIDIA's source code. It needs Apple's command line tools (`xcode-select --install`). It checks the source code and tools that it downloads against fingerprints in the repository. The Rust packages of one library are fetched by Cargo, which starts from the lock file in the repository. The script works in `~/tmp/nvattest-mac`, which must be empty or left by this script.
 
 ```
-scripts/nvattest-macos/build.sh
-sudo mkdir -p /usr/local/bin
-sudo cp ~/tmp/nvattest-mac/nvattest /usr/local/bin/
+scripts/nvattest-macos/build.sh &&
+sudo mkdir -p /usr/local/bin &&
+sudo cp ~/tmp/nvattest-mac/nvattest /usr/local/bin/ &&
 nvattest version
 ```
 
@@ -61,10 +62,10 @@ Download [policy.json](../policy.json) into the folder where you run the command
 
 ## 4. Make a key
 
-A key is a file that controls your money. Keep it private.
+A key is a file that controls your money. Keep it private, outside the folder that you cloned.
 
 ```
-timp key new key
+timp key new ~/.timp-keys/key
 ```
 
 It prints an address that starts with `0x`. Send a few USDC and a little ETH to that address **on Base**.
@@ -76,7 +77,7 @@ It prints an address that starts with `0x`. Send a few USDC and a little ETH to 
 ```
 export TIMP_RPC_URL=https://mainnet.base.org
 export TIMP_MARKET_POLICY=policy.json
-timp status --private-key-file key
+timp status --private-key-file ~/.timp-keys/key
 ```
 
 You should see your address, `Chain ID: 8453`, and your ETH and USDC balances.
@@ -92,15 +93,15 @@ python3 -c 'import json; print(*json.load(open("policy.json"))["models"], sep="\
 Put one of the names in place of `MODEL`.
 
 ```
-timp chat --model MODEL --private-key-file key "Explain a hash in two sentences."
+timp chat --model MODEL --private-key-file ~/.timp-keys/key "Explain a hash in two sentences."
 ```
 
 The first request takes longer, because `timp` searches the market and checks machines. It then says that it made a deposit, prints the answer, and prints what it cost.
 
-By default at most 1 USD is locked in deposits at one time. Unused money can be taken back about two hours after the deposit:
+By default at most 1 USD is locked in deposits at one time. Expired remainders under 0.01 USD are not counted. Unused money can be taken back about two hours after the deposit:
 
 ```
-timp reclaim --private-key-file key
+timp reclaim --private-key-file ~/.timp-keys/key
 ```
 
 Next: [deposits, prices and refunds](payments.html), or [what gets checked](checks.html).

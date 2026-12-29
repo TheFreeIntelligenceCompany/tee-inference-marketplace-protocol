@@ -19,7 +19,7 @@
 | Not enough money | Run `timp status`. Add USDC or ETH, or take back deposits with `timp reclaim` |
 | Requests are refused after many in a day | You reached `TIMP_DAILY_USD`. Raise it, or wait |
 | The answer was lost | `timp chat` prints a command with `--idempotency-key`. Run it: you do not pay twice |
-| `authorization_expired` | The request was never paid. Send it again with a new idempotency key |
+| `authorization_expired` | Your node reports the request as not paid. First repeat it with the same key on a node that you trust. A new idempotency key is a new purchase: if the old one was paid after all, you pay twice |
 | `provider_busy` | Try again. With an idempotency key this is safe |
 | The answer stops with `length` | It hit the token or time limit. Ask for less, or raise `--max-tokens` |
 | A deposit is stuck when gas is expensive | Wait, or replace the transaction from a wallet program. No money is lost |
@@ -41,12 +41,32 @@ timp market check --all MODEL
 
 ## A key has leaked
 
-Stop `timp up`. Make a new key and move your USDC to it. Deposits that are still open return to the old address after at most two hours, so repeat until `timp status` shows none.
+Whoever has the key can move the USDC and ETH of its address. Act now, in this order, with `TIMP_RPC_URL` and `TIMP_MARKET_POLICY` set.
+
+1. Stop `timp up` and every program that uses the key.
+2. Make a new key.
 
 ```
-timp key new new-key
-timp withdraw 0xNewAddress --private-key-file key
-timp reclaim --all-contracts --private-key-file key
+timp key new ~/.timp-keys/new-key
 ```
 
-Move the ETH with a wallet program. For a provider's owner key, see [Change, move or leave](operate.html#if-your-owner-key-is-lost-or-stolen).
+3. Send the USDC to the address that it printed. `0xNewAddress` below is that address. Leave the ETH for now: it pays the gas of the next steps.
+
+```
+timp withdraw 0xNewAddress --private-key-file ~/.timp-keys/key
+```
+
+4. Deposits that are still open can only return to the old address. At most two hours later, take them back and send them on:
+
+```
+timp reclaim --all-contracts --private-key-file ~/.timp-keys/key &&
+timp withdraw 0xNewAddress --private-key-file ~/.timp-keys/key
+```
+
+Repeat step 4 until `timp status --private-key-file ~/.timp-keys/key` shows no deposit and no USDC.
+
+5. Move the remaining ETH with a wallet program.
+
+If your files leaked too, give the new key a new wallet file and reader key in every command: `--db ~/.timp/new-wallet.db --reader-key-file ~/.timp/new-reader.key`. Whoever has the old reader key can still open the old answers.
+
+For a provider's owner key, see [Change, move or leave](operate.html#if-your-owner-key-is-lost-or-stolen).

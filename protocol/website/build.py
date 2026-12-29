@@ -82,6 +82,9 @@ def markdown(source: str) -> str:
             out.append(table(rows))
         elif m := re.match(r"^(- |\d+\. )", line):
             tag, marker = ("ul", r"^- ") if line.startswith("- ") else ("ol", r"^\d+\. ")
+            # A list that goes on after a code block keeps its numbers.
+            first = 1 if tag == "ul" else int(line.split(".")[0])
+            start = "" if first == 1 else f' start="{first}"'
             items = []
             while i < len(lines) and re.match(marker, lines[i]):
                 item = re.sub(marker, "", lines[i])
@@ -90,7 +93,7 @@ def markdown(source: str) -> str:
                     item += " " + lines[i].strip()
                     i += 1
                 items.append(f"<li>{inline(item)}</li>")
-            out.append(f'<{tag} class="plain">{"".join(items)}</{tag}>')
+            out.append(f'<{tag} class="plain"{start}>{"".join(items)}</{tag}>')
         elif not line.strip():
             i += 1
         else:

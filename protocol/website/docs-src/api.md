@@ -9,21 +9,30 @@ Set up `timp` as in [Ask your first question](quickstart.html). Then:
 ```
 export TIMP_RPC_URL=https://mainnet.base.org
 export TIMP_MARKET_POLICY=policy.json
-timp up --private-key-file key
+timp up --private-key-file ~/.timp-keys/key
 ```
 
 You should see `TIMP Auto-Pilot Proxy ready`, then two `export` lines. They hold the address, `http://127.0.0.1:8787/v1`, and a token that is new at each start. Use the token as the API key in your program.
 
-To keep the same token, choose one yourself before you start:
+To keep the same token, save one in a file and give it to the proxy. It then prints `<your TIMP_PROXY_TOKEN>` in place of the token.
 
 ```
-export TIMP_PROXY_TOKEN=$(openssl rand -hex 32)
-timp up --private-key-file key
+mkdir -p ~/.timp-keys && chmod 700 ~/.timp-keys
+openssl rand -hex 32 > ~/.timp-keys/proxy-token
+export TIMP_PROXY_TOKEN=$(cat ~/.timp-keys/proxy-token)
+timp up --private-key-file ~/.timp-keys/key
 ```
 
 ## Send a request
 
-In a second terminal, set `OPENAI_BASE_URL` and `OPENAI_API_KEY` to the values that the proxy printed. Put a model name in place of `MODEL`.
+In a second terminal, set the address and the token. With the token file from above:
+
+```
+export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
+export OPENAI_API_KEY=$(cat ~/.timp-keys/proxy-token)
+```
+
+Without a token file, copy the two `export` lines that the proxy printed instead. Then send a request, with a model name in place of `MODEL`.
 
 ```
 curl "$OPENAI_BASE_URL/chat/completions" \
@@ -61,14 +70,14 @@ An **idempotency key** is a name that you give a request. Send `Idempotency-Key`
 
 - Use a new name for a new question.
 - Without a name, do not repeat a request that failed with `x-should-retry: false`. It may be paid already.
-- On `authorization_expired`, the old request was never paid. A new name makes a new paid request.
+- `authorization_expired` means that your node reports the old request as not paid. A new name makes a new paid request. If the node is wrong, you pay twice, so with a node that you do not trust, first set `TIMP_RPC_URL` to one that you trust and repeat with the same name.
 
 ## Web pages and alerts
 
 No web page can use the proxy unless you allow its address:
 
 ```
-timp up --private-key-file key --allow-origin https://example.com
+timp up --private-key-file ~/.timp-keys/key --allow-origin https://example.com
 ```
 
 Set `TIMP_ALERT_WEBHOOK_URL` to an address that receives a message when your money is low or no provider can be found.

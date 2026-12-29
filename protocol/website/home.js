@@ -1,3 +1,6 @@
+// Links from before the front page moved. The market page handles them.
+if (/^#(provider=|buy|sell|mine|numbers)/.test(location.hash)) location.replace("market.html" + location.hash);
+
 // The picture explains the market. It is not live data.
 const flow = new Flow(document.getElementById("flow"));
 flow.set({

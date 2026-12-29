@@ -1,6 +1,6 @@
 # Rent a GPU on Phala
 
-Phala Cloud rents confidential machines with GPUs. It adds its own key service and network gateway, so buyers accept a Phala machine only if their policy approves Phala.
+Phala Cloud rents confidential machines with GPUs. The policy file on this site accepts them. Phala adds its own key service and network gateway, so a buyer with another policy accepts your machine only if that policy approves Phala.
 
 ## Before you pay
 
@@ -19,7 +19,14 @@ export TIMP_CONTRACT_ADDRESS=$(python3 -c 'import json; print(json.load(open("po
 python3 enclave/render_compose.py enclave/docker-compose.gpu-tdx.yml > compose.phala.yml
 ```
 
-This is without `--market`. Write `secrets.env` with your node, a new token from `openssl rand -hex 32`, and a Hugging Face token for the model download:
+This is without `--market`. Make a token that your machine and your keeper share:
+
+```
+mkdir -p ~/.timp-keys && chmod 700 ~/.timp-keys
+openssl rand -hex 32
+```
+
+Write `~/.timp-keys/secrets.env` with your node, that token, and a Hugging Face token for the model download:
 
 ```
 TIMP_RPC_URL=https://YOUR_NODE
@@ -36,7 +43,7 @@ Phala's command line cannot create a GPU machine. In Phala's web console, open *
 This erases the machine's disk. `NAME` is the machine's name in Phala.
 
 ```
-npx phala deploy --cvm-id NAME --compose compose.phala.yml --env secrets.env \
+npx phala deploy --cvm-id NAME --compose compose.phala.yml --env ~/.timp-keys/secrets.env \
   --ephemeral-data-disk --confirm-data-wipe --no-pre-launch-script \
   --platform dstack-tdx --no-public-logs --no-public-sysinfo --public-tcbinfo
 npx phala cvms start NAME
@@ -60,6 +67,6 @@ export TIMP_RPC_URL=https://YOUR_NODE TIMP_MARKET_POLICY=policy.json
 timp market check https://APP_ID-8788s.GATEWAY
 ```
 
-Continue with steps 5 to 7 of [List a machine](sell.html), with this address.
+`check` should say that the machine passed. Continue with steps 4 to 6 of [List a machine](sell.html), with this address.
 
-On Phala the machine cannot be told the market address, so only your owner key can drain it. A daily key cannot.
+On Phala the machine cannot be told the market address. So `drain`, `earnings` and `revoke-token` need your owner key. A daily key cannot use them.

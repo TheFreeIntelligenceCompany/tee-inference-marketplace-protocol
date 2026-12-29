@@ -128,7 +128,7 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
 
     index = (site / "market.html").read_text("utf-8")
 
-    def open_page(content: Any, fragment: str = "", script: str = "", milliseconds: int = 5000) -> Page:
+    def open_page(content: Any, fragment: str = "", script: str = "", milliseconds: int = 5000, name: str = "market.html") -> Page:
         # What a person types: a script of the site, so that the page's policy lets it run.
         (site / "test-input.js").write_text(script, "utf-8")
         added = '<script src="test-input.js" defer></script></head>' if script else "</head>"
@@ -141,7 +141,7 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
         profile = tempfile.mkdtemp(dir=tmp_path)
         result = subprocess.run(
             [browser, "--headless", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}",
-             f"--virtual-time-budget={milliseconds}", "--dump-dom", f"http://127.0.0.1:{server.server_address[1]}/market.html{fragment}"],
+             f"--virtual-time-budget={milliseconds}", "--dump-dom", f"http://127.0.0.1:{server.server_address[1]}/{name}{fragment}"],
             capture_output=True, text=True, timeout=60, check=True,
         )  # fmt: skip
         return Page(result.stdout)
@@ -151,7 +151,7 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
     server.server_close()
 
 
-OWN = {"index.html", "docs/index.html", "docs/sell.html", "policy.json"}
+OWN = {"index.html", "policy.json", *(f"docs/{n}.html" for n in ("index", "quickstart", "sell", "phala", "keeper", "operate"))}
 
 
 def test_hostile_text_stays_text(document: dict[str, Any], visit: Callable[..., Page]) -> None:
@@ -240,8 +240,17 @@ def test_states(document: dict[str, Any], visit: Callable[..., Page]) -> None:
 def test_the_selling_steps_name_every_setting_of_the_machine() -> None:
     read = set(re.findall(r'"(TIMP_[A-Z_]+)"', inspect.getsource(provider._load_operator_settings)))
     assert {"TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "TIMP_MARKET_ADDRESS"} <= read
-    selling = Page((WEBSITE / "market.html").read_text("utf-8")).texts["sell"]
+    # The market page links to the steps, so that they are kept in one place.
+    market = (WEBSITE / "market.html").read_text("utf-8")
+    assert 'href="docs/sell.html"' in market and 'href="docs/phala.html"' in market
+    selling = (WEBSITE / "docs-src" / "sell.md").read_text("utf-8")
     assert not {name for name in read if name not in selling}
+
+
+@pytest.mark.parametrize("fragment", [f"#provider={GOOD}", "#buy", "#sell", "#numbers"])
+def test_old_links_to_the_front_page_reach_the_market(fragment: str, visit: Callable[..., Page]) -> None:
+    page = visit(None, fragment, name="index.html")
+    assert "<title>Freepi · Inference market</title>" in page.html
 
 
 def _typed(values: dict[str, str]) -> str:

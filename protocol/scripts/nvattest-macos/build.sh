@@ -1,11 +1,21 @@
 #!/bin/bash
 # Build nvattest 2.1.0 (NVIDIA/attestation-sdk tag 2026.11.23) as one static arm64 macOS binary.
 # Needs Xcode command line tools. Everything else lands in $WORK; no sudo, nothing installed system-wide.
+# $WORK must be empty, new, or made by this script: folders in it are deleted.
 # Usage: ./build.sh [workdir]      (default ~/tmp/nvattest-mac)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${1:-$HOME/tmp/nvattest-mac}
-mkdir -p "$WORK/dl" && cd "$WORK"
+mkdir -p "$WORK" && cd "$WORK"
+WORK=$(pwd)
+if [ ! -f .nvattest-build ]; then
+  if [ -n "$(ls -A)" ]; then
+    echo "error: $WORK is not empty and this script did not make it. Give an empty or new folder." >&2
+    exit 1
+  fi
+  touch .nvattest-build
+fi
+mkdir -p dl
 export CARGO_HOME=$WORK/cargo MACOSX_DEPLOYMENT_TARGET=13.0
 SDKROOT=$(xcrun --show-sdk-path); export SDKROOT
 
@@ -46,7 +56,7 @@ for d in cli11 corrosion regorus jwt-cpp json fmt spdlog zcbor; do
   FC+=("-DFETCHCONTENT_SOURCE_DIR_$(echo $d | tr a-z A-Z)=$WORK/deps/$d")
 done
 patch -p1 -d src < "$HERE/macos.patch"
-[ ! -f "$HERE/Cargo.lock" ] || cp "$HERE/Cargo.lock" deps/regorus/bindings/ffi/Cargo.lock
+cp "$HERE/Cargo.lock" deps/regorus/bindings/ffi/Cargo.lock
 # ExternalProject skips its download when the file is already there with the right hash.
 for p in openssl:openssl-3.6.4.tar.gz libxml2:libxml2-2.15.4.tar.xz xmlsec:xmlsec1-1.2.39.tar.gz curl:curl-8.22.0.tar.gz; do
   d=build/nv-attestation-sdk-build/${p%:*}_external-prefix/src

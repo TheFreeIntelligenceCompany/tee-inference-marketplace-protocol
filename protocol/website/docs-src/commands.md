@@ -6,8 +6,8 @@ Add `--help` to any command to see all of its options. `ID` is a listing number.
 
 | Command | What it does |
 | --- | --- |
-| `timp key new key` | Make a new key file |
-| `timp key address key` | Show the address of a key file |
+| `timp key new ~/.timp-keys/key` | Make a new key file |
+| `timp key address ~/.timp-keys/key` | Show the address of a key file |
 | `timp chat --model MODEL "hello"` | Ask one question |
 | `timp up` | Start the local proxy |
 | `timp models` | List models and prices |
@@ -17,7 +17,7 @@ Add `--help` to any command to see all of its options. `ID` is a listing number.
 | `timp export` | Print every job as CSV |
 | `timp mcp` | Offer the market to AI tools that speak MCP, a plug-in standard |
 
-All of them except `timp key` need your key: add `--private-key-file key`.
+All of them except `timp key` need your key: add `--private-key-file ~/.timp-keys/key`.
 
 ## Selling
 
@@ -26,7 +26,7 @@ All of them except `timp key` need your key: add `--private-key-file key`.
 | `timp market list MODEL` | Show listings and prices. Not checked |
 | `timp market show ID` | Show one listing |
 | `timp market mine --owner 0xAddress` | Show your listings and what to do next |
-| `timp market check https://HOST:8788` | Run every buyer check against a machine |
+| `timp market check https://HOST:8788` | Check a machine's identity and software. It does not compare it with a listing or test the model |
 | `timp market check --all MODEL` | Check every current listing of a model |
 | `timp market register https://HOST:8788 --bond 100` | List a machine |
 | `timp market update ID https://HOST:8788` | Change a listing to match the machine |
@@ -57,7 +57,7 @@ A policy file that names the market, the payment contract and the chain sets all
 | `TIMP_MARKET_ADDRESS` or `--market` | Market contract, only if the policy does not name it |
 | `TIMP_CONTRACT_ADDRESS` or `--contract` | Payment contract, for the keeper or if there is no policy |
 | `TIMP_EXPECTED_CHAIN_ID` | Refuse a node of another chain. Base is 8453 |
-| `TIMP_CONFIRMATIONS` | Blocks to wait after a deposit. Default 2, keeper 15 |
+| `TIMP_CONFIRMATIONS` | Blocks to wait after a deposit. Default 2. The Docker keeper also reads it, default 15. `python -m timp.keeper` takes `--confirmations` instead, default 15 |
 | `TIMP_BUDGET_USD`, `TIMP_DAILY_USD` | Money limits, see [payments](payments.html) |
 | `TIMP_MAX_PRICE_PER_1M_USD` | Highest price for a million tokens. Default 100 |
 | `TIMP_MAX_FEE_PER_GAS_GWEI`, `TIMP_MAX_TX_FEE_ETH` | Gas limits. Defaults 5 and 0.002 |

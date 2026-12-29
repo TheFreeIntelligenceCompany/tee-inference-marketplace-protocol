@@ -4,6 +4,10 @@ A listing is only an advertisement. Before your program sends money or a prompt,
 
 The provider's machine is a **confidential virtual machine**: the processor keeps its memory closed to the person who runs the server. It can sign a report of what runs inside. That report is called an **attestation**.
 
+## When it checks
+
+Your program checks a machine before it first sends anything to it. It does not repeat the whole check for each request. While `timp up` runs, a request that comes more than five minutes after the last check starts a new one in the background. A check that passed is used for at most 24 hours. Until then every connection must use the key that the check proved.
+
 ## Hardware
 
 - Intel's signature on the report is required. There is no option to skip it.
@@ -36,4 +40,4 @@ The price and the payment address inside the machine must equal the listing. A p
 - **Bonds are not insurance.** A provider's bond is never taken away and does not repay you. It only makes fake listings costly. Somebody who locks more than everyone else can slow a new buyer's search. A fake machine still cannot pass.
 - **The issuer of USDC** can pause the token or block a contract. Money in it then stays locked until the issuer reverses that.
 - **Network attacks on a provider** are handled by moving to another provider, not by the protocol.
-- **Privacy over time.** Paid answers stay on the chain, encrypted. Whoever gets your reader key later can open them.
+- **Privacy over time.** Paid answers stay on the chain, encrypted. Whoever gets your reader key later can open them. The wallet file on your computer, `~/.timp/wallet.db`, holds them as plain text.
