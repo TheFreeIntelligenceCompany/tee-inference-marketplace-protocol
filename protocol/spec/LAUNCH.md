@@ -130,13 +130,13 @@ of its file, and a new `timp chat` is answered.
 ## 10. Publish
 
 1. Start the indexer, with an alert webhook, and host `website/` next to its file. See [INDEXER.md](INDEXER.md).
+   Run `python website/build.py` first: it writes the documentation pages, which git ignores.
 
        python -m timp.indexer --rpc-url $RPC_URL --deployment deployments/market-84532.json \
          --db market.db --out website/market.json --model MODEL
 
-2. Merge the code to `master`, because the website links to it. Change the sentence on the page that says that no image
-   and no policy are published.
-3. Publish the policy, the record of the contracts, the image digests and the commit together, at an address that only you
+2. Merge the code to `master`, because the website links to it. The installation steps clone `master`.
+3. Put the policy at `website/policy.json`. Publish it, the record of the contracts, the image digests and the commit together, at an address that only you
    can change. Providers need all four.
 4. Practise [INCIDENT.md](INCIDENT.md) once on Base Sepolia, up to a blocked entry.
 

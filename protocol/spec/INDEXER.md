@@ -54,8 +54,9 @@ listed. A job counts on the day it was settled, not the day the answer was given
 ## Website
 
 `website/` is a static page that shows the file: prices and commands for buyers, costs, prices of others and one
-provider by address for providers, and income, volume, providers and wallets over time for the creator. It has no
-build step and loads nothing from other servers.
+provider by address for providers, and income, volume, providers and wallets over time for the creator. It is
+`website/market.html`. `index.html` is the front page. The pages under `website/docs/` are built with
+`python3 website/build.py`. The site loads nothing from other servers.
 
 Look at it with a simulated market:
 
@@ -64,9 +65,9 @@ python scripts/market_simulator.py --out website/market.json
 python -m http.server 8000 --bind 127.0.0.1 --directory website
 ```
 
-Then open `http://127.0.0.1:8000`. For a real market, let the indexer write to `--out website/market.json`.
+Then open `http://127.0.0.1:8000/market.html`. For a real market, let the indexer write to `--out website/market.json`.
 
-- **Another address for the file.** Change `<meta name="market-data">` in `index.html`. If it is on another
+- **Another address for the file.** Change `<meta name="market-data">` in `market.html`. If it is on another
   server, also add that server to `connect-src` in the Content-Security-Policy above it. That server must allow the page with
   `Access-Control-Allow-Origin`. The address is not a parameter of the link: a stranger could then
   send people to this page with their own contract addresses in the commands.
@@ -77,8 +78,8 @@ Then open `http://127.0.0.1:8000`. For a real market, let the indexer write to `
 - **Old file.** The page warns when `block_time` is more than two hours ago. It says that the indexer has stopped if `updated_at` is
   also more than 10 minutes old, and that the blockchain or its node is behind if `updated_at` is fresh. The page reads
   the file again every minute while it is visible, and keeps the last good data if that fails.
-- **Before hosting.** The commands and links on the page need this code on `master`. The page says that no image and
-  no policy are published: change both sentences when they are.
+- **Before hosting.** The install commands clone the tag `market-beta-1`, so the tag must exist. The site serves the
+  buyer policy as `website/policy.json`. Build the documentation first.
 
 `tests/test_website.py` needs Chrome or Chromium.
 

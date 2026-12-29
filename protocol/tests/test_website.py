@@ -126,13 +126,13 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(site)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    index = (site / "index.html").read_text("utf-8")
+    index = (site / "market.html").read_text("utf-8")
 
-    def open_page(content: Any, fragment: str = "", script: str = "", milliseconds: int = 5000) -> Page:
+    def open_page(content: Any, fragment: str = "", script: str = "", milliseconds: int = 5000, name: str = "market.html") -> Page:
         # What a person types: a script of the site, so that the page's policy lets it run.
         (site / "test-input.js").write_text(script, "utf-8")
         added = '<script src="test-input.js" defer></script></head>' if script else "</head>"
-        (site / "index.html").write_text(index.replace("</head>", added), "utf-8")
+        (site / "market.html").write_text(index.replace("</head>", added), "utf-8")
         target = site / "market.json"
         target.unlink(missing_ok=True)
         if content is not None:
@@ -141,7 +141,7 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
         profile = tempfile.mkdtemp(dir=tmp_path)
         result = subprocess.run(
             [browser, "--headless", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}",
-             f"--virtual-time-budget={milliseconds}", "--dump-dom", f"http://127.0.0.1:{server.server_address[1]}/{fragment}"],
+             f"--virtual-time-budget={milliseconds}", "--dump-dom", f"http://127.0.0.1:{server.server_address[1]}/{name}{fragment}"],
             capture_output=True, text=True, timeout=60, check=True,
         )  # fmt: skip
         return Page(result.stdout)
@@ -149,6 +149,9 @@ def visit(tmp_path: Path) -> Iterator[Callable[..., Page]]:
     yield open_page
     server.shutdown()
     server.server_close()
+
+
+OWN = {"index.html", "policy.json", *(f"docs/{n}.html" for n in ("index", "quickstart", "sell", "phala", "keeper", "operate"))}
 
 
 def test_hostile_text_stays_text(document: dict[str, Any], visit: Callable[..., Page]) -> None:
@@ -170,7 +173,7 @@ def test_hostile_text_stays_text(document: dict[str, Any], visit: Callable[..., 
     assert not {t for t, _ in page.elements} & {"iframe", "object", "embed", "base"}
     assert not [name for _, a in page.elements for name in a if name.startswith("on")]
     links = [a["href"] or "" for t, a in page.elements if t == "a"]
-    assert all(link.startswith(("#", "https://github.com/TheFreeIntelligenceCompany/")) for link in links)
+    assert all(link.startswith(("#", "https://github.com/TheFreeIntelligenceCompany/")) or link in OWN for link in links)
     # A name with shell characters never gets into a command that people copy.
     assert not [a for t, a in page.elements if t == "option" and a["value"] != MODEL]
 
@@ -178,8 +181,9 @@ def test_hostile_text_stays_text(document: dict[str, Any], visit: Callable[..., 
     assert "This is not an address" in hostile.texts["one"]
 
 
-def test_the_policy_allows_only_own_files() -> None:
-    page = Page((WEBSITE / "index.html").read_text("utf-8"))
+@pytest.mark.parametrize("name", ["index.html", "market.html"])
+def test_the_policy_allows_only_own_files(name: str) -> None:
+    page = Page((WEBSITE / name).read_text("utf-8"))
     policy = next(a["content"] for t, a in page.elements if a.get("http-equiv") == "Content-Security-Policy")
     assert policy is not None
     rules = dict(rule.strip().split(" ", 1) for rule in policy.split(";"))
@@ -236,8 +240,17 @@ def test_states(document: dict[str, Any], visit: Callable[..., Page]) -> None:
 def test_the_selling_steps_name_every_setting_of_the_machine() -> None:
     read = set(re.findall(r'"(TIMP_[A-Z_]+)"', inspect.getsource(provider._load_operator_settings)))
     assert {"TIMP_RPC_URL", "TIMP_OUTBOX_TOKEN", "TIMP_MARKET_ADDRESS"} <= read
-    selling = Page((WEBSITE / "index.html").read_text("utf-8")).texts["sell"]
+    # The market page links to the steps, so that they are kept in one place.
+    market = (WEBSITE / "market.html").read_text("utf-8")
+    assert 'href="docs/sell.html"' in market and 'href="docs/phala.html"' in market
+    selling = (WEBSITE / "docs-src" / "sell.md").read_text("utf-8")
     assert not {name for name in read if name not in selling}
+
+
+@pytest.mark.parametrize("fragment", [f"#provider={GOOD}", "#buy", "#sell", "#numbers"])
+def test_old_links_to_the_front_page_reach_the_market(fragment: str, visit: Callable[..., Page]) -> None:
+    page = visit(None, fragment, name="index.html")
+    assert "<title>Freepi · Inference market</title>" in page.html
 
 
 def _typed(values: dict[str, str]) -> str:

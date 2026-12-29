@@ -6,191 +6,68 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
-  <!-- Address of the indexer's file. For another origin, add that origin to connect-src above. -->
-  <meta name="market-data" content="market.json">
-  <title>Freepi · Inference market</title>
-  <meta name="description" content="Models, prices and providers of an open market for private AI answers.">
+  <title>Freepi Inference Market</title>
+  <meta name="description" content="Ask a private question. An open market where your own computer checks the machine before it sends a word.">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="home.css">
+  <script src="flow.js" defer></script>
+  <script src="home.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
-  <div class="wrap">
-    <header class="bar">
-      <a class="brand" href="#main"><img src="logo.svg" alt="" width="28" height="28"><span>Freepi</span><span class="prod">Inference market</span></a>
-      <nav aria-label="Sections">
-        <a href="#buy">Buy</a>
-        <a href="#sell">Sell</a>
-        <a href="#provider">My listing</a>
-        <a href="#numbers">Numbers</a>
-        <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" rel="noopener noreferrer">GitHub</a>
-      </nav>
-    </header>
+  <header class="bar wrap">
+    <a class="brand" href="#main"><img src="logo.svg" alt="" width="28" height="28"><span>Freepi</span><span class="prod">Inference Market</span></a>
+    <nav aria-label="Pages">
+      <a href="market.html">Market</a>
+      <a href="docs/index.html">Docs</a>
+      <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol" rel="noopener noreferrer">GitHub</a>
+    </nav>
+  </header>
 
-    <main id="main" tabindex="-1">
-      <div class="hero">
-        <h1>An open market for private AI answers.</h1>
-        <p class="lede">Anybody can list a machine. Your own program checks its hardware and software before it sends money or a prompt.</p>
-        <div id="status" role="status" class="status">Loading the market data…</div>
-        <noscript><p class="status bad">This page needs JavaScript to read the market data.</p></noscript>
+  <main id="main" tabindex="-1">
+    <div class="wrap hero">
+      <p class="mark">Beta, open now on Base</p>
+      <h1>Ask a private question.</h1>
+      <p class="lede">An open market for AI answers. Your computer checks the machine first: the processor, the graphics card and the software it runs. Only then does it send a word, sealed so that only that machine can read it.</p>
+      <p class="row"><a class="pill" href="docs/quickstart.html">Ask your first question</a><a class="pill line" href="docs/sell.html">Sell answers</a></p>
+    </div>
+
+    <section class="stage" aria-label="How a question becomes a payment">
+      <div class="picture">
+        <canvas id="flow" role="img" aria-label="Blue threads run from people on the left into machines in the middle. One machine is closed, and its threads stop before it. Orange threads leave the open machines, pass through one point and spread out to the machines' owners."></canvas>
       </div>
+      <ol class="wrap stations" id="stations">
+        <li data-at="0.45"><h2>You ask</h2><p>Your words are locked on your own computer. The blue threads are sealed all the way.</p></li>
+        <li data-at="1"><h2>A machine proves itself</h2><p>It shows signed proof of its hardware and software. If the proof fails, nothing is sent.</p></li>
+        <li data-at="1.5"><h2>A keeper claims the pay</h2><p>The answer comes back to you, and a program takes the bill to the blockchain.</p></li>
+        <li data-at="1.95"><h2>The owner is paid</h2><p>In USDC. What you did not use comes back to you.</p></li>
+      </ol>
+      <p class="wrap row"><button class="pill line" id="follow" type="button" hidden>Follow one question</button><button class="quiet-btn" id="pause" type="button" hidden>Pause</button></p>
+    </section>
 
-      <section id="buy" aria-labelledby="buy-h">
-        <h2 id="buy-h">Models and prices</h2>
-        <p class="quiet">Lowest listed price of each kind, not checked, in USDC for a million tokens. They can come from different providers, and a very low one can be a fake that buyers' programs refuse. <a href="#offers-h">All listings, largest bond first</a></p>
-        <p class="nodata quiet"></p>
-        <div class="data"><div id="models"></div></div>
+    <section class="wrap" aria-labelledby="typo-h">
+      <h2 id="typo-h">Typo, on a private model</h2>
+      <p class="intro">Typo is our coding agent for the terminal. Here it finds two bugs, fixes them and runs the tests. The model was on a machine from the market, and the four answers cost $0.0044, paid on Base.</p>
+      <figure><img src="img/typo-session.png" width="1773" height="1657" loading="lazy" alt="Typo reads a failing test, edits ledger.py and reports that both tests pass."></figure>
+      <p class="row"><a class="pill line" href="docs/typo.html">Set up Typo</a></p>
+    </section>
 
-        <p class="note"><strong>A listing is an advertisement.</strong> Nobody approved it, and this page has not checked it. The buyer's program checks each machine itself, refuses one whose price differs from its listing, and uses the cheapest that passed.</p>
+    <section class="wrap" aria-labelledby="ways-h">
+      <h2 id="ways-h">Three ways in</h2>
+      <div class="ways">
+        <div><h3>Ask</h3><p>One command in the terminal finds a machine that passes, asks it, and pays.</p><p><a href="docs/quickstart.html">Your first question</a></p></div>
+        <div><h3>Build</h3><p>Run a small proxy and point any program with an OpenAI setting at it.</p><p><a href="docs/api.html">Use it from any program</a></p></div>
+        <div><h3>Sell</h3><p>Rent an NVIDIA H200 on Phala, set your price, lock a bond and list it.</p><p><a href="docs/sell.html">List a machine</a></p></div>
+      </div>
+    </section>
 
-        <h3 id="start-h">Start buying</h3>
-        <p>You need a key that holds USDC and a little ETH for gas, the address of a blockchain node, and a policy file: the list of software and hardware that you accept. If it lists GPUs, as it must on Base, you also need NVIDIA's <code>nvattest</code> program. No policy has been published yet.</p>
-        <p class="data" id="pick-wrap"><label for="pick">Model in the commands</label> <select id="pick"></select></p>
-        <ol class="steps">
-          <li><h4>Install</h4>
-            <p class="quiet">With Python 3.12 or 3.13.</p>
-            <pre><code>git clone https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol
-cd tee-inference-marketplace-protocol/protocol
-pip install -e '.[dcap]'</code></pre></li>
-          <li><h4>Name the market</h4>
-            <pre><code>export TIMP_RPC_URL=https://YOUR_NODE
-export TIMP_MARKET_ADDRESS=<span data-fill="market">0x…</span>
-export TIMP_CONTRACT_ADDRESS=<span data-fill="contract">0x…</span>
-export TIMP_MARKET_POLICY=policy.json</code></pre></li>
-          <li><h4>Ask</h4>
-            <pre><code>timp chat --model <span data-fill="model">MODEL</span> --private-key-file key "hello"</code></pre></li>
-          <li><h4>Or use any program with the OpenAI interface</h4>
-            <pre><code>TIMP_PROXY_TOKEN=YOUR_TOKEN timp up --private-key-file key</code></pre>
-            <p class="quiet">Address: <code>http://127.0.0.1:8787/v1</code>. API key: the token that you chose. By default at most 1 USD is locked in deposits at one time. While it runs, unused deposits come back by themselves about two hours after they were made. Otherwise use <code>timp reclaim --private-key-file key</code>.</p></li>
-        </ol>
-      </section>
+    <section class="wrap" aria-labelledby="proof-h">
+      <h2 id="proof-h">Your computer decides</h2>
+      <p class="intro">Anybody can list a machine, so a listing proves nothing. Your own program checks the machine before it sends anything, against a list of hardware and software that you hold. It refuses one that fails, or one that charges more than it advertised.</p>
+      <p class="intro"><a href="docs/checks.html">What the check proves, and what it does not</a></p>
+    </section>
+  </main>
 
-      <section id="sell" aria-labelledby="sell-h">
-        <h2 id="sell-h">Sell answers</h2>
-
-        <h3>What you need</h3>
-        <ul class="plain">
-          <li><strong>Hardware.</strong> A server with Intel TDX and an NVIDIA GPU in confidential-computing mode. The provider software is set up for one H200.</li>
-          <li><strong>System.</strong> dstack 0.6.3 or later, and port 8788 open to the internet. Each start downloads the model again.</li>
-          <li><strong>Software.</strong> A provider image and settings that buyers' policies accept, unchanged except for your address and your prices.</li>
-          <li><strong>Money.</strong> A bond and a listing fee in USDC, and ETH for gas.</li>
-        </ul>
-        <p class="note"><strong>Before you rent a machine:</strong> no provider image with the market code and no policy has been published yet. <a href="https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol/blob/master/protocol/spec/MARKET.md" rel="noopener noreferrer">MARKET.md</a> has the current state.</p>
-
-        <h3 id="cost-h">Bond and listing fee</h3>
-        <p class="nodata quiet"></p>
-        <div class="data card" role="group" aria-labelledby="cost-h">
-          <label for="bond">Your bond in USDC</label>
-          <input id="bond" type="text" inputmode="decimal" autocomplete="off" aria-describedby="bond-hint">
-          <p id="bond-hint" class="quiet"></p>
-          <dl class="facts" id="cost" aria-live="polite"></dl>
-          <p class="quiet">You can take the whole bond back 7 days after you leave. A larger bond brings new buyers to you sooner. The fee already paid does not come back.</p>
-        </div>
-
-        <h3 id="offers-h">Prices of others</h3>
-        <p class="quiet">Current listings, largest bond first. Prices in USDC for a million tokens.</p>
-        <p class="nodata quiet"></p>
-        <div class="data"><div id="offers"></div></div>
-
-        <h3 id="pay-h">Does it pay?</h3>
-        <p class="nodata quiet"></p>
-        <div class="data card calc" role="group" aria-labelledby="pay-h">
-          <div id="calc-pick"><label for="calc-model">Model</label><select id="calc-model"></select></div>
-          <label for="server">Server cost in USDC an hour</label>
-          <input id="server" type="text" inputmode="decimal" autocomplete="off">
-          <label for="price">Your answer price in USDC for a million tokens</label>
-          <input id="price" type="text" inputmode="decimal" autocomplete="off" aria-describedby="price-hint">
-          <p id="price-hint" class="quiet">Starts at the lowest listed answer price of the model. This page has not checked it.</p>
-          <label for="speed">Answer tokens a second, with all requests together</label>
-          <input id="speed" type="text" inputmode="decimal" autocomplete="off">
-          <p id="busy" aria-live="polite"></p>
-          <p class="quiet">The listing fee is for the bond above. Income from input tokens and the cost of gas are left out.</p>
-        </div>
-
-        <h3>List your machine</h3>
-        <ol class="steps">
-          <li><h4>Make a token</h4>
-            <p class="quiet">Your machine and your keeper share it. Keep it secret.</p>
-            <pre><code>openssl rand -hex 32</code></pre></li>
-          <li><h4>Write the configuration</h4>
-            <p class="quiet">Copy <code>enclave/market.env.example</code> to <code>my-provider.env</code>. Fill in the image digests of the release that the policy accepts, your address and your prices. <code>deployment.json</code> is the record of the market's contracts.</p>
-            <pre><code>set -a; . ./my-provider.env; set +a
-python3 enclave/render_compose.py --market --deployment deployment.json enclave/docker-compose.gpu-tdx.yml &gt; app-compose.json</code></pre></li>
-          <li><h4>Start the machine</h4>
-            <p class="quiet">Use <code>app-compose.json</code>, and give these settings as the dstack user config. With the market address, your daily key can drain the machine and see its earnings too.</p>
-            <pre><code>{"TIMP_RPC_URL": "https://YOUR_NODE",
- "TIMP_OUTBOX_TOKEN": "THE_TOKEN_OF_YOUR_MACHINE",
- "TIMP_MARKET_ADDRESS": "<span data-fill="market">0x…</span>"}</code></pre></li>
-          <li><h4>Check it</h4>
-            <p class="quiet">Set the same four variables as a buyer first.</p>
-            <pre><code>timp market check https://YOUR_HOST:8788</code></pre></li>
-          <li><h4>Buy a test answer before you list</h4>
-            <p class="quiet">The buyer key needs USDC and a little ETH. It locks a small deposit for up to two hours. What the answer does not use comes back with <code>timp reclaim</code>.</p>
-            <pre><code>timp chat --provider https://YOUR_HOST:8788 --unlisted --model <span data-fill="model">MODEL</span> --private-key-file buyer-key "hello"</code></pre></li>
-          <li><h4>Post the bond and list</h4>
-            <pre><code>timp market register https://YOUR_HOST:8788 --bond <span data-fill="bond">BOND_IN_USDC</span> --private-key-file key</code></pre></li>
-          <li><h4>Run a keeper all the time</h4>
-            <p class="quiet">It turns finished jobs into money. A job that is not settled within two hours is lost. <code>keeper.json</code> names your machine:</p>
-            <pre><code>{"https://YOUR_HOST:8788": {
-  "outbox_token": "THE_TOKEN_OF_YOUR_MACHINE",
-  "market_policy": "policy.json",
-  "payee": "YOUR_ADDRESS"}}</code></pre>
-            <pre><code>export TIMP_RPC_URL=https://YOUR_NODE
-export TIMP_CONTRACT_ADDRESS=0x…
-export TIMP_KEEPER_PRIVATE_KEY=YOUR_KEEPER_KEY
-python -m timp.keeper --providers-config keeper.json --tx-state-path keeper-tx.json</code></pre>
-            <p class="quiet">For alerts, set these before you start it. Only the first is needed: it is the address that gets one POST for each problem. The others are the defaults: how long your machine may be unreachable, how close to its end an unpaid job may come, how many days before the listing fee runs out, and how little ETH the keeper may hold. <code>TIMP_MARKET_ADDRESS</code> is needed for the listing alert.</p>
-            <pre><code>export TIMP_ALERT_WEBHOOK_URL=https://YOUR_WEBHOOK
-export TIMP_ALERT_PROVIDER_DOWN_SECONDS=300
-export TIMP_ALERT_DEADLINE_SECONDS=900
-export TIMP_ALERT_LISTING_DAYS=5
-export TIMP_LOW_GAS_THRESHOLD_WEI=1000000000000000</code></pre></li>
-          <li><h4>See what you earned</h4>
-            <p class="quiet">Unpaid and lost jobs of the machine, and what you can collect. The machine keeps working.</p>
-            <pre><code>timp market earnings https://YOUR_HOST:8788 --private-key-file key</code></pre></li>
-          <li><h4>Collect, and stay listed</h4>
-            <pre><code>timp market collect --private-key-file key
-timp market renew LISTING_ID --private-key-file key</code></pre></li>
-          <li><h4>Leave</h4>
-            <p class="quiet">Let the last jobs settle and collect first. The last command works 7 days after <code>exit</code>.</p>
-            <pre><code>timp market drain https://YOUR_HOST:8788 --private-key-file key --wait
-timp market collect --private-key-file key
-timp market exit LISTING_ID --private-key-file key
-timp market withdraw LISTING_ID --private-key-file key</code></pre></li>
-        </ol>
-      </section>
-
-      <section id="provider" aria-labelledby="provider-h">
-        <h2 id="provider-h" tabindex="-1">One provider</h2>
-        <form id="lookup">
-          <label for="address">Address of the provider</label>
-          <div class="row"><input id="address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…"><button type="submit" class="btn">Show</button></div>
-        </form>
-        <p class="nodata quiet"></p>
-        <div class="data"><div id="one" role="status"></div><div id="one-list"></div></div>
-      </section>
-
-      <section id="numbers" aria-labelledby="numbers-h">
-        <h2 id="numbers-h">Numbers of the market</h2>
-        <p class="nodata quiet"></p>
-        <div class="data">
-          <dl class="tiles" id="tiles"></dl>
-          <p class="quiet">Volume, jobs and wallets cover every provider that is paid through the payment contract, listed or not. A provider can buy from itself, so they do not prove demand or quality. A job counts on the day it was settled.</p>
-          <fieldset class="seg" id="range"><legend>Days shown</legend>
-            <label><input type="radio" name="range" value="30" checked><span>30 days</span></label>
-            <label><input type="radio" name="range" value="90"><span>90 days</span></label>
-          </fieldset>
-          <div class="charts" id="charts"></div>
-          <details><summary>Every day as a table</summary><div id="days"></div></details>
-        </div>
-      </section>
-    </main>
-
-    <footer>
-      <p id="source"></p>
-      <p>Freepi · Runs on the open TIMP protocol. Data comes from public blockchain events.</p>
-    </footer>
-  </div>
+  <footer class="wrap"><p>Freepi. Runs on the open TIMP protocol.</p></footer>
 </body>
 </html>
