@@ -6,7 +6,8 @@
 # Safe to re-run. Installs only inside your home directory (no sudo) and never
 # creates or modifies any wallet files:
 #   ~/.timp-demo/protocol/.venv   Python venv with `timp-protocol[dcap]` and `nvattest`
-#   ~/.local/bin/nvattest         (symlink/copy for standalone CLI use)
+#   ~/.local/bin/timp             symlink to the `timp` CLI
+#   ~/.local/bin/nvattest         SHA-256-verified NVIDIA `nvattest` 2.1.0
 set -euo pipefail
 
 REPO_URL="${TIMP_REPO_URL:-https://github.com/TheFreeIntelligenceCompany/tee-inference-marketplace-protocol.git}"
@@ -46,6 +47,12 @@ esac
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v git  >/dev/null 2>&1 || die "git is required"
 
+if ! command -v uv >/dev/null 2>&1; then
+  command -v python3 >/dev/null 2>&1 || die "python3 (3.10+) or uv is required"
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
+    || die "python3 3.10+ is required (found $(python3 --version 2>&1)); install uv or Python 3.12"
+fi
+
 mkdir -p "$INSTALL_DIR/protocol" "$BIN_DIR"
 
 step "Installing TIMP verifying proxy into $VENV_DIR"
@@ -54,15 +61,15 @@ if command -v uv >/dev/null 2>&1; then
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     uv venv --python 3.12 "$VENV_DIR" 2>/dev/null || uv venv "$VENV_DIR"
   fi
-  uv pip install --python "$VENV_DIR/bin/python" --quiet --upgrade "$PKG_SPEC"
+  uv pip install --python "$VENV_DIR/bin/python" --upgrade "$PKG_SPEC"
 else
-  command -v python3 >/dev/null 2>&1 || die "python3 (3.10+) or uv is required"
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     python3 -m venv "$VENV_DIR"
   fi
-  "$VENV_DIR/bin/pip" install --quiet --upgrade pip
-  "$VENV_DIR/bin/pip" install --quiet --upgrade "$PKG_SPEC"
+  "$VENV_DIR/bin/pip" install --upgrade pip
+  "$VENV_DIR/bin/pip" install --upgrade "$PKG_SPEC"
 fi
+ln -sf "$VENV_DIR/bin/timp" "$BIN_DIR/timp"
 
 step "Installing SHA-256-verified NVIDIA nvattest 2.1.0 ($OS/$ARCH)"
 TMP="$(mktemp -d)"
@@ -93,8 +100,16 @@ fi
 step "Verifying installation"
 "$VENV_DIR/bin/nvattest" version
 "$VENV_DIR/bin/timp" --help >/dev/null
+
 printf '\nTIMP verifier installed!\n'
-printf 'Next:\n'
+if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+  printf 'Note: add %s to your PATH to run `timp` directly in your shell.\n' "$BIN_DIR"
+fi
+if ! command -v npx >/dev/null 2>&1; then
+  printf 'Note: Node.js 20+ (npx) is needed to run Typo (https://nodejs.org).\n'
+fi
+printf '\nNext:\n'
 printf '  1. Run Typo:       npx -y free-typo-code\n'
 printf '  2. Inside Typo:    /timp setup   (creates your Base wallet + QR code)\n'
-printf '  3. Switch to TIMP: /model  or  npx -y free-typo-code --provider timp\n'
+printf '  3. Fund wallet:    $1-$5 USDC + ~$0.05 ETH (gas) on Base\n'
+printf '  4. Switch to TIMP: /model  or  npx -y free-typo-code --provider timp\n'
