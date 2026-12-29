@@ -25,10 +25,18 @@ TIMP is an open protocol for buying and selling confidential LLM inference direc
 
 Anybody can list a machine, and each buyer's own program checks its hardware and software before money or a prompt leaves:
 
-Providers pay a listing fee and a share of each answer, at most 5%. The market's contracts are not deployed yet, and no
-policy or provider image is published. The testnet evidence and quickstarts below belong to the earlier setup with fixed
-providers.
+Providers pay a listing fee and a share of each answer, at most 5%. The market is in beta on Base mainnet:
 
+| Contract | Address on Base |
+| :--- | :--- |
+| Listings and bonds (`ProviderMarket`) | [`0x15753349264a3b813348ce38493f13859ab264f4`](https://basescan.org/address/0x15753349264a3b813348ce38493f13859ab264f4) |
+| Buyer deposits and payments (`MarketChannel`) | [`0xb93dd3c9570d60fa8cf316b9cdf8a73430aba7d2`](https://basescan.org/address/0xb93dd3c9570d60fa8cf316b9cdf8a73430aba7d2) |
+| Blocked software (`SoftwareBlocklist`) | [`0xa564b3c4ececb4b6500c1560e088c60509b750ad`](https://basescan.org/address/0xa564b3c4ececb4b6500c1560e088c60509b750ad) |
+
+The published [policy file](protocol/website/policy.json) names the models, provider software and hardware that a buyer's
+program accepts. The testnet evidence and quickstarts below belong to the earlier setup with fixed providers.
+
+- **Website and documentation:** [freepi-inference-market.vercel.app](https://freepi-inference-market.vercel.app)
 - **Buy, sell or run a keeper:** [`protocol/spec/MARKET.md`](protocol/spec/MARKET.md)
 - **Launch a market:** [`protocol/spec/LAUNCH.md`](protocol/spec/LAUNCH.md)
 - **Stop broken software:** [`protocol/spec/INCIDENT.md`](protocol/spec/INCIDENT.md)
