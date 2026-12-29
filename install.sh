@@ -5,7 +5,7 @@
 #
 # Safe to re-run. Installs only inside your home directory (no sudo) and never
 # creates or modifies any wallet files:
-#   ~/.timp-demo/protocol/.venv   Python venv with `timp-protocol[dcap]` and `nvattest`
+#   ~/.timp-demo/protocol/.venv   Python 3.12 venv with `timp-protocol[dcap]` and `nvattest`
 #   ~/.local/bin/timp             symlink to the `timp` CLI
 #   ~/.local/bin/nvattest         SHA-256-verified NVIDIA `nvattest` 2.1.0
 set -euo pipefail
@@ -47,24 +47,43 @@ esac
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v git  >/dev/null 2>&1 || die "git is required"
 
-if ! command -v uv >/dev/null 2>&1; then
-  command -v python3 >/dev/null 2>&1 || die "python3 (3.10+) or uv is required"
-  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
-    || die "python3 3.10+ is required (found $(python3 --version 2>&1)); install uv or Python 3.12"
+mkdir -p "$INSTALL_DIR/protocol" "$BIN_DIR"
+
+# Find uv, or a compatible Python 3.12/3.13, or bootstrap uv (which fetches Python 3.12 automatically).
+UV_BIN=""
+for cand in "$(command -v uv 2>/dev/null || true)" "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
+  if [[ -n "$cand" && -x "$cand" ]]; then UV_BIN="$cand"; break; fi
+done
+
+PY_BIN=""
+if [[ -z "$UV_BIN" ]]; then
+  for p in python3.12 python3.13 python3; do
+    if command -v "$p" >/dev/null 2>&1; then
+      if "$p" -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+        PY_BIN="$(command -v "$p")"
+        break
+      fi
+    fi
+  done
 fi
 
-mkdir -p "$INSTALL_DIR/protocol" "$BIN_DIR"
+if [[ -z "$UV_BIN" && -z "$PY_BIN" ]]; then
+  step "Installing uv (to provide Python 3.12 for TIMP)"
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$BIN_DIR" sh
+  UV_BIN="$BIN_DIR/uv"
+fi
 
 step "Installing TIMP verifying proxy into $VENV_DIR"
 PKG_SPEC="timp-protocol[dcap] @ git+${REPO_URL}@${REPO_REF}#subdirectory=protocol"
-if command -v uv >/dev/null 2>&1; then
-  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-    uv venv --python 3.12 "$VENV_DIR" 2>/dev/null || uv venv "$VENV_DIR"
+if [[ -n "$UV_BIN" ]]; then
+  if [[ ! -x "$VENV_DIR/bin/python" ]] || ! "$VENV_DIR/bin/python" -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+    rm -rf "$VENV_DIR"
+    "$UV_BIN" venv --python 3.12 "$VENV_DIR"
   fi
-  uv pip install --python "$VENV_DIR/bin/python" --upgrade "$PKG_SPEC"
+  "$UV_BIN" pip install --python "$VENV_DIR/bin/python" --upgrade "$PKG_SPEC"
 else
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-    python3 -m venv "$VENV_DIR"
+    "$PY_BIN" -m venv "$VENV_DIR"
   fi
   "$VENV_DIR/bin/pip" install --upgrade pip
   "$VENV_DIR/bin/pip" install --upgrade "$PKG_SPEC"
