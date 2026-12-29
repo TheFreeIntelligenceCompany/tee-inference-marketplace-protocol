@@ -36,6 +36,7 @@ from urllib.parse import urlparse
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from eth_utils import keccak
 
 from timp.buyer import (
     _decode_quote_bytes,
@@ -43,6 +44,7 @@ from timp.buyer import (
     verify_dcap_tdx_attestation,
 )
 from timp.market import _require_empty_start, measured_compose_hash
+from timp.wire import recover_signer
 
 # Base Mainnet clients refuse a policy that does not pin all five.
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
@@ -96,6 +98,20 @@ def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -
         raise SystemExit("FAIL: the machine runs a different compose file from --compose")
     if (document.get("gpu_policy") or {}).get("attest_gpu") is False:
         raise SystemExit("FAIL: app-compose turns off the GPU check at boot (gpu_policy.attest_gpu is false)")
+
+
+def _verify_quote_signature(quote: dict[str, Any], meter_address: str) -> None:
+    """Same check the web chat runs: the quote body must be signed by the attested meter."""
+    body = {k: v for k, v in quote.items() if k not in ("quote_digest", "quote_sig", "attestation")}
+    digest = keccak(b"TIMPQuoteV1/" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if "0x" + digest.hex() != str(quote.get("quote_digest", "")).lower():
+        raise SystemExit("FAIL: /v1/quote quote_digest does not match the quote contents")
+    try:
+        signer = recover_signer(digest, bytes.fromhex(str(quote.get("quote_sig", "")).removeprefix("0x")))
+    except ValueError as exc:
+        raise SystemExit(f"FAIL: /v1/quote quote_sig is not a valid signature ({exc})") from None
+    if signer.lower() != meter_address.lower():
+        raise SystemExit(f"FAIL: /v1/quote signed by {signer}, not attested meter {meter_address}")
 
 
 def keeper_json(url: str, provider: str, measurements: dict[str, str], model: str, app_compose: str) -> str:
@@ -228,7 +244,7 @@ def main() -> int:
         raise SystemExit(
             f"FAIL: /v1/quote contract ({live_contract}) != base-mainnet.json delivery_channel ({expected_contract})"
         )
-    if live_chain_id is not None and int(live_chain_id) != expected_chain_id:
+    if live_chain_id is None or int(live_chain_id) != expected_chain_id:
         raise SystemExit(
             f"FAIL: /v1/quote chain_id ({live_chain_id}) != base-mainnet.json chain_id ({expected_chain_id})"
         )
@@ -237,6 +253,15 @@ def main() -> int:
         raise SystemExit(f"FAIL: /v1/quote model_id ({quote_resp.get('model_id')}) != {args.model_id}")
     if quote_resp.get("rates") != CLIENT_RATES:
         raise SystemExit(f"FAIL: /v1/quote rates ({quote_resp.get('rates')}) != client rates ({CLIENT_RATES})")
+
+    # The web chat refuses a quote whose keys differ from the attested ones, or that the meter did not sign.
+    for name, attested in (
+        ("tls_pubkey_sha256", spki_hex),
+        ("e2ee_x25519_pubkey", report.get("e2ee_x25519_pubkey")),
+    ):
+        if not attested or str(quote_resp.get(name)).lower() != str(attested).lower():
+            raise SystemExit(f"FAIL: /v1/quote {name} does not match the attested enclave")
+    _verify_quote_signature(quote_resp, meter_address)
 
     release = {
         "network": dep.get("network", "base-mainnet"),

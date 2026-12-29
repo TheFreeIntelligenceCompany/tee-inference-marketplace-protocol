@@ -12,9 +12,12 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+from eth_account import Account
+from eth_utils import keccak
 import pytest
 
 from timp.buyer import make_dcap_tdx_attestation_verifier
+from timp.wire import sign_digest
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTERS = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
@@ -135,6 +138,46 @@ def _client_pins() -> dict[str, dict[str, str]]:
 
 
 @pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
+@pytest.mark.skipif(not (ROOT / "demo").is_dir(), reason="client package has no demo/")
+def test_apply_writes_nothing_while_an_old_value_survives(tmp_path: Path) -> None:
+    for rel in TARGETS:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, tmp_path / rel)
+    web = tmp_path / "demo/timp-web3-chat.js"
+    source = web.read_text("utf-8")
+    old = re.search(r'contractAddress:\s*"(0x[0-9a-fA-F]{40})"', source)[1]
+    config = tmp_path / "release.json"
+    release = json.loads(
+        (ROOT / "protocol/deployments/base-mainnet-release.template.json").read_text("utf-8")
+    ) | {
+        **{f"pinned_{r}": "a" * 10 + "84532" + "b" * 81 for r in REGISTERS},  # not testnet wording
+        "delivery_channel": "0x" + "56" * 20,
+        "provider_address": "0x" + "12" * 20,
+        "enclave_url": "https://" + "7" * 40 + "-8788s.dstack-pha1-use1.phala.network",
+        "relay_url": "https://relay.example.com/relay",
+    }
+    config.write_text(json.dumps(release), "utf-8")
+
+    # A copy of an old value outside every pattern, and testnet wording, each stop the whole run.
+    for extra, message in ((f"// old contract {old}", "stale value"), ("// Base Sepolia", "testnet wording")):
+        web.write_text(f"{source}\n{extra}\n", "utf-8")
+        before = {rel: (tmp_path / rel).read_text("utf-8") for rel in TARGETS}
+        done = _apply(tmp_path, config)
+        assert done.returncode == 1 and message in done.stdout, done.stdout + done.stderr
+        assert {rel: (tmp_path / rel).read_text("utf-8") for rel in TARGETS} == before
+
+    # So does a target that fails after others already passed.
+    web.write_text(source, "utf-8")
+    skill = tmp_path / "skills/timp/SKILL.md"
+    skill.write_text("no pins here\n", "utf-8")
+    assert _apply(tmp_path, config).returncode != 0
+    assert web.read_text("utf-8") == source
+
+    shutil.copy(ROOT / "skills/timp/SKILL.md", skill)
+    done = _apply(tmp_path, config)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
 def test_every_checked_in_client_has_the_same_pins() -> None:
     pins = _client_pins()
     first = pins["demo/timp-web3-chat.js"]
@@ -178,8 +221,10 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     quote = header + bytes(40) + bytes(body) + (64).to_bytes(4, "little") + bytes(64)
 
     dep = json.loads((ROOT / "protocol/deployments/base-mainnet.json").read_text("utf-8"))
-    meter, provider = "0x" + "34" * 20, "0x" + "12" * 20
+    meter_key = b"\x34" * 32
+    meter, provider = Account.from_key(meter_key).address, "0x" + "12" * 20
     report = {"meter_address": meter, "tdx_quote": quote.hex(), "event_log": json.dumps(events)}
+    report["e2ee_x25519_pubkey"] = "0x" + "06" * 32
     terms = {
         "provider": provider,
         "meter": meter,
@@ -187,11 +232,19 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
         "chain_id": 8453,
         "model_id": "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
         "rates": dump.CLIENT_RATES,
+        "tls_pubkey_sha256": "0x" + "05" * 32,
+        "e2ee_x25519_pubkey": "0x" + "06" * 32,
     }
+
+    def sign(body: dict) -> dict:  # as provider.get_quote() signs its quote
+        digest = keccak(b"TIMPQuoteV1/" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
+        return body | {"quote_digest": "0x" + digest.hex(), "quote_sig": "0x" + sign_digest(meter_key, digest).hex()}
+
+    live = {"quote": sign(terms)}
     monkeypatch.setattr(
         dump,
         "_https_get_json_with_spki",
-        lambda _url, path: (report if "attestation" in path else terms, b"\x05" * 32),
+        lambda _url, path: (report if "attestation" in path else live["quote"], b"\x05" * 32),
     )
     monkeypatch.setattr(dump, "verify_dcap_tdx_attestation", lambda *a, **k: True)
 
@@ -213,6 +266,20 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
     entry = json.loads(printed[printed.rindex('{\n  "https://e.example"') :])["https://e.example"]
     assert entry["payee"] == provider and "allowed_identities" not in entry
     assert entry["measurements"] == {r: release[f"pinned_{r}"] for r in dump.REGISTERS}
+
+    good = live["quote"]
+    for bad, message in (
+        (good | {"quoted_at": 1}, "quote_digest does not match"),
+        (good | {"quote_sig": "0x00"}, "not a valid signature"),
+        (good | {"quote_sig": "0x" + sign_digest(b"\x35" * 32, bytes.fromhex(good["quote_digest"][2:])).hex()}, "signed by"),
+        (sign(terms | {"e2ee_x25519_pubkey": "0x" + "07" * 32}), "e2ee_x25519_pubkey"),
+        (sign(terms | {"tls_pubkey_sha256": "0x" + "07" * 32}), "tls_pubkey_sha256"),
+        (sign({k: v for k, v in terms.items() if k != "chain_id"}), "chain_id"),
+    ):
+        live["quote"] = bad
+        with pytest.raises(SystemExit, match=message):
+            dump.main()
+    live["quote"] = good
 
     market = {"manifest_version": "3", "key_provider": "none", "allowed_envs": []}
     market["requirements"] = {"ephemeral_data_disk": True}
