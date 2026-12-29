@@ -275,6 +275,11 @@ def test_dump_pins_reads_a_real_report_and_ties_it_to_the_compose_file(
         (sign(terms | {"e2ee_x25519_pubkey": "0x" + "07" * 32}), "e2ee_x25519_pubkey"),
         (sign(terms | {"tls_pubkey_sha256": "0x" + "07" * 32}), "tls_pubkey_sha256"),
         (sign({k: v for k, v in terms.items() if k != "chain_id"}), "chain_id"),
+        (sign(terms | {"chain_id": "8453"}), "chain_id"),
+        (good | {"quote_sig": good["quote_sig"][2:]}, "not a valid signature"),
+        (sign(terms | {"execution_profile": {"generation": 2**53 + 1}}), "web chat cannot check"),
+        (sign(terms | {"note": ["caf\u00e9"]}), "web chat cannot check"),
+        (sign(terms | {"x": 1.0}), "web chat cannot check"),
     ):
         live["quote"] = bad
         with pytest.raises(SystemExit, match=message):

@@ -29,6 +29,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import re
 import secrets
 import ssl
 from typing import Any
@@ -100,14 +101,30 @@ def check_compose(raw_events: Any, rtmr3: str, app_compose: str, compose: str) -
         raise SystemExit("FAIL: app-compose turns off the GPU check at boot (gpu_policy.attest_gpu is false)")
 
 
+def _same_json_in_browser(value: Any) -> bool:
+    """False for values that JavaScript writes differently, so that it would compute another digest."""
+    if isinstance(value, dict):
+        return all(_same_json_in_browser(v) for pair in value.items() for v in pair)
+    if isinstance(value, list):
+        return all(map(_same_json_in_browser, value))
+    if isinstance(value, float):
+        return not value.is_integer()
+    return value.isascii() if isinstance(value, str) else value is None or abs(value) < 2**53
+
+
 def _verify_quote_signature(quote: dict[str, Any], meter_address: str) -> None:
     """Same check the web chat runs: the quote body must be signed by the attested meter."""
     body = {k: v for k, v in quote.items() if k not in ("quote_digest", "quote_sig", "attestation")}
+    if not _same_json_in_browser(body):
+        raise SystemExit("FAIL: /v1/quote holds a value that the web chat cannot check")
     digest = keccak(b"TIMPQuoteV1/" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     if "0x" + digest.hex() != str(quote.get("quote_digest", "")).lower():
         raise SystemExit("FAIL: /v1/quote quote_digest does not match the quote contents")
+    signature = str(quote.get("quote_sig", ""))
     try:
-        signer = recover_signer(digest, bytes.fromhex(str(quote.get("quote_sig", "")).removeprefix("0x")))
+        if not re.fullmatch(r"0x[0-9a-fA-F]{130}", signature):
+            raise ValueError("not 65 bytes of 0x hex")
+        signer = recover_signer(digest, bytes.fromhex(signature[2:]))
     except ValueError as exc:
         raise SystemExit(f"FAIL: /v1/quote quote_sig is not a valid signature ({exc})") from None
     if signer.lower() != meter_address.lower():
@@ -244,7 +261,7 @@ def main() -> int:
         raise SystemExit(
             f"FAIL: /v1/quote contract ({live_contract}) != base-mainnet.json delivery_channel ({expected_contract})"
         )
-    if live_chain_id is None or int(live_chain_id) != expected_chain_id:
+    if type(live_chain_id) is not int or live_chain_id != expected_chain_id:
         raise SystemExit(
             f"FAIL: /v1/quote chain_id ({live_chain_id}) != base-mainnet.json chain_id ({expected_chain_id})"
         )
