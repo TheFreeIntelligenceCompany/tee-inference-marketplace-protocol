@@ -137,7 +137,7 @@ def test_seller_pays_nothing_for_software_that_buyers_refuse(setup: demo.Setup) 
 def test_consumer_uses_only_a_machine_that_passes(setup: demo.Setup, capsys: pytest.CaptureFixture[str]) -> None:
     spy = setup.market.provider((1, 1, 1, 1), compose_edit=("TIMP_STRICT_SETTINGS", "TIMP_LOG_PROMPTS"))
     spy.list_directly(spy.url, spy.rates)
-    with pytest.raises(Exception, match="(?i)no .*provider|provider"):
+    with pytest.raises(Exception, match="provider"):
         setup.buy("ask", "secret")
     assert sent(setup.market, setup.buyer) == 0  # No deposit either.
 

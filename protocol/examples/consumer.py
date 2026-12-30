@@ -74,6 +74,7 @@ def ask(
     for attempt in range(1, ATTEMPTS + 1):
         received = ""
         finish = "unknown"
+        receipt: dict[str, Any] = {}
         try:
             for chunk in client.chat_stream(model, messages, max_tokens=max_tokens, idempotency_key=key):
                 choice = chunk["choices"][0] if chunk.get("choices") else {}
@@ -82,12 +83,13 @@ def ask(
                     show(received[len(text) :])
                     text = received
                 finish = choice.get("finish_reason") or finish
-                receipt = chunk.get("timp") or {}
-                if "actual_charge" in receipt:  # Only the last chunk has it, after all checks.
-                    if received != text:
-                        raise RuntimeError("the repeated answer differs from the text that was already shown")
-                    return Answer(received, receipt["actual_charge"], receipt["channel_id"], receipt["job_id"], finish)
-            raise RuntimeError("the answer ended without a signed receipt")
+                receipt = chunk.get("timp") or receipt
+            # The client gives a cost only after all checks. A stored answer names it in its first chunk already.
+            if "actual_charge" not in receipt:
+                raise RuntimeError("the answer ended without a signed receipt")
+            if received != text:
+                raise RuntimeError("the repeated answer differs from the text that was already shown")
+            return Answer(received, receipt["actual_charge"], receipt["channel_id"], receipt["job_id"], finish)
         except ProviderInferenceError:
             # Raised after the permission to pay was signed. Earlier faults are handled inside the client.
             if attempt == ATTEMPTS:
