@@ -33,7 +33,7 @@ optional_env:
     description: "Optional external TIMP proxy URL (default: plugin manages a local verifying proxy)"
     password: false
   - name: TIMP_API_KEY
-    description: "Optional bearer token for an external TIMP proxy"
+    description: "Bearer token of the external TIMP proxy (required with TIMP_PROXY_URL)"
     password: true
 external_dependencies:
   - name: timp

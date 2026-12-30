@@ -131,6 +131,18 @@ class TestHermesManifestsAndRegistration(unittest.TestCase):
             self.assertEqual(status["network"], "Base (8453)")
             self.assertFalse((Path(tmp) / "timp" / "wallet.key").exists())
 
+    def test_external_proxy_needs_its_own_token(self):
+        provider = _load_pkg("hermes_timp_provider_token", PROVIDER_DIR)
+        _load_pkg("hermes_timp_token", STANDALONE_DIR)
+        runtime = sys.modules["hermes_timp_token.runtime"]
+        external = {"TIMP_PROXY_URL": "http://127.0.0.1:9"}
+        for get_proxy in (provider._proxy.get_proxy, runtime.get_proxy):
+            with mock.patch.dict(os.environ, external, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "TIMP_API_KEY"):
+                    get_proxy().ensure_started()
+            with mock.patch.dict(os.environ, {**external, "TIMP_API_KEY": "secret"}, clear=True):
+                self.assertEqual(get_proxy().ensure_started().api_key, "secret")
+
 
 class TestWalletAndCommandsOffline(unittest.TestCase):
     def setUp(self) -> None:

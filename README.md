@@ -38,6 +38,7 @@ program accepts. The testnet evidence and quickstarts below belong to the earlie
 
 - **Website and documentation:** [freepi-inference-market.vercel.app](https://freepi-inference-market.vercel.app)
 - **Buy, sell or run a keeper:** [`protocol/spec/MARKET.md`](protocol/spec/MARKET.md)
+- **Programs to copy, one for each role:** [`protocol/examples/`](protocol/examples/README.md)
 - **Launch a market:** [`protocol/spec/LAUNCH.md`](protocol/spec/LAUNCH.md)
 - **Stop broken software:** [`protocol/spec/INCIDENT.md`](protocol/spec/INCIDENT.md)
 - **What each participant can do today:** [`protocol/spec/STORIES.md`](protocol/spec/STORIES.md)

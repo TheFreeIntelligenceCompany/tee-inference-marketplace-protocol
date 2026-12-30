@@ -158,7 +158,9 @@ class ManagedTimpProxy:
             clean = ext_url.rstrip("/")
             if not clean.endswith("/v1"):
                 clean = f"{clean}/v1"
-            token = os.environ.get("TIMP_API_KEY", "").strip() or "timp-local"
+            token = os.environ.get("TIMP_API_KEY", "").strip()
+            if not token:
+                raise RuntimeError("TIMP_PROXY_URL is set, so TIMP_API_KEY must hold the bearer token of that proxy.")
             return ProxyEndpoint(base_url=clean, api_key=token, managed=False)
 
         with self._lock:
@@ -298,7 +300,7 @@ def fetch_proof(endpoint: ProxyEndpoint | None = None, timeout: float = 5.0) -> 
             clean = ext_url.rstrip("/")
             if not clean.endswith("/v1"):
                 clean = f"{clean}/v1"
-            ep = ProxyEndpoint(clean, os.environ.get("TIMP_API_KEY", "").strip() or "timp-local", False)
+            ep = ProxyEndpoint(clean, os.environ.get("TIMP_API_KEY", "").strip(), False)
         else:
             raise RuntimeError("Local TIMP proxy is not running yet.")
     root = ep.base_url.removesuffix("/v1")
