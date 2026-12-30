@@ -6,17 +6,25 @@ import http.client
 import json
 from pathlib import Path
 import ssl
+import time
 from typing import Any
 
 from eth_account import Account
 from web3 import Web3
-from web3.exceptions import TimeExhausted, Web3RPCError
+from web3.exceptions import Web3RPCError
 
-from timp.buyer import check_tx_fee, extract_cert_spki_sha256, gas_limits_from_env, guard_connection
+from timp.buyer import (
+    GasFeeTooHighError,
+    check_tx_fee,
+    extract_cert_spki_sha256,
+    gas_limits_from_env,
+    guard_connection,
+)
 from timp.market import AttestedTerms, MarketPolicy, clean_url, epoch_nonces
 
 MAX_REPLY_BYTES = 16 * 1024 * 1024
 MIN_TIP_WEI = 10_000_000
+RECEIPT_SECONDS = 120
 
 
 class MachineRestarted(RuntimeError):
@@ -35,51 +43,86 @@ def connect(rpc_url: str, policy: MarketPolicy) -> Web3:
     return w3
 
 
-class Sender:
-    """Sends the transactions of one key, so that a repeated one can never be a second payment.
+class TransactionWaits(RuntimeError):
+    """An earlier transaction of this key is not in a block yet."""
 
-    Call `begin` before you read what is to do. It fixes the transaction number, and the chain accepts each
-    number once. If an earlier transaction arrives after `begin`, the next `send` is refused, and the next
-    round sees what that transaction did.
+
+class Sender:
+    """Sends the transactions of one key, one after the other, so that a repeated one is never a second payment.
+
+    Call `begin` before you read what is to do. It first finishes a transaction that got stuck, so what you
+    read then includes it. It also fixes the next transaction number, and the chain accepts each number once.
     """
 
     def __init__(self, w3: Web3, account: Any) -> None:
         self.w3, self.account = w3, account
         self.nonce: int | None = None
-        self.waiting: tuple[int, int, int] | None = None  # Number, fee and tip of a transaction that may be stuck.
+        self.unfinished: dict[str, Any] | None = None  # Was sent, but nobody has said what became of it.
 
     def begin(self) -> None:
-        # Transactions that still wait are left out, so the next one replaces them.
-        self.nonce = self.w3.eth.get_transaction_count(self.account.address, "latest")
+        self.nonce = None
+        if self.unfinished is not None:
+            self._finish(self.unfinished)
+        nonce = self._mined()
+        # Sent by another program with this key, or before a restart. To replace it could undo what it does.
+        if self.w3.eth.get_transaction_count(self.account.address, "pending") > nonce:
+            raise TransactionWaits("another transaction of this key waits; nothing is sent until it is done")
+        self.nonce = nonce
 
-    def _fees(self, nonce: int) -> tuple[int, int]:
+    def _mined(self) -> int:
+        return self.w3.eth.get_transaction_count(self.account.address, "latest")
+
+    def _broadcast(self, tx: dict[str, Any]) -> bytes:
+        return bytes(self.w3.eth.send_raw_transaction(self.account.sign_transaction(tx).raw_transaction))
+
+    def _finish(self, tx: dict[str, Any]) -> None:
+        """Send the same transaction again, at a higher price if the limits allow it, and wait for it."""
+        fee, tip = self._fees()
+        # Nodes want at least 10% more for a replacement.
+        dearer = {
+            **tx,
+            "maxFeePerGas": max(fee, tx["maxFeePerGas"] * 9 // 8 + 1),
+            "maxPriorityFeePerGas": max(tip, tx["maxPriorityFeePerGas"] * 9 // 8 + 1),
+        }
+        try:
+            check_tx_fee(dearer, *gas_limits_from_env())
+        except GasFeeTooHighError:
+            dearer = tx  # A node may have dropped it, so the old one is worth sending again.
+        if self._mined() <= tx["nonce"]:
+            try:
+                self._broadcast(dearer)
+                self.unfinished = dearer
+            except Web3RPCError:
+                pass  # It is known already, or was mined just now.
+        end = time.monotonic() + RECEIPT_SECONDS
+        while self._mined() <= tx["nonce"]:
+            if time.monotonic() > end:
+                raise TransactionWaits(f"transaction number {tx['nonce']} is still not in a block")
+            time.sleep(1)
+        self.unfinished = None
+
+    def _fees(self) -> tuple[int, int]:
         tip = max(MIN_TIP_WEI, self.w3.eth.max_priority_fee)
-        fee = 2 * self.w3.eth.get_block("latest")["baseFeePerGas"] + tip
-        if self.waiting and self.waiting[0] == nonce:  # Nodes want at least 10% more for a replacement.
-            fee, tip = max(fee, self.waiting[1] * 9 // 8 + 1), max(tip, self.waiting[2] * 9 // 8 + 1)
-        return fee, tip
+        return 2 * self.w3.eth.get_block("latest")["baseFeePerGas"] + tip, tip
 
     def send(self, call: Any, **options: Any) -> Any:
         """Sign, send and wait. Refuses to sign above TIMP_MAX_FEE_PER_GAS_GWEI and TIMP_MAX_TX_FEE_ETH."""
         if self.nonce is None:
             raise RuntimeError("call begin() before reading the state that this transaction depends on")
-        nonce = self.nonce
-        fee, tip = self._fees(nonce)
+        fee, tip = self._fees()
         tx = call.build_transaction(
-            {"from": self.account.address, "nonce": nonce, "maxFeePerGas": fee, "maxPriorityFeePerGas": tip, **options}
+            {"from": self.account.address, "nonce": self.nonce, "maxFeePerGas": fee, "maxPriorityFeePerGas": tip, **options}
         )
         check_tx_fee(tx, *gas_limits_from_env())
-        self.nonce = None  # After an error, only a new look at the chain may lead to another transaction.
+        nonce, self.nonce = self.nonce, None  # After an error, look at the chain again before the next one.
+        self.unfinished = tx
         try:
-            sent = self.w3.eth.send_raw_transaction(self.account.sign_transaction(tx).raw_transaction)
-            receipt = self.w3.eth.wait_for_transaction_receipt(sent, timeout=120)
-        except TimeExhausted:
-            self.waiting = (nonce, fee, tip)
+            sent = self._broadcast(tx)
+        except Web3RPCError:
+            self.unfinished = None  # The node refused it.
             raise
-        except Web3RPCError as exc:
-            if "underpriced" in str(exc) or "already known" in str(exc):
-                self.waiting = (nonce, fee, tip)
-            raise
+        receipt = self.w3.eth.wait_for_transaction_receipt(sent, timeout=RECEIPT_SECONDS)
+        self.unfinished = None
         self.nonce = nonce + 1
         if receipt["status"] != 1:
             raise RuntimeError(f"transaction {Web3.to_hex(sent)} failed")

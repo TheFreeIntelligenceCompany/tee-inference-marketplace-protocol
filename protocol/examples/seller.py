@@ -55,6 +55,7 @@ class Seller:
         self.w3, self.policy, self.account = connect(rpc_url, policy), policy, account
         self.sender = Sender(self.w3, account)
         self.listed = False  # Whether this program has seen the listing.
+        self.registered = False  # Whether it has sent one that may not be visible yet.
         if policy.market is None:
             raise ValueError("the policy does not name the market")
         self.rpc_url = rpc_url
@@ -86,7 +87,12 @@ class Seller:
         log(f"listing {url}: bond {usdc(bond)}, which comes back, and fee {usdc(fee)} for 30 days")
         self.pay_market(bond + fee)
         call = self.market.functions.register(model_key(terms.model), list(terms.rates), url.encode(), bond)
-        self.sender.send(call)
+        self.registered = True
+        try:
+            self.sender.send(call)
+        except Exception:
+            self.registered = self.sender.unfinished is not None  # False if it certainly had no effect.
+            raise
         # Another node may not show it yet, and a second look too early would post a second bond.
         while (item := self.listing_of(url)) is None:
             time.sleep(1)
@@ -109,6 +115,8 @@ class Seller:
             # `leave` may be at work in another window. Do not post a new bond behind its back.
             if self.listed:
                 raise RuntimeError("the listing has left the market; start this program again to post a new bond")
+            if self.registered:
+                raise RuntimeError("the new listing is not visible yet; if this goes on, look at the last transaction")
             if state["draining"]:
                 raise RuntimeError("the machine is draining and refuses work; restart it before you list it")
             if bond is None:
@@ -211,7 +219,11 @@ def buy_one_answer(seller: Seller, machine: Machine, buyer_key_file: str) -> Non
     )
     with TimpClient(config) as buyer:
         question = [{"role": "user", "content": "Reply with one word."}]
-        answer = buyer.chat(terms.model, question, max_tokens=16, provider_url=machine.url, unlisted=True)
+        # One key for each start of the machine, so that a restart of this program buys nothing again.
+        answer = buyer.chat(
+            terms.model, question, max_tokens=16, provider_url=machine.url, unlisted=True,
+            idempotency_key=f"seller-test-{terms.meter}",
+        )
     log(f"bought a test answer for {usdc(answer.charge_micro_usdc)}")
 
 

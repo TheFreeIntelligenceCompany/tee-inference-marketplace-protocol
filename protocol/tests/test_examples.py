@@ -11,7 +11,7 @@ import threading
 from typing import Any
 
 import pytest
-from web3.exceptions import TimeExhausted, Web3RPCError
+from web3.exceptions import TimeExhausted
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROTOCOL / "examples"), str(PROTOCOL / "scripts")]
@@ -282,7 +282,9 @@ def test_keeper_refuses_settings_that_it_would_ignore(setup: demo.Setup) -> None
         keeper.Keeper(*args, **options)
 
 
-def test_late_transaction_blocks_a_repeat_and_a_stuck_one_is_replaced(setup: demo.Setup) -> None:
+def test_late_transaction_blocks_a_repeat_and_a_stuck_one_is_finished(
+    setup: demo.Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
     market = setup.market
     w3, account = market.w3, setup.keeper_account
     sender = common.Sender(w3, account)
@@ -297,23 +299,60 @@ def test_late_transaction_blocks_a_repeat_and_a_stuck_one_is_replaced(setup: dem
         sender.send(approve(setup.buyer.address, 2))
     assert sent(market, account) == 1
 
-    # A transaction that nobody mines is replaced at a higher price, under the same number.
-    w3.provider.make_request("evm_setIntervalMining", [0])  # type: ignore[arg-type]
+    allowed = market.usdc.functions.allowance(account.address, setup.buyer.address)
+    mining = lambda seconds: w3.provider.make_request("evm_setIntervalMining", [seconds])  # type: ignore[arg-type]  # noqa: E731
+    monkeypatch.setattr(common, "RECEIPT_SECONDS", 2)
+
+    # Nobody mines the next one. The following round finishes that same one, at a higher price.
+    mining(0)
     w3.provider.make_request("evm_setAutomine", [False])  # type: ignore[arg-type]
     sender.begin()
-    fee, tip = sender._fees(1)
-    first = approve(setup.buyer.address, 3).build_transaction(
-        {"from": account.address, "nonce": 1, "gas": 100_000, "maxFeePerGas": fee, "maxPriorityFeePerGas": tip}
-    )
-    w3.eth.send_raw_transaction(account.sign_transaction(first).raw_transaction)
-    with pytest.raises(Web3RPCError, match="underpriced|already"):
-        sender.send(approve(setup.buyer.address, 4), gas=100_000)
-    mine = threading.Timer(1.5, lambda: w3.provider.make_request("evm_setIntervalMining", [1]))  # type: ignore[arg-type]
-    mine.start()
-    sender.begin()
-    sender.send(approve(setup.buyer.address, 4), gas=100_000)
-    assert sent(market, account) == 2
-    assert market.usdc.functions.allowance(account.address, setup.buyer.address).call() == 4
+    with pytest.raises(TimeExhausted):
+        sender.send(approve(setup.buyer.address, 3), gas=100_000)
+    with pytest.raises(common.TransactionWaits, match="not in a block"):
+        sender.begin()
+
+    # A program with the same key that did not send it leaves it alone.
+    with pytest.raises(common.TransactionWaits, match="another transaction"):
+        common.Sender(w3, account).begin()
+
+    # Above the fee limit, the old one is sent again and still finishes.
+    with monkeypatch.context() as patch:
+        patch.setenv("TIMP_MAX_FEE_PER_GAS_GWEI", "0.000000001")
+        threading.Timer(0.5, mining, [1]).start()
+        sender.begin()
+    assert sent(market, account) == 2 and allowed.call() == 3
+    sender.send(approve(setup.buyer.address, 4))
+    assert sent(market, account) == 3 and allowed.call() == 4
+
+
+def test_seller_does_not_register_twice_when_the_answer_is_lost(
+    setup: demo.Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    market = setup.market
+    machine = market.provider()
+    policy = MarketPolicy.load(setup.policy)
+    running = seller.Seller(market.rpc_url, policy, machine.account)
+    checked = common.Machine(running.w3, policy, machine.url, machine.account.address)
+    look: dict[str, Any] = {"bond": 100_000_000, "renew_days": 5, "collect_from": 1}
+    real, waits = running.w3.eth.wait_for_transaction_receipt, []
+
+    def lost(tx_hash: Any, **options: Any) -> Any:
+        waits.append(tx_hash)
+        receipt = real(tx_hash, **options)
+        if len(waits) == 2:  # After the approval.
+            raise TimeExhausted("no receipt")
+        return receipt
+
+    monkeypatch.setattr(running.w3.eth, "wait_for_transaction_receipt", lost)
+    with pytest.raises(TimeExhausted):
+        running.tick(checked, **look)
+    with monkeypatch.context() as patch:
+        patch.setattr(running, "listing_of", lambda _url: None)  # A node that is behind.
+        with pytest.raises(RuntimeError, match="not visible yet"):
+            running.tick(checked, **look)
+    running.tick(checked, **look)
+    assert running.listed and market.contract.functions.nextId().call() == 2
 
 
 def test_seller_does_not_list_again_after_leaving(setup: demo.Setup) -> None:

@@ -25,6 +25,7 @@ from typing import Any
 import uuid
 
 from timp import TimpClient, TimpConfig
+from timp.buyer import IdempotencyConflictError
 from timp.client import ProviderInferenceError
 from timp.recovery import RecoveryReader
 
@@ -104,7 +105,7 @@ def recover(client: TimpClient, channel_hex: str, job_hex: str) -> tuple[str, in
     """Return a paid answer and its price without the provider.
 
     The contract pays a provider only together with the encrypted answer, so this works for every paid job.
-    It needs this program's wallet file and the reader key next to it: only that key opens the answer.
+    It needs the wallet file and the reader key: only that key opens the answer.
     """
     channel_id, job = (bytes.fromhex(value.removeprefix("0x")) for value in (channel_hex, job_hex))
     channel = client.wallet.get_channel(channel_id)
@@ -128,7 +129,7 @@ def parser() -> argparse.ArgumentParser:
     out.add_argument("--rpc-url", default=env("TIMP_RPC_URL"), help="your blockchain node (TIMP_RPC_URL)")
     out.add_argument("--policy", default=env("TIMP_MARKET_POLICY", "policy.json"), help="software and hardware you accept")
     out.add_argument("--key-file", default="~/.timp-keys/key", help="made by `timp key new`")
-    out.add_argument("--wallet", default="~/.timp/example-consumer.db", help="records deposits and answers; keep it")
+    out.add_argument("--wallet", default="~/.timp/wallet.db", help="records deposits and answers; the same file as for `timp`")
     out.add_argument("--budget-usd", type=float, default=1.0)
     out.add_argument("--daily-usd", type=float, default=1.0)
     out.add_argument("--confirmations", type=int, default=2)
@@ -160,12 +161,14 @@ def run_ask(client: TimpClient, args: argparse.Namespace) -> int:
         if not prompt:
             return 0
         messages.append({"role": "user", "content": prompt})
-        key = args.key if args.key is not None else f"consumer-{uuid.uuid4().hex}"
+        key = args.key.strip() if args.key is not None else f"consumer-{uuid.uuid4().hex}"
         try:
             answer = ask(
                 client, model, messages, max_tokens=args.max_tokens, key=key,
                 show=lambda text: print(text, end="", flush=True),
             )
+        except IdempotencyConflictError:
+            raise  # The key belongs to another question.
         except BaseException:  # Ctrl-C too.
             record = client.wallet.get_idempotency_record(key) if key.strip() else None
             if record is not None:
@@ -191,8 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.rpc_url:
         raise SystemExit("give --rpc-url or set TIMP_RPC_URL")
     with open_client(args) as client:
-        # The deposits are in this program's own wallet file, where `timp reclaim` does not look.
-        client.on_notice = lambda _kind, text: print(f"[{text.replace('`timp reclaim`', '`refund`')}]", file=sys.stderr)
+        client.on_notice = lambda _kind, text: print(f"[{text}]", file=sys.stderr)
         if args.action == "ask":
             return run_ask(client, args)
         if args.action == "status":

@@ -15,7 +15,7 @@ This program speaks the protocol directly, so that it shows what a keeper is:
     4. when the payment is deep enough, say so:  POST /v1/outbox/ack
 
 It keeps no file. The outbox says what is to do and the contract says what is done, so it can stop at any
-moment and start again. The contract pays each job once and always pays the provider, so a keeper can waste
+moment and start again. If its last transaction still waits then, it pays nothing until that one is done. The contract pays each job once and always pays the provider, so a keeper can waste
 its own gas but can neither pay twice nor take the money. `python -m timp.keeper` is the one for production: it
 adds gas budgets, alerts, a ledger for bills and recovery on unreliable nodes.
 """
@@ -43,7 +43,6 @@ from timp.recovery import DELIVERY_CHANNEL_ABI
 
 MAX_BATCH_JOBS = 16  # Limit of the contract.
 MAX_BATCH_BYTES = 110_000  # Encrypted answers in one transaction, to stay below the gas limit of a transaction.
-MAX_PAGES = 20
 PAGE = 32
 ACK_ITEMS = 50
 URGENT_SECONDS = 900  # A job that ends within this time is never held for a larger batch.
@@ -103,7 +102,7 @@ class Keeper:
     def outbox(self, machine: Machine, token: str) -> Iterator[Job]:
         path = f"/v1/outbox?limit={PAGE}"
         cursor = ""
-        for _ in range(MAX_PAGES):
+        while True:  # To the end: finished jobs at the front must not hide the ones behind them.
             page = machine.request("GET", path + cursor, token)
             for item in page["items"]:
                 try:
