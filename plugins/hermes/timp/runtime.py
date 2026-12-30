@@ -365,7 +365,7 @@ class LocalProxyManager:
             clean = ext_url.rstrip("/")
             if not clean.endswith("/v1"):
                 clean = f"{clean}/v1"
-            token = os.environ.get("TIMP_API_KEY", "").strip() or "timp-local"
+            token = os.environ.get("TIMP_API_KEY", "").strip()
             return ProxyEndpoint(clean, token, False)
         with self._lock:
             if self._proc is not None and self._proc.poll() is not None:
@@ -379,7 +379,9 @@ class LocalProxyManager:
             clean = ext_url.rstrip("/")
             if not clean.endswith("/v1"):
                 clean = f"{clean}/v1"
-            token = os.environ.get("TIMP_API_KEY", "").strip() or "timp-local"
+            token = os.environ.get("TIMP_API_KEY", "").strip()
+            if not token:
+                raise RuntimeError("TIMP_PROXY_URL is set, so TIMP_API_KEY must hold the bearer token of that proxy.")
             return ProxyEndpoint(clean, token, False)
 
         with self._lock:

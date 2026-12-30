@@ -53,7 +53,7 @@ Zero environment variables are required. Both plugins bundle the verified Base m
 - **USDC:** `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`
 - **Model:** `Jaython/Qwen4-35B-A3B-FP8-Uncensored`
 
-All defaults can be overridden with `TIMP_RPC_URL`, `TIMP_MARKET_ADDRESS`, `TIMP_CONTRACT_ADDRESS`, `TIMP_MARKET_POLICY`, `TIMP_WALLET_KEY_FILE`, or `TIMP_PROXY_URL`.
+All defaults can be overridden with `TIMP_RPC_URL`, `TIMP_MARKET_ADDRESS`, `TIMP_CONTRACT_ADDRESS`, `TIMP_MARKET_POLICY`, `TIMP_WALLET_KEY_FILE`, or `TIMP_PROXY_URL`. With `TIMP_PROXY_URL`, set `TIMP_API_KEY` to the bearer token of that proxy.
 
 ## Running Tests
 
