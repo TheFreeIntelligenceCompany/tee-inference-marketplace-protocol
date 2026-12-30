@@ -88,6 +88,7 @@ def test_whole_life_of_a_sale(setup: demo.Setup, capsys: pytest.CaptureFixture[s
     assert machine.service.journal.get_outbox() == []
 
     # Consumer: the answer is on the chain, also without the provider.
+    capsys.readouterr()
     assert setup.buy("recover", channel, job) == 0
     shown = capsys.readouterr()
     assert shown.out.strip() == text and f"{cost / 1_000_000:.6f}" in shown.err
