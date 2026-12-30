@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import json
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any
 
 import pytest
-from web3.exceptions import TimeExhausted
+from web3.exceptions import TimeExhausted, Web3RPCError
 
 PROTOCOL = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROTOCOL / "examples"), str(PROTOCOL / "scripts")]
@@ -18,10 +20,12 @@ import common  # noqa: E402
 import consumer  # noqa: E402
 import demo  # noqa: E402
 import keeper  # noqa: E402
+import seller  # noqa: E402
 from market_simulator import RATES, LocalMarket, Provider, local_market  # noqa: E402
 
+from timp.buyer import GasFeeTooHighError  # noqa: E402
 from timp.client import ProviderInferenceError  # noqa: E402
-from timp.market import Listing  # noqa: E402
+from timp.market import Listing, MarketPolicy  # noqa: E402
 
 DAY = 86_400
 
@@ -171,6 +175,8 @@ def test_consumer_repeats_a_broken_answer_with_the_same_key(monkeypatch: pytest.
 
     with pytest.raises(RuntimeError, match="without a signed receipt"):
         consumer.ask(Unsigned(), "m", [], key="k")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="new payment"):  # The client would take it for no key at all.
+        consumer.ask(Client(), "m", [], key=" ")  # type: ignore[arg-type]
 
 
 def start_keeper(setup: demo.Setup, *machines: Provider, **options: Any) -> keeper.Keeper:
@@ -192,23 +198,30 @@ def test_keeper_survives_a_stuck_payment_a_restart_and_a_dead_provider(
     ask(setup, capsys, "one")
 
     # The payment was sent, but the keeper did not hear of it.
-    real = common.send
+    real = running.w3.eth.wait_for_transaction_receipt
 
-    def lost(*args: Any, **options: Any) -> Any:
-        real(*args, **options)
+    def lost(sent: Any, **options: Any) -> Any:
+        real(sent, **options)
         raise TimeExhausted("no receipt")
 
-    monkeypatch.setattr(keeper, "send", lost)
+    monkeypatch.setattr(running.w3.eth, "wait_for_transaction_receipt", lost)
     with pytest.raises(TimeExhausted):
         running.cycle()
-    monkeypatch.setattr(keeper, "send", real)
-    assert running.fee_factor > 1
+    monkeypatch.setattr(running.w3.eth, "wait_for_transaction_receipt", real)
     credit = setup.credit(machine)
     assert credit > 0
     assert running.cycle() == 0 and setup.credit(machine) == credit  # Not paid twice.
     assert dead.url in capsys.readouterr().out  # It was reported, and stopped nobody else.
+
+    # The machine does not take the acknowledgement. A new job is paid all the same.
+    pass_time(market)
+    ask(setup, capsys, "two")
+    with monkeypatch.context() as patch:
+        patch.setattr(machine.service, "ack_outbox", lambda _payload: 1 / 0)
+        assert running.cycle() == 1
     pass_time(market)
     running.cycle()
+    assert machine.service.journal.get_outbox() == []
 
     # A restart gives the machine new keys. The token goes out only after a new check.
     machine.stop()
@@ -233,6 +246,90 @@ def test_keeper_holds_small_batches_but_never_too_long(setup: demo.Setup, capsys
     assert patient.cycle() == 0
     patient.max_wait = 0.0
     assert patient.cycle() == 1
+
+
+def test_keeper_splits_a_batch_that_costs_too_much_gas(
+    setup: demo.Setup, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine = setup.market.provider()
+    setup.sell(machine, "run", "--bond-usdc", "100", "--once")
+    running = start_keeper(setup, machine)
+    ask(setup, capsys, "one")
+    ask(setup, capsys, "two")
+    tried: list[int] = []
+
+    def limit(tx: Any, *_limits: int) -> None:
+        tried.append(tx["gas"])
+        if tx["gas"] > 500_000:
+            raise GasFeeTooHighError("too much")
+
+    monkeypatch.setattr(common, "check_tx_fee", limit)
+    assert running.cycle() == 2 and len(tried) == 3
+
+
+def test_keeper_refuses_settings_that_it_would_ignore(setup: demo.Setup) -> None:
+    machine = setup.market.provider()
+    start_keeper(setup, machine)
+    path = setup.market.dir / "example-keeper.json"
+    entry = json.loads(path.read_text("utf-8"))[machine.url]
+    entry["payee"] = entry["payee"].lower()  # Also a valid way to write an address.
+    path.write_text(json.dumps({machine.url: entry}), "utf-8")
+    args = (setup.market.rpc_url, path, common.load_account(str(setup.keeper_key)))
+    options: dict[str, Any] = {"confirmations": 1, "min_batch": 1, "max_wait": 0.0}
+    assert keeper.Keeper(*args, **options).machines[0][0].check().provider == machine.account.address
+    path.write_text(json.dumps({machine.url: {**entry, "max_gas_per_day": 1}}), "utf-8")
+    with pytest.raises(ValueError, match="max_gas_per_day"):
+        keeper.Keeper(*args, **options)
+
+
+def test_late_transaction_blocks_a_repeat_and_a_stuck_one_is_replaced(setup: demo.Setup) -> None:
+    market = setup.market
+    w3, account = market.w3, setup.keeper_account
+    sender = common.Sender(w3, account)
+    approve = market.usdc.functions.approve
+    with pytest.raises(RuntimeError, match="begin"):
+        sender.send(approve(setup.buyer.address, 1))
+
+    # An earlier transaction arrives after the look at the chain, so the decision may be wrong.
+    sender.begin()
+    market.send(account, approve(setup.buyer.address, 1))
+    with pytest.raises(Exception, match="(?i)nonce"):
+        sender.send(approve(setup.buyer.address, 2))
+    assert sent(market, account) == 1
+
+    # A transaction that nobody mines is replaced at a higher price, under the same number.
+    w3.provider.make_request("evm_setIntervalMining", [0])  # type: ignore[arg-type]
+    w3.provider.make_request("evm_setAutomine", [False])  # type: ignore[arg-type]
+    sender.begin()
+    fee, tip = sender._fees(1)
+    first = approve(setup.buyer.address, 3).build_transaction(
+        {"from": account.address, "nonce": 1, "gas": 100_000, "maxFeePerGas": fee, "maxPriorityFeePerGas": tip}
+    )
+    w3.eth.send_raw_transaction(account.sign_transaction(first).raw_transaction)
+    with pytest.raises(Web3RPCError, match="underpriced|already"):
+        sender.send(approve(setup.buyer.address, 4), gas=100_000)
+    mine = threading.Timer(1.5, lambda: w3.provider.make_request("evm_setIntervalMining", [1]))  # type: ignore[arg-type]
+    mine.start()
+    sender.begin()
+    sender.send(approve(setup.buyer.address, 4), gas=100_000)
+    assert sent(market, account) == 2
+    assert market.usdc.functions.allowance(account.address, setup.buyer.address).call() == 4
+
+
+def test_seller_does_not_list_again_after_leaving(setup: demo.Setup) -> None:
+    market = setup.market
+    machine = market.provider()
+    policy = MarketPolicy.load(setup.policy)
+    running = seller.Seller(market.rpc_url, policy, machine.account)
+    checked = common.Machine(running.w3, policy, machine.url, machine.account.address)
+    look: dict[str, Any] = {"bond": 100_000_000, "renew_days": 5, "collect_from": 1}
+    running.tick(checked, **look)
+    assert setup.sell(machine, "leave") == 0
+    with pytest.raises(RuntimeError, match="left the market"):
+        running.tick(checked, **look)
+    with pytest.raises(RuntimeError, match="draining"):  # A new process does not know of the listing.
+        setup.sell(machine, "run", "--bond-usdc", "100", "--once")
+    assert market.contract.functions.nextId().call() == 2
 
 
 def test_batches_respect_both_limits() -> None:

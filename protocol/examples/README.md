@@ -59,8 +59,8 @@ python examples/seller.py --url https://YOUR_HOST:8788 run --bond-usdc 100 --buy
 ```
 
 It keeps running. Once a minute it repairs the listing if the machine has another price, renews it in time, collects,
-and warns you when no keeper settles your jobs. To leave, keep the keeper running and use `leave`. Seven days later,
-`withdraw ID` returns the bond.
+and warns you when no keeper settles your jobs. To leave, stop it, keep the keeper running and use `leave` in place of
+`run`. Seven days later, `withdraw ID` returns the bond.
 
 **Keeper.** Write `keeper.json` as in [Get paid](../website/docs-src/keeper.md). The key is one of its own, with a little
 ETH.
@@ -73,5 +73,5 @@ python examples/keeper.py --providers ~/.timp-keys/keeper.json
 
 - `timp up` gives every program on your computer the OpenAI interface, so a consumer needs no Python.
 - `timp market` has more commands for a seller: a daily key, a larger bond, a move to another address.
-- `python -m timp.keeper` reads the same `keeper.json`. It adds gas budgets, alerts, a ledger for bills, and it copes
+- `python -m timp.keeper` reads the same `keeper.json`, with more settings. It adds gas budgets, alerts, a ledger for bills, and it copes
   with unreliable nodes. Use it to earn money for others.

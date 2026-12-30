@@ -21,7 +21,7 @@ import sys
 import time
 from typing import Any
 
-from common import Machine, connect, load_account, send
+from common import Machine, Sender, connect, load_account
 from eth_account.messages import encode_defunct
 from web3 import Web3
 from web3.logs import DISCARD
@@ -53,6 +53,8 @@ def usdc(micro: int) -> str:
 class Seller:
     def __init__(self, rpc_url: str, policy: MarketPolicy, account: Any) -> None:
         self.w3, self.policy, self.account = connect(rpc_url, policy), policy, account
+        self.sender = Sender(self.w3, account)
+        self.listed = False  # Whether this program has seen the listing.
         if policy.market is None:
             raise ValueError("the policy does not name the market")
         self.rpc_url = rpc_url
@@ -74,7 +76,7 @@ class Seller:
         """Let the market take exactly `amount` in the next call."""
         spender = self.market.address
         if self.token.functions.allowance(self.account.address, spender).call() < amount:
-            send(self.w3, self.account, self.token.functions.approve(spender, amount))
+            self.sender.send(self.token.functions.approve(spender, amount))
 
     def register(self, url: str, terms: AttestedTerms, bond: int) -> None:
         least = max(self.market.functions.minBond().call(), self.policy.min_bond)
@@ -84,7 +86,7 @@ class Seller:
         log(f"listing {url}: bond {usdc(bond)}, which comes back, and fee {usdc(fee)} for 30 days")
         self.pay_market(bond + fee)
         call = self.market.functions.register(model_key(terms.model), list(terms.rates), url.encode(), bond)
-        send(self.w3, self.account, call)
+        self.sender.send(call)
         # Another node may not show it yet, and a second look too early would post a second bond.
         while (item := self.listing_of(url)) is None:
             time.sleep(1)
@@ -92,6 +94,7 @@ class Seller:
 
     def tick(self, machine: Machine, *, bond: int | None, renew_days: int, collect_from: int) -> None:
         """Compare the machine with the chain, and repair what differs."""
+        self.sender.begin()
         terms = machine.check()
         # A buyer refuses blocked software, so do not pay for a listing that nobody can use.
         if self.policy.blocklist:
@@ -100,8 +103,14 @@ class Seller:
                 names = ", ".join(self.policy.approvals[item] for item in blocked)
                 raise RuntimeError(f"buyers no longer use this machine; blocked: {names}. Move to newer software")
 
+        state = machine.request("GET", "/v1/drain", f"TIMP-Drain {self.drain_authorization(machine)}")
         item = self.listing_of(machine.url)
         if item is None:
+            # `leave` may be at work in another window. Do not post a new bond behind its back.
+            if self.listed:
+                raise RuntimeError("the listing has left the market; start this program again to post a new bond")
+            if state["draining"]:
+                raise RuntimeError("the machine is draining and refuses work; restart it before you list it")
             if bond is None:
                 raise ValueError("this machine is not listed; give --bond-usdc to list it")
             self.register(machine.url, terms, bond)
@@ -110,16 +119,18 @@ class Seller:
         else:
             if item.rates != terms.rates:  # Buyers refuse a machine whose price is not the listed one.
                 call = self.market.functions.update(item.id, list(terms.rates), machine.url.encode())
-                send(self.w3, self.account, call)
+                self.sender.send(call)
                 log(f"listing {item.id} now shows the prices {terms.rates}")
             left = item.paid_until - self.w3.eth.get_block("latest")["timestamp"]
             if left < renew_days * DAY:
                 fee = self.market.functions.feeFor(item.bond).call()
                 self.pay_market(fee)
-                send(self.w3, self.account, self.market.functions.renew(item.id))
+                self.sender.send(self.market.functions.renew(item.id))
                 log(f"listing {item.id} renewed for 30 days, {usdc(fee)}")
 
-        self.watch_keeper(machine)
+        self.listed = True
+
+        self.watch_keeper(state)
         self.collect(collect_from)
 
     # -- Money -----------------------------------------------------------------------------------
@@ -130,9 +141,8 @@ class Seller:
         signed = self.account.sign_message(encode_defunct(text=f"TIMP drain {meter}"))
         return Web3.to_hex(signed.signature)
 
-    def watch_keeper(self, machine: Machine) -> None:
+    def watch_keeper(self, state: dict[str, Any]) -> None:
         """A finished answer that no keeper settles in time is never paid."""
-        state = machine.request("GET", "/v1/drain", f"TIMP-Drain {self.drain_authorization(machine)}")
         first = state["first_deadline"]
         if first and first - self.w3.eth.get_block("latest")["timestamp"] < KEEPER_WARNING_SECONDS:
             log(f"WARNING: {state['unsettled_jobs']} job(s) are not settled and the first is lost soon. Is a keeper running?")
@@ -143,7 +153,7 @@ class Seller:
         """Move settled earnings from the payment contract to the payee."""
         if self.payments.functions.credit(self.account.address).call() < at_least:
             return 0
-        receipt = send(self.w3, self.account, self.payments.functions.withdraw())
+        receipt = self.sender.send(self.payments.functions.withdraw())
         events = self.payments.events.Withdrawn().process_receipt(receipt, errors=DISCARD)
         moved = sum(event["args"]["amount"] for event in events)
         log(f"collected {usdc(moved)}")
@@ -151,10 +161,14 @@ class Seller:
 
     # -- Leaving ---------------------------------------------------------------------------------
 
-    def drain(self, machine: Machine, poll_seconds: float = 3.0) -> None:
-        """Stop new work and wait until the keeper has settled the rest. Only a restart ends a drain."""
+    def drain(self, machine: Machine, poll_seconds: float = 3.0) -> int:
+        """Stop new work and wait until every job is settled or has ended. Only a restart ends a drain.
+
+        Return the number of jobs that ended unpaid meanwhile, because no keeper settled them.
+        """
         signature = self.drain_authorization(machine)
         state = machine.request("POST", "/v1/drain", "", {"signature": signature})
+        before = state["lost_jobs"]
         shown = None
         while state["safe_to_stop"] is not True:
             now = (state["running_requests"], state["unsettled_jobs"])
@@ -163,21 +177,27 @@ class Seller:
                 shown = now
             time.sleep(poll_seconds)
             state = machine.request("GET", "/v1/drain", f"TIMP-Drain {signature}")
+        lost = int(state["lost_jobs"] - before)
+        if lost:
+            log(f"WARNING: {lost} job(s) ended without payment during the drain")
         log("no work is left on the machine; it can be stopped")
+        return lost
 
     def leave(self, url: str) -> None:
         """Take the listing off the market. The bond stays locked for 7 days."""
+        self.sender.begin()
         self.collect()
         item = self.listing_of(url)
         if item is None:
             raise ValueError(f"{url} has no listing of {self.account.address}")
-        send(self.w3, self.account, self.market.functions.exit(item.id))
+        self.sender.send(self.market.functions.exit(item.id))
         free = self.market.functions.get(item.id).call()[2]
         log(f"left. From {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(free))}: seller.py withdraw {item.id}")
 
     def withdraw(self, listing_id: int) -> None:
+        self.sender.begin()
         bond = self.market.functions.get(listing_id).call()[3]
-        send(self.w3, self.account, self.market.functions.withdraw(listing_id, self.account.address))
+        self.sender.send(self.market.functions.withdraw(listing_id, self.account.address))
         log(f"the bond of {usdc(bond)} is back")
 
 
@@ -231,10 +251,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     machine = Machine(seller.w3, policy, args.url, seller.account.address)
     if args.action == "leave":
-        if not args.machine_is_gone:
-            seller.drain(machine)
+        lost = 0 if args.machine_is_gone else seller.drain(machine)
         seller.leave(machine.url)
-        return 0
+        return int(lost > 0)
 
     if args.buyer_key_file and seller.listing_of(machine.url) is None:
         buy_one_answer(seller, machine, args.buyer_key_file)

@@ -3,7 +3,7 @@
 
     python examples/keeper.py --providers keeper.json
 
-`keeper.json` has the same form as for `python -m timp.keeper`:
+`keeper.json` has the form that `python -m timp.keeper` reads too. This program takes only these fields:
 
     {"https://HOST:8788": {"outbox_token": "...", "market_policy": "policy.json", "payee": "0x..."}}
 
@@ -32,11 +32,12 @@ import sys
 import time
 from typing import Any
 
-from common import Machine, connect, load_account, send
-from web3.exceptions import ContractLogicError, TimeExhausted, Web3RPCError
+from common import Machine, Sender, connect, load_account
+from web3.exceptions import ContractLogicError
 from web3.logs import DISCARD
 
 from timp import ClaimEnvelope, envelope_from_dict
+from timp.buyer import GasFeeTooHighError
 from timp.market import MarketPolicy
 from timp.recovery import DELIVERY_CHANNEL_ABI
 
@@ -46,8 +47,8 @@ MAX_PAGES = 20
 PAGE = 32
 ACK_ITEMS = 50
 URGENT_SECONDS = 900  # A job that ends within this time is never held for a larger batch.
-MIN_TIP_WEI = 10_000_000
 LOW_ETH_WEI = 10**15
+FIELDS = {"outbox_token", "market_policy", "payee"}
 
 
 def log(text: str) -> None:
@@ -69,13 +70,15 @@ class Keeper:
     def __init__(self, rpc_url: str, providers: Path, account: Any, *, confirmations: int, min_batch: int, max_wait: float):
         self.account, self.confirmations, self.min_batch, self.max_wait = account, confirmations, min_batch, max_wait
         self.machines: list[tuple[Machine, str]] = []
-        self.fee_factor = 1.0
         contracts = set()
         for url, entry in json.loads(providers.read_text("utf-8")).items():
+            if set(entry) != FIELDS:  # A limit that is ignored in silence would cost money.
+                raise ValueError(f"{url} must have exactly the fields {sorted(FIELDS)}, not {sorted(entry)}")
             policy = MarketPolicy.load(providers.parent / entry["market_policy"])
             policy.require_tools()
             if not self.machines:
                 self.w3 = connect(rpc_url, policy)
+                self.sender = Sender(self.w3, account)
             contracts.add((policy.chain_id, policy.contract))
             self.machines.append((Machine(self.w3, policy, url, entry["payee"]), f"Bearer {entry['outbox_token']}"))
         if len(contracts) != 1:
@@ -84,14 +87,12 @@ class Keeper:
 
     def cycle(self) -> int:
         """Look at every provider once. Return the number of jobs that were paid."""
+        self.sender.begin()
         if self.w3.eth.get_balance(self.account.address) < LOW_ETH_WEI:
             log(f"WARNING: {self.account.address} has little ETH left for gas")
         jobs: list[Job] = []
         for machine, token in self.machines:
-            try:
-                jobs += self.payable_jobs(machine, token)
-            except Exception as exc:  # One provider must not stop the payments of the others.
-                log(f"{machine.url}: {type(exc).__name__}: {exc}")
+            jobs += self.payable_jobs(machine, token)
         jobs.sort(key=lambda job: job.envelope.valid_until)  # The first one to end goes first.
         if not self.is_time(jobs):
             return 0
@@ -115,21 +116,28 @@ class Keeper:
 
     def payable_jobs(self, machine: Machine, token: str) -> list[Job]:
         """Return the jobs that the contract would pay now, and tell the machine which ones are paid for good."""
-        head = self.w3.eth.block_number
-        payable, done = [], []
-        for job in self.outbox(machine, token):
-            paid = self.contract.functions.paidJob(*job.key)
-            if paid.call():
-                # A block can still be replaced. Until it is deep enough, the machine keeps the job.
-                if paid.call(block_identifier=max(0, head - self.confirmations)):
-                    done.append(job.key)
-            elif self.would_pay(job, machine.url):
-                payable.append(job)
-        for start in range(0, len(done), ACK_ITEMS):
-            items = [{"channel": "0x" + c.hex(), "job": "0x" + j.hex()} for c, j in done[start : start + ACK_ITEMS]]
+        payable: list[Job] = []
+        paid: list[tuple[bytes, bytes]] = []
+        # An error ends the look at this machine. The jobs that were read before it are still paid.
+        try:
+            for job in self.outbox(machine, token):
+                if self.contract.functions.paidJob(*job.key).call():
+                    paid.append(job.key)
+                elif self.would_pay(job, machine.url):
+                    payable.append(job)
+            self.acknowledge(machine, token, paid)
+        except Exception as exc:
+            log(f"{machine.url}: {type(exc).__name__}: {exc}")
+        return payable
+
+    def acknowledge(self, machine: Machine, token: str, paid: list[tuple[bytes, bytes]]) -> None:
+        # A block can still be replaced. Until it is deep enough, the machine keeps the job.
+        deep = max(0, self.w3.eth.block_number - self.confirmations)
+        final = [key for key in paid if self.contract.functions.paidJob(*key).call(block_identifier=deep)]
+        for start in range(0, len(final), ACK_ITEMS):
+            items = [{"channel": "0x" + c.hex(), "job": "0x" + j.hex()} for c, j in final[start : start + ACK_ITEMS]]
             # The machine looks at the chain itself. If its node is behind, it lists the job again.
             machine.request("POST", "/v1/outbox/ack", token, {"items": items})
-        return payable
 
     # -- 2: ask the contract ---------------------------------------------------------------------
 
@@ -160,18 +168,14 @@ class Keeper:
         call = self.contract.functions.settleMany([job.envelope.as_claim_args() for job in batch])
         # Never use the node's estimate: `settleMany` also succeeds when it skips a job for lack of gas.
         gas = 100_000 + sum(285_000 + 32 * len(job.envelope.encrypted) for job in batch)
-        tip = max(MIN_TIP_WEI, self.w3.eth.max_priority_fee)
-        base = self.w3.eth.get_block("latest")["baseFeePerGas"]
-        fees = {
-            "maxFeePerGas": int((2 * base + tip) * self.fee_factor),
-            "maxPriorityFeePerGas": int(tip * self.fee_factor),
-        }
         try:
-            receipt = send(self.w3, self.account, call, gas=gas, **fees)
-        except (TimeExhausted, Web3RPCError):
-            self.fee_factor = min(4.0, self.fee_factor * 1.25)  # The next cycle replaces the waiting transaction, which needs 10% more.
-            raise
-        self.fee_factor = 1.0
+            receipt = self.sender.send(call, gas=gas)
+        except GasFeeTooHighError as exc:  # Nothing was sent. Smaller transactions may stay below the limit.
+            if len(batch) == 1:
+                log(f"job 0x{batch[0].key[1].hex()[:16]} waits: {exc}")
+                return 0
+            half = len(batch) // 2
+            return self.settle(batch[:half]) + self.settle(batch[half:])
         paid = self.contract.events.Delivered().process_receipt(receipt, errors=DISCARD)
         amount = sum(event["args"]["amount"] for event in paid)
         log(f"paid {len(paid)} of {len(batch)} job(s), {amount / 1_000_000:.6f} USDC, 0x{receipt['transactionHash'].hex()}")

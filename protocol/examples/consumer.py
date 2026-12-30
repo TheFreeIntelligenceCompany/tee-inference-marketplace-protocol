@@ -70,6 +70,8 @@ def ask(
     Every attempt has the same key, so the provider sends the stored answer again and is paid once. A new
     key would be a new payment.
     """
+    if not key.strip():
+        raise ValueError("the key is empty, so every attempt would be a new payment")
     text = ""
     for attempt in range(1, ATTEMPTS + 1):
         received = ""
@@ -99,9 +101,10 @@ def ask(
 
 
 def recover(client: TimpClient, channel_hex: str, job_hex: str) -> tuple[str, int]:
-    """Return a paid answer and its price from the chain alone, without the provider.
+    """Return a paid answer and its price without the provider.
 
     The contract pays a provider only together with the encrypted answer, so this works for every paid job.
+    It needs this program's wallet file and the reader key next to it: only that key opens the answer.
     """
     channel_id, job = (bytes.fromhex(value.removeprefix("0x")) for value in (channel_hex, job_hex))
     channel = client.wallet.get_channel(channel_id)
@@ -157,17 +160,21 @@ def run_ask(client: TimpClient, args: argparse.Namespace) -> int:
         if not prompt:
             return 0
         messages.append({"role": "user", "content": prompt})
-        key = args.key or f"consumer-{uuid.uuid4().hex}"
+        key = args.key if args.key is not None else f"consumer-{uuid.uuid4().hex}"
         try:
             answer = ask(
                 client, model, messages, max_tokens=args.max_tokens, key=key,
                 show=lambda text: print(text, end="", flush=True),
             )
         except BaseException:  # Ctrl-C too.
-            if client.wallet.get_idempotency_record(key) is not None:
+            record = client.wallet.get_idempotency_record(key) if key.strip() else None
+            if record is not None:
+                print("\n[This request may have been paid.", file=sys.stderr)
+                if len(messages) == 1:  # A later question depends on the conversation, which ends here.
+                    print(f"To get its answer without a second payment, ask the same again with --key {key}", file=sys.stderr)
                 print(
-                    f"\n[This request may have been paid. Ask the same again with --key {key} to get its answer "
-                    "without a second payment, or without --key to buy a new one.]", file=sys.stderr,
+                    f"Once a keeper has settled it: recover 0x{record.channel_id.hex()} 0x{record.job_id.hex()}]",
+                    file=sys.stderr,
                 )
             raise
         messages.append({"role": "assistant", "content": answer.text})
@@ -184,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.rpc_url:
         raise SystemExit("give --rpc-url or set TIMP_RPC_URL")
     with open_client(args) as client:
-        client.on_notice = lambda _kind, text: print(f"[{text}]", file=sys.stderr)
+        # The deposits are in this program's own wallet file, where `timp reclaim` does not look.
+        client.on_notice = lambda _kind, text: print(f"[{text.replace('`timp reclaim`', '`refund`')}]", file=sys.stderr)
         if args.action == "ask":
             return run_ask(client, args)
         if args.action == "status":
